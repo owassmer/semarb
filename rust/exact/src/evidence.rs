@@ -100,7 +100,7 @@ pub enum Projected {
 }
 
 /// When a record happened, on its writer's two clocks, as the tape holds it: nanoseconds on
-/// the host's wall clock, and nanoseconds on the monotonic clock the writer names. Every
+/// the host's wall clock, and nanoseconds on the writer's monotonic clock (`BootClock`). Every
 /// record on a tape was taken at receipt by its writer, so its place on the tape is when the
 /// desk had it, and its stamp is when that was on the writer's clocks.
 #[derive(Clone, PartialEq, Eq)]
@@ -109,62 +109,52 @@ pub struct Stamp {
     pub monotonic_ns: Mag,
 }
 
-/// A signature the caller verified on a record's statement: whose it is, and the SHA-256 of
-/// the bytes it is over.
-pub struct Signed {
-    pub signer: Code,
-    pub digest: Digest,
-}
-
-/// Who attested a record's statement, and the digest of the bytes they signed, which is what
-/// that statement is called by any statement made after it.
+/// The clock a record's monotonic reading is of: a clock of one boot of one host, which is
+/// never set and counts through sleep, as the run that wrote the record names it (its host,
+/// its boot, and the clock: `CLOCK_MONOTONIC_RAW` on macOS, `CLOCK_BOOTTIME` on Linux). A
+/// reading is exact on its own clock, and two readings of one clock are ordered as their
+/// values are. Two boots of one host are two clocks: a host runs one boot at a time and never
+/// returns to one, so a reading of a later boot's clock proves that no clock of an earlier
+/// boot will be read again.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Attested {
-    party: Party,
-    digest: Digest,
-}
-
-impl Attested {
-    pub(crate) fn of(party: Party, digest: Digest) -> Attested {
-        Attested { party, digest }
-    }
-
-    pub fn party(&self) -> &Party {
-        &self.party
-    }
-
-    pub fn digest(&self) -> &Digest {
-        &self.digest
-    }
+pub struct BootClock {
+    pub host: Text,
+    pub boot: Text,
+    pub clock: Text,
 }
 
 /// A record that arrived: its position on the tape, which is the number of records before it;
-/// the frames it is one of; when, on its writer's clocks; who attested it, where a signature
-/// on it was verified; and what its codec made of its bytes.
+/// the frames it is one of; when, on its writer's clocks, and which clock its monotonic
+/// reading is of; what it is called, where it is a statement of the desk's own (the SHA-256 of
+/// its bytes); and what its codec made of its bytes.
 pub struct Arrived {
     position: Mag,
     flow: Flow,
     stamp: Stamp,
-    attested: Opt<Attested>,
+    clock: BootClock,
+    identity: Opt<Digest>,
     frame: Projected,
 }
 
 impl Arrived {
-    /// A record the tape's reader delivered, with what the codec of its channel made of its
-    /// bytes, and the signature on its statement that the caller verified, where there is
-    /// one. An `Arrived` is made in no other way.
+    /// A record the tape's reader delivered: its place, its flow, its stamp, and the clock its
+    /// writer's run stamps with; the SHA-256 of its bytes, which the caller supplies for a
+    /// statement of the desk's own; and what the codec of its channel made of its bytes. An
+    /// `Arrived` is made in no other way.
     pub fn from_delivered(
         position: Mag,
         flow: Flow,
         stamp: Stamp,
-        attested: Opt<Signed>,
+        clock: BootClock,
+        identity: Opt<Digest>,
         frame: Projected,
     ) -> Arrived {
         Arrived {
             position,
             flow,
             stamp,
-            attested: attester(attested),
+            clock,
+            identity,
             frame,
         }
     }
@@ -181,27 +171,19 @@ impl Arrived {
         &self.stamp
     }
 
-    /// Who attested the record's statement, where a signature on it was verified.
-    pub fn attested(&self) -> &Opt<Attested> {
-        &self.attested
+    /// The clock its stamp's monotonic reading is of.
+    pub fn clock(&self) -> &BootClock {
+        &self.clock
+    }
+
+    /// What it is called, where it is a statement of the desk's own: the SHA-256 of its bytes.
+    pub fn identity(&self) -> &Opt<Digest> {
+        &self.identity
     }
 
     /// What was made of its bytes.
     pub(crate) fn frame(&self) -> &Projected {
         &self.frame
-    }
-}
-
-/// A verified signature, with its signer as a name.
-fn attester(attested: Opt<Signed>) -> Opt<Attested> {
-    match attested {
-        Opt::Some { value } => {
-            let Signed { signer, digest } = value;
-            Opt::Some {
-                value: Attested::of(party_of(&signer), digest),
-            }
-        }
-        Opt::None => Opt::None,
     }
 }
 
@@ -253,9 +235,8 @@ pub enum Reading {
     Channel,
     /// A row.
     Row { index: usize },
-    /// The kernel's own form of a statement on one of the desk's own channels: the
-    /// principal's (`authority`), an instruction of the desk's, or the custodian's tie
-    /// (`instruct`).
+    /// The kernel's own form of a statement on one of the desk's own channels: an instruction
+    /// of the desk's, or a statement of the custodian's (`instruct`).
     Statement,
 }
 
@@ -990,8 +971,8 @@ mod tests {
     //! Claims about what a record establishes, and about which descriptions can be in force.
 
     use super::{
-        establishes, in_force, Arrived, Assertion, Channel, Descriptions, Establishes, Flow,
-        Projected, Reading, Signed, Stamp,
+        establishes, in_force, Arrived, Assertion, BootClock, Channel, Descriptions, Establishes,
+        Flow, Projected, Reading, Stamp,
     };
     use crate::amount::ScalarExpr;
     use crate::decimal::Exponents;
@@ -1200,12 +1181,22 @@ mod tests {
         }
     }
 
-    /// A record at a position, on a flow, that nobody attested.
+    /// The clock of a run on one boot of a host.
+    fn the_clock() -> BootClock {
+        BootClock {
+            host: held("a host"),
+            boot: held("a boot"),
+            clock: held("CLOCK_MONOTONIC_RAW"),
+        }
+    }
+
+    /// A record at a position, on a flow, which is no statement of the desk's own.
     fn at(position: u64, flow: Flow, frame: Projected) -> Arrived {
         Arrived::from_delivered(
             Mag::from_u64(position),
             flow,
             clocks(1_700, 9),
+            the_clock(),
             Opt::None,
             frame,
         )
@@ -1300,30 +1291,27 @@ mod tests {
         assert!(*assertion.stamp() == clocks(1_700, 9));
     }
 
-    /// Who attested a record is the party whose signature its caller verified, with the
-    /// digest of what they signed, and nobody where there was none.
+    /// A record carries the clock its monotonic reading is of, and what its caller says it is
+    /// called: the SHA-256 of a statement of the desk's own, and nothing for a frame of the
+    /// world.
     #[test]
-    fn a_record_is_attested_by_whoever_signed_it() {
-        let unsigned = arrived("levels", tree(a_level()));
-        assert!(matches!(unsigned.attested(), Opt::None));
-        let signed = Arrived::from_delivered(
+    fn a_record_carries_its_clock_and_what_it_is_called() {
+        let of_the_world = arrived("levels", tree(a_level()));
+        assert!(*of_the_world.clock() == the_clock());
+        assert!(matches!(of_the_world.identity(), Opt::None));
+        let of_the_desk = Arrived::from_delivered(
             Mag::from_u64(41),
-            stated("statements"),
+            stated("instructions"),
             clocks(1_700, 9),
+            the_clock(),
             Opt::Some {
-                value: Signed {
-                    signer: code("party", "the principal"),
-                    digest: Digest::from_bytes(&[7u8; 32]).expect("32 bytes are a digest"),
-                },
+                value: Digest::from_bytes(&[7u8; 32]).expect("32 bytes are a digest"),
             },
             tree(a_level()),
         );
-        match signed.attested() {
-            Opt::Some { value } => {
-                assert_eq!(value.party().id().code(), b"the principal");
-                assert_eq!(value.digest().bytes(), &[7u8; 32]);
-            }
-            Opt::None => panic!("the record was attested"),
+        match of_the_desk.identity() {
+            Opt::Some { value } => assert_eq!(value.bytes(), &[7u8; 32]),
+            Opt::None => panic!("the caller said what it is called"),
         }
     }
 

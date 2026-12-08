@@ -1,5 +1,4 @@
 import SemArb.World.Statement
-import SemArb.World.Authority
 import SemArb.World.Witnesses
 
 /-!
@@ -21,9 +20,12 @@ Specifies the query and agency layer of SemArb (SPEC §3, Plan §1.3):
    clock) for as long as they can encumber cash. Wrong-system witnesses prove that ack-only safety,
    ignoring post-fill obligations, and exempting cancels all fail.
 4. **`maySend` & information-use factoring:** Dispatch requires route permission, `admits`,
-   prefix-closed `Funded`, `LiveDispatchAuthorized`, and every applicable `RefrainCondition`
-   (including factoring through the permitted projection via `Witnesses.Independent` for purposive
-   restrictions such as PMUS Rule 5.3(n)(vii)).
+   prefix-closed `Funded` (or, on a distressed pool, `RecoveryFunded` within the act's own worst
+   loss), and every applicable `RefrainCondition` (including factoring through the permitted
+   projection via `Witnesses.Independent` for purposive restrictions such as PMUS Rule
+   5.3(n)(vii)). No principal's mandate is a conjunct: what bounds an act is the mathematics of
+   funding, the claim and the venue's terms, and a live act goes on Owen's word in the
+   conversation, which is not a fact of the world the fold represents.
 5. **`Certificate`:** Binds the intent, cut, evidence, projection, enclosure, and lifting proof;
    `certificate_sound` lifts any verified projected claim onto every compatible history in `Γ`.
 -/
@@ -37,7 +39,7 @@ namespace World
 
 /-- One act proposed by a policy. Carries NO instant: the dispatcher stamps it against the cut at
 which it is sent. Every act — including cancels and closes — is an `Intent` subject to the same
-funding and authorization laws (Plan §1.3). -/
+funding law (Plan §1.3). -/
 inductive Intent where
   | order
       (route : Route)
@@ -72,16 +74,6 @@ inductive Intent where
       (maxCost : ℚ)
       (idempotencyKey : ScopedName)
   deriving DecidableEq
-
-/-- The authorization scope covered by an `Intent` (total across every live action, including
-`.exercise`, so no live intent can bypass `LiveDispatchAuthorized` / `RecoveryDispatchAuthorized`). -/
-def Intent.actScope (intent : Intent) : ActScope :=
-  match intent with
-  | .order r p s _ _ _ _ _ => .orderOnRoute r p s
-  | .cancel r p _ _ _ => .cancelOnRoute r p
-  | .transfer rail fromAcc toAcc asset _ _ => .transferOnRail rail fromAcc toAcc asset
-  | .exercise acc ag prov _ => .exercise acc ag prov
-  | .deskWork kind asset _ _ => .deskWork kind asset
 
 /-- A policy maps the desk's current `View` to at most one instant-free `Intent`. -/
 abbrev Policy := View → Option Intent
@@ -422,17 +414,13 @@ def RefrainSatisfied {Permitted : Type}
 
 /-- Closed world-and-rows specification deriving EVERY fact required by `MaySend` purely as a
 function of the tape prefix `prefixRecs : List Record` (and the chosen intent), leaving ZERO
-caller-supplied `Prop` parameters, authority states, notionals, or refrain lists (`delta` §4 rule). -/
+caller-supplied `Prop` parameters or refrain lists (`delta` §4 rule). -/
 structure DeskSpec (S Permitted : Type) where
   sys : EconomicSystem S
   startOf : List Record → S
   viewOfPrefix : List Record → View
   start_view_eq : ∀ p, sys.viewOf (startOf p) = viewOfPrefix p
-  authorityOf : List Record → AuthorityState
-  dispatchUtcOf : List Record → Instant .utc
-  notionalOf : List Record → Intent → ℚ
   worstLossOf : List Record → Intent → ℚ
-  basisOf : List Record → Intent → ClaimBasis
   routePermitted : List Record → Intent → Prop
   poolAdmits : List Record → Intent → Prop
   compatibleOf : List Record → History → Prop
@@ -442,9 +430,9 @@ structure DeskSpec (S Permitted : Type) where
   refrainRulesOf : List Record → Intent → List RefrainCondition
 
 /-- **Unified dispatch gate (`MaySend`, hardened per `delta` §4 & `sierra` master-plan review):**
-Quantifies strictly over `(spec, prefixRecs, policy)` — every view, authority state, UTC instant,
-notional, worst loss, permission, admission, refrain list, and maintenance shortfall is derived
-directly from `(spec, prefixRecs)`! -/
+Quantifies strictly over `(spec, prefixRecs, policy)` — every view, worst loss, permission,
+admission, refrain list, and maintenance shortfall is derived directly from `(spec, prefixRecs)`.
+No principal's mandate is a conjunct: a live act goes on Owen's word in the conversation. -/
 def MaySend {S Permitted : Type}
     (spec : DeskSpec S Permitted)
     (prefixRecs : List Record)
@@ -456,21 +444,12 @@ def MaySend {S Permitted : Type}
     (∀ r ∈ spec.refrainRulesOf prefixRecs intent,
       RefrainSatisfied (spec.compatibleOf prefixRecs) spec.permittedOf
         (spec.whileStateClear prefixRecs) (fun h => policy (spec.viewOfHistory h)) r) ∧
-    ((Funded spec.sys policy (spec.startOf prefixRecs) ∧
-      LiveDispatchAuthorized (spec.authorityOf prefixRecs) intent.actScope
-        (spec.viewOfPrefix prefixRecs).cut (spec.dispatchUtcOf prefixRecs)
-        (spec.notionalOf prefixRecs intent) (spec.worstLossOf prefixRecs intent)
-        (spec.basisOf prefixRecs intent)) ∨
-     (∃ acc,
-      RecoveryFunded spec.sys policy (spec.startOf prefixRecs) (spec.worstLossOf prefixRecs intent) ∧
-      RecoveryDispatchAuthorized (spec.authorityOf prefixRecs) acc intent.actScope
-        (spec.viewOfPrefix prefixRecs).cut (spec.dispatchUtcOf prefixRecs)
-        (spec.worstLossOf prefixRecs intent)))
+    (Funded spec.sys policy (spec.startOf prefixRecs) ∨
+     RecoveryFunded spec.sys policy (spec.startOf prefixRecs) (spec.worstLossOf prefixRecs intent))
 
-/-- **Positive companion (`clean_deskSpec_satisfies_maySend`):** A funded, mandated, refrain-clean
-`DeskSpec` and policy selecting a covered order intent satisfies `MaySend`. -/
+/-- **Positive companion (`clean_deskSpec_satisfies_maySend`):** A funded, refrain-clean `DeskSpec`
+and policy selecting an order intent satisfies `MaySend`. -/
 theorem clean_deskSpec_satisfies_maySend (attr : WriterAttribution) :
-    let principal : Name .party := ⟨⟨"desk", "principal"⟩⟩
     let acc : Name .agreement := ⟨⟨"venue", "acc"⟩⟩
     let listing : Name .agreement := ⟨⟨"venue", "m1"⟩⟩
     let route : Route := {
@@ -482,37 +461,6 @@ theorem clean_deskSpec_satisfies_maySend (attr : WriterAttribution) :
     let step : Name .step := ⟨⟨"venue", "create"⟩⟩
     let idem : ScopedName := ⟨"desk", "ord-1"⟩
     let intent : Intent := .order route proto step listing .buy (1 / 2) 2 idem
-    let utc : Instant .utc := {
-      clock := ⟨⟨"desk", "utc"⟩⟩
-      ticksNs := 1000
-      precision := ⟨1, Nat.zero_lt_one⟩
-    }
-    let mandate : Mandate := {
-      mandateId := ⟨"desk", "m-1"⟩
-      issuer := principal
-      issuedAtCut := Cut.empty
-      coveredActs := [intent.actScope]
-      bounds := {
-        maxLoss := 20
-        maxLoss_nonneg := by norm_num
-        maxNotionalPerAct := 10
-        maxNotional_pos := by norm_num
-        maxAttempts := 5
-        maxAttempts_pos := by norm_num
-        validFromUtc := utc
-        validUntilUtc := utc
-        admitsRiskBudgeted := false
-        riskBudgetLimit := 0
-      }
-    }
-    let auth : AuthorityState := {
-      principal := principal
-      mandates := [mandate]
-      stops := []
-      recoveryMandates := []
-      attemptsUsed := fun _ => 0
-      cumulativeWorstLoss := fun _ => 0
-    }
     let spec : DeskSpec Unit Unit := {
       sys := {
         viewOf := fun _ => emptyCutView attr
@@ -525,11 +473,7 @@ theorem clean_deskSpec_satisfies_maySend (attr : WriterAttribution) :
       startOf := fun _ => ()
       viewOfPrefix := fun _ => emptyCutView attr
       start_view_eq := fun _ => rfl
-      authorityOf := fun _ => auth
-      dispatchUtcOf := fun _ => utc
-      notionalOf := fun _ _ => 1
       worstLossOf := fun _ _ => 1
-      basisOf := fun _ _ => .certified
       routePermitted := fun _ _ => True
       poolAdmits := fun _ _ => True
       compatibleOf := fun _ _ => True
@@ -540,8 +484,8 @@ theorem clean_deskSpec_satisfies_maySend (attr : WriterAttribution) :
     }
     let policy : Policy := fun _ => some intent
     MaySend spec [] policy := by
-  intro principal acc route proto step listing idem intent utc mandate auth spec policy
-  refine ⟨intent, rfl, trivial, trivial, ?_, Or.inl ⟨?_, ?_⟩⟩
+  intro acc listing route proto step idem intent spec policy
+  refine ⟨intent, rfl, trivial, trivial, ?_, Or.inl ?_⟩
   · intro r hr
     simp only [spec, List.mem_singleton] at hr
     subst hr
@@ -550,14 +494,6 @@ theorem clean_deskSpec_satisfies_maySend (attr : WriterAttribution) :
   · intro s _ p _
     show (-10 : ℚ) ≤ 0
     norm_num
-  · refine ⟨mandate, List.mem_cons_self .., rfl, le_rfl, ?_, List.mem_cons_self .., ?_, ?_, ?_, ?_, ?_, trivial⟩
-    · rintro ⟨s, hs, _⟩
-      cases hs
-    · norm_num [auth, mandate]
-    · norm_num [spec, mandate]
-    · norm_num [auth, spec, mandate]
-    · unfold Instant.bucketStartsAtOrAfter; exact le_rfl
-    · unfold Instant.bucketEndsAtOrBefore; exact le_rfl
 
 /-- **Wrong-system witness 1 (Information use):** A policy whose choice varies across two compatible
 histories sharing the permitted projection (differing only in a forbidden live-RFQ class) fails
@@ -576,47 +512,6 @@ theorem unfactored_rfq_signal_fails_maySend
   rintro ⟨intent, _, _, _, hrefrains, _⟩
   have hind := hrefrains _ (hRule intent)
   exact hDiffChoice (hind h₁ h₂ hc₁ hc₂ hSamePerm)
-
-/-- **Wrong-system witness 2 (`sierra-world-c88f39b` §1):** An `.exercise` intent selected under a
-`DeskSpec` whose derived authority has empty `mandates` and `recoveryMandates` CANNOT pass `MaySend`. -/
-theorem exercise_without_mandate_fails_maySend
-    {S Permitted : Type}
-    (spec : DeskSpec S Permitted) (prefixRecs : List Record) (policy : Policy)
-    (acc ag : Name .agreement) (prov : ProvisionId) (idem : ScopedName)
-    (hSel : policy (spec.viewOfPrefix prefixRecs) = some (.exercise acc ag prov idem))
-    (hNoM : (spec.authorityOf prefixRecs).mandates = [])
-    (hNoR : (spec.authorityOf prefixRecs).recoveryMandates = []) :
-    ¬ MaySend spec prefixRecs policy := by
-  rintro ⟨intent, hpol, _, _, _, hAuth⟩
-  rw [hSel, Option.some.injEq] at hpol
-  subst hpol
-  rcases hAuth with ⟨_, hLive⟩ | ⟨_, _, hRec⟩
-  · exact dispatch_without_mandate_unauthorized _ hNoM _ _ _ _ _ _ hLive
-  · rcases hRec with ⟨rm, hrm, _⟩
-    rw [hNoR] at hrm
-    cases hrm
-
-/-- **Wrong-system witness 3 (`sierra-prelive-c791237` §2 & `delta` §4.1):** A cancel-only mandate
-(covering ONLY `ActScope.cancelOnRoute`) CANNOT authorize an `.order` intent under `MaySend` —
-`Intent.actScope` separates `.cancel` (`cancelOnRoute`) from `.order` (`orderOnRoute`) orthogonally! -/
-theorem cancel_only_mandate_fails_order_maySend
-    {S Permitted : Type}
-    (spec : DeskSpec S Permitted) (prefixRecs : List Record) (policy : Policy)
-    (r : Route) (p : Name .protocol) (s : Name .step) (l : Name .agreement)
-    (side : Side) (px qty : ℚ) (idem : ScopedName)
-    (hSel : policy (spec.viewOfPrefix prefixRecs) = some (.order r p s l side px qty idem))
-    (hCancelOnly : ∀ m ∈ (spec.authorityOf prefixRecs).mandates,
-      ∀ a ∈ m.coveredActs, ∃ r' p', a = .cancelOnRoute r' p')
-    (hNoR : (spec.authorityOf prefixRecs).recoveryMandates = []) :
-    ¬ MaySend spec prefixRecs policy := by
-  rintro ⟨intent, hpol, _, _, _, hAuth⟩
-  rw [hSel, Option.some.injEq] at hpol
-  subst hpol
-  rcases hAuth with ⟨_, ⟨m, hm, _, _, _, hcov, _⟩⟩ | ⟨_, _, ⟨rm, hrm, _⟩⟩
-  · rcases hCancelOnly m hm _ hcov with ⟨r', p', heq⟩
-    simp [Intent.actScope] at heq
-  · rw [hNoR] at hrm
-    cases hrm
 
 /-! ## 5. `Certificate` and enclosure lifting -/
 

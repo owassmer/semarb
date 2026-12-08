@@ -1,4 +1,5 @@
-//! The view at a cut: what the desk keeps of the world's logs, and what it replies to a read.
+//! The view at a cut: what the desk keeps of the world's logs and of its own acts, and what it
+//! replies to a read.
 //!
 //! The desk does not hold the world. It holds a prefix of its tape, and the tape is the
 //! history. The view is the desk's state at a cut: what the laws read of what that prefix
@@ -16,14 +17,15 @@
 //!   of the log the assertion is about, and reportive otherwise. A venue's statement of its own
 //!   book makes it so. A relay's statement of that book describes it. It is **usable** from the
 //!   cut just after its record: every record on a tape was taken at receipt by its writer, so
-//!   the desk had it from there. History is no exception: a keeper's account history or a
-//!   vendor's archive is received through the recorder like anything else, and what it states
-//!   is of the past.
+//!   the desk had it from there.
 //! - **A repair owed.** A record whose frame is not as described established nothing. That is a
 //!   defect of the desk's description, held as what it is, with the reading and the place. It
 //!   is no state of the world, and no reply reads it as one.
-//! - **A statement of the principal's, or an instruction of the desk's**, taken into the desk's
-//!   own logs, with the hand-off the fold released where it admitted an instruction.
+//! - **An instruction of the desk's, as the fold judged it at its record, or a statement of the
+//!   custodian's, as the fold judged it at its place** (below).
+//!
+//! And with it, where the view is a desk's, **each act whose deadline the record's reading
+//! proved over while the act awaited a tie**: expired, never to be sent.
 //!
 //! Whoever counts, learns or searches takes what each record gave from `apply`. The view does
 //! not keep it all: a view that kept every assertion would be a second copy of the tape.
@@ -34,14 +36,13 @@
 //! obligations**: for each log and key of the keeper of an account, of a venue's terms and the
 //! desk's own interests, fills and refusals, of a rail, of the issuer of a source, of the holder
 //! of a power and of the parties to an agreement, what the log's writer has stated there: one
-//! entry, or two that disagree. It is filed by log and key in a balanced tree, so a read is
-//! logarithmic in what is kept, and an entry stated again is the one entry.
+//! entry, or two that disagree. It is filed by log and key in a balanced tree (`ordered`), so a
+//! read is logarithmic in what is kept, and an entry stated again is the one entry.
 //!
 //! Market data passes through: a venue's books, its trades and its statements of what its own
 //! logs determine, and a publisher's reports. The proposer and the learned state read them from
-//! what `apply` gives. A law that reads a window of them (a fix recomputed under its terms; the
-//! outcome a reading is scored against) brings the window the view keeps, and until one does, a
-//! read of market data finds nothing kept under its key.
+//! what `apply` gives. A law that reads a window of them brings the window the view keeps, and
+//! until one does, a read of market data finds nothing kept under its key.
 //!
 //! **Who writes each log** (`Writers`) is given with the desk: a reader's statements, each with
 //! its passage. The logs of a kind whose subject is named in a registry are written by one
@@ -60,75 +61,67 @@
 //!   statements disagree under one key; or the writer's whole log over the keys read, where
 //!   nothing the desk holds licenses reading them whole.
 //!
-//! Not fixed is not a failure. It is what the evidence in hand does not settle, and it is
-//! genuine: the world's log is not in hand, or not yet agreed.
+//! Not fixed is not a failure. It is what the evidence in hand does not settle.
 //!
 //! A read under a key is fixed by one constitutive entry under it. The same entry stated twice
 //! is one entry. A keeper's attestation is an entry of the keeper's log like any other, so it
 //! fixes the read of its own key, which is how a balance is read with no whole log. A
-//! reportive statement fixes nothing by itself.
-//!
-//! A range is the keys of one of the writer's registries, up to an instant where one is given.
-//! A writer files one entry to a key, so a fill and a print are under different keys, and the
-//! registry of an entry's key is already the part of the log it belongs to. Coverage of a
-//! venue's prints therefore says nothing of its fills, by the form of a range.
-//!
-//! No record yet gives coverage (a paged read through its end, one exchange complete), so no
-//! read of a range is fixed. That is the true reply until coverage is held.
+//! reportive statement fixes nothing by itself. No record yet gives coverage, so no read of a
+//! range is fixed. That is the true reply until coverage is held.
 //!
 //! ## The fold
 //!
-//! `View::under` is the view of the empty prefix under the descriptions and the writers given.
-//! `apply` extends it by one record, where the record is after every record applied, and hands
-//! back what the record gave. The descriptions and the writers are given for the whole prefix:
-//! that they arrive as records of the reader's own channel, and that a record which changes
-//! them means the prefix is read again, comes when the desk's own channels are read.
+//! `View::under` is the view of the empty prefix under the descriptions and the writers given,
+//! and `View::of_desk` a desk's. `apply` extends it by one record, where the record is after
+//! every record applied, and hands back what the record gave.
 //!
-//! ## The principal's statements
+//! ## The desk's acts
 //!
-//! A desk has a principal, who states mandates and stops on a channel of its own
-//! (`View::of_desk`). A record on that channel is read by the kernel's own form of a statement
-//! (`authority`), and by no row: a set of descriptions with one of that channel is not a
-//! desk's. What it states enters the authority the view holds, attested as its record was
-//! and held from the cut after it. A frame there that is not a statement's form established
-//! nothing and is a repair owed, as any other frame that is not as described. A view with no
-//! principal holds no authority, so nothing can be authorized from it.
+//! A desk states its instructions on a channel of its own, and its custodian states on another
+//! what became of each act (`instruct`). Each is read by the kernel's own form and by no row.
+//! The desk's log keeps each act by its identity, while a law reads it, and the fold judges
+//! each record of the two channels where it stands on the tape. `Act.lean` is the specification
+//! of what follows, and its theorems are what this fold is held to.
 //!
-//! ## The desk's instructions
-//!
-//! The desk states its instructions on a channel of its own, each signed with the desk's own
-//! key and read by the kernel's own form (`instruct`). The fold believes nothing an
-//! instruction says. On applying its record the fold holds that the desk attested it,
-//! establishes its claim of its act, asks the principal's authority whether the mandate it
-//! names authorizes that at the record's cut and the instant of its stamp, and only then
-//! charges the mandate and releases the hand-off, which `apply` gives with the view. An
-//! instruction that is not admitted is held as that, charges nothing and releases nothing.
-//! An instruction is its signed bytes: the same bytes again are the instruction held, and
-//! any other bytes are another act. A desk is not its own principal: the party that
-//! instructs is not the party that mandates.
-//!
-//! The custodian, the process that sends, ties each hand-off before its bytes leave, on a
-//! third channel of the desk's own (`instruct::Tie`). A hand-off a tie names is spent: it may
-//! never be sent again, whatever follows.
+//! - **Time is what the tape proves, on the clock it was read on.** Every record's monotonic
+//!   reading is of its run's clock, one boot's clock of one host. For each clock the log keeps
+//!   the greatest reading applied, since each was taken before now; and a reading of another
+//!   boot of the same host proves the clock ended.
+//! - **An instruction is judged once, at its record.** The same identity again is the act held.
+//!   One whose deadline is of another clock than its record's, or is already proved over, is
+//!   kept by no one. Otherwise it is admitted where its claim's law holds of its act, and
+//!   refused where it does not.
+//! - **A tie is judged at its place.** Where its act awaits a tie, the tie makes it eligible if
+//!   its own reading is within the deadline, and spends it otherwise. A tie of an act that
+//!   awaits none changes nothing.
+//! - **An eligible act's right has two uses**, an attempt and a withhold, and the first use
+//!   recorded is the one. The fold says of each whether it was the use the right permits at
+//!   its reading; a use that was not is the custodian's defect, and the act stands as the use
+//!   says all the same.
+//! - **An admitted act expires** at the first record that proves its deadline over, and is
+//!   given as expired there. A closed act (refused, spent, withheld) goes once its deadline is
+//!   over, since no law reads it after: until then the same bytes again are the act held. An
+//!   eligible or attempted act's effect is open, and the log keeps it until the venue settles
+//!   it, which the protocol terms say how to read.
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::authority::{numeral, principal_stated, AuthorityState, Statement};
 use crate::description::{Citation, Code};
 use crate::evidence::{
-    establishes, Arrived, Assertion, Attested, Descriptions, Establishes, Flow, Projected, Reading,
-    Stamp,
+    establishes, Arrived, Assertion, BootClock, Descriptions, Establishes, Flow, Projected,
+    Reading,
 };
 use crate::history::{EntryKey, Mechanism, Occurrence, VenueEntry, Written};
 use crate::instant::UtcInstant;
 use crate::instruct::{
-    admitted, desk_stated, held_already, still_authorized, tie_from, tied, Handoff, Instructed,
-    Instruction, Tie, WallClock,
+    admits, custody_from, instruction_from, numeral, within, Attempt, Custody, Deadline,
+    Instructed, Instruction, Standing, Tie, Why, Withhold,
 };
 use crate::name::{Party, Scoped};
 use crate::num::{Cmp, Int, Mag, Sign};
 use crate::opt::Opt;
+use crate::ordered::{first, get, put, take, take_first, Map, Taken};
+use crate::schema::Digest;
 use crate::text::Text;
 use crate::tree::Segment;
 
@@ -414,40 +407,8 @@ pub enum Answer<A> {
     },
 }
 
-/// A desk's principal: who it is, and the channel of statements its statements arrive on.
-pub struct Principal {
-    pub party: Code,
-    pub states_on: Text,
-}
-
-/// A desk: the party it is, which attests its instructions; its principal; the channel its
-/// own instructions are stated on; the channel its custodian ties what it sends on; and the
-/// host's wall clock as its operator holds it.
-pub struct Desk {
-    pub party: Code,
-    pub principal: Principal,
-    pub instructs_on: Text,
-    pub sends_on: Text,
-    pub wall: WallClock,
-}
-
-/// What is the desk's own, as the view holds it: the party it is, the channels the principal
-/// states on, the desk instructs on and the custodian ties on, the wall clock, what the
-/// principal has stated and what has been charged, every instruction stated on the desk's
-/// channel, and every tie.
-struct Own {
-    party: Party,
-    states_on: Text,
-    instructs_on: Text,
-    sends_on: Text,
-    wall: WallClock,
-    state: AuthorityState,
-    instructed: Vec<Instructed>,
-    tied: Vec<Tie>,
-}
-
-// The record of obligations: what is stated under each log and key that the laws read, in a
-// balanced search tree. Where an entry is filed is written as bytes, so that one comparison of
+// The record of obligations: what is stated under each log and key that the laws read, filed
+// in a balanced tree. Where an entry is filed is written as bytes, so that one comparison of
 // bytes is the whole order of the tree.
 
 /// What a log's writer has stated under one key: one entry, or two that disagree.
@@ -459,175 +420,6 @@ struct Own {
 enum Entered {
     One { entry: Occurrence },
     Two,
-}
-
-/// A balanced search tree from where an entry is filed to what is stated there. Every node's
-/// two sides differ in height by one at most.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "a tree is built once a node at a time and moved only as its subtrees"
-)]
-enum Kept {
-    Empty,
-    Node {
-        place: Vec<u8>,
-        stated: Entered,
-        height: usize,
-        lower: Box<Kept>,
-        higher: Box<Kept>,
-    },
-}
-
-fn height_of(kept: &Kept) -> usize {
-    match kept {
-        Kept::Empty => 0,
-        Kept::Node {
-            place: _,
-            stated: _,
-            height,
-            lower: _,
-            higher: _,
-        } => *height,
-    }
-}
-
-/// A node over two sides, at the height they make.
-fn joined(place: Vec<u8>, stated: Entered, lower: Kept, higher: Kept) -> Kept {
-    let low = height_of(&lower);
-    let high = height_of(&higher);
-    let below = if low < high { high } else { low };
-    Kept::Node {
-        place,
-        stated,
-        height: below + 1,
-        lower: Box::new(lower),
-        higher: Box::new(higher),
-    }
-}
-
-/// A node whose lower side's higher child is the taller, made level by turning that child up
-/// into the node's place.
-fn turned_twice_from_lower(
-    place: Vec<u8>,
-    stated: Entered,
-    up: Vec<u8>,
-    up_stated: Entered,
-    outer: Kept,
-    inner: Kept,
-    higher: Kept,
-) -> Kept {
-    match inner {
-        Kept::Empty => joined(
-            up,
-            up_stated,
-            outer,
-            joined(place, stated, Kept::Empty, higher),
-        ),
-        Kept::Node {
-            place: middle,
-            stated: middle_stated,
-            height: _,
-            lower: inner_lower,
-            higher: inner_higher,
-        } => joined(
-            middle,
-            middle_stated,
-            joined(up, up_stated, outer, *inner_lower),
-            joined(place, stated, *inner_higher, higher),
-        ),
-    }
-}
-
-/// A node whose lower side is two taller than its higher side, made level by turning the
-/// lower side's root, or that root's higher child, up into the node's place.
-fn rotated_from_lower(place: Vec<u8>, stated: Entered, lower: Kept, higher: Kept) -> Kept {
-    match lower {
-        Kept::Empty => joined(place, stated, Kept::Empty, higher),
-        Kept::Node {
-            place: up,
-            stated: up_stated,
-            height: _,
-            lower: outer,
-            higher: inner,
-        } => {
-            let outer_height = height_of(&outer);
-            let inner_height = height_of(&inner);
-            if outer_height < inner_height {
-                turned_twice_from_lower(place, stated, up, up_stated, *outer, *inner, higher)
-            } else {
-                joined(up, up_stated, *outer, joined(place, stated, *inner, higher))
-            }
-        }
-    }
-}
-
-/// A node whose higher side's lower child is the taller, made level by turning that child up
-/// into the node's place.
-fn turned_twice_from_higher(
-    place: Vec<u8>,
-    stated: Entered,
-    up: Vec<u8>,
-    up_stated: Entered,
-    lower: Kept,
-    inner: Kept,
-    outer: Kept,
-) -> Kept {
-    match inner {
-        Kept::Empty => joined(
-            up,
-            up_stated,
-            joined(place, stated, lower, Kept::Empty),
-            outer,
-        ),
-        Kept::Node {
-            place: middle,
-            stated: middle_stated,
-            height: _,
-            lower: inner_lower,
-            higher: inner_higher,
-        } => joined(
-            middle,
-            middle_stated,
-            joined(place, stated, lower, *inner_lower),
-            joined(up, up_stated, *inner_higher, outer),
-        ),
-    }
-}
-
-/// A node whose higher side is two taller than its lower side, made level by turning the
-/// higher side's root, or that root's lower child, up into the node's place.
-fn rotated_from_higher(place: Vec<u8>, stated: Entered, lower: Kept, higher: Kept) -> Kept {
-    match higher {
-        Kept::Empty => joined(place, stated, lower, Kept::Empty),
-        Kept::Node {
-            place: up,
-            stated: up_stated,
-            height: _,
-            lower: inner,
-            higher: outer,
-        } => {
-            let outer_height = height_of(&outer);
-            let inner_height = height_of(&inner);
-            if outer_height < inner_height {
-                turned_twice_from_higher(place, stated, up, up_stated, lower, *inner, *outer)
-            } else {
-                joined(up, up_stated, joined(place, stated, lower, *inner), *outer)
-            }
-        }
-    }
-}
-
-/// A node over two sides that differ in height by two at most, made level.
-fn balanced(place: Vec<u8>, stated: Entered, lower: Kept, higher: Kept) -> Kept {
-    let low = height_of(&lower);
-    let high = height_of(&higher);
-    if low > high + 1 {
-        rotated_from_lower(place, stated, lower, higher)
-    } else if high > low + 1 {
-        rotated_from_higher(place, stated, lower, higher)
-    } else {
-        joined(place, stated, lower, higher)
-    }
 }
 
 /// What is stated under a key, with one more statement of an entry there: the same entry
@@ -645,55 +437,14 @@ fn again(stated: Entered, entry: Occurrence) -> Entered {
     }
 }
 
-/// The order of two runs of bytes: by their first byte that differs, and a run before every
-/// longer run it begins.
-fn bytes_compare(left: &[u8], right: &[u8]) -> Cmp {
-    let mut i: usize = 0;
-    loop {
-        if i == left.len() {
-            if i == right.len() {
-                return Cmp::Equal;
-            }
-            return Cmp::Less;
-        }
-        if i == right.len() {
-            return Cmp::Greater;
-        }
-        if left[i] < right[i] {
-            return Cmp::Less;
-        }
-        if left[i] > right[i] {
-            return Cmp::Greater;
-        }
-        i += 1;
-    }
-}
-
-/// The tree with one more statement of an entry under where it is filed.
-fn kept_with(kept: Kept, place: Vec<u8>, entry: Occurrence) -> Kept {
-    match kept {
-        Kept::Empty => joined(place, Entered::One { entry }, Kept::Empty, Kept::Empty),
-        Kept::Node {
-            place: here,
-            stated,
-            height,
-            lower,
-            higher,
-        } => {
-            let order = bytes_compare(&place, &here);
-            match order {
-                Cmp::Less => balanced(here, stated, kept_with(*lower, place, entry), *higher),
-                Cmp::Greater => balanced(here, stated, *lower, kept_with(*higher, place, entry)),
-                Cmp::Equal => Kept::Node {
-                    place: here,
-                    stated: again(stated, entry),
-                    height,
-                    lower,
-                    higher,
-                },
-            }
-        }
-    }
+/// The record of obligations with one more statement of an entry under where it is filed.
+fn kept_with(kept: Map<Entered>, place: Vec<u8>, entry: Occurrence) -> Map<Entered> {
+    let Taken { rest, value } = take(kept, &place);
+    let stated = match value {
+        Some(before) => again(before, entry),
+        None => Entered::One { entry },
+    };
+    put(rest, place, stated)
 }
 
 /// What is stated under a key: nothing, one entry, or two that disagree.
@@ -716,24 +467,11 @@ fn under_entered(stated: &Entered) -> Under {
     }
 }
 
-/// What the tree holds under where an entry is filed.
-fn under_place(kept: &Kept, place: &[u8]) -> Under {
-    match kept {
-        Kept::Empty => Under::Nothing,
-        Kept::Node {
-            place: here,
-            stated,
-            height: _,
-            lower,
-            higher,
-        } => {
-            let order = bytes_compare(place, here);
-            match order {
-                Cmp::Less => under_place(lower, place),
-                Cmp::Greater => under_place(higher, place),
-                Cmp::Equal => under_entered(stated),
-            }
-        }
+/// What the record of obligations holds under where an entry is filed.
+fn under_place(kept: &Map<Entered>, place: &[u8]) -> Under {
+    match get(kept, place) {
+        Some(stated) => under_entered(stated),
+        None => Under::Nothing,
     }
 }
 
@@ -959,7 +697,7 @@ fn is_obligation(written: &Written) -> bool {
 
 /// The record of obligations with one more assertion, where it is a constitutive statement of
 /// an obligation.
-fn kept_one(kept: Kept, one: &Held) -> Kept {
+fn kept_one(kept: Map<Entered>, one: &Held) -> Map<Entered> {
     let occurrence = one.stated.occurrence();
     let obligation = is_obligation(&occurrence.written);
     let constitutive = one.force == Force::Constitutive;
@@ -972,7 +710,7 @@ fn kept_one(kept: Kept, one: &Held) -> Kept {
 }
 
 /// The record of obligations with what a record established of it.
-fn with_obligations(kept: Kept, held: &[Held]) -> Kept {
+fn with_obligations(kept: Map<Entered>, held: &[Held]) -> Map<Entered> {
     let mut out = kept;
     let mut i: usize = 0;
     while i < held.len() {
@@ -982,103 +720,354 @@ fn with_obligations(kept: Kept, held: &[Held]) -> Kept {
     out
 }
 
-/// What the desk keeps at a cut.
-pub struct View {
-    descriptions: Descriptions,
-    known: Writers,
-    own: Opt<Own>,
-    next: Mag,
-    kept: Kept,
+// The desk's own log: each act by its identity, and each clock its records were read on, with
+// what falls due on it.
+
+/// A desk: the channel its instructions are stated on, and the channel its custodian states
+/// what became of each act on.
+pub struct Desk {
+    pub instructs_on: Text,
+    pub sends_on: Text,
 }
 
-/// What one record gave the view.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "one of these is made for a record and taken apart at once by the caller"
-)]
-pub enum Gave {
-    /// A frame of the world as described: each assertion it established, with its force.
-    World { held: Vec<Held> },
-    /// A statement on the principal's channel, taken into its authority.
-    Stated,
-    /// An instruction on the desk's channel, taken into the desk's log, with the hand-off the
-    /// fold released where it admitted it.
-    Instructed { released: Opt<Handoff> },
-    /// The custodian's tie of a hand-off, which spends it.
-    Tied { tie: Tie },
-    /// A frame not as described: the repair owed.
-    Owed { owed: Owed },
+/// What falls due on a clock: an act the log keeps, and the last reading of the clock at which
+/// it may be committed.
+struct Due {
+    last: Mag,
+    instruction: Digest,
 }
 
-/// A view extended by a record, with what the record gave; or the view as it was, where the
-/// record is not after those applied.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "one of these is made for a record and taken apart at once by the caller"
-)]
-pub enum Applied {
-    After { now: View, gave: Gave },
-    NotAfter { as_it_was: View },
+/// A clock the desk's records were read on: its greatest reading applied, whether a reading of
+/// another boot of its host has proved it ended, and what falls due on it, filed by when.
+struct Seen {
+    clock: BootClock,
+    passed: Mag,
+    ended: bool,
+    due: Map<Due>,
 }
 
-/// A view extended by a record, and what the record gave.
-struct Extended {
-    now: View,
-    gave: Gave,
+/// What is the desk's own, as the view holds it: its two channels, each act its log keeps, and
+/// the clocks its records were read on.
+struct Own {
+    instructs_on: Text,
+    sends_on: Text,
+    acts: Map<Instructed>,
+    clocks: Vec<Seen>,
 }
 
-/// Each assertion a record established, with its force.
-fn forced(assertions: Vec<Assertion>, known: &Writers) -> Vec<Held> {
-    let mut held: Vec<Held> = Vec::new();
-    for stated in assertions {
-        let force = force_of(known, &stated);
-        held.push(Held { stated, force });
+/// Where an act is filed: its identity's bytes.
+fn key_of(instruction: &Digest) -> Vec<u8> {
+    let bytes = instruction.bytes();
+    let mut key: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        key.push(bytes[i]);
+        i += 1;
     }
-    held
+    key
 }
 
-/// The view with one more record that is a frame of a described flow, or of none.
-fn with_frame(
-    descriptions: Descriptions,
-    known: Writers,
-    own: Opt<Own>,
-    kept: Kept,
-    arrived: Arrived,
-) -> Extended {
-    let after = arrived.position().add(&Mag::one());
-    match establishes(&descriptions, &arrived) {
-        Establishes::What { assertions } => {
-            let held = forced(assertions, &known);
-            let kept = with_obligations(kept, &held);
-            Extended {
-                now: View {
-                    descriptions,
-                    known,
-                    own,
-                    next: after,
-                    kept,
-                },
-                gave: Gave::World { held },
+/// Where what falls due is filed on its clock: so that the order of the bytes is the order of
+/// the last readings, and of identities after that. A reading's decimal digits come after as
+/// many ones as there are digits and a zero, so a reading of fewer digits is before one of
+/// more, and two of as many are in the order of their digits.
+fn due_key(last: &Mag, instruction: &Digest) -> Vec<u8> {
+    let digits = numeral(last);
+    let mut key: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < digits.len() {
+        key.push(1);
+        i += 1;
+    }
+    key.push(0);
+    let mut j: usize = 0;
+    while j < digits.len() {
+        key.push(digits[j]);
+        j += 1;
+    }
+    let bytes = instruction.bytes();
+    let mut k: usize = 0;
+    while k < bytes.len() {
+        key.push(bytes[k]);
+        k += 1;
+    }
+    key
+}
+
+fn mag_under(left: &Mag, right: &Mag) -> bool {
+    match left.compare(right) {
+        Cmp::Less => true,
+        Cmp::Equal | Cmp::Greater => false,
+    }
+}
+
+fn greater(left: &Mag, right: &Mag) -> Mag {
+    match left.compare(right) {
+        Cmp::Less => right.clone(),
+        Cmp::Equal | Cmp::Greater => left.clone(),
+    }
+}
+
+/// Whether a reading of one clock proves another will never be read again: they are clocks of
+/// two boots of one host, which runs one boot at a time and never returns to one.
+fn ends(earlier: &BootClock, later: &BootClock) -> bool {
+    let one_host = earlier.host == later.host;
+    let one_boot = earlier.boot == later.boot;
+    both(one_host, !one_boot)
+}
+
+/// A clock with one more reading of a record: its greatest reading, where the record was read
+/// on it; ended, where the record was read on another boot of its host.
+fn advanced_one(seen: Seen, clock: &BootClock, reading: &Mag) -> Seen {
+    let Seen {
+        clock: of,
+        passed,
+        ended,
+        due,
+    } = seen;
+    if of == *clock {
+        Seen {
+            clock: of,
+            passed: greater(&passed, reading),
+            ended,
+            due,
+        }
+    } else if ends(&of, clock) {
+        Seen {
+            clock: of,
+            passed,
+            ended: true,
+            due,
+        }
+    } else {
+        Seen {
+            clock: of,
+            passed,
+            ended,
+            due,
+        }
+    }
+}
+
+/// The clocks with one more record's reading.
+fn advanced(clocks: Vec<Seen>, clock: &BootClock, reading: &Mag) -> Vec<Seen> {
+    let mut found = false;
+    let mut out: Vec<Seen> = Vec::new();
+    for seen in clocks {
+        let same = seen.clock == *clock;
+        found = either(found, same);
+        out.push(advanced_one(seen, clock, reading));
+    }
+    if !found {
+        out.push(Seen {
+            clock: clock.clone(),
+            passed: reading.clone(),
+            ended: false,
+            due: Map::Empty,
+        });
+    }
+    out
+}
+
+fn over_on(seen: &Seen, deadline: &Deadline) -> bool {
+    if seen.clock == deadline.clock {
+        let read_past = mag_under(&deadline.last, &seen.passed);
+        either(seen.ended, read_past)
+    } else {
+        false
+    }
+}
+
+/// Whether what the prefix proves of time proves a deadline over: its clock read past it, or
+/// its clock ended.
+fn over_in(clocks: &[Seen], deadline: &Deadline) -> bool {
+    let mut over = false;
+    let mut i: usize = 0;
+    while i < clocks.len() {
+        let here = over_on(&clocks[i], deadline);
+        over = either(over, here);
+        i += 1;
+    }
+    over
+}
+
+fn due_on(seen: Seen, deadline: &Deadline, instruction: &Digest) -> Seen {
+    if seen.clock == deadline.clock {
+        let Seen {
+            clock,
+            passed,
+            ended,
+            due,
+        } = seen;
+        let filed = put(
+            due,
+            due_key(&deadline.last, instruction),
+            Due {
+                last: deadline.last.clone(),
+                instruction: instruction.clone(),
+            },
+        );
+        Seen {
+            clock,
+            passed,
+            ended,
+            due: filed,
+        }
+    } else {
+        seen
+    }
+}
+
+/// The clocks with an act falling due on its deadline's clock.
+fn with_due(clocks: Vec<Seen>, deadline: &Deadline, instruction: &Digest) -> Vec<Seen> {
+    let mut out: Vec<Seen> = Vec::new();
+    for seen in clocks {
+        out.push(due_on(seen, deadline, instruction));
+    }
+    out
+}
+
+/// Whether an act the log keeps stands so.
+fn stands_as(acts: &Map<Instructed>, key: &[u8], standing: Standing) -> bool {
+    match get(acts, key) {
+        Some(entry) => entry.standing() == standing,
+        None => false,
+    }
+}
+
+fn is_held(acts: &Map<Instructed>, key: &[u8]) -> bool {
+    get(acts, key).is_some()
+}
+
+/// Whether an act's effect is open: it may have reached the venue, which has not settled it.
+fn is_open(standing: Standing) -> bool {
+    match standing {
+        Standing::Eligible | Standing::Attempted => true,
+        Standing::Admitted | Standing::Refused | Standing::Spent | Standing::Withheld => false,
+    }
+}
+
+fn kept_open(acts: &Map<Instructed>, key: &[u8]) -> bool {
+    match get(acts, key) {
+        Some(entry) => is_open(entry.standing()),
+        None => false,
+    }
+}
+
+/// The acts, and those expired so far, once the tape proves an act's deadline over: expired
+/// where it awaited a tie, gone where its effect is closed, kept where it is open.
+struct Overdue {
+    acts: Map<Instructed>,
+    expired: Vec<Digest>,
+}
+
+fn overdue(acts: Map<Instructed>, instruction: &Digest, expired: Vec<Digest>) -> Overdue {
+    let key = key_of(instruction);
+    let open = kept_open(&acts, &key);
+    if open {
+        Overdue { acts, expired }
+    } else {
+        let Taken { rest, value } = take(acts, &key);
+        let awaited = match value {
+            Some(entry) => entry.standing() == Standing::Admitted,
+            None => false,
+        };
+        if awaited {
+            let mut out = expired;
+            out.push(instruction.clone());
+            Overdue {
+                acts: rest,
+                expired: out,
+            }
+        } else {
+            Overdue {
+                acts: rest,
+                expired,
             }
         }
-        Establishes::NotAsDescribed { of, place } => {
-            let owed = Owed {
-                position: arrived.position().clone(),
-                flow: arrived.flow().clone(),
-                reading: of,
-                place,
-            };
-            Extended {
-                now: View {
-                    descriptions,
-                    known,
-                    own,
-                    next: after,
-                    kept,
-                },
-                gave: Gave::Owed { owed },
-            }
+    }
+}
+
+/// Whether what falls due first on a clock is over.
+fn first_over(seen: &Seen) -> bool {
+    match first(&seen.due) {
+        Some(due) => {
+            let read_past = mag_under(&due.last, &seen.passed);
+            either(seen.ended, read_past)
         }
+        None => false,
+    }
+}
+
+/// A clock with nothing due on it that it proves over, the acts, and those expired so far.
+struct Cleared {
+    seen: Seen,
+    acts: Map<Instructed>,
+    expired: Vec<Digest>,
+}
+
+fn cleared(seen: Seen, acts: Map<Instructed>, expired: Vec<Digest>) -> Cleared {
+    let over_now = first_over(&seen);
+    if over_now {
+        let Seen {
+            clock,
+            passed,
+            ended,
+            due,
+        } = seen;
+        let Taken { rest, value } = take_first(due);
+        let seen = Seen {
+            clock,
+            passed,
+            ended,
+            due: rest,
+        };
+        match value {
+            Some(found) => {
+                let Overdue { acts, expired } = overdue(acts, &found.instruction, expired);
+                cleared(seen, acts, expired)
+            }
+            None => Cleared {
+                seen,
+                acts,
+                expired,
+            },
+        }
+    } else {
+        Cleared {
+            seen,
+            acts,
+            expired,
+        }
+    }
+}
+
+/// The clocks and the acts once every act whose deadline the tape proves over is expired or
+/// gone, and those expired.
+struct Swept {
+    clocks: Vec<Seen>,
+    acts: Map<Instructed>,
+    expired: Vec<Digest>,
+}
+
+fn swept(clocks: Vec<Seen>, acts: Map<Instructed>) -> Swept {
+    let mut held = acts;
+    let mut expired: Vec<Digest> = Vec::new();
+    let mut out: Vec<Seen> = Vec::new();
+    for seen in clocks {
+        let Cleared {
+            seen,
+            acts,
+            expired: so_far,
+        } = cleared(seen, held, expired);
+        held = acts;
+        expired = so_far;
+        out.push(seen);
+    }
+    Swept {
+        clocks: out,
+        acts: held,
+        expired,
     }
 }
 
@@ -1097,29 +1086,6 @@ fn is_stated_on(channel: &Text, flow: &Flow) -> bool {
     }
 }
 
-/// What a record on the principal's channel says: a statement, or nothing, with the
-/// description its frame was read against.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "one of these is made for a record and folded at once"
-)]
-enum Heard {
-    Statement { statement: Statement },
-    Nothing { of: Reading },
-}
-
-fn heard(arrived: &Arrived) -> Heard {
-    match arrived.frame() {
-        Projected::NotOfItsGrammar => Heard::Nothing { of: Reading::Codec },
-        Projected::Tree { root } => match principal_stated(root) {
-            Some(statement) => Heard::Statement { statement },
-            None => Heard::Nothing {
-                of: Reading::Statement,
-            },
-        },
-    }
-}
-
 /// The repair owed for a record on one of the desk's own channels whose frame is not that
 /// channel's form.
 fn owing(arrived: &Arrived, of: Reading) -> Owed {
@@ -1131,378 +1097,480 @@ fn owing(arrived: &Arrived, of: Reading) -> Owed {
     }
 }
 
-/// What a record on the principal's channel comes to: the authority, and what it gave.
-struct Told {
-    state: AuthorityState,
+/// What a record on one of the desk's own channels comes to: the acts, the clocks, and what
+/// the record gave.
+struct Judging {
+    acts: Map<Instructed>,
+    clocks: Vec<Seen>,
     gave: Gave,
 }
 
-fn told(state: AuthorityState, arrived: &Arrived, after: &Mag) -> Told {
-    match heard(arrived) {
-        Heard::Statement { statement } => Told {
-            state: state.stating(statement, arrived.attested().clone(), after.clone()),
-            gave: Gave::Stated,
-        },
-        Heard::Nothing { of } => Told {
-            state,
-            gave: Gave::Owed {
-                owed: owing(arrived, of),
-            },
-        },
-    }
-}
-
-/// The view with one more record that is on the principal's channel.
-fn with_statement(
-    descriptions: Descriptions,
-    known: Writers,
-    own: Own,
-    kept: Kept,
-    arrived: Arrived,
-) -> Extended {
-    let after = arrived.position().add(&Mag::one());
-    let Own {
-        party,
-        states_on,
-        instructs_on,
-        sends_on,
-        wall,
-        state,
-        instructed,
-        tied,
-    } = own;
-    let Told { state, gave } = told(state, &arrived, &after);
-    Extended {
-        now: View {
-            descriptions,
-            known,
-            own: Opt::Some {
-                value: Own {
-                    party,
-                    states_on,
-                    instructs_on,
-                    sends_on,
-                    wall,
-                    state,
-                    instructed,
-                    tied,
-                },
-            },
-            next: after,
-            kept,
-        },
-        gave,
-    }
-}
-
-/// What a record on the desk's channel says: an instruction, or nothing, with the description
-/// its frame was read against.
+/// What a record on the desk's channel of instructions says: an instruction and what it is
+/// called, or nothing, with the description its frame was read against.
 #[allow(
     clippy::large_enum_variant,
     reason = "one of these is made for a record and folded at once"
 )]
-enum HeardAct {
-    Instruction { instruction: Instruction },
-    Nothing { of: Reading },
+enum HeardInstruction {
+    Instruction {
+        instruction: Instruction,
+        identity: Digest,
+    },
+    Nothing {
+        of: Reading,
+    },
 }
 
-fn heard_act(arrived: &Arrived) -> HeardAct {
+fn named(instruction: Instruction, identity: &Opt<Digest>) -> HeardInstruction {
+    match identity {
+        Opt::Some { value } => HeardInstruction::Instruction {
+            instruction,
+            identity: value.clone(),
+        },
+        Opt::None => HeardInstruction::Nothing {
+            of: Reading::Statement,
+        },
+    }
+}
+
+fn heard_instruction(arrived: &Arrived) -> HeardInstruction {
     match arrived.frame() {
-        Projected::NotOfItsGrammar => HeardAct::Nothing { of: Reading::Codec },
-        Projected::Tree { root } => match desk_stated(root) {
-            Some(instruction) => HeardAct::Instruction { instruction },
-            None => HeardAct::Nothing {
+        Projected::NotOfItsGrammar => HeardInstruction::Nothing { of: Reading::Codec },
+        Projected::Tree { root } => match instruction_from(root) {
+            Some(instruction) => named(instruction, arrived.identity()),
+            None => HeardInstruction::Nothing {
                 of: Reading::Statement,
             },
         },
     }
 }
 
-fn with_instructed(so_far: Vec<Instructed>, entry: Instructed) -> Vec<Instructed> {
-    let mut instructed = so_far;
-    instructed.push(entry);
-    instructed
-}
-
-/// What taking up a new instruction comes to: the authority, the desk's log, and the hand-off
-/// where the fold admitted it.
-struct TakenUp {
-    state: AuthorityState,
-    instructed: Vec<Instructed>,
-    released: Opt<Handoff>,
-}
-
-/// A new instruction the desk attested, taken up at its record: admitted, with its mandate
-/// charged and its hand-off released, or held as not admitted.
-fn taken_up(
-    state: AuthorityState,
-    instructed: Vec<Instructed>,
+/// An instruction judged at its record, which was read on this clock.
+fn judged_instruction(
+    acts: Map<Instructed>,
+    clocks: Vec<Seen>,
     instruction: Instruction,
-    attested: Attested,
-    arrived: &Arrived,
-    at_utc: &UtcInstant,
-) -> TakenUp {
-    let after = arrived.position().add(&Mag::one());
-    match admitted(&state, &instruction, &after, at_utc) {
-        Opt::Some { value } => {
-            let state = state.charged(&instruction.mandate, &value);
-            let released = Handoff::release(&instruction, attested.digest(), arrived.position());
-            let entry = Instructed::of(
-                instruction,
-                arrived.position().clone(),
-                Opt::Some { value: attested },
-                true,
-            );
-            TakenUp {
-                state,
-                instructed: with_instructed(instructed, entry),
-                released: Opt::Some { value: released },
-            }
-        }
-        Opt::None => {
-            let entry = Instructed::of(
-                instruction,
-                arrived.position().clone(),
-                Opt::Some { value: attested },
-                false,
-            );
-            TakenUp {
-                state,
-                instructed: with_instructed(instructed, entry),
-                released: Opt::None,
-            }
-        }
-    }
-}
-
-/// What a record on the desk's channel comes to: the authority, the desk's log, and what the
-/// record gave.
-struct Acted {
-    state: AuthorityState,
-    instructed: Vec<Instructed>,
-    gave: Gave,
-}
-
-/// The attestation of a record, where the desk gave it.
-fn by_the_desk(desk: &Party, attested: &Opt<Attested>) -> Option<Attested> {
-    match attested {
-        Opt::Some { value } => {
-            if *value.party() == *desk {
-                Some(value.clone())
-            } else {
-                None
-            }
-        }
-        Opt::None => None,
-    }
-}
-
-/// What an instruction the desk attested comes to: nothing new where its signed bytes are
-/// held already, and otherwise what taking it up gives.
-fn signed_by_the_desk(
-    state: AuthorityState,
-    instructed: Vec<Instructed>,
-    instruction: Instruction,
-    attested: Attested,
-    arrived: &Arrived,
-    at_utc: &UtcInstant,
-) -> Acted {
-    let again = held_already(&instructed, &attested);
-    if again {
-        Acted {
-            state,
-            instructed,
+    identity: Digest,
+    clock: &BootClock,
+) -> Judging {
+    let key = key_of(&identity);
+    let held = is_held(&acts, &key);
+    if held {
+        return Judging {
+            acts,
+            clocks,
             gave: Gave::Instructed {
-                released: Opt::None,
+                instruction: identity,
+                judged: Judged::Again,
             },
-        }
+        };
+    }
+    let on_its_clock = instruction.deadline.clock == *clock;
+    let over = over_in(&clocks, &instruction.deadline);
+    if either(!on_its_clock, over) {
+        return Judging {
+            acts,
+            clocks,
+            gave: Gave::Instructed {
+                instruction: identity,
+                judged: Judged::Unmeetable,
+            },
+        };
+    }
+    let Instruction {
+        follows: _,
+        act,
+        claim,
+        deadline,
+    } = instruction;
+    let admitted = admits(&act, &claim);
+    let clocks = with_due(clocks, &deadline, &identity);
+    let (standing, judged) = if admitted {
+        (Standing::Admitted, Judged::Admitted)
     } else {
-        let TakenUp {
-            state,
-            instructed,
-            released,
-        } = taken_up(state, instructed, instruction, attested, arrived, at_utc);
-        Acted {
-            state,
-            instructed,
-            gave: Gave::Instructed { released },
-        }
+        (Standing::Refused, Judged::Refused)
+    };
+    Judging {
+        acts: put(acts, key, Instructed::of(act, deadline, standing)),
+        clocks,
+        gave: Gave::Instructed {
+            instruction: identity,
+            judged,
+        },
     }
 }
 
-fn acted(
-    state: AuthorityState,
-    instructed: Vec<Instructed>,
-    desk: &Party,
-    arrived: &Arrived,
-    at_utc: &UtcInstant,
-) -> Acted {
-    match heard_act(arrived) {
-        HeardAct::Nothing { of } => Acted {
-            state,
-            instructed,
+fn instructed(acts: Map<Instructed>, clocks: Vec<Seen>, arrived: &Arrived) -> Judging {
+    match heard_instruction(arrived) {
+        HeardInstruction::Nothing { of } => Judging {
+            acts,
+            clocks,
             gave: Gave::Owed {
                 owed: owing(arrived, of),
             },
         },
-        HeardAct::Instruction { instruction } => match by_the_desk(desk, arrived.attested()) {
-            Some(attested) => {
-                signed_by_the_desk(state, instructed, instruction, attested, arrived, at_utc)
-            }
-            None => {
-                let entry = Instructed::of(
-                    instruction,
-                    arrived.position().clone(),
-                    arrived.attested().clone(),
-                    false,
-                );
-                Acted {
-                    state,
-                    instructed: with_instructed(instructed, entry),
-                    gave: Gave::Instructed {
-                        released: Opt::None,
+        HeardInstruction::Instruction {
+            instruction,
+            identity,
+        } => judged_instruction(acts, clocks, instruction, identity, arrived.clock()),
+    }
+}
+
+/// A tie judged at its place, where the record was read at this reading of this clock.
+fn tied(
+    acts: Map<Instructed>,
+    clocks: Vec<Seen>,
+    tie: Tie,
+    clock: &BootClock,
+    reading: &Mag,
+) -> Judging {
+    let key = key_of(&tie.instruction);
+    let awaiting = stands_as(&acts, &key, Standing::Admitted);
+    if !awaiting {
+        return Judging {
+            acts,
+            clocks,
+            gave: Gave::Tied {
+                tie,
+                verdict: Verdict::NotAwaited,
+            },
+        };
+    }
+    let Taken { rest, value } = take(acts, &key);
+    match value {
+        Some(entry) => {
+            let in_time = within(entry.deadline(), clock, reading);
+            if in_time {
+                let deadline = entry.deadline().clone();
+                Judging {
+                    acts: put(rest, key, entry.standing_so(Standing::Eligible)),
+                    clocks,
+                    gave: Gave::Tied {
+                        tie,
+                        verdict: Verdict::Eligible { deadline },
+                    },
+                }
+            } else {
+                Judging {
+                    acts: put(rest, key, entry.standing_so(Standing::Spent)),
+                    clocks,
+                    gave: Gave::Tied {
+                        tie,
+                        verdict: Verdict::Late,
                     },
                 }
             }
-        },
-    }
-}
-
-/// The view with one more record that is on the desk's own channel of instructions.
-fn with_instruction(
-    descriptions: Descriptions,
-    known: Writers,
-    own: Own,
-    kept: Kept,
-    arrived: Arrived,
-) -> Extended {
-    let after = arrived.position().add(&Mag::one());
-    let Own {
-        party,
-        states_on,
-        instructs_on,
-        sends_on,
-        wall,
-        state,
-        instructed,
-        tied,
-    } = own;
-    let at_utc = wall.instant_of(arrived.stamp());
-    let Acted {
-        state,
-        instructed,
-        gave,
-    } = acted(state, instructed, &party, &arrived, &at_utc);
-    Extended {
-        now: View {
-            descriptions,
-            known,
-            own: Opt::Some {
-                value: Own {
-                    party,
-                    states_on,
-                    instructs_on,
-                    sends_on,
-                    wall,
-                    state,
-                    instructed,
-                    tied,
-                },
+        }
+        None => Judging {
+            acts: rest,
+            clocks,
+            gave: Gave::Tied {
+                tie,
+                verdict: Verdict::NotAwaited,
             },
-            next: after,
-            kept,
         },
-        gave,
     }
 }
 
-/// What a record on the custodian's channel says: a tie, or nothing, with the description its
-/// frame was read against.
-enum HeardTie {
-    Tie { tie: Tie },
+/// An attempt judged at its place, where the record was read on this clock.
+fn attempted(
+    acts: Map<Instructed>,
+    clocks: Vec<Seen>,
+    attempt: Attempt,
+    clock: &BootClock,
+) -> Judging {
+    let key = key_of(&attempt.instruction);
+    let eligible = stands_as(&acts, &key, Standing::Eligible);
+    if !eligible {
+        return Judging {
+            acts,
+            clocks,
+            gave: Gave::Attempted {
+                attempt,
+                used: Used::NoRight,
+            },
+        };
+    }
+    let Taken { rest, value } = take(acts, &key);
+    match value {
+        Some(entry) => {
+            let permitted = within(entry.deadline(), clock, &attempt.before);
+            let used = if permitted {
+                Used::Permitted
+            } else {
+                Used::NotPermitted
+            };
+            Judging {
+                acts: put(rest, key, entry.standing_so(Standing::Attempted)),
+                clocks,
+                gave: Gave::Attempted { attempt, used },
+            }
+        }
+        None => Judging {
+            acts: rest,
+            clocks,
+            gave: Gave::Attempted {
+                attempt,
+                used: Used::NoRight,
+            },
+        },
+    }
+}
+
+/// Whether a withhold is the use the right permits: one as late is, where its reading was past
+/// the deadline; one for the transport or for the run's scope is, since the right was not
+/// judged at a reading.
+fn withhold_used(why: &Why, deadline: &Deadline, clock: &BootClock) -> Used {
+    match why {
+        Why::Late { before } => {
+            if within(deadline, clock, before) {
+                Used::NotPermitted
+            } else {
+                Used::Permitted
+            }
+        }
+        Why::Unready { reason: _ } | Why::OutOfScope => Used::Permitted,
+    }
+}
+
+/// A withhold judged at its place, where the record was read on this clock. A withheld act's
+/// effect is closed, so where its deadline is over already no law reads it, and it goes.
+fn withheld(
+    acts: Map<Instructed>,
+    clocks: Vec<Seen>,
+    withhold: Withhold,
+    clock: &BootClock,
+) -> Judging {
+    let key = key_of(&withhold.instruction);
+    let eligible = stands_as(&acts, &key, Standing::Eligible);
+    if !eligible {
+        return Judging {
+            acts,
+            clocks,
+            gave: Gave::Withheld {
+                withhold,
+                used: Used::NoRight,
+            },
+        };
+    }
+    let Taken { rest, value } = take(acts, &key);
+    match value {
+        Some(entry) => {
+            let used = withhold_used(&withhold.why, entry.deadline(), clock);
+            let over = over_in(&clocks, entry.deadline());
+            let kept = if over {
+                rest
+            } else {
+                put(rest, key, entry.standing_so(Standing::Withheld))
+            };
+            Judging {
+                acts: kept,
+                clocks,
+                gave: Gave::Withheld { withhold, used },
+            }
+        }
+        None => Judging {
+            acts: rest,
+            clocks,
+            gave: Gave::Withheld {
+                withhold,
+                used: Used::NoRight,
+            },
+        },
+    }
+}
+
+/// What a record on the custodian's channel says: a statement, or nothing, with the
+/// description its frame was read against.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one of these is made for a record and folded at once"
+)]
+enum HeardCustody {
+    Statement { custody: Custody },
     Nothing { of: Reading },
 }
 
-fn heard_tie(arrived: &Arrived) -> HeardTie {
+fn heard_custody(arrived: &Arrived) -> HeardCustody {
     match arrived.frame() {
-        Projected::NotOfItsGrammar => HeardTie::Nothing { of: Reading::Codec },
-        Projected::Tree { root } => match tie_from(root) {
-            Some(tie) => HeardTie::Tie { tie },
-            None => HeardTie::Nothing {
+        Projected::NotOfItsGrammar => HeardCustody::Nothing { of: Reading::Codec },
+        Projected::Tree { root } => match custody_from(root) {
+            Some(custody) => HeardCustody::Statement { custody },
+            None => HeardCustody::Nothing {
                 of: Reading::Statement,
             },
         },
     }
 }
 
-fn with_tie_held(so_far: Vec<Tie>, tie: Tie) -> Vec<Tie> {
-    let mut out = so_far;
-    out.push(tie);
-    out
-}
-
-/// What a record on the custodian's channel comes to: the ties held, and what it gave.
-struct Tying {
-    tied: Vec<Tie>,
-    gave: Gave,
-}
-
-fn tying(tied: Vec<Tie>, arrived: &Arrived) -> Tying {
-    match heard_tie(arrived) {
-        HeardTie::Tie { tie } => Tying {
-            tied: with_tie_held(tied, tie.clone()),
-            gave: Gave::Tied { tie },
-        },
-        HeardTie::Nothing { of } => Tying {
-            tied,
+fn custodied(acts: Map<Instructed>, clocks: Vec<Seen>, arrived: &Arrived) -> Judging {
+    match heard_custody(arrived) {
+        HeardCustody::Nothing { of } => Judging {
+            acts,
+            clocks,
             gave: Gave::Owed {
                 owed: owing(arrived, of),
             },
         },
+        HeardCustody::Statement { custody } => match custody {
+            Custody::Tie { tie } => tied(
+                acts,
+                clocks,
+                tie,
+                arrived.clock(),
+                &arrived.stamp().monotonic_ns,
+            ),
+            Custody::Attempt { attempt } => attempted(acts, clocks, attempt, arrived.clock()),
+            Custody::Withhold { withhold } => withheld(acts, clocks, withhold, arrived.clock()),
+        },
     }
 }
 
-/// The view with one more record that is on the custodian's channel of ties.
-fn with_tie(
+/// What the desk keeps at a cut.
+pub struct View {
     descriptions: Descriptions,
     known: Writers,
-    own: Own,
-    kept: Kept,
-    arrived: Arrived,
-) -> Extended {
-    let after = arrived.position().add(&Mag::one());
-    let Own {
-        party,
-        states_on,
-        instructs_on,
-        sends_on,
-        wall,
-        state,
-        instructed,
-        tied,
-    } = own;
-    let Tying { tied, gave } = tying(tied, &arrived);
-    Extended {
-        now: View {
-            descriptions,
-            known,
-            own: Opt::Some {
-                value: Own {
-                    party,
-                    states_on,
-                    instructs_on,
-                    sends_on,
-                    wall,
-                    state,
-                    instructed,
-                    tied,
+    own: Opt<Own>,
+    next: Mag,
+    kept: Map<Entered>,
+}
+
+/// What one record gave the view.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one of these is made for a record and taken apart at once by the caller"
+)]
+pub enum Gave {
+    /// A frame of the world as described: each assertion it established, with its force.
+    World { held: Vec<Held> },
+    /// An instruction on the desk's channel, by its identity, as the fold judged it at its
+    /// record.
+    Instructed { instruction: Digest, judged: Judged },
+    /// A tie of the custodian's, as the fold judged it at its place.
+    Tied { tie: Tie, verdict: Verdict },
+    /// The custodian's record of a write entered, as the fold judged the use.
+    Attempted { attempt: Attempt, used: Used },
+    /// The custodian's statement of a right used without a write, as the fold judged the use.
+    Withheld { withhold: Withhold, used: Used },
+    /// A frame not as described: the repair owed.
+    Owed { owed: Owed },
+}
+
+/// How the fold judged an instruction at its record.
+pub enum Judged {
+    /// Its claim's law holds of its act: it awaits a tie, until its deadline.
+    Admitted,
+    /// Its claim's law does not hold of its act. Nothing of it is ever sent.
+    Refused,
+    /// Its deadline is of another clock than its record's, or the tape already proves it over:
+    /// it can never be committed, and no one keeps it.
+    Unmeetable,
+    /// The same bytes again: the instruction is the one held, and nothing changes.
+    Again,
+}
+
+/// How the fold judged a tie at its place.
+pub enum Verdict {
+    /// The act awaited a tie, and the tie's reading is within its deadline: the custodian that
+    /// holds this tie's durable witness may use the right to send the act once, judging it at
+    /// a reading against this deadline.
+    Eligible { deadline: Deadline },
+    /// The act awaited a tie, and the tie's reading is not within its deadline: the tie spends
+    /// it, and nothing is sent.
+    Late,
+    /// The act named awaited no tie here (tied already, refused, expired, or never kept): the
+    /// tie changes nothing, and nothing is sent.
+    NotAwaited,
+}
+
+/// How the fold judged a use of the right to send an act.
+pub enum Used {
+    /// The act was eligible, and the use was the one the right permits.
+    Permitted,
+    /// The act was eligible, and the use was not the one the right permits: an attempt judged
+    /// at a reading past the deadline, or a withhold as late at a reading within it. That is the
+    /// custodian's defect. The act stands as the use says all the same, since what was done was
+    /// done.
+    NotPermitted,
+    /// The act named was not eligible here, so no right of it was held, and nothing changes.
+    NoRight,
+}
+
+/// A view extended by a record, with what the record gave and each act its reading expired;
+/// or the view as it was, where the record is not after those applied.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one of these is made for a record and taken apart at once by the caller"
+)]
+pub enum Applied {
+    After {
+        now: View,
+        gave: Gave,
+        expired: Vec<Digest>,
+    },
+    NotAfter {
+        as_it_was: View,
+    },
+}
+
+/// A view extended by a record, what the record gave, and each act its reading expired.
+struct Extended {
+    now: View,
+    gave: Gave,
+    expired: Vec<Digest>,
+}
+
+/// Each assertion a record established, with its force.
+fn forced(assertions: Vec<Assertion>, known: &Writers) -> Vec<Held> {
+    let mut held: Vec<Held> = Vec::new();
+    for stated in assertions {
+        let force = force_of(known, &stated);
+        held.push(Held { stated, force });
+    }
+    held
+}
+
+/// What a record that is a frame of a described flow, or of none, gave, with the record of
+/// obligations.
+struct OfWorld {
+    kept: Map<Entered>,
+    gave: Gave,
+}
+
+fn of_world(
+    descriptions: &Descriptions,
+    known: &Writers,
+    kept: Map<Entered>,
+    arrived: &Arrived,
+) -> OfWorld {
+    match establishes(descriptions, arrived) {
+        Establishes::What { assertions } => {
+            let held = forced(assertions, known);
+            OfWorld {
+                kept: with_obligations(kept, &held),
+                gave: Gave::World { held },
+            }
+        }
+        Establishes::NotAsDescribed { of, place } => OfWorld {
+            kept,
+            gave: Gave::Owed {
+                owed: Owed {
+                    position: arrived.position().clone(),
+                    flow: arrived.flow().clone(),
+                    reading: of,
+                    place,
                 },
             },
-            next: after,
-            kept,
         },
-        gave,
     }
+}
+
+/// A desk's state after a record judged, before its reading closes anything.
+struct Stepped {
+    acts: Map<Instructed>,
+    clocks: Vec<Seen>,
+    kept: Map<Entered>,
+    gave: Gave,
 }
 
 /// The view with one more record, which is after every record it has applied.
@@ -1514,17 +1582,84 @@ fn extended(before: View, arrived: Arrived) -> Extended {
         next: _,
         kept,
     } = before;
+    let after = arrived.position().add(&Mag::one());
     match own {
-        Opt::None => with_frame(descriptions, known, Opt::None, kept, arrived),
+        Opt::None => {
+            let OfWorld { kept, gave } = of_world(&descriptions, &known, kept, &arrived);
+            Extended {
+                now: View {
+                    descriptions,
+                    known,
+                    own: Opt::None,
+                    next: after,
+                    kept,
+                },
+                gave,
+                expired: Vec::new(),
+            }
+        }
         Opt::Some { value } => {
-            if is_stated_on(&value.states_on, arrived.flow()) {
-                with_statement(descriptions, known, value, kept, arrived)
-            } else if is_stated_on(&value.instructs_on, arrived.flow()) {
-                with_instruction(descriptions, known, value, kept, arrived)
-            } else if is_stated_on(&value.sends_on, arrived.flow()) {
-                with_tie(descriptions, known, value, kept, arrived)
+            let Own {
+                instructs_on,
+                sends_on,
+                acts,
+                clocks,
+            } = value;
+            let clocks = advanced(clocks, arrived.clock(), &arrived.stamp().monotonic_ns);
+            let on_instructions = is_stated_on(&instructs_on, arrived.flow());
+            let on_custody = is_stated_on(&sends_on, arrived.flow());
+            let Stepped {
+                acts,
+                clocks,
+                kept,
+                gave,
+            } = if on_instructions {
+                let Judging { acts, clocks, gave } = instructed(acts, clocks, &arrived);
+                Stepped {
+                    acts,
+                    clocks,
+                    kept,
+                    gave,
+                }
+            } else if on_custody {
+                let Judging { acts, clocks, gave } = custodied(acts, clocks, &arrived);
+                Stepped {
+                    acts,
+                    clocks,
+                    kept,
+                    gave,
+                }
             } else {
-                with_frame(descriptions, known, Opt::Some { value }, kept, arrived)
+                let OfWorld { kept, gave } = of_world(&descriptions, &known, kept, &arrived);
+                Stepped {
+                    acts,
+                    clocks,
+                    kept,
+                    gave,
+                }
+            };
+            let Swept {
+                clocks,
+                acts,
+                expired,
+            } = swept(clocks, acts);
+            Extended {
+                now: View {
+                    descriptions,
+                    known,
+                    own: Opt::Some {
+                        value: Own {
+                            instructs_on,
+                            sends_on,
+                            acts,
+                            clocks,
+                        },
+                    },
+                    next: after,
+                    kept,
+                },
+                gave,
+                expired,
             }
         }
     }
@@ -1536,6 +1671,34 @@ fn with_entry(so_far: Vec<Occurrence>, entry: Occurrence) -> Vec<Occurrence> {
     entries
 }
 
+fn with_awaiting(so_far: Vec<Digest>, acts: &Map<Instructed>, instruction: &Digest) -> Vec<Digest> {
+    if stands_as(acts, &key_of(instruction), Standing::Admitted) {
+        let mut out = so_far;
+        out.push(instruction.clone());
+        out
+    } else {
+        so_far
+    }
+}
+
+/// These acts, and those due on a clock that still await a tie, in the order they fall due.
+fn awaiting_on(due: &Map<Due>, acts: &Map<Instructed>, so_far: Vec<Digest>) -> Vec<Digest> {
+    match due {
+        Map::Empty => so_far,
+        Map::Node {
+            key: _,
+            value,
+            height: _,
+            lower,
+            higher,
+        } => {
+            let below = awaiting_on(lower, acts, so_far);
+            let with_this = with_awaiting(below, acts, &value.instruction);
+            awaiting_on(higher, acts, with_this)
+        }
+    }
+}
+
 impl View {
     /// The view of the empty prefix, under these descriptions and these writers.
     pub fn under(descriptions: Descriptions, known: Writers) -> View {
@@ -1544,52 +1707,27 @@ impl View {
             known,
             own: Opt::None,
             next: Mag::zero(),
-            kept: Kept::Empty,
+            kept: Map::Empty,
         }
     }
 
-    /// The view of the empty prefix of a desk: under these descriptions and writers, with
-    /// this principal, who has stated nothing, and the desk's own channel of instructions,
-    /// on which nothing has been stated. None where a description is of any of the desk's
-    /// three channels (each has one reading, which is the kernel's own), where two of them are
-    /// one channel, or where the desk is its own principal: the party that instructs is not
-    /// the party that mandates.
+    /// The view of the empty prefix of a desk: under these descriptions and writers, with the
+    /// desk's two channels, on which nothing has been stated. None where a description is of
+    /// either (each has one reading, the kernel's own), or where the two are one channel.
     pub fn of_desk(descriptions: Descriptions, known: Writers, desk: Desk) -> Option<View> {
         let Desk {
-            party,
-            principal,
             instructs_on,
             sends_on,
-            wall,
         } = desk;
-        let Principal {
-            party: principal_party,
-            states_on,
-        } = principal;
-        let principal_s_described = descriptions.describes(&Flow::Stated {
-            channel: states_on.clone(),
-        });
-        let desk_s_described = descriptions.describes(&Flow::Stated {
+        let instructions_described = descriptions.describes(&Flow::Stated {
             channel: instructs_on.clone(),
         });
-        let custodian_s_described = descriptions.describes(&Flow::Stated {
+        let custody_described = descriptions.describes(&Flow::Stated {
             channel: sends_on.clone(),
         });
-        let stated_and_instructed = states_on.is(instructs_on.bytes());
-        let stated_and_sent = states_on.is(sends_on.bytes());
-        let instructed_and_sent = instructs_on.is(sends_on.bytes());
-        let one_channel = either(
-            either(stated_and_instructed, stated_and_sent),
-            instructed_and_sent,
-        );
-        let speaks_as = party_of(&party);
-        let one_party = speaks_as == party_of(&principal_party);
-        let described = either(
-            either(principal_s_described, desk_s_described),
-            custodian_s_described,
-        );
-        let not_two = either(one_channel, one_party);
-        if either(described, not_two) {
+        let one_channel = instructs_on.is(sends_on.bytes());
+        let described = either(instructions_described, custody_described);
+        if either(described, one_channel) {
             None
         } else {
             Some(View {
@@ -1597,53 +1735,54 @@ impl View {
                 known,
                 own: Opt::Some {
                     value: Own {
-                        party: speaks_as,
-                        states_on,
                         instructs_on,
                         sends_on,
-                        wall,
-                        state: AuthorityState::of(&principal_party),
-                        instructed: Vec::new(),
-                        tied: Vec::new(),
+                        acts: Map::Empty,
+                        clocks: Vec::new(),
                     },
                 },
                 next: Mag::zero(),
-                kept: Kept::Empty,
+                kept: Map::Empty,
             })
         }
     }
 
-    /// What the principal has stated and what has been charged to it, where the desk has a
-    /// principal.
-    pub fn authority_state(&self) -> Option<&AuthorityState> {
+    /// The act the desk's log keeps under an identity, where it keeps one.
+    pub fn act(&self, instruction: &Digest) -> Option<&Instructed> {
         match &self.own {
-            Opt::Some { value } => Some(&value.state),
+            Opt::Some { value } => get(&value.acts, &key_of(instruction)),
             Opt::None => None,
         }
     }
 
-    /// Every instruction stated on the desk's channel, in the order of their records, with
-    /// who attested it and whether the fold admitted it: each the desk attested once, by its
-    /// signed bytes. Where this is a desk's view.
-    pub fn instructed(&self) -> Option<&Vec<Instructed>> {
-        match &self.own {
-            Opt::Some { value } => Some(&value.instructed),
-            Opt::None => None,
-        }
-    }
-
-    /// Whether a hand-off may still be put on the wire, at this view's cut and at the instant
-    /// of a stamp of the host's clocks: the mandate it was charged to still stands for its
-    /// act, and no tie has spent it. Nothing is charged again.
-    pub fn may_still_send(&self, handoff: &Handoff, stamp: &Stamp) -> bool {
+    /// Every act that awaits a tie, clock by clock in the order they fall due: what a
+    /// custodian that comes back may still tie, each within its deadline.
+    pub fn awaiting(&self) -> Vec<Digest> {
         match &self.own {
             Opt::Some { value } => {
-                let at_utc = value.wall.instant_of(stamp);
-                let standing = still_authorized(&value.state, handoff, &self.next, &at_utc);
-                let spent = tied(&value.tied, handoff.instruction());
-                both(standing, !spent)
+                let mut out: Vec<Digest> = Vec::new();
+                let mut i: usize = 0;
+                while i < value.clocks.len() {
+                    out = awaiting_on(&value.clocks[i].due, &value.acts, out);
+                    i += 1;
+                }
+                out
             }
-            Opt::None => false,
+            Opt::None => Vec::new(),
+        }
+    }
+
+    /// Whether the custodian may still tie an act at this reading of this clock: it awaits a
+    /// tie, and the reading is within its deadline. Whether a tie does make it eligible is the
+    /// fold's at the tie's place, by the tie's own reading.
+    pub fn may_still_send(&self, instruction: &Digest, clock: &BootClock, reading: &Mag) -> bool {
+        match self.act(instruction) {
+            Some(entry) => {
+                let awaits = entry.standing() == Standing::Admitted;
+                let in_time = within(entry.deadline(), clock, reading);
+                both(awaits, in_time)
+            }
+            None => false,
         }
     }
 
@@ -1652,15 +1791,15 @@ impl View {
         &self.next
     }
 
-    /// The view with this record, and what the record gave, where the record is after every
-    /// record applied. A record at or before one applied does not extend a prefix, and the
-    /// view is given back as it was.
+    /// The view with this record, what the record gave and each act its reading expired, where
+    /// the record is after every record applied. A record at or before one applied does not
+    /// extend a prefix, and the view is given back as it was.
     pub fn apply(self, arrived: Arrived) -> Applied {
         match arrived.position().compare(&self.next) {
             Cmp::Less => Applied::NotAfter { as_it_was: self },
             Cmp::Equal | Cmp::Greater => {
-                let Extended { now, gave } = extended(self, arrived);
-                Applied::After { now, gave }
+                let Extended { now, gave, expired } = extended(self, arrived);
+                Applied::After { now, gave, expired }
             }
         }
     }
@@ -1698,16 +1837,14 @@ impl View {
 #[cfg(test)]
 mod tests {
     //! Claims about what each record gives, what the view keeps and replies, and the desk's own
-    //! channels, on records as they arrive.
+    //! acts, on records as they arrive. The desk's are `Act.lean`'s theorems, each on the
+    //! records that would break it.
 
     use super::{
-        height_of, kept_with, place_of, under_place, writers, Applied, Desk, Force, Gave, Held,
-        Kept, LogKind, Owed, Principal, Range, Read, Reply, Under, View, Wanted, Writes,
+        kept_with, place_of, under_place, writers, Applied, Desk, Entered, Force, Gave, Held,
+        Judged, LogKind, Owed, Range, Read, Reply, Under, Used, Verdict, View, Wanted, Writes,
     };
     use crate::amount::ScalarExpr;
-    use crate::authority::{
-        statement_to, ActScope, Admits, Mandate, MandateBounds, Said, Statement, StopScope,
-    };
     use crate::decimal::Exponents;
     use crate::description::{
         Additional, Binding, Citation, Code, CodeSlot, Condition, Description, Group, Key, KeyAt,
@@ -1715,18 +1852,19 @@ mod tests {
         Template, TextAt, TextSlot, VenueTemplate, Written,
     };
     use crate::evidence::{
-        in_force, Arrived, Channel, Descriptions, Flow, Projected, Reading, Signed, Stamp,
+        in_force, Arrived, BootClock, Channel, Descriptions, Flow, Projected, Reading, Stamp,
     };
     use crate::history::{
         DeskWorkKind, EntryKey, Mechanism, Occurrence, Side, VenueEntry, Written as Entry,
     };
-    use crate::instant::{Precision, UtcInstant};
     use crate::instruct::{
-        instruction_to, tie_to, Claim, Handoff, Instruction, Intent, Tie, WallClock,
+        custody_to, instruction_to, Attempt, Claim, Custody, Deadline, Instruction, Intent,
+        Returned, Standing, Tie, Why, Withhold,
     };
-    use crate::name::{Agreement, Asset, Clock, Protocol, Scoped, Step};
-    use crate::num::{Int, Mag, PosMag, PosQ, Sign, Q};
+    use crate::name::{Agreement, Asset, Protocol, Scoped, Step};
+    use crate::num::{Mag, PosQ, Q};
     use crate::opt::Opt;
+    use crate::ordered::{height_of, Map};
     use crate::schema::{ByteSpan, Digest, Route};
     use crate::text::Text;
     use crate::tree::{Member, Node};
@@ -1963,42 +2101,72 @@ mod tests {
         }
     }
 
-    fn clocks() -> Stamp {
-        Stamp {
-            wall_ns: Mag::from_u64(1_700),
-            monotonic_ns: Mag::from_u64(9),
+    /// The clock of a run on a boot of a host.
+    fn clock_of(host: &str, boot: &str) -> BootClock {
+        BootClock {
+            host: held(host),
+            boot: held(boot),
+            clock: held("CLOCK_MONOTONIC_RAW"),
         }
     }
 
-    fn arrived(position: u64, channel: &str, frame: Projected) -> Arrived {
+    fn first_boot() -> BootClock {
+        clock_of("a host", "the first boot")
+    }
+
+    /// A record at a place on the tape, read at `ns` on a clock (and its wall clock alike).
+    fn record(
+        position: u64,
+        flow: Flow,
+        ns: u64,
+        on: BootClock,
+        identity: Opt<Digest>,
+        frame: Projected,
+    ) -> Arrived {
         Arrived::from_delivered(
             Mag::from_u64(position),
-            received(channel),
-            clocks(),
-            Opt::None,
+            flow,
+            Stamp {
+                wall_ns: Mag::from_u64(ns),
+                monotonic_ns: Mag::from_u64(ns),
+            },
+            on,
+            identity,
             frame,
         )
     }
 
-    /// The view after a record, and what the record gave.
-    fn applied(seen: View, record: Arrived) -> (View, Gave) {
-        match seen.apply(record) {
-            Applied::After { now, gave } => (now, gave),
+    fn arrived(position: u64, channel: &str, frame: Projected) -> Arrived {
+        record(position, received(channel), 9, first_boot(), Opt::None, frame)
+    }
+
+    /// The view after a record, what the record gave, and each act its reading expired.
+    fn stepped(seen: View, at: Arrived) -> (View, Gave, Vec<Digest>) {
+        match seen.apply(at) {
+            Applied::After { now, gave, expired } => (now, gave, expired),
             Applied::NotAfter { .. } => panic!("the record is after those applied"),
         }
     }
 
-    fn after(seen: View, record: Arrived) -> View {
-        applied(seen, record).0
+    /// The view after a record, and what the record gave.
+    fn applied(seen: View, at: Arrived) -> (View, Gave) {
+        let (now, gave, _) = stepped(seen, at);
+        (now, gave)
+    }
+
+    fn after(seen: View, at: Arrived) -> View {
+        applied(seen, at).0
     }
 
     /// What a frame of the world established.
     fn held_of(gave: &Gave) -> &Vec<Held> {
         match gave {
             Gave::World { held } => held,
-            Gave::Stated | Gave::Instructed { .. } | Gave::Tied { .. } | Gave::Owed { .. } => {
-                panic!("the record is a frame of the world")
-            }
+            Gave::Instructed { .. }
+            | Gave::Tied { .. }
+            | Gave::Attempted { .. }
+            | Gave::Withheld { .. }
+            | Gave::Owed { .. } => panic!("the record is a frame of the world"),
         }
     }
 
@@ -2010,19 +2178,11 @@ mod tests {
     fn owed_by(gave: &Gave) -> &Owed {
         match gave {
             Gave::Owed { owed } => owed,
-            Gave::World { .. } | Gave::Stated | Gave::Instructed { .. } | Gave::Tied { .. } => {
-                panic!("the record owes a repair")
-            }
-        }
-    }
-
-    /// The hand-off an instruction's record released, where it released one.
-    fn released_by(gave: Gave) -> Opt<Handoff> {
-        match gave {
-            Gave::Instructed { released } => released,
-            Gave::World { .. } | Gave::Stated | Gave::Tied { .. } | Gave::Owed { .. } => {
-                panic!("the record is an instruction")
-            }
+            Gave::World { .. }
+            | Gave::Instructed { .. }
+            | Gave::Tied { .. }
+            | Gave::Attempted { .. }
+            | Gave::Withheld { .. } => panic!("the record owes a repair"),
         }
     }
 
@@ -2113,17 +2273,14 @@ mod tests {
         let constitutive = vec![Force::Constitutive];
         let reportive = vec![Force::Reportive];
         assert!(forces_under(the_venue_writes_its_books()) == (constitutive, reportive.clone()));
-        // No writer established: nothing is constitutive.
         let none = writers(Vec::new()).expect("no statement");
         assert!(forces_under(none) == (reportive.clone(), reportive.clone()));
-        // The venue as keeper of the accounts in that registry is not the writer of its books.
         let keeper = writers(vec![venue_writes(LogKind::Keeper)]).expect("one statement");
         assert!(forces_under(keeper) == (reportive.clone(), reportive));
     }
 
     /// What a record establishes is handed back whole, and the view keeps the record of
-    /// obligations and not market data: a venue's level is given and not kept, and its refusal
-    /// of an act is given and kept.
+    /// obligations and not market data.
     #[test]
     fn the_view_keeps_obligations_and_not_market_data() {
         let seen = View::under(descriptions(), the_venue_writes_its_books());
@@ -2151,11 +2308,8 @@ mod tests {
         assert!(
             fixed_reason(&seen.reply(&the_refusal("KXBTC", "buy 1"))) == Some(b"no funds".to_vec())
         );
-        // The relay said a refusal in KXETH's venue log. It does not write that log.
         assert!(wants_coverage(&seen.reply(&the_refusal("KXETH", "buy 2"))));
-        // Nothing was said of another act, and nothing licenses its absence.
         assert!(wants_coverage(&seen.reply(&the_refusal("KXBTC", "buy 3"))));
-        // And a key is read in the log asked: KXBTC's refusal is not in KXETH's log.
         let other_log = Read::Some {
             mechanism: venue_log("KXETH"),
             key: filed("refusals", "buy 1"),
@@ -2201,7 +2355,6 @@ mod tests {
     #[test]
     fn a_record_extends_the_view_only_after_those_applied() {
         let seen = View::under(descriptions(), the_venue_writes_its_books());
-        // Records need not be consecutive: the tape holds records that are not frames.
         let seen = after(seen, arrived(5, "the venue's feed", a_level("KXBTC", "7")));
         assert!(*seen.next() == Mag::from_u64(6));
         let again = arrived(5, "the venue's feed", a_level("KXBTC", "8"));
@@ -2250,7 +2403,6 @@ mod tests {
             Reading::Row { index: 0 }
         ));
         assert!(*seen.next() == Mag::from_u64(3));
-        // A frame on a flow no description is of is owed against the channel's description.
         let (_, gave) = applied(
             seen,
             arrived(3, "an undescribed feed", a_level("KXBTC", "7")),
@@ -2266,7 +2418,6 @@ mod tests {
             venue_writes(LogKind::Venue)
         ])
         .is_none());
-        // The same registry's accounts and listings are two kinds of log.
         assert!(writers(vec![
             venue_writes(LogKind::Venue),
             venue_writes(LogKind::Keeper)
@@ -2274,32 +2425,11 @@ mod tests {
         .is_some());
     }
 
-    /// The greatest height a tree of this many keys can have where no node's sides differ in
-    /// height by more than one. The fewest keys a tree of height h holds is N(h), with N(0) = 0,
-    /// N(1) = 1 and N(h) = N(h - 1) + N(h - 2) + 1.
-    fn tallest(keys: usize) -> usize {
-        let mut height = 0;
-        let mut fewest = 0;
-        let mut fewest_lower = 0;
-        loop {
-            let next = fewest + fewest_lower + 1;
-            if next > keys {
-                return height;
-            }
-            fewest_lower = fewest;
-            fewest = next;
-            height += 1;
-        }
-    }
-
-    /// The record of obligations stays a balanced tree: as a thousand keys are filed in
-    /// ascending order, which a tree that never turns would stack into a chain, the tree is no
-    /// taller at each size than a tree whose every node's sides differ by one at most can be,
-    /// and each key is found where it was filed. The same entry again is one entry, and another
-    /// entry under its key is two that disagree.
+    /// The record of obligations stays balanced as a thousand keys are filed in ascending
+    /// order, each key is found where it was filed, the same entry again is one entry, and
+    /// another entry under its key is two that disagree.
     #[test]
-    fn the_record_of_obligations_stays_balanced() {
-        assert!(tallest(3) == 2 && tallest(4) == 3 && tallest(1000) == 14);
+    fn the_record_of_obligations_is_kept_by_its_keys() {
         let entry = |act: usize| {
             let named = format!("{act:04}");
             Occurrence {
@@ -2315,12 +2445,12 @@ mod tests {
             }
         };
         let place = |one: &Occurrence| place_of(&one.written.mechanism(), &one.key);
-        let mut kept = Kept::Empty;
+        let mut kept: Map<Entered> = Map::Empty;
         for act in 0..1000 {
             let one = entry(act);
             kept = kept_with(kept, place(&one), one);
-            assert!(height_of(&kept) <= tallest(act + 1));
         }
+        assert!(height_of(&kept) <= 14);
         for act in [0, 1, 499, 998, 999] {
             assert!(matches!(
                 under_place(&kept, &place(&entry(act))),
@@ -2351,9 +2481,7 @@ mod tests {
         assert!(height_of(&kept) <= 14);
     }
 
-    /// Two entries are filed in one place exactly where their logs and keys are one. Each
-    /// pair here would be one list of bytes if a run's end were not written, or if a byte that
-    /// writes an end were not escaped inside a run.
+    /// Two entries are filed in one place exactly where their logs and keys are one.
     #[test]
     fn two_places_are_one_only_where_their_logs_and_keys_are_one() {
         let venue = |code: &[u8]| Mechanism::Venue {
@@ -2364,11 +2492,9 @@ mod tests {
             at_utc: Opt::None,
             seq: Opt::None,
         };
-        // "listing" "A" "refusalsX" "1" and "listing" "Arefusals" "X" "1" run together.
         let one = place_of(&venue(b"A"), &key(b"refusalsX", b"1"));
         let other = place_of(&venue(b"Arefusals"), &key(b"X", b"1"));
         assert!(one != other);
-        // A 0 inside a code would read as a run's end.
         let publisher = |party: &[u8], registry: &[u8], quantity: &[u8]| Mechanism::Publisher {
             party: crate::name::Party::of(Scoped::of(b"P", party)),
             quantity: crate::name::Quantity::of(Scoped::of(registry, quantity)),
@@ -2376,29 +2502,16 @@ mod tests {
         let one = place_of(&publisher(b"A\x00B", b"Q", b"x"), &key(b"r", b"1"));
         let other = place_of(&publisher(b"A", b"B", b"Q\x00x"), &key(b"r", b"1"));
         assert!(one != other);
-        // And one log and key is one place.
         let same = place_of(&venue(b"A"), &key(b"refusalsX", b"1"));
         assert!(place_of(&venue(b"A"), &key(b"refusalsX", b"1")) == same);
     }
 
-    fn principal() -> Principal {
-        Principal {
-            party: code("party", "the principal"),
-            states_on: held("the principal's statements"),
-        }
-    }
+    // The desk's acts.
 
-    /// A desk whose wall clock is held to universal time within 1,000 nanoseconds.
     fn desk() -> Desk {
         Desk {
-            party: code("party", "the desk"),
-            principal: principal(),
             instructs_on: held("the desk's instructions"),
-            sends_on: held("the custodian's ties"),
-            wall: WallClock {
-                clock: code("clock", "the host's wall clock"),
-                within_ns: Mag::from_u64(1_000),
-            },
+            sends_on: held("the custodian's statements"),
         }
     }
 
@@ -2411,232 +2524,33 @@ mod tests {
         Digest::from_bytes(&[id; 32]).expect("32 bytes are a digest")
     }
 
-    /// A stop of every account, issued after the statement of this digest where after any.
-    fn a_stop(follows: Opt<Digest>) -> Statement {
-        Statement {
-            follows,
-            said: Said::Stop {
-                scope: StopScope::AllAccounts,
-            },
+    fn on(clock: BootClock, last: u64) -> Deadline {
+        Deadline {
+            clock,
+            last: Mag::from_u64(last),
         }
-    }
-
-    /// A principal's frame: a statement beside its attestation's bytes.
-    fn framed(statement: &Statement) -> Projected {
-        Projected::Tree {
-            root: Node::Array {
-                items: vec![statement_to(statement), text("a signature")],
-            },
-        }
-    }
-
-    /// A record on the principal's channel, with the signature verified on it where any was.
-    fn stated(position: u64, signer: Opt<Signed>, frame: Projected) -> Arrived {
-        Arrived::from_delivered(
-            Mag::from_u64(position),
-            Flow::Stated {
-                channel: held("the principal's statements"),
-            },
-            clocks(),
-            signer,
-            frame,
-        )
-    }
-
-    /// A statement on the principal's channel enters the authority the view holds, attested
-    /// as its record was, from the cut after it. A frame there that is not a statement's form
-    /// is a repair owed, and the other flows are read as they were.
-    #[test]
-    fn a_principal_s_statement_is_read_by_the_fold() {
-        let seen = a_desk_s_view();
-        let signed = Opt::Some {
-            value: Signed {
-                signer: code("party", "the principal"),
-                digest: digest(1),
-            },
-        };
-        let (seen, gave) = applied(seen, stated(4, signed, framed(&a_stop(Opt::None))));
-        assert!(matches!(gave, Gave::Stated));
-        let auth = seen.authority_state().expect("the desk has a principal");
-        assert!(auth.issued().len() == 1);
-        assert!(*auth.issued()[0].after() == Mag::from_u64(5));
-        assert!(matches!(
-            auth.issued()[0].attested(),
-            Opt::Some { value }
-                if *value.party() == *auth.principal() && *value.digest() == digest(1)
-        ));
-        // A record there that nobody attested is a statement nobody attested.
-        let after_the_first = a_stop(Opt::Some { value: digest(1) });
-        let seen = after(seen, stated(5, Opt::None, framed(&after_the_first)));
-        let auth = seen.authority_state().expect("the desk has a principal");
-        assert!(auth.issued().len() == 2);
-        assert!(matches!(auth.issued()[1].attested(), Opt::None));
-        // A frame there that is not a statement's form is read against that form, and owed.
-        let (seen, gave) = applied(seen, stated(6, Opt::None, a_level("KXBTC", "7")));
-        assert!(matches!(owed_by(&gave).reading(), Reading::Statement));
-        // And one that is not of its codec's grammar, against the codec's.
-        let (seen, gave) = applied(seen, stated(7, Opt::None, Projected::NotOfItsGrammar));
-        assert!(matches!(owed_by(&gave).reading(), Reading::Codec));
-        let auth = seen.authority_state().expect("the desk has a principal");
-        assert!(auth.issued().len() == 2);
-        // The venue's frames are read as before.
-        let (seen, gave) = applied(seen, arrived(8, "the venue's feed", a_level("KXBTC", "7")));
-        assert!(held_of(&gave).len() == 1);
-        assert!(*seen.next() == Mag::from_u64(9));
-    }
-
-    /// A view with no principal holds no authority, and a statement's frame is then a frame
-    /// of a flow no description is of.
-    #[test]
-    fn a_view_with_no_principal_holds_no_authority() {
-        let seen = View::under(descriptions(), the_venue_writes_its_books());
-        assert!(seen.authority_state().is_none());
-        let (seen, gave) = applied(seen, stated(0, Opt::None, framed(&a_stop(Opt::None))));
-        assert!(seen.authority_state().is_none());
-        assert!(matches!(owed_by(&gave).reading(), Reading::Channel));
-    }
-
-    /// The principal's channel has one reading, the kernel's: descriptions with one of that
-    /// channel are not a desk's.
-    #[test]
-    fn the_principal_s_channel_is_described_by_no_row() {
-        let with_a_row_of_it = in_force(
-            vec![Channel {
-                flow: Flow::Stated {
-                    channel: held("the principal's statements"),
-                },
-                party: code("party", "the principal"),
-                telling: Telling::Row { row: 0 },
-            }],
-            vec![level()],
-        )
-        .expect("the descriptions are in force");
-        assert!(View::of_desk(with_a_row_of_it, the_venue_writes_its_books(), desk()).is_none());
-        assert!(View::of_desk(descriptions(), the_venue_writes_its_books(), desk()).is_some());
-        // The desk's own channel of instructions has one reading too.
-        let with_a_row_of_the_desk_s = in_force(
-            vec![Channel {
-                flow: Flow::Stated {
-                    channel: held("the desk's instructions"),
-                },
-                party: code("party", "the desk"),
-                telling: Telling::Row { row: 0 },
-            }],
-            vec![level()],
-        )
-        .expect("the descriptions are in force");
-        assert!(View::of_desk(
-            with_a_row_of_the_desk_s,
-            the_venue_writes_its_books(),
-            desk()
-        )
-        .is_none());
-        // And the two are two channels.
-        let one_channel = Desk {
-            party: code("party", "the desk"),
-            principal: principal(),
-            instructs_on: held("the principal's statements"),
-            sends_on: held("the custodian's ties"),
-            wall: WallClock {
-                clock: code("clock", "the host's wall clock"),
-                within_ns: Mag::zero(),
-            },
-        };
-        assert!(View::of_desk(descriptions(), the_venue_writes_its_books(), one_channel).is_none());
-    }
-
-    /// A desk is not its own principal: where the party that instructs is the party that
-    /// mandates, there is no desk.
-    #[test]
-    fn a_desk_is_not_its_own_principal() {
-        let speaking_as = |party: &str| Desk {
-            party: code("party", party),
-            ..desk()
-        };
-        let known = || the_venue_writes_its_books();
-        assert!(View::of_desk(descriptions(), known(), speaking_as("the desk")).is_some());
-        assert!(View::of_desk(descriptions(), known(), speaking_as("the principal")).is_none());
     }
 
     fn usd() -> Asset {
         Asset::of(Scoped::of(b"iso4217", b"USD"))
     }
 
-    fn instant(ticks: u64) -> UtcInstant {
-        UtcInstant::on(
-            Clock::of(Scoped::of(b"clock", b"utc")),
-            Int::of(Sign::Pos, Mag::from_u64(ticks)),
-            Precision::of(PosMag::one()),
-        )
-    }
-
-    fn a_route() -> Route {
-        let account = Agreement::of(Scoped::of(b"accounts", b"A"));
-        Route {
-            account: account.clone(),
-            agreements: vec![account],
-            listing: Agreement::of(Scoped::of(b"listing", b"KXBTC")),
-        }
-    }
-
-    fn fetching() -> ActScope {
-        ActScope::DeskWork {
-            kind: DeskWorkKind::Fetch,
-            cost_asset: usd(),
-        }
-    }
-
-    fn ordering() -> ActScope {
-        ActScope::OrderOnRoute {
-            route: a_route(),
-            protocol: Protocol::of(Scoped::of(b"protocol", b"a book")),
-            step: Step::of(Scoped::of(b"step", b"create")),
-        }
-    }
-
-    /// A mandate for fetches and for orders on a route: a loss of 10 in all, 10 an act, two
-    /// attempts, valid from one nanosecond to another.
-    fn a_mandate(valid_from: u64, valid_until: u64) -> Statement {
-        Statement {
-            follows: Opt::None,
-            said: Said::Mandate {
-                mandate: Mandate {
-                    covered_acts: vec![fetching(), ordering()],
-                    bounds: MandateBounds::of(
-                        Q::from_u64(10),
-                        PosQ::whole(PosMag::from_u64(10).expect("ten")),
-                        PosMag::from_u64(2).expect("two"),
-                        instant(valid_from),
-                        instant(valid_until),
-                        Admits::CertifiedOnly,
-                    )
-                    .expect("the loss allowed is not negative"),
-                },
-            },
-        }
-    }
-
-    fn signed_by(party: &str, id: u8) -> Opt<Signed> {
-        Opt::Some {
-            value: Signed {
-                signer: code("party", party),
-                digest: digest(id),
-            },
-        }
-    }
-
-    /// The desk's work of a kind under a ceiling.
-    fn work(kind: DeskWorkKind, max_cost: u64) -> Intent {
+    fn work(max_cost: u64) -> Intent {
         Intent::DeskWork {
-            kind,
+            kind: DeskWorkKind::Fetch,
             cost_asset: usd(),
             max_cost: Q::from_u64(max_cost),
         }
     }
 
     fn an_order() -> Intent {
+        let account = Agreement::of(Scoped::of(b"accounts", b"A"));
         Intent::Order {
-            route: a_route(),
+            route: Route {
+                account: account.clone(),
+                agreements: vec![account],
+                listing: Agreement::of(Scoped::of(b"listing", b"KXBTC")),
+            },
             protocol: Protocol::of(Scoped::of(b"protocol", b"a book")),
             step: Step::of(Scoped::of(b"step", b"create")),
             listing: Agreement::of(Scoped::of(b"listing", b"KXBTC")),
@@ -2646,328 +2560,425 @@ mod tests {
         }
     }
 
-    /// The desk's first instruction of an act, under the mandate of digest 1, as work that
-    /// costs nothing.
-    fn instructing(act: Intent) -> Instruction {
+    fn instructing(act: Intent, deadline: Deadline) -> Instruction {
         Instruction {
             follows: Opt::None,
             act,
-            mandate: digest(1),
             claim: Claim::CostsNothing,
+            deadline,
         }
     }
 
-    /// A fetch under a ceiling of zero, issued after the instruction of this digest where
-    /// after any.
-    fn a_fetch(follows: Opt<Digest>) -> Instruction {
-        Instruction {
-            follows,
-            ..instructing(work(DeskWorkKind::Fetch, 0))
-        }
+    /// A fetch that costs nothing, to be committed by a reading of the first boot's clock.
+    fn a_fetch(last: u64) -> Instruction {
+        instructing(work(0), on(first_boot(), last))
     }
 
-    /// Attested by the desk, as the signed bytes of this digest.
-    fn by_desk(id: u8) -> Opt<Signed> {
-        signed_by("the desk", id)
-    }
-
-    /// A record on the desk's channel of instructions, stamped at 1,700 on the wall clock,
-    /// with the signature verified on it where any was.
-    fn instructed(position: u64, signer: Opt<Signed>, frame: Projected) -> Arrived {
-        Arrived::from_delivered(
-            Mag::from_u64(position),
+    /// The desk's instruction at a place on the tape, read at `ns` on the first boot's clock,
+    /// called by this digest.
+    fn instructed(position: u64, ns: u64, id: u8, instruction: &Instruction) -> Arrived {
+        record(
+            position,
             Flow::Stated {
                 channel: held("the desk's instructions"),
             },
-            clocks(),
-            signer,
-            frame,
-        )
-    }
-
-    /// The desk's frame of an instruction: the instruction beside its attestation's bytes.
-    fn stating(instruction: &Instruction) -> Projected {
-        Projected::Tree {
-            root: Node::Array {
-                items: vec![instruction_to(instruction), text("a signature")],
+            ns,
+            first_boot(),
+            Opt::Some { value: digest(id) },
+            Projected::Tree {
+                root: instruction_to(instruction),
             },
-        }
-    }
-
-    /// A desk's view after the principal's mandate of digest 1, attested by this party.
-    fn mandated_by(party: &str, valid_from: u64, valid_until: u64) -> View {
-        after(
-            a_desk_s_view(),
-            stated(
-                0,
-                signed_by(party, 1),
-                framed(&a_mandate(valid_from, valid_until)),
-            ),
         )
     }
 
-    fn mandated() -> View {
-        mandated_by("the principal", 0, 10_000)
-    }
-
-    fn attempts(seen: &View) -> Mag {
-        seen.authority_state()
-            .expect("the desk has a principal")
-            .attempts_used(&digest(1))
-    }
-
-    /// An instruction the fold admits charges its mandate and releases its hand-off, once.
-    /// The same signed bytes again give nothing new; the same act issued again after it is
-    /// another act; and an instruction past the mandate's attempts is held and not admitted.
-    #[test]
-    fn an_instruction_admitted_is_charged_and_handed_off_once() {
-        let first = a_fetch(Opt::None);
-        let (seen, gave) = applied(mandated(), instructed(1, by_desk(11), stating(&first)));
-        match released_by(gave) {
-            Opt::Some { value } => {
-                assert!(*value.act() == first.act);
-                assert!(*value.mandate() == digest(1));
-                assert!(*value.instruction() == digest(11));
-                assert!(*value.instructed_at() == Mag::from_u64(1));
-            }
-            Opt::None => panic!("the instruction is admitted"),
-        }
-        assert!(attempts(&seen) == Mag::from_u64(1));
-        let held_log = |seen: &View| {
-            let log = seen.instructed().expect("the view is a desk's");
-            log.iter().map(|entry| entry.admitted()).collect::<Vec<_>>()
-        };
-        assert!(held_log(&seen) == [true]);
-        // The same signed bytes again are the instruction held.
-        let (seen, gave) = applied(seen, instructed(2, by_desk(11), stating(&first)));
-        assert!(matches!(released_by(gave), Opt::None));
-        assert!(attempts(&seen) == Mag::from_u64(1));
-        assert!(held_log(&seen) == [true]);
-        // The same act, issued after the first, is another act: it uses the mandate's second
-        // attempt, and a third has none left.
-        let second = a_fetch(Opt::Some { value: digest(11) });
-        let (seen, gave) = applied(seen, instructed(3, by_desk(12), stating(&second)));
-        assert!(matches!(
-            released_by(gave),
-            Opt::Some { value } if *value.instruction() == digest(12)
-        ));
-        let third = a_fetch(Opt::Some { value: digest(12) });
-        let (seen, gave) = applied(seen, instructed(4, by_desk(13), stating(&third)));
-        assert!(matches!(released_by(gave), Opt::None));
-        assert!(attempts(&seen) == Mag::from_u64(2));
-        assert!(held_log(&seen) == [true, true, false]);
-        assert!(*seen.next() == Mag::from_u64(5));
-    }
-
-    /// The fold believes nothing an instruction says: where the desk did not attest it, with
-    /// no mandate, a mandate another party attested, a mandate it does not name, a claim that
-    /// does not hold of its act, an instant outside the mandate's window, or a stop, nothing
-    /// is charged and nothing is released.
-    #[test]
-    fn the_fold_believes_nothing_an_instruction_says() {
-        let refused = |seen: View, signer: Opt<Signed>, instruction: Instruction| {
-            let (seen, gave) = applied(seen, instructed(5, signer, stating(&instruction)));
-            let nothing_released = matches!(released_by(gave), Opt::None);
-            let nothing_charged = attempts(&seen) == Mag::zero();
-            let held_as_not_admitted = {
-                let log = seen.instructed().expect("the view is a desk's");
-                log.len() == 1 && !log[0].admitted()
-            };
-            nothing_released && nothing_charged && held_as_not_admitted
-        };
-        let fetch = || a_fetch(Opt::None);
-        // The control: the mandate, and a fetch under a ceiling of zero the desk attested.
-        assert!(!refused(mandated(), by_desk(11), fetch()));
-        // Appending to the tape is not instructing: nobody attested it, or the principal or
-        // another party did.
-        assert!(refused(mandated(), Opt::None, fetch()));
-        assert!(refused(mandated(), signed_by("the principal", 11), fetch()));
-        assert!(refused(mandated(), signed_by("another", 11), fetch()));
-        assert!(refused(a_desk_s_view(), by_desk(11), fetch()));
-        assert!(refused(
-            mandated_by("another", 0, 10_000),
-            by_desk(11),
-            fetch()
-        ));
-        let under_another = Instruction {
-            mandate: digest(2),
-            ..fetch()
-        };
-        assert!(refused(mandated(), by_desk(11), under_another));
-        // The mandate covers orders and allows a loss of 10, and the claim is what fails: an
-        // order moves cash, and work under a ceiling of 5 may cost 5.
-        assert!(refused(mandated(), by_desk(11), instructing(an_order())));
-        assert!(refused(
-            mandated(),
-            by_desk(11),
-            instructing(work(DeskWorkKind::Fetch, 5))
-        ));
-        // The mandate does not cover inquiries.
-        assert!(refused(
-            mandated(),
-            by_desk(11),
-            instructing(work(DeskWorkKind::Inquire, 0))
-        ));
-        // The record's stamp is 1,700 on a clock held within 1,000: the act's instant is 700
-        // to 2,700, and the mandate's window must hold all of it.
-        assert!(!refused(
-            mandated_by("the principal", 700, 2_700),
-            by_desk(11),
-            fetch()
-        ));
-        assert!(refused(
-            mandated_by("the principal", 701, 2_700),
-            by_desk(11),
-            fetch()
-        ));
-        assert!(refused(
-            mandated_by("the principal", 700, 2_699),
-            by_desk(11),
-            fetch()
-        ));
-        // A stop the principal issued after the mandate.
-        let stopped = after(
-            mandated(),
-            stated(
-                1,
-                signed_by("the principal", 2),
-                framed(&a_stop(Opt::Some { value: digest(1) })),
-            ),
-        );
-        assert!(refused(stopped, by_desk(11), fetch()));
-    }
-
-    /// A hand-off may be put on the wire while the mandate it was charged to stands for its
-    /// act: until a stop, and within the mandate's window.
-    #[test]
-    fn a_hand_off_may_be_sent_while_its_mandate_stands() {
-        let (seen, gave) = applied(
-            mandated(),
-            instructed(1, by_desk(11), stating(&a_fetch(Opt::None))),
-        );
-        let handoff = match released_by(gave) {
-            Opt::Some { value } => value,
-            Opt::None => panic!("the instruction is admitted"),
-        };
-        let at_wall = |wall_ns: u64| Stamp {
-            wall_ns: Mag::from_u64(wall_ns),
-            monotonic_ns: Mag::zero(),
-        };
-        assert!(seen.may_still_send(&handoff, &at_wall(1_800)));
-        // Past the window's end.
-        assert!(!seen.may_still_send(&handoff, &at_wall(20_000)));
-        // After a stop, and from a view that is no desk's.
-        let stopped = after(
-            seen,
-            stated(
-                2,
-                signed_by("the principal", 2),
-                framed(&a_stop(Opt::Some { value: digest(1) })),
-            ),
-        );
-        assert!(!stopped.may_still_send(&handoff, &at_wall(1_800)));
-        let no_desk = View::under(descriptions(), the_venue_writes_its_books());
-        assert!(!no_desk.may_still_send(&handoff, &at_wall(1_800)));
-        assert!(no_desk.instructed().is_none());
-    }
-
-    /// A frame on the desk's channel that is not an instruction beside its attestation is a
-    /// repair owed, read against that form, and one not of its codec's grammar, against the
-    /// codec's.
-    #[test]
-    fn a_frame_on_the_desk_s_channel_that_is_no_instruction_is_owed() {
-        let level = a_level("KXBTC", "7");
-        let (seen, gave) = applied(mandated(), instructed(1, Opt::None, level));
-        assert!(matches!(owed_by(&gave).reading(), Reading::Statement));
-        // An instruction with no attestation beside it is not the frame's form.
-        let bare = Projected::Tree {
-            root: instruction_to(&a_fetch(Opt::None)),
-        };
-        let (seen, gave) = applied(seen, instructed(2, by_desk(11), bare));
-        assert!(matches!(owed_by(&gave).reading(), Reading::Statement));
-        let not_of_it = Projected::NotOfItsGrammar;
-        let (seen, gave) = applied(seen, instructed(3, Opt::None, not_of_it));
-        assert!(matches!(owed_by(&gave).reading(), Reading::Codec));
-        assert!(seen.instructed().expect("the view is a desk's").is_empty());
-    }
-
-    /// A record on the custodian's channel of ties.
-    fn tied_at(position: u64, frame: Projected) -> Arrived {
-        Arrived::from_delivered(
-            Mag::from_u64(position),
+    /// A statement of the custodian's at a place on the tape, read at `ns` on a clock.
+    fn custody(position: u64, ns: u64, clock: BootClock, statement: Custody) -> Arrived {
+        record(
+            position,
             Flow::Stated {
-                channel: held("the custodian's ties"),
+                channel: held("the custodian's statements"),
             },
-            clocks(),
+            ns,
+            clock,
             Opt::None,
-            frame,
+            Projected::Tree {
+                root: custody_to(&statement),
+            },
         )
     }
 
-    /// The custodian's tie of the instruction of a digest, under a key of the venue's.
-    fn a_tie(instruction: u8, key: &str) -> Projected {
-        Projected::Tree {
-            root: tie_to(&Tie {
-                instruction: digest(instruction),
-                key: Scoped::of(b"client order ids", key.as_bytes()),
-            }),
+    fn a_tie(id: u8) -> Custody {
+        Custody::Tie {
+            tie: Tie {
+                instruction: digest(id),
+                key: Opt::None,
+            },
         }
     }
 
-    /// A tie spends the hand-off it names: once the custodian has stated the key its act goes
-    /// under, the hand-off may never be sent again, whatever follows. A tie of another act
-    /// spends nothing of this one, and a frame there that is not a tie is a repair owed.
-    #[test]
-    fn a_tied_hand_off_is_never_sent_again() {
-        let fetch = stating(&a_fetch(Opt::None));
-        let (seen, gave) = applied(mandated(), instructed(1, by_desk(11), fetch));
-        let handoff = match released_by(gave) {
-            Opt::Some { value } => value,
-            Opt::None => panic!("the instruction is admitted"),
-        };
-        let now = Stamp {
-            wall_ns: Mag::from_u64(1_800),
-            monotonic_ns: Mag::zero(),
-        };
-        assert!(seen.may_still_send(&handoff, &now));
-        let (seen, gave) = applied(seen, tied_at(2, a_tie(12, "B")));
-        assert!(matches!(gave, Gave::Tied { .. }));
-        assert!(seen.may_still_send(&handoff, &now));
-        let (seen, gave) = applied(seen, tied_at(3, a_tie(11, "A")));
-        assert!(matches!(gave, Gave::Tied { tie } if tie.instruction == digest(11)));
-        assert!(!seen.may_still_send(&handoff, &now));
-        let (seen, gave) = applied(seen, tied_at(4, a_level("KXBTC", "7")));
-        assert!(matches!(owed_by(&gave).reading(), Reading::Statement));
-        assert!(!seen.may_still_send(&handoff, &now));
+    fn an_attempt(id: u8, before: u64) -> Custody {
+        Custody::Attempt {
+            attempt: Attempt {
+                instruction: digest(id),
+                stream: Mag::from_u64(3),
+                before: Mag::from_u64(before),
+                returned: Returned::Whole {
+                    after: Mag::from_u64(before + 40),
+                },
+            },
+        }
     }
 
-    /// The principal's channel, the desk's and the custodian's are three channels.
-    #[test]
-    fn the_desk_s_three_channels_are_three() {
-        let on = |states: &str, instructs: &str, sends: &str| Desk {
-            principal: Principal {
-                party: code("party", "the principal"),
-                states_on: held(states),
+    fn a_withhold(id: u8, why: Why) -> Custody {
+        Custody::Withhold {
+            withhold: Withhold {
+                instruction: digest(id),
+                why,
             },
-            instructs_on: held(instructs),
-            sends_on: held(sends),
-            ..desk()
+        }
+    }
+
+    /// A frame of the world read at `ns` on a clock: it advances what the tape proves of time,
+    /// and nothing of the desk's.
+    fn world_at(position: u64, ns: u64, clock: BootClock) -> Arrived {
+        record(
+            position,
+            received("the venue's feed"),
+            ns,
+            clock,
+            Opt::None,
+            a_level("KXBTC", "7"),
+        )
+    }
+
+    fn judged(gave: &Gave) -> &Judged {
+        match gave {
+            Gave::Instructed { judged, .. } => judged,
+            Gave::World { .. }
+            | Gave::Tied { .. }
+            | Gave::Attempted { .. }
+            | Gave::Withheld { .. }
+            | Gave::Owed { .. } => panic!("the record is an instruction"),
+        }
+    }
+
+    fn verdict(gave: &Gave) -> &Verdict {
+        match gave {
+            Gave::Tied { verdict, .. } => verdict,
+            Gave::World { .. }
+            | Gave::Instructed { .. }
+            | Gave::Attempted { .. }
+            | Gave::Withheld { .. }
+            | Gave::Owed { .. } => panic!("the record is a tie"),
+        }
+    }
+
+    fn used(gave: &Gave) -> &Used {
+        match gave {
+            Gave::Attempted { used, .. } | Gave::Withheld { used, .. } => used,
+            Gave::World { .. }
+            | Gave::Instructed { .. }
+            | Gave::Tied { .. }
+            | Gave::Owed { .. } => panic!("the record is a use of the right"),
+        }
+    }
+
+    fn standing(seen: &View, id: u8) -> Option<Standing> {
+        seen.act(&digest(id)).map(|entry| entry.standing())
+    }
+
+    /// A desk's view with the act of digest 11 admitted at reading 100, to be committed by
+    /// reading 1,000 of the first boot's clock.
+    fn admitted() -> View {
+        let (seen, gave) = applied(a_desk_s_view(), instructed(0, 100, 11, &a_fetch(1_000)));
+        assert!(matches!(judged(&gave), Judged::Admitted));
+        seen
+    }
+
+    /// The same, and tied at reading 500.
+    fn eligible() -> View {
+        let (seen, gave) = applied(admitted(), custody(1, 500, first_boot(), a_tie(11)));
+        assert!(matches!(verdict(&gave), Verdict::Eligible { .. }));
+        seen
+    }
+
+    /// An instruction is judged once, at its record: admitted where its claim's law holds of
+    /// its act, and refused where it does not. The same bytes again are the act held, and any
+    /// other bytes are another act.
+    #[test]
+    fn an_instruction_is_judged_once_at_its_record() {
+        let seen = admitted();
+        assert!(standing(&seen, 11) == Some(Standing::Admitted));
+        assert!(seen.awaiting() == vec![digest(11)]);
+        let (seen, gave) = applied(seen, instructed(1, 110, 11, &a_fetch(1_000)));
+        assert!(matches!(judged(&gave), Judged::Again));
+        let (seen, gave) = applied(seen, instructed(2, 120, 12, &a_fetch(1_000)));
+        assert!(matches!(judged(&gave), Judged::Admitted));
+        assert!(seen.awaiting() == vec![digest(11), digest(12)]);
+        // Work that may cost, and an order, are refused by the one law there is.
+        let priced = instructing(work(5), on(first_boot(), 1_000));
+        let (seen, gave) = applied(seen, instructed(3, 130, 13, &priced));
+        assert!(matches!(judged(&gave), Judged::Refused));
+        let order = instructing(an_order(), on(first_boot(), 1_000));
+        let (seen, gave) = applied(seen, instructed(4, 140, 14, &order));
+        assert!(matches!(judged(&gave), Judged::Refused));
+        assert!(standing(&seen, 13) == Some(Standing::Refused));
+        assert!(seen.awaiting() == vec![digest(11), digest(12)]);
+    }
+
+    /// An instruction whose deadline is of another clock than its record's, or which the tape
+    /// already proves over at its record, is kept by no one: no tie can ever make it eligible.
+    #[test]
+    fn an_instruction_that_cannot_be_met_is_kept_by_no_one() {
+        let elsewhere = instructing(work(0), on(clock_of("a host", "another boot"), 1_000));
+        let (seen, gave) = applied(a_desk_s_view(), instructed(0, 100, 11, &elsewhere));
+        assert!(matches!(judged(&gave), Judged::Unmeetable));
+        assert!(seen.act(&digest(11)).is_none());
+        // A record read at 2,000 is placed first; the instruction, read at 1,500, after it.
+        let seen = after(a_desk_s_view(), world_at(0, 2_000, first_boot()));
+        let (seen, gave) = applied(seen, instructed(1, 1_500, 12, &a_fetch(1_999)));
+        assert!(matches!(judged(&gave), Judged::Unmeetable));
+        // The control: a deadline the tape does not prove over.
+        let (seen, gave) = applied(seen, instructed(2, 1_500, 13, &a_fetch(2_000)));
+        assert!(matches!(judged(&gave), Judged::Admitted));
+        assert!(seen.act(&digest(12)).is_none() && seen.act(&digest(13)).is_some());
+    }
+
+    /// `eligible_at_most_once`: a tie within the deadline makes the act eligible, and no later
+    /// tie does anything to it.
+    #[test]
+    fn an_act_is_made_eligible_at_most_once() {
+        let seen = eligible();
+        assert!(standing(&seen, 11) == Some(Standing::Eligible));
+        assert!(seen.awaiting().is_empty());
+        let (seen, gave) = applied(seen, custody(2, 600, first_boot(), a_tie(11)));
+        assert!(matches!(verdict(&gave), Verdict::NotAwaited));
+        assert!(standing(&seen, 11) == Some(Standing::Eligible));
+        // A tie of an act never instructed changes nothing.
+        let (_, gave) = applied(seen, custody(3, 700, first_boot(), a_tie(99)));
+        assert!(matches!(verdict(&gave), Verdict::NotAwaited));
+    }
+
+    /// A tie whose own reading is past the deadline, or of another clock, spends the act, and
+    /// nothing is sent.
+    #[test]
+    fn a_tie_past_the_deadline_spends_the_act() {
+        let (seen, gave) = applied(admitted(), custody(1, 1_001, first_boot(), a_tie(11)));
+        assert!(matches!(verdict(&gave), Verdict::Late));
+        // Spent and over, the act is read by no law and goes.
+        assert!(seen.act(&digest(11)).is_none());
+        let (_, gave) = applied(seen, custody(2, 900, first_boot(), a_tie(11)));
+        assert!(matches!(verdict(&gave), Verdict::NotAwaited));
+        // A tie read on another host's clock is not within a deadline of this one's.
+        let elsewhere = clock_of("another host", "its boot");
+        let (seen, gave) = applied(admitted(), custody(1, 500, elsewhere, a_tie(11)));
+        assert!(matches!(verdict(&gave), Verdict::Late));
+        assert!(standing(&seen, 11) == Some(Standing::Spent));
+    }
+
+    /// `expired_never_eligible`: an act awaiting a tie expires at the first record whose reading
+    /// proves its deadline over, whatever the record is, and a tie placed after that makes it
+    /// nothing, even one whose own reading was taken before the deadline.
+    #[test]
+    fn an_act_expires_at_the_first_record_that_proves_its_deadline_over() {
+        let (seen, _, expired) = stepped(admitted(), world_at(1, 1_000, first_boot()));
+        assert!(expired.is_empty());
+        let (seen, _, expired) = stepped(seen, world_at(2, 1_001, first_boot()));
+        assert!(expired == vec![digest(11)]);
+        assert!(seen.act(&digest(11)).is_none());
+        let (seen, gave) = applied(seen, custody(3, 900, first_boot(), a_tie(11)));
+        assert!(matches!(verdict(&gave), Verdict::NotAwaited));
+        // The same bytes again are kept by no one, since the tape proves their deadline over.
+        let (_, gave) = applied(seen, instructed(4, 950, 11, &a_fetch(1_000)));
+        assert!(matches!(judged(&gave), Judged::Unmeetable));
+    }
+
+    /// A record read on a later boot of the host proves the earlier boot's clock ended, and
+    /// every act still awaiting a tie on it expires. A record of another host's clock proves
+    /// nothing of this one's.
+    #[test]
+    fn a_later_boot_ends_the_clock_of_the_earlier() {
+        let seen = admitted();
+        let (seen, _, expired) = stepped(seen, world_at(1, 5, clock_of("another host", "a boot")));
+        assert!(expired.is_empty());
+        assert!(standing(&seen, 11) == Some(Standing::Admitted));
+        let (seen, _, expired) = stepped(seen, world_at(2, 5, clock_of("a host", "a later boot")));
+        assert!(expired == vec![digest(11)]);
+        assert!(seen.act(&digest(11)).is_none());
+    }
+
+    /// `eligible_never_expires`, and an open effect is kept: an eligible act, and an attempted
+    /// one, are kept past their deadline, since their effect may have reached the venue.
+    #[test]
+    fn an_open_effect_is_kept_past_its_deadline() {
+        let (seen, _, expired) = stepped(eligible(), world_at(2, 5_000, first_boot()));
+        assert!(expired.is_empty());
+        assert!(standing(&seen, 11) == Some(Standing::Eligible));
+        let (seen, gave) = applied(seen, custody(3, 5_001, first_boot(), an_attempt(11, 900)));
+        assert!(matches!(used(&gave), Used::Permitted));
+        let seen = after(seen, world_at(4, 9_000, first_boot()));
+        assert!(standing(&seen, 11) == Some(Standing::Attempted));
+    }
+
+    /// `right_used_at_most_once` and `withheld_never_attempted`: the first use of the right is
+    /// the one, and each use is judged at its reading.
+    #[test]
+    fn the_right_is_used_once_and_judged_at_its_reading() {
+        let (seen, gave) = applied(eligible(), custody(2, 950, first_boot(), an_attempt(11, 900)));
+        assert!(matches!(used(&gave), Used::Permitted));
+        assert!(standing(&seen, 11) == Some(Standing::Attempted));
+        let (seen, gave) = applied(
+            seen,
+            custody(3, 960, first_boot(), a_withhold(11, Why::OutOfScope)),
+        );
+        assert!(matches!(used(&gave), Used::NoRight));
+        assert!(standing(&seen, 11) == Some(Standing::Attempted));
+        // A use of an act that awaits a tie still holds no right.
+        let (seen, gave) = applied(admitted(), custody(1, 500, first_boot(), an_attempt(11, 500)));
+        assert!(matches!(used(&gave), Used::NoRight));
+        assert!(standing(&seen, 11) == Some(Standing::Admitted));
+        // Each use against the reading it was judged at.
+        let use_of = |statement: Custody| {
+            let (seen, gave) = applied(eligible(), custody(2, 950, first_boot(), statement));
+            (matches!(used(&gave), Used::Permitted), standing(&seen, 11))
+        };
+        let late = |before: u64| Why::Late {
+            before: Mag::from_u64(before),
+        };
+        assert!(use_of(an_attempt(11, 1_001)) == (false, Some(Standing::Attempted)));
+        assert!(use_of(a_withhold(11, late(1_001))) == (true, Some(Standing::Withheld)));
+        assert!(use_of(a_withhold(11, late(1_000))) == (false, Some(Standing::Withheld)));
+        let unready = Why::Unready {
+            reason: held("the stream ended"),
+        };
+        assert!(use_of(a_withhold(11, unready)) == (true, Some(Standing::Withheld)));
+    }
+
+    /// `kept_closed_is_live`: a closed act is kept until the tape proves its deadline over, so
+    /// the same bytes again are the act held, and then it goes.
+    #[test]
+    fn a_closed_act_is_kept_until_its_deadline_is_over() {
+        let priced = instructing(work(5), on(first_boot(), 1_000));
+        let (seen, _) = applied(a_desk_s_view(), instructed(0, 100, 13, &priced));
+        let (seen, _, expired) = stepped(seen, world_at(1, 1_000, first_boot()));
+        assert!(standing(&seen, 13) == Some(Standing::Refused));
+        let (seen, _, expired_now) = stepped(seen, world_at(2, 1_001, first_boot()));
+        assert!(seen.act(&digest(13)).is_none());
+        // A refused act does not expire: it never awaited a tie.
+        assert!(expired.is_empty() && expired_now.is_empty());
+        // A withheld act goes once its deadline is over, and at once where it is over already.
+        let (seen, _) = applied(
+            eligible(),
+            custody(2, 900, first_boot(), a_withhold(11, Why::OutOfScope)),
+        );
+        assert!(standing(&seen, 11) == Some(Standing::Withheld));
+        let seen = after(seen, world_at(3, 1_001, first_boot()));
+        assert!(seen.act(&digest(11)).is_none());
+        let seen = after(eligible(), world_at(2, 2_000, first_boot()));
+        let (seen, _) = applied(
+            seen,
+            custody(3, 2_001, first_boot(), a_withhold(11, Why::OutOfScope)),
+        );
+        assert!(seen.act(&digest(11)).is_none());
+    }
+
+    /// The custodian may still tie an act while it awaits a tie and the reading is within its
+    /// deadline, and not once it is tied, past it, or on another clock.
+    #[test]
+    fn an_act_may_still_be_sent_while_it_awaits_a_tie_in_time() {
+        let seen = admitted();
+        let may = |seen: &View, clock: BootClock, reading: u64| {
+            seen.may_still_send(&digest(11), &clock, &Mag::from_u64(reading))
+        };
+        assert!(may(&seen, first_boot(), 1_000));
+        assert!(!may(&seen, first_boot(), 1_001));
+        assert!(!may(&seen, clock_of("a host", "a later boot"), 5));
+        assert!(!seen.may_still_send(&digest(12), &first_boot(), &Mag::from_u64(5)));
+        assert!(!may(&eligible(), first_boot(), 600));
+        let no_desk = View::under(descriptions(), the_venue_writes_its_books());
+        assert!(!no_desk.may_still_send(&digest(11), &first_boot(), &Mag::from_u64(5)));
+        assert!(no_desk.awaiting().is_empty());
+    }
+
+    /// What awaits a tie is given in the order it falls due: by deadline, then by identity.
+    #[test]
+    fn acts_await_a_tie_in_the_order_they_fall_due() {
+        let seen = after(a_desk_s_view(), instructed(0, 100, 11, &a_fetch(3_000)));
+        let seen = after(seen, instructed(1, 110, 12, &a_fetch(1_000)));
+        let seen = after(seen, instructed(2, 120, 13, &a_fetch(20_000)));
+        let seen = after(seen, instructed(3, 130, 10, &a_fetch(3_000)));
+        assert!(seen.awaiting() == vec![digest(12), digest(10), digest(11), digest(13)]);
+    }
+
+    /// The desk's two channels each have one reading, the kernel's own: descriptions with a
+    /// row of either are not a desk's, and the two are two channels. A frame there that is not
+    /// the channel's form is a repair owed, as is an instruction no one said what it is called.
+    #[test]
+    fn the_desk_s_channels_have_one_reading_each() {
+        let with_a_row_of = |channel: &str| {
+            in_force(
+                vec![Channel {
+                    flow: Flow::Stated {
+                        channel: held(channel),
+                    },
+                    party: code("party", "the desk"),
+                    telling: Telling::Row { row: 0 },
+                }],
+                vec![level()],
+            )
+            .expect("the descriptions are in force")
         };
         let known = || the_venue_writes_its_books();
-        assert!(View::of_desk(descriptions(), known(), on("s", "i", "t")).is_some());
-        assert!(View::of_desk(descriptions(), known(), on("s", "s", "t")).is_none());
-        assert!(View::of_desk(descriptions(), known(), on("s", "i", "s")).is_none());
-        assert!(View::of_desk(descriptions(), known(), on("s", "i", "i")).is_none());
-        let with_a_row_of_the_custodian_s = in_force(
-            vec![Channel {
-                flow: Flow::Stated { channel: held("t") },
-                party: code("party", "the custodian"),
-                telling: Telling::Row { row: 0 },
-            }],
-            vec![level()],
-        )
-        .expect("the descriptions are in force");
-        let described = View::of_desk(with_a_row_of_the_custodian_s, known(), on("s", "i", "t"));
-        assert!(described.is_none());
+        assert!(View::of_desk(with_a_row_of("the desk's instructions"), known(), desk()).is_none());
+        assert!(
+            View::of_desk(with_a_row_of("the custodian's statements"), known(), desk()).is_none()
+        );
+        let one_channel = Desk {
+            instructs_on: held("one"),
+            sends_on: held("one"),
+        };
+        assert!(View::of_desk(descriptions(), known(), one_channel).is_none());
+        let seen = a_desk_s_view();
+        let on_instructions = |position: u64, identity: Opt<Digest>, frame: Projected| {
+            record(
+                position,
+                Flow::Stated {
+                    channel: held("the desk's instructions"),
+                },
+                100,
+                first_boot(),
+                identity,
+                frame,
+            )
+        };
+        let (seen, gave) = applied(
+            seen,
+            on_instructions(0, Opt::Some { value: digest(1) }, a_level("KXBTC", "7")),
+        );
+        assert!(matches!(owed_by(&gave).reading(), Reading::Statement));
+        let unnamed = Projected::Tree {
+            root: instruction_to(&a_fetch(1_000)),
+        };
+        let (seen, gave) = applied(seen, on_instructions(1, Opt::None, unnamed));
+        assert!(matches!(owed_by(&gave).reading(), Reading::Statement));
+        let (seen, gave) = applied(
+            seen,
+            on_instructions(2, Opt::None, Projected::NotOfItsGrammar),
+        );
+        assert!(matches!(owed_by(&gave).reading(), Reading::Codec));
+        let (_, gave) = applied(
+            seen,
+            record(
+                3,
+                Flow::Stated {
+                    channel: held("the custodian's statements"),
+                },
+                100,
+                first_boot(),
+                Opt::None,
+                a_level("KXBTC", "7"),
+            ),
+        );
+        assert!(matches!(owed_by(&gave).reading(), Reading::Statement));
     }
 }

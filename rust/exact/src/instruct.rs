@@ -1,44 +1,22 @@
-//! The desk's acts: what the desk can do, its instruction of one act, what establishes the
-//! instruction's claim, and the hand-off the fold releases.
+//! The desk's acts: what the desk can do, its instruction of one act, the law its claim rests
+//! on, and the custodian's statements of what became of the act.
 //!
 //! ## An act
 //!
 //! `Intent` is `Query.lean`'s, one for one, without its key: an order, a cancel, a transfer,
-//! an exercise, the desk's own paid work. It holds no instant, since the fold takes the
-//! instant of an act from the record that instructs it. It holds no identity either: an act's
+//! an exercise, the desk's own paid work. It holds no instant and no identity: an act's
 //! identity is its instruction's.
 //!
 //! ## An instruction
 //!
-//! An instruction is the desk's own statement: this act, under this mandate of the
-//! principal's (by its digest), resting on this claim. The desk is a writer with a log of its
-//! own, and it issues an instruction as the principal issues a statement, by one append: the
-//! desk signs it with a key of its own against the head of that log, so an instruction names
-//! the instruction it was issued after (the first names none). Its identity is the digest of
-//! its signed bytes, which the leaf that verified the signature supplies with the attester.
-//! The desk's key authorizes nothing: what an act may do is for the principal's mandate to
-//! say.
-//!
-//! So the same bytes observed again are the same instruction, and any other bytes are
-//! another act, judged by the same law. No two acts can have one identity. That the desk's
-//! log has one successor to each head is for the desk's software to hold where it signs. No
-//! law reads the desk's order, so the kernel has no rule for a log that broke it: each
-//! instruction it holds is an act under the one law.
-//!
-//! An instruction is a record like any other, and the fold believes nothing in it. On
-//! applying an instruction's record the fold itself
-//!
-//! 1. holds that the desk attested it, so that appending to the tape is not instructing;
-//! 2. establishes the claim of the act (`established`), which gives what the act is to be
-//!    charged: its notional, the most it can lose, and what that rests on;
-//! 3. asks the principal's authority whether the mandate named authorizes that
-//!    (`authority::authorized_under`), at the cut the record is on the tape and at the
-//!    instant of its stamp;
-//! 4. and only then charges the mandate and releases the hand-off.
-//!
-//! An instruction states no charge, since the fold computes it: a statement has no field the
-//! view determines. Usage of a mandate is therefore a fold of the instructions admitted, and
-//! recovery after a restart is the fold.
+//! An instruction is the desk's own statement: this act, resting on this claim, to be committed
+//! by this deadline, issued after that instruction of the desk's (its log is a chain, and the
+//! first names none). It is called by the SHA-256 of its bytes on the tape, which the caller
+//! supplies with the record (`evidence::Arrived`). So the same bytes observed again are the same
+//! instruction, and any other bytes are another act, judged by the same law. No signature makes
+//! it the desk's: on this host whatever can append to the desk's channel can read any key that
+//! would sign it, so a signature would gate nothing the fold does not gate already. Nothing an
+//! instruction says is believed: the fold judges it at its record (`view`).
 //!
 //! ## A claim
 //!
@@ -46,77 +24,81 @@
 //! family, each a theorem of `Query.lean` or `Statement.lean`, and a member is here once what
 //! it reads is something the view holds. One is, so far:
 //!
-//! - **work that costs nothing**: the desk's own work under a ceiling of zero. Nobody is
-//!   paid, so no pool is drawn on at any prefix and nothing can be lost. This is the law
-//!   under which the desk's reads of the world (a subscription, a paged read, a fetch) are
-//!   acts like any other, mandated and handed off.
+//! - **work that costs nothing**: the desk's own work under a ceiling of zero.
 //!
-//! The laws for an act that moves cash (an order, a cancel, a transfer, an exercise, priced
-//! work) read terms (a fee, an admission rule, what a keeper's attested projection is), and
-//! come with the terms. Until a law is here, no instruction of an act that needs it is
-//! admitted: there is no claim it could name.
+//! The laws for an act that moves cash or draws on an allowance read terms, and come with the
+//! terms. Until a law is here, no instruction of an act that needs it is admitted.
 //!
-//! ## A hand-off
+//! ## A deadline
 //!
-//! `Handoff` is the right to put one act on the wire, once. It has one constructor, called by
-//! the fold where it admits an instruction; it cannot be copied; and it owns the act it is of
-//! and the act's identity, so the bytes sent are encoded from it and from nothing beside it.
-//! On the wire the act's key is that identity in the venue's key form, a term of the venue's
-//! protocol. Where a venue assigns the key itself as the act is sent, the key is the one
-//! requested, and the identity also goes in the field the venue echoes back.
+//! The deadline is the last reading of one clock at which the act may be committed, that is,
+//! tied and durable. It is the instruction's statement of its own "now", so that an act decided
+//! on one book is never sent into another. The clock is one boot's clock of the host
+//! (`BootClock`), which is never set and counts through sleep, so a reading is compared with the
+//! deadline exactly, with no bound to widen it (`within`). The fold admits an instruction only
+//! with its deadline on the clock its own record is stamped on.
 //!
-//! ## A tie
+//! ## The custodian's statements
 //!
-//! The custodian, the one process that holds the venue's keys and sockets, ties a hand-off
-//! before its bytes leave: it appends to a channel of its own, and syncs, its statement that
-//! the act goes under this key of the venue's (`Tie`). A hand-off a tie names is spent, and is
-//! never sent again, whatever follows: a death between the tie and the bytes leaves the tie on
-//! the tape. Whether the venue performed the act is then the venue's own log under that key,
-//! read like any other log, by its own step or by a read-back. A retry is a new instruction,
-//! charged as a new attempt.
+//! The custodian, the one process that holds the venue's keys and sockets, states three things
+//! of an act on a channel of its own (`Custody`):
 //!
-//! ## The instant of an act
+//! - **a tie**: the venue's key the act goes under, where the venue has one for it. The tape
+//!   makes the tie durable before any of its bytes leave, and the fold judges it at its place:
+//!   it makes the act eligible where the act awaits a tie and the tie's own reading is within
+//!   the deadline, and otherwise spends it. Either way the act is never tied again.
+//! - **an attempt**: the right to send an eligible act, used by entering the write. It names the
+//!   stream the bytes went on, the reading the right was judged at, taken after the custodian's
+//!   last wait (`before`), and what became of the write: whole, with the reading taken after it
+//!   returned, or failed, with why. `before` is the one check of the right: the commitment was
+//!   durable before the right existed, and the right existed before `before` was read, so where
+//!   `before` is within the deadline, so was the commitment.
+//! - **a withhold**: the right used without a write, and why: the reading it was judged at was
+//!   past the deadline; the transport could not enter the write; or the run carries no such act.
 //!
-//! The kernel reads no clock. The instant of an act is its record's stamp on the host's wall
-//! clock, widened by the bound within which the desk's operator holds that clock to universal
-//! time (`WallClock`). The bound is given with the desk, as the descriptions and the writers
-//! are, until a law reads it from the clock exchanges on the tape.
+//! An attempted act's effect is open until the venue settles it: its own log under the act's
+//! key, or for a read the reply on the stream. A withheld act's is closed.
 //!
 //! ## Where this differs from the Lean
 //!
 //! - `Query.lean`'s `Intent` carries an `idempotencyKey` the policy picks. Here an act's
-//!   identity is its instruction's, the digest of the bytes the desk signed. A key beside it
-//!   would be a second identity of one act, under which two acts could stand.
-//! - `History.lean`'s `DeskEntry` states `worstLossCharge` and `cutDigest`. Here the charge
-//!   is what the fold establishes, and the cut is the record's place.
-//! - `DeskEntry` holds an order's step and fields, which cannot hold a cancel's target or a
-//!   transfer's accounts. An instruction holds the `Intent` itself.
+//!   identity is its instruction's, the SHA-256 of its bytes. A key beside it would be a second
+//!   identity of one act, under which two acts could stand.
+//! - `Act.lean`'s attempt carries `before` alone, which is all the lifecycle reads. The
+//!   statement here also carries the stream and what became of the write, from which the act's
+//!   outcome and the enclosure of its entry are read.
+//! - `Act.lean`'s withhold carries no why: the lifecycle closes the act the same way whatever
+//!   the why is. The why is for the desk's next act.
 //! - `Intent.deskWork` names no account that pays, so priced work has no law until it does.
+//!
+//! ## The form of a statement
+//!
+//! These are the desk's own words, so their form is fixed here and not described by a row. A
+//! product is an array of its parts in order. A sum is an array whose first part is a number
+//! that says which, then that one's parts. A name is its registry and its code, two texts. A
+//! digest is its 32 bytes as 64 lowercase hexadecimal digits. A natural number is its decimal
+//! digits; an integer is those after a `-` where it is negative; a rational is an integer over
+//! a natural number that is not zero, so every rational has a form, which a decimal does not
+//! give it. A clock is its host, its boot and its name, three texts. Each `..._to` gives a tree
+//! and its `..._from` reads it back, and the tests hold the two to each other.
 
 use alloc::vec::Vec;
 
-use crate::authority::{
-    agreement_from, array, asset_from, authorized_under, digest_from, digest_to, exactly,
-    handoff_recheck_authorized, head_from, head_to, kinded, protocol_from, provision_from,
-    provision_to, rational_from, rational_to, route_from, route_to, scoped_from, scoped_to,
-    signed_part, step_from, tag_from, tag_to, with_item, work_from, work_to, ActScope,
-    AuthorityState, ClaimBasis, Dispatch,
-};
-use crate::description::Code;
-use crate::evidence::{Attested, Stamp};
+use crate::decimal::digit;
+use crate::evidence::BootClock;
 use crate::history::{DeskWorkKind, Side};
-use crate::instant::{Precision, UtcInstant};
-use crate::name::{Agreement, Asset, Clock, Protocol, Scoped, Step};
-use crate::num::{Mag, PosMag, Q};
+use crate::name::{Agreement, Asset, Protocol, Scoped, Source, Step};
+use crate::num::{Cmp, DivRem, Int, Mag, PosMag, PosQ, Sign, Q};
 use crate::opt::Opt;
 use crate::schema::{Digest, ProvisionId, Route};
+use crate::text::Text;
 use crate::tree::Node;
 
 /// One act of the desk. `Query.lean`'s `Intent`, without its key.
 #[derive(Clone, PartialEq, Eq)]
 #[allow(
     clippy::large_enum_variant,
-    reason = "an act is stated once, checked once and handed off once"
+    reason = "an act is stated once, judged once and kept once"
 )]
 pub enum Intent {
     Order {
@@ -153,65 +135,6 @@ pub enum Intent {
     },
 }
 
-impl Intent {
-    /// The scope a mandate must cover for this act. `Intent.actScope`.
-    pub fn act_scope(&self) -> ActScope {
-        match self {
-            Intent::Order {
-                route,
-                protocol,
-                step,
-                listing: _,
-                side: _,
-                price: _,
-                quantity: _,
-            } => ActScope::OrderOnRoute {
-                route: route.clone(),
-                protocol: protocol.clone(),
-                step: step.clone(),
-            },
-            Intent::Cancel {
-                route,
-                protocol,
-                step: _,
-                target_interest: _,
-            } => ActScope::CancelOnRoute {
-                route: route.clone(),
-                protocol: protocol.clone(),
-            },
-            Intent::Transfer {
-                rail,
-                from_account,
-                to_account,
-                asset,
-                moved: _,
-            } => ActScope::TransferOnRail {
-                rail: rail.clone(),
-                from_account: from_account.clone(),
-                to_account: to_account.clone(),
-                asset: asset.clone(),
-            },
-            Intent::Exercise {
-                account,
-                agreement,
-                provision,
-            } => ActScope::Exercise {
-                account: account.clone(),
-                agreement: agreement.clone(),
-                provision: provision.clone(),
-            },
-            Intent::DeskWork {
-                kind,
-                cost_asset,
-                max_cost: _,
-            } => ActScope::DeskWork {
-                kind: *kind,
-                cost_asset: cost_asset.clone(),
-            },
-        }
-    }
-}
-
 /// What an instruction rests on: the law whose hypotheses it asserts of its act.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Claim {
@@ -220,46 +143,22 @@ pub enum Claim {
     CostsNothing,
 }
 
-/// An instruction: the instruction of the desk's it was issued after, by the digest of its
-/// signed bytes, where it is not the first; the act; the mandate of the principal's it is
-/// under, by the digest of that mandate's signed bytes; and the claim it rests on.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Instruction {
-    pub follows: Opt<Digest>,
-    pub act: Intent,
-    pub mandate: Digest,
-    pub claim: Claim,
+fn both(left: bool, right: bool) -> bool {
+    if left {
+        right
+    } else {
+        false
+    }
 }
 
-/// What a law establishes of an act: its notional, the most it can lose, and what that rests
-/// on.
-pub struct Bound {
-    pub notional: Q,
-    pub worst_loss: Q,
-    pub basis: ClaimBasis,
-}
-
-/// The bound of work that costs nothing, where the act is the desk's own work under a ceiling
-/// of zero.
-fn of_free_work(act: &Intent) -> Opt<Bound> {
+/// Whether an act is the desk's own work under a ceiling of zero.
+fn costs_nothing(act: &Intent) -> bool {
     match act {
         Intent::DeskWork {
             kind: _,
             cost_asset: _,
             max_cost,
-        } => {
-            if max_cost.is_zero() {
-                Opt::Some {
-                    value: Bound {
-                        notional: Q::zero(),
-                        worst_loss: Q::zero(),
-                        basis: ClaimBasis::Certified,
-                    },
-                }
-            } else {
-                Opt::None
-            }
-        }
+        } => max_cost.is_zero(),
         Intent::Order {
             route: _,
             protocol: _,
@@ -286,140 +185,79 @@ fn of_free_work(act: &Intent) -> Opt<Bound> {
             account: _,
             agreement: _,
             provision: _,
-        } => Opt::None,
+        } => false,
     }
 }
 
-/// What a claim establishes of an act, where the claim's law holds of it.
-pub fn established(act: &Intent, claim: &Claim) -> Opt<Bound> {
+/// Whether a claim's law holds of an act.
+pub fn admits(act: &Intent, claim: &Claim) -> bool {
     match claim {
-        Claim::CostsNothing => of_free_work(act),
+        Claim::CostsNothing => costs_nothing(act),
     }
 }
 
-/// Whether the fold admits an instruction at a cut and an instant: its claim is established
-/// of its act, and the mandate it names authorizes the act as that claim bounds it. Gives the
-/// most the act can lose, which is what the mandate is charged.
-pub fn admitted(
-    auth: &AuthorityState,
-    instruction: &Instruction,
-    cut: &Mag,
-    at_utc: &UtcInstant,
-) -> Opt<Q> {
-    match established(&instruction.act, &instruction.claim) {
-        Opt::Some { value } => {
-            let Bound {
-                notional,
-                worst_loss,
-                basis,
-            } = value;
-            let dispatch = Dispatch {
-                act: instruction.act.act_scope(),
-                notional,
-                worst_loss: worst_loss.clone(),
-                basis,
-            };
-            if authorized_under(auth, &instruction.mandate, &dispatch, cut, at_utc) {
-                Opt::Some { value: worst_loss }
-            } else {
-                Opt::None
-            }
-        }
-        Opt::None => Opt::None,
-    }
+/// The last reading of one clock at which an act may be committed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Deadline {
+    pub clock: BootClock,
+    pub last: Mag,
 }
 
-/// One instruction as the desk's log holds it: what was stated, the place of its record, who
-/// attested it and the digest of what they signed where anyone did, and whether the fold
-/// admitted it.
+/// Whether a reading of a clock is within a deadline: of the deadline's clock, and at or before
+/// its last reading. A reading of another clock is not, since readings of two clocks are not
+/// ordered.
+pub fn within(deadline: &Deadline, clock: &BootClock, reading: &Mag) -> bool {
+    let of_its_clock = *clock == deadline.clock;
+    let by_its_last = match reading.compare(&deadline.last) {
+        Cmp::Less | Cmp::Equal => true,
+        Cmp::Greater => false,
+    };
+    both(of_its_clock, by_its_last)
+}
+
+/// An instruction: the instruction of the desk's it was issued after, by its identity, where it
+/// is not the first; the act; the claim it rests on; and the deadline by which the act may be
+/// committed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Instruction {
+    pub follows: Opt<Digest>,
+    pub act: Intent,
+    pub claim: Claim,
+    pub deadline: Deadline,
+}
+
+/// Where an act the desk's log keeps stands. `Act.lean`'s `Standing`, but for `settled`, which
+/// comes with the protocol terms that make a record of the venue's terminal for an act.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Admitted at its record, and awaiting a tie.
+    Admitted,
+    /// Not admitted: its claim's law does not hold of it.
+    Refused,
+    /// Spent by a tie whose reading was not within its deadline. Nothing was sent.
+    Spent,
+    /// Tied within its deadline. The custodian that holds the tie's durable witness may use the
+    /// right to send it, once.
+    Eligible,
+    /// The right used by entering the write. Its effect is open until the venue settles it.
+    Attempted,
+    /// The right used without a write. Nothing was sent.
+    Withheld,
+}
+
+/// An act as the desk's log keeps it: what it is, its deadline, and where it stands.
 pub struct Instructed {
-    stated: Instruction,
-    position: Mag,
-    attested: Opt<Attested>,
-    admitted: bool,
+    act: Intent,
+    deadline: Deadline,
+    standing: Standing,
 }
 
 impl Instructed {
-    pub(crate) fn of(
-        stated: Instruction,
-        position: Mag,
-        attested: Opt<Attested>,
-        admitted: bool,
-    ) -> Instructed {
+    pub(crate) fn of(act: Intent, deadline: Deadline, standing: Standing) -> Instructed {
         Instructed {
-            stated,
-            position,
-            attested,
-            admitted,
-        }
-    }
-
-    pub fn stated(&self) -> &Instruction {
-        &self.stated
-    }
-
-    pub fn position(&self) -> &Mag {
-        &self.position
-    }
-
-    /// Who attested it and the digest of what they signed, where anyone did. Where the desk
-    /// attested it, the digest is the instruction's identity.
-    pub fn attested(&self) -> &Opt<Attested> {
-        &self.attested
-    }
-
-    /// Whether the fold admitted it: charged its mandate and released its hand-off.
-    pub fn admitted(&self) -> bool {
-        self.admitted
-    }
-}
-
-fn either(left: bool, right: bool) -> bool {
-    if left {
-        true
-    } else {
-        right
-    }
-}
-
-/// Whether a held instruction is the one these signed bytes are, attested the same.
-fn is_it(entry: &Instructed, attested: &Attested) -> bool {
-    match &entry.attested {
-        Opt::Some { value } => *value == *attested,
-        Opt::None => false,
-    }
-}
-
-/// Whether an instruction is already held: the same signed bytes, attested the same.
-pub fn held_already(held: &[Instructed], attested: &Attested) -> bool {
-    let mut found = false;
-    let mut i: usize = 0;
-    while i < held.len() {
-        let same = is_it(&held[i], attested);
-        found = either(found, same);
-        i += 1;
-    }
-    found
-}
-
-/// The right to put one act on the wire, once: the act, the mandate it was charged to, the
-/// instruction it is the hand-off of, and the place of that instruction's record.
-pub struct Handoff {
-    act: Intent,
-    mandate: Digest,
-    instruction: Digest,
-    instructed_at: Mag,
-}
-
-impl Handoff {
-    /// The hand-off of an instruction the fold has admitted, whose signed bytes have this
-    /// digest. The fold calls this, and nothing else does.
-    pub(crate) fn release(instruction: &Instruction, identity: &Digest, position: &Mag) -> Handoff {
-        Handoff {
-            act: instruction.act.clone(),
-            mandate: instruction.mandate.clone(),
-            instruction: identity.clone(),
-            instructed_at: position.clone(),
+            act,
+            deadline,
+            standing,
         }
     }
 
@@ -427,87 +265,469 @@ impl Handoff {
         &self.act
     }
 
-    pub fn mandate(&self) -> &Digest {
-        &self.mandate
+    pub fn deadline(&self) -> &Deadline {
+        &self.deadline
     }
 
-    /// The instruction it is the hand-off of, by the digest of the bytes the desk signed: the
-    /// act's identity, whose form on the wire is the act's key.
-    pub fn instruction(&self) -> &Digest {
-        &self.instruction
+    pub fn standing(&self) -> Standing {
+        self.standing
     }
 
-    pub fn instructed_at(&self) -> &Mag {
-        &self.instructed_at
+    /// The same act, standing so.
+    pub(crate) fn standing_so(self, standing: Standing) -> Instructed {
+        let Instructed {
+            act,
+            deadline,
+            standing: _,
+        } = self;
+        Instructed {
+            act,
+            deadline,
+            standing,
+        }
     }
 }
 
-/// The custodian's statement that the act of a hand-off goes under a key of the venue's: the
-/// instruction's identity, and the key.
+/// The custodian's statement that an act goes under a key of the venue's: the instruction's
+/// identity, and the key, where the venue has one for the act. A read has none.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Tie {
     pub instruction: Digest,
-    pub key: Scoped,
+    pub key: Opt<Scoped>,
 }
 
-fn is_of_it(tie: &Tie, instruction: &Digest) -> bool {
-    tie.instruction == *instruction
+/// What became of a write the custodian entered.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Returned {
+    /// The write returned whole, and this is the reading taken after it did.
+    Whole { after: Mag },
+    /// The write failed after it was entered, so some of its bytes may have left.
+    Failed { reason: Text },
 }
 
-/// Whether a tie among these names this instruction.
-pub fn tied(ties: &[Tie], instruction: &Digest) -> bool {
-    let mut found = false;
+/// The custodian's record of the right to send an act used by entering the write: the
+/// instruction's identity, the stream the bytes went on, the reading the right was judged at,
+/// taken after the custodian's last wait, and what became of the write. Both readings are of
+/// the clock of the record that carries them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Attempt {
+    pub instruction: Digest,
+    pub stream: Mag,
+    pub before: Mag,
+    pub returned: Returned,
+}
+
+/// Why the right to send an act was used without a write.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Why {
+    /// The reading the right was judged at, of the clock of the record that carries it, was past
+    /// the deadline.
+    Late { before: Mag },
+    /// The transport could not enter the write: its stream had ended, or the connection that was
+    /// to carry it failed.
+    Unready { reason: Text },
+    /// The custodian's run carries no act of this kind.
+    OutOfScope,
+}
+
+/// The custodian's statement that the right to send an act was used without a write, and why.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Withhold {
+    pub instruction: Digest,
+    pub why: Why,
+}
+
+/// What the custodian states of an act on its channel.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Custody {
+    Tie { tie: Tie },
+    Attempt { attempt: Attempt },
+    Withhold { withhold: Withhold },
+}
+
+// The form of a statement: reading a tree.
+
+fn with_item(so_far: Vec<Node>, item: Node) -> Vec<Node> {
+    let mut items = so_far;
+    items.push(item);
+    items
+}
+
+fn array(items: Vec<Node>) -> Node {
+    Node::Array { items }
+}
+
+fn pair(first: Node, second: Node) -> Node {
+    array(with_item(with_item(Vec::new(), first), second))
+}
+
+/// The items of an array.
+fn items_of(node: &Node) -> Option<&[Node]> {
+    match node {
+        Node::Array { items } => Some(items),
+        Node::Object { members: _ }
+        | Node::Text { bytes: _ }
+        | Node::Number { bytes: _ }
+        | Node::Flag { value: _ }
+        | Node::Null => None,
+    }
+}
+
+/// The items of an array of exactly this many.
+fn exactly(node: &Node, count: usize) -> Option<&[Node]> {
+    match items_of(node) {
+        Some(items) => {
+            if items.len() == count {
+                Some(items)
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+fn text_of(node: &Node) -> Option<&Text> {
+    match node {
+        Node::Text { bytes } => Some(bytes),
+        Node::Object { members: _ }
+        | Node::Array { items: _ }
+        | Node::Number { bytes: _ }
+        | Node::Flag { value: _ }
+        | Node::Null => None,
+    }
+}
+
+fn held_text(node: &Node) -> Option<Text> {
+    match text_of(node) {
+        Some(held) => Some(held.clone()),
+        None => None,
+    }
+}
+
+fn number_bytes(node: &Node) -> Option<&[u8]> {
+    match node {
+        Node::Number { bytes } => Some(bytes.bytes()),
+        Node::Object { members: _ }
+        | Node::Array { items: _ }
+        | Node::Text { bytes: _ }
+        | Node::Flag { value: _ }
+        | Node::Null => None,
+    }
+}
+
+/// The natural number the decimal digits from `start` to the end of the bytes are, where
+/// there is one digit at least and nothing else.
+fn digits_from(bytes: &[u8], start: usize) -> Option<Mag> {
+    let ten = Mag::from_u64(10);
+    let mut value = Mag::zero();
+    let mut i: usize = start;
+    while i < bytes.len() {
+        match digit(bytes[i]) {
+            Some(d) => {
+                value = value.mul(&ten).add(&Mag::from_u64(d.word));
+                i += 1;
+            }
+            None => return None,
+        }
+    }
+    if i > start {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+fn natural_from(node: &Node) -> Option<Mag> {
+    match number_bytes(node) {
+        Some(bytes) => digits_from(bytes, 0),
+        None => None,
+    }
+}
+
+/// Whether the byte at a place is a minus sign.
+fn is_minus_at(bytes: &[u8], place: usize) -> bool {
+    place < bytes.len() && bytes[place] == 45
+}
+
+fn signed(sign: Sign, size: Option<Mag>) -> Option<Int> {
+    match size {
+        Some(size) => Some(Int::of(sign, size)),
+        None => None,
+    }
+}
+
+fn integer_from(node: &Node) -> Option<Int> {
+    match number_bytes(node) {
+        Some(bytes) => {
+            if is_minus_at(bytes, 0) {
+                signed(Sign::Neg, digits_from(bytes, 1))
+            } else {
+                signed(Sign::Pos, digits_from(bytes, 0))
+            }
+        }
+        None => None,
+    }
+}
+
+fn positive_natural_from(node: &Node) -> Option<PosMag> {
+    match natural_from(node) {
+        Some(n) => PosMag::from_mag(n),
+        None => None,
+    }
+}
+
+fn rational_from(node: &Node) -> Option<Q> {
+    let items = match exactly(node, 2) {
+        Some(items) => items,
+        None => return None,
+    };
+    let numer = match integer_from(&items[0]) {
+        Some(numer) => numer,
+        None => return None,
+    };
+    match positive_natural_from(&items[1]) {
+        Some(denom) => Some(numer.to_q().over(Sign::Pos, &PosQ::whole(denom))),
+        None => None,
+    }
+}
+
+/// The small number a tree's numeral is, which is how a sum says which of its forms it is.
+fn tag_from(node: &Node) -> Option<u64> {
+    match natural_from(node) {
+        Some(n) => match n {
+            Mag::Small { value } => Some(value),
+            Mag::Wide { limbs: _ } => None,
+        },
+        None => None,
+    }
+}
+
+/// A sum's tree: which form, and the array that holds it.
+struct Kinded<'a> {
+    tag: u64,
+    items: &'a [Node],
+}
+
+fn holds(items: &[Node], place: usize) -> bool {
+    place < items.len()
+}
+
+fn kinded(node: &Node) -> Option<Kinded<'_>> {
+    let items = match items_of(node) {
+        Some(items) => items,
+        None => return None,
+    };
+    if !holds(items, 0) {
+        return None;
+    }
+    match tag_from(&items[0]) {
+        Some(tag) => Some(Kinded { tag, items }),
+        None => None,
+    }
+}
+
+/// The value of a lowercase hexadecimal digit.
+fn hex_value(byte: u8) -> Option<u8> {
+    if byte < 48 {
+        None
+    } else if byte <= 57 {
+        Some(byte - 48)
+    } else if byte < 97 {
+        None
+    } else if byte <= 102 {
+        Some(byte - 87)
+    } else {
+        None
+    }
+}
+
+/// The byte two hexadecimal digits are.
+fn hex_pair(high: u8, low: u8) -> Option<u8> {
+    match hex_value(high) {
+        Some(sixteens) => match hex_value(low) {
+            Some(ones) => Some(sixteens * 16 + ones),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// The digest 64 lowercase hexadecimal digits are.
+fn digest_from(node: &Node) -> Option<Digest> {
+    let held = match text_of(node) {
+        Some(held) => held,
+        None => return None,
+    };
+    let written = held.bytes();
+    if written.len() != 64 {
+        return None;
+    }
+    let mut bytes: Vec<u8> = Vec::new();
     let mut i: usize = 0;
-    while i < ties.len() {
-        let names_it = is_of_it(&ties[i], instruction);
-        found = either(found, names_it);
-        i += 1;
+    while i < 32 {
+        match hex_pair(written[2 * i], written[2 * i + 1]) {
+            Some(byte) => {
+                bytes.push(byte);
+                i += 1;
+            }
+            None => return None,
+        }
     }
-    found
+    Digest::from_bytes(&bytes)
 }
 
-/// Whether a hand-off may still be put on the wire at a cut and an instant: the mandate it
-/// was charged to still stands for its act. Nothing is charged again.
-pub fn still_authorized(
-    auth: &AuthorityState,
-    handoff: &Handoff,
-    cut: &Mag,
-    at_utc: &UtcInstant,
-) -> bool {
-    handoff_recheck_authorized(
-        auth,
-        &handoff.mandate,
-        &handoff.act.act_scope(),
-        cut,
-        at_utc,
-    )
-}
-
-/// The host's wall clock as the desk's operator holds it: its name, and the bound in
-/// nanoseconds within which it is held to universal time.
-pub struct WallClock {
-    pub clock: Code,
-    pub within_ns: Mag,
-}
-
-impl WallClock {
-    /// The instant a stamp's wall reading stands for: every instant within the bound of it.
-    pub fn instant_of(&self, stamp: &Stamp) -> UtcInstant {
-        let earliest = stamp.wall_ns.difference(&self.within_ns);
-        let width = PosMag::after(&self.within_ns.add(&self.within_ns));
-        UtcInstant::on(
-            Clock::of(Scoped::of(
-                self.clock.registry.bytes(),
-                self.clock.code.bytes(),
-            )),
-            earliest,
-            Precision::of(width),
-        )
+fn named_head(items: &[Node]) -> Option<Opt<Digest>> {
+    if items.len() != 2 {
+        return None;
+    }
+    match digest_from(&items[1]) {
+        Some(value) => Some(Opt::Some { value }),
+        None => None,
     }
 }
 
-// The form of an instruction: reading a tree. A product is an array of its parts in order and
-// a sum is a number that says which, as in `authority`.
+/// The instruction an instruction was issued after: none, or one by its identity.
+fn head_from(node: &Node) -> Option<Opt<Digest>> {
+    match kinded(node) {
+        None => None,
+        Some(form) => match form.tag {
+            0 => {
+                if form.items.len() == 1 {
+                    Some(Opt::None)
+                } else {
+                    None
+                }
+            }
+            1 => named_head(form.items),
+            _ => None,
+        },
+    }
+}
+
+fn scoped_from(node: &Node) -> Option<Scoped> {
+    let items = match exactly(node, 2) {
+        Some(items) => items,
+        None => return None,
+    };
+    let registry = match text_of(&items[0]) {
+        Some(registry) => registry,
+        None => return None,
+    };
+    match text_of(&items[1]) {
+        Some(code) => Some(Scoped::of(registry.bytes(), code.bytes())),
+        None => None,
+    }
+}
+
+/// A name of a kind, read as its registry and code.
+macro_rules! named {
+    ($( $read:ident, $kind:ident; )+) => {
+        $(
+            fn $read(node: &Node) -> Option<$kind> {
+                match scoped_from(node) {
+                    Some(id) => Some($kind::of(id)),
+                    None => None,
+                }
+            }
+        )+
+    };
+}
+
+named! {
+    agreement_from, Agreement;
+    asset_from, Asset;
+    protocol_from, Protocol;
+    step_from, Step;
+    source_from, Source;
+}
+
+fn provision_from(node: &Node) -> Option<ProvisionId> {
+    let items = match exactly(node, 2) {
+        Some(items) => items,
+        None => return None,
+    };
+    let source = match source_from(&items[0]) {
+        Some(source) => source,
+        None => return None,
+    };
+    match text_of(&items[1]) {
+        Some(locator) => Some(ProvisionId {
+            source,
+            locator: locator.clone(),
+        }),
+        None => None,
+    }
+}
+
+fn and_agreement(
+    so_far: Option<Vec<Agreement>>,
+    next: Option<Agreement>,
+) -> Option<Vec<Agreement>> {
+    match so_far {
+        None => None,
+        Some(held) => match next {
+            None => None,
+            Some(one) => {
+                let mut held = held;
+                held.push(one);
+                Some(held)
+            }
+        },
+    }
+}
+
+fn agreements_from(node: &Node) -> Option<Vec<Agreement>> {
+    match items_of(node) {
+        None => None,
+        Some(items) => {
+            let mut so_far: Option<Vec<Agreement>> = Some(Vec::new());
+            let mut i: usize = 0;
+            while i < items.len() {
+                so_far = and_agreement(so_far, agreement_from(&items[i]));
+                i += 1;
+            }
+            so_far
+        }
+    }
+}
+
+fn route_from(node: &Node) -> Option<Route> {
+    let items = match exactly(node, 3) {
+        Some(items) => items,
+        None => return None,
+    };
+    let account = match agreement_from(&items[0]) {
+        Some(account) => account,
+        None => return None,
+    };
+    let agreements = match agreements_from(&items[1]) {
+        Some(agreements) => agreements,
+        None => return None,
+    };
+    match agreement_from(&items[2]) {
+        Some(listing) => Some(Route {
+            account,
+            agreements,
+            listing,
+        }),
+        None => None,
+    }
+}
+
+fn work_from(node: &Node) -> Option<DeskWorkKind> {
+    match tag_from(node) {
+        Some(tag) => match tag {
+            0 => Some(DeskWorkKind::Fetch),
+            1 => Some(DeskWorkKind::Inquire),
+            2 => Some(DeskWorkKind::AcquireSource),
+            3 => Some(DeskWorkKind::Compute),
+            4 => Some(DeskWorkKind::Train),
+            _ => None,
+        },
+        None => None,
+    }
+}
 
 fn side_from(node: &Node) -> Option<Side> {
     match tag_from(node) {
@@ -695,8 +915,42 @@ fn claim_from(node: &Node) -> Option<Claim> {
     }
 }
 
+fn boot_clock_from(node: &Node) -> Option<BootClock> {
+    let items = match exactly(node, 3) {
+        Some(items) => items,
+        None => return None,
+    };
+    let host = match held_text(&items[0]) {
+        Some(host) => host,
+        None => return None,
+    };
+    let boot = match held_text(&items[1]) {
+        Some(boot) => boot,
+        None => return None,
+    };
+    match held_text(&items[2]) {
+        Some(clock) => Some(BootClock { host, boot, clock }),
+        None => None,
+    }
+}
+
+fn deadline_from(node: &Node) -> Option<Deadline> {
+    let items = match exactly(node, 2) {
+        Some(items) => items,
+        None => return None,
+    };
+    let clock = match boot_clock_from(&items[0]) {
+        Some(clock) => clock,
+        None => return None,
+    };
+    match natural_from(&items[1]) {
+        Some(last) => Some(Deadline { clock, last }),
+        None => None,
+    }
+}
+
 /// The instruction a tree is, where it is one: the instruction it was issued after, the act,
-/// the mandate's digest, and the claim.
+/// the claim, and the deadline.
 pub fn instruction_from(node: &Node) -> Option<Instruction> {
     let items = match exactly(node, 4) {
         Some(items) => items,
@@ -710,47 +964,351 @@ pub fn instruction_from(node: &Node) -> Option<Instruction> {
         Some(act) => act,
         None => return None,
     };
-    let mandate = match digest_from(&items[2]) {
-        Some(mandate) => mandate,
+    let claim = match claim_from(&items[2]) {
+        Some(claim) => claim,
         None => return None,
     };
-    match claim_from(&items[3]) {
-        Some(claim) => Some(Instruction {
+    match deadline_from(&items[3]) {
+        Some(deadline) => Some(Instruction {
             follows,
             act,
-            mandate,
             claim,
+            deadline,
         }),
         None => None,
     }
 }
 
-/// The tie a tree is, where it is one: the instruction's identity, and the venue's key.
-pub fn tie_from(node: &Node) -> Option<Tie> {
-    let items = match exactly(node, 2) {
-        Some(items) => items,
-        None => return None,
-    };
-    let instruction = match digest_from(&items[0]) {
+fn named_key(items: &[Node]) -> Option<Opt<Scoped>> {
+    if items.len() != 2 {
+        return None;
+    }
+    match scoped_from(&items[1]) {
+        Some(value) => Some(Opt::Some { value }),
+        None => None,
+    }
+}
+
+/// The venue's key an act goes under: none, or the key.
+fn key_from(node: &Node) -> Option<Opt<Scoped>> {
+    match kinded(node) {
+        None => None,
+        Some(form) => match form.tag {
+            0 => {
+                if form.items.len() == 1 {
+                    Some(Opt::None)
+                } else {
+                    None
+                }
+            }
+            1 => named_key(form.items),
+            _ => None,
+        },
+    }
+}
+
+fn whole_from(items: &[Node]) -> Option<Returned> {
+    if items.len() != 2 {
+        return None;
+    }
+    match natural_from(&items[1]) {
+        Some(after) => Some(Returned::Whole { after }),
+        None => None,
+    }
+}
+
+fn failed_from(items: &[Node]) -> Option<Returned> {
+    if items.len() != 2 {
+        return None;
+    }
+    match held_text(&items[1]) {
+        Some(reason) => Some(Returned::Failed { reason }),
+        None => None,
+    }
+}
+
+fn returned_from(node: &Node) -> Option<Returned> {
+    match kinded(node) {
+        None => None,
+        Some(form) => match form.tag {
+            0 => whole_from(form.items),
+            1 => failed_from(form.items),
+            _ => None,
+        },
+    }
+}
+
+fn late_from(items: &[Node]) -> Option<Why> {
+    if items.len() != 2 {
+        return None;
+    }
+    match natural_from(&items[1]) {
+        Some(before) => Some(Why::Late { before }),
+        None => None,
+    }
+}
+
+fn unready_from(items: &[Node]) -> Option<Why> {
+    if items.len() != 2 {
+        return None;
+    }
+    match held_text(&items[1]) {
+        Some(reason) => Some(Why::Unready { reason }),
+        None => None,
+    }
+}
+
+fn why_from(node: &Node) -> Option<Why> {
+    match kinded(node) {
+        None => None,
+        Some(form) => match form.tag {
+            0 => late_from(form.items),
+            1 => unready_from(form.items),
+            2 => {
+                if form.items.len() == 1 {
+                    Some(Why::OutOfScope)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+    }
+}
+
+fn tie_from(items: &[Node]) -> Option<Custody> {
+    if items.len() != 3 {
+        return None;
+    }
+    let instruction = match digest_from(&items[1]) {
         Some(instruction) => instruction,
         None => return None,
     };
-    match scoped_from(&items[1]) {
-        Some(key) => Some(Tie { instruction, key }),
+    match key_from(&items[2]) {
+        Some(key) => Some(Custody::Tie {
+            tie: Tie { instruction, key },
+        }),
         None => None,
     }
 }
 
-/// What a frame on the desk's channel instructs, where it is an instruction beside its
-/// attestation's bytes.
-pub fn desk_stated(root: &Node) -> Option<Instruction> {
-    match signed_part(root) {
-        Some(part) => instruction_from(part),
+fn attempt_from(items: &[Node]) -> Option<Custody> {
+    if items.len() != 5 {
+        return None;
+    }
+    let instruction = match digest_from(&items[1]) {
+        Some(instruction) => instruction,
+        None => return None,
+    };
+    let stream = match natural_from(&items[2]) {
+        Some(stream) => stream,
+        None => return None,
+    };
+    let before = match natural_from(&items[3]) {
+        Some(before) => before,
+        None => return None,
+    };
+    match returned_from(&items[4]) {
+        Some(returned) => Some(Custody::Attempt {
+            attempt: Attempt {
+                instruction,
+                stream,
+                before,
+                returned,
+            },
+        }),
         None => None,
     }
 }
 
-// The form of an instruction: writing a tree.
+fn withhold_from(items: &[Node]) -> Option<Custody> {
+    if items.len() != 3 {
+        return None;
+    }
+    let instruction = match digest_from(&items[1]) {
+        Some(instruction) => instruction,
+        None => return None,
+    };
+    match why_from(&items[2]) {
+        Some(why) => Some(Custody::Withhold {
+            withhold: Withhold { instruction, why },
+        }),
+        None => None,
+    }
+}
+
+/// The custodian's statement a tree is, where it is one.
+pub fn custody_from(node: &Node) -> Option<Custody> {
+    match kinded(node) {
+        None => None,
+        Some(form) => match form.tag {
+            0 => tie_from(form.items),
+            1 => attempt_from(form.items),
+            2 => withhold_from(form.items),
+            _ => None,
+        },
+    }
+}
+
+// The form of a statement: writing a tree.
+
+/// The byte of the last decimal digit of a number that is less than ten. What a number leaves
+/// of ten is less than ten, and of such a number the remainder taken here is the number.
+fn digit_byte(rem: &Mag) -> u8 {
+    48 + rem.limb_at(0).to_le_bytes()[0] % 10
+}
+
+fn with_byte(so_far: Vec<u8>, byte: u8) -> Vec<u8> {
+    let mut bytes = so_far;
+    bytes.push(byte);
+    bytes
+}
+
+/// These bytes after a first one.
+fn after_byte(first: u8, rest: &[u8]) -> Vec<u8> {
+    let mut out = with_byte(Vec::new(), first);
+    let mut i: usize = 0;
+    while i < rest.len() {
+        out.push(rest[i]);
+        i += 1;
+    }
+    out
+}
+
+/// These bytes, last first.
+fn turned(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut left = bytes.len();
+    while left > 0 {
+        left -= 1;
+        out.push(bytes[left]);
+    }
+    out
+}
+
+/// A natural number's decimal digits.
+pub(crate) fn numeral(n: &Mag) -> Vec<u8> {
+    let ten = PosMag::after(&Mag::from_u64(9));
+    let mut rest = n.clone();
+    let mut backwards: Vec<u8> = Vec::new();
+    loop {
+        let DivRem { quot, rem } = rest.div_rem(&ten);
+        backwards.push(digit_byte(&rem));
+        if quot.is_zero() {
+            return turned(&backwards);
+        }
+        rest = quot;
+    }
+}
+
+fn natural_to(n: &Mag) -> Node {
+    Node::Number {
+        bytes: Text::of(numeral(n)),
+    }
+}
+
+fn integer_to(n: &Int) -> Node {
+    match n {
+        Int::Zero => natural_to(&Mag::zero()),
+        Int::Of { sign, mag } => match sign {
+            Sign::Pos => natural_to(mag.as_mag()),
+            Sign::Neg => Node::Number {
+                bytes: Text::of(after_byte(45, &numeral(mag.as_mag()))),
+            },
+        },
+    }
+}
+
+fn rational_to(q: &Q) -> Node {
+    match q {
+        Q::Zero => pair(natural_to(&Mag::zero()), natural_to(&Mag::one())),
+        Q::Of { sign, size } => pair(
+            integer_to(&Int::Of {
+                sign: *sign,
+                mag: size.numer().clone(),
+            }),
+            natural_to(size.denom().as_mag()),
+        ),
+    }
+}
+
+fn tag_to(tag: u64) -> Node {
+    natural_to(&Mag::from_u64(tag))
+}
+
+fn text_to(bytes: &[u8]) -> Node {
+    Node::Text {
+        bytes: Text::from_bytes(bytes),
+    }
+}
+
+/// The lowercase hexadecimal digit of a number under sixteen. Half a byte is under sixteen,
+/// and of such a number the remainder taken here is the number.
+fn hex_digit(half: u8) -> u8 {
+    if half < 10 {
+        48 + half
+    } else {
+        87 + half % 16
+    }
+}
+
+fn digest_to(digest: &Digest) -> Node {
+    let bytes = digest.bytes();
+    let mut written: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        written.push(hex_digit(bytes[i] / 16));
+        written.push(hex_digit(bytes[i] % 16));
+        i += 1;
+    }
+    Node::Text {
+        bytes: Text::of(written),
+    }
+}
+
+fn head_to(head: &Opt<Digest>) -> Node {
+    match head {
+        Opt::None => array(with_item(Vec::new(), tag_to(0))),
+        Opt::Some { value } => pair(tag_to(1), digest_to(value)),
+    }
+}
+
+fn scoped_to(id: &Scoped) -> Node {
+    pair(text_to(id.registry()), text_to(id.code()))
+}
+
+fn provision_to(provision: &ProvisionId) -> Node {
+    pair(
+        scoped_to(provision.source.id()),
+        text_to(provision.locator.bytes()),
+    )
+}
+
+fn agreements_to(agreements: &[Agreement]) -> Node {
+    let mut items: Vec<Node> = Vec::new();
+    let mut i: usize = 0;
+    while i < agreements.len() {
+        items.push(scoped_to(agreements[i].id()));
+        i += 1;
+    }
+    array(items)
+}
+
+fn route_to(route: &Route) -> Node {
+    let items = with_item(Vec::new(), scoped_to(route.account.id()));
+    let items = with_item(items, agreements_to(&route.agreements));
+    array(with_item(items, scoped_to(route.listing.id())))
+}
+
+fn work_to(kind: DeskWorkKind) -> Node {
+    match kind {
+        DeskWorkKind::Fetch => tag_to(0),
+        DeskWorkKind::Inquire => tag_to(1),
+        DeskWorkKind::AcquireSource => tag_to(2),
+        DeskWorkKind::Compute => tag_to(3),
+        DeskWorkKind::Train => tag_to(4),
+    }
+}
 
 fn side_to(side: Side) -> Node {
     match side {
@@ -834,36 +1392,82 @@ fn claim_to(claim: &Claim) -> Node {
     }
 }
 
-/// The tree of a tie.
-pub fn tie_to(tie: &Tie) -> Node {
-    let items = with_item(Vec::new(), digest_to(&tie.instruction));
-    array(with_item(items, scoped_to(&tie.key)))
+fn boot_clock_to(clock: &BootClock) -> Node {
+    let items = with_item(Vec::new(), text_to(clock.host.bytes()));
+    let items = with_item(items, text_to(clock.boot.bytes()));
+    array(with_item(items, text_to(clock.clock.bytes())))
+}
+
+fn deadline_to(deadline: &Deadline) -> Node {
+    pair(boot_clock_to(&deadline.clock), natural_to(&deadline.last))
 }
 
 /// The tree of an instruction.
 pub fn instruction_to(instruction: &Instruction) -> Node {
     let items = with_item(Vec::new(), head_to(&instruction.follows));
     let items = with_item(items, intent_to(&instruction.act));
-    let items = with_item(items, digest_to(&instruction.mandate));
-    array(with_item(items, claim_to(&instruction.claim)))
+    let items = with_item(items, claim_to(&instruction.claim));
+    array(with_item(items, deadline_to(&instruction.deadline)))
+}
+
+fn key_to(key: &Opt<Scoped>) -> Node {
+    match key {
+        Opt::None => array(with_item(Vec::new(), tag_to(0))),
+        Opt::Some { value } => pair(tag_to(1), scoped_to(value)),
+    }
+}
+
+fn returned_to(returned: &Returned) -> Node {
+    match returned {
+        Returned::Whole { after } => pair(tag_to(0), natural_to(after)),
+        Returned::Failed { reason } => pair(tag_to(1), text_to(reason.bytes())),
+    }
+}
+
+fn why_to(why: &Why) -> Node {
+    match why {
+        Why::Late { before } => pair(tag_to(0), natural_to(before)),
+        Why::Unready { reason } => pair(tag_to(1), text_to(reason.bytes())),
+        Why::OutOfScope => array(with_item(Vec::new(), tag_to(2))),
+    }
+}
+
+/// The tree of a statement of the custodian's.
+pub fn custody_to(custody: &Custody) -> Node {
+    match custody {
+        Custody::Tie { tie } => {
+            let items = with_item(Vec::new(), tag_to(0));
+            let items = with_item(items, digest_to(&tie.instruction));
+            array(with_item(items, key_to(&tie.key)))
+        }
+        Custody::Attempt { attempt } => {
+            let items = with_item(Vec::new(), tag_to(1));
+            let items = with_item(items, digest_to(&attempt.instruction));
+            let items = with_item(items, natural_to(&attempt.stream));
+            let items = with_item(items, natural_to(&attempt.before));
+            array(with_item(items, returned_to(&attempt.returned)))
+        }
+        Custody::Withhold { withhold } => {
+            let items = with_item(Vec::new(), tag_to(2));
+            let items = with_item(items, digest_to(&withhold.instruction));
+            array(with_item(items, why_to(&withhold.why)))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    //! Claims about acts, the first law of the family, an instruction's identity, the instant
-    //! of an act, and the form of an instruction and of its frame, read back.
+    //! Claims about acts, the first law of the family, a deadline, and the form of an
+    //! instruction and of the custodian's statements, read back.
 
     use super::{
-        desk_stated, established, held_already, instruction_from, instruction_to, tie_from, tie_to,
-        tied, Claim, Instructed, Instruction, Intent, Tie, WallClock,
+        admits, custody_from, custody_to, instruction_from, instruction_to, within, Attempt,
+        Claim, Custody, Deadline, Instruction, Intent, Returned, Tie, Why, Withhold,
     };
-    use crate::authority::{ActScope, ClaimBasis};
-    use crate::description::Code;
-    use crate::evidence::{Attested, Stamp};
+    use crate::evidence::BootClock;
     use crate::history::{DeskWorkKind, Side};
-    use crate::instant::{Precision, UtcInstant};
-    use crate::name::{Agreement, Asset, Clock, Party, Protocol, Scoped, Source, Step};
-    use crate::num::{Int, Mag, PosMag, Sign, Q};
+    use crate::name::{Agreement, Asset, Protocol, Scoped, Source, Step};
+    use crate::num::{Mag, PosMag, Sign, Q};
     use crate::opt::Opt;
     use crate::schema::{Digest, ProvisionId, Route};
     use crate::text::Text;
@@ -962,8 +1566,23 @@ mod tests {
         Digest::from_bytes(&[id; 32]).expect("32 bytes are a digest")
     }
 
-    /// An instruction of an act under the mandate of digest 1, issued after the instruction of
-    /// this digest where after any.
+    fn boot(of: &str) -> BootClock {
+        BootClock {
+            host: Text::from_bytes(b"a host"),
+            boot: Text::from_bytes(of.as_bytes()),
+            clock: Text::from_bytes(b"CLOCK_MONOTONIC_RAW"),
+        }
+    }
+
+    fn by(last: u64) -> Deadline {
+        Deadline {
+            clock: boot("the first boot"),
+            last: Mag::from_u64(last),
+        }
+    }
+
+    /// An instruction of an act, by a deadline, issued after the instruction of this digest
+    /// where after any.
     fn instruction(follows: &[u8], act: Intent) -> Instruction {
         let follows = match follows {
             [] => Opt::None,
@@ -973,145 +1592,46 @@ mod tests {
         Instruction {
             follows,
             act,
-            mandate: digest(1),
             claim: Claim::CostsNothing,
+            deadline: by(1_700_000_000_000),
         }
     }
 
-    /// Attested by a party, as the signed bytes of this digest.
-    fn by(party: &str, id: u8) -> Attested {
-        Attested::of(Party::of(scoped(party)), digest(id))
-    }
-
-    /// Each act's scope is the scope of its kind, of its own route, accounts and assets, and
-    /// a cancel's is a cancel's. `Intent.actScope`.
-    #[test]
-    fn an_act_s_scope_is_of_its_kind() {
-        assert!(matches!(
-            order().act_scope(),
-            ActScope::OrderOnRoute { route: of, .. } if of == route()
-        ));
-        assert!(matches!(
-            cancel().act_scope(),
-            ActScope::CancelOnRoute { route: of, .. } if of == route()
-        ));
-        assert!(matches!(
-            transfer().act_scope(),
-            ActScope::TransferOnRail { from_account, to_account, .. }
-                if from_account == agreement("A") && to_account == agreement("B")
-        ));
-        assert!(matches!(
-            exercise().act_scope(),
-            ActScope::Exercise { account, .. } if account == agreement("A")
-        ));
-        assert!(matches!(
-            fetch().act_scope(),
-            ActScope::DeskWork { kind: DeskWorkKind::Fetch, cost_asset } if cost_asset == usd()
-        ));
-    }
-
-    /// Work that costs nothing is the desk's own work under a ceiling of zero: its notional
-    /// and the most it can lose are zero, certified. The law holds of no act that moves cash.
+    /// Work that costs nothing is the desk's own work under a ceiling of zero. The law holds of
+    /// no act that moves cash, and of no work under another ceiling.
     #[test]
     fn work_under_a_ceiling_of_zero_costs_nothing() {
-        match established(&fetch(), &Claim::CostsNothing) {
-            Opt::Some { value } => {
-                assert!(value.notional.is_zero() && value.worst_loss.is_zero());
-                assert!(value.basis == ClaimBasis::Certified);
-            }
-            Opt::None => panic!("a fetch under a ceiling of zero costs nothing"),
-        }
-        let train_for_free = work(DeskWorkKind::Train, Q::zero());
-        assert!(matches!(
-            established(&train_for_free, &Claim::CostsNothing),
-            Opt::Some { .. }
+        assert!(admits(&fetch(), &Claim::CostsNothing));
+        assert!(admits(
+            &work(DeskWorkKind::Train, Q::zero()),
+            &Claim::CostsNothing
         ));
-        // Work under any other ceiling may cost, and every other kind of act moves cash.
         let priced = work(DeskWorkKind::Fetch, third());
         for act in [priced, order(), cancel(), transfer(), exercise()] {
-            assert!(matches!(established(&act, &Claim::CostsNothing), Opt::None));
+            assert!(!admits(&act, &Claim::CostsNothing));
         }
     }
 
-    /// An instruction is its signed bytes: the same attestation again is the instruction
-    /// held. Another digest, or the same digest attested by another party, is not.
+    /// A reading is within a deadline where it is of the deadline's clock and at or before its
+    /// last reading. A reading of another boot's clock is within no deadline of this one's,
+    /// whatever its value.
     #[test]
-    fn an_instruction_is_its_signed_bytes() {
-        let held = vec![
-            Instructed::of(
-                instruction(&[], fetch()),
-                Mag::from_u64(3),
-                Opt::Some {
-                    value: by("the desk", 11),
-                },
-                true,
-            ),
-            Instructed::of(
-                instruction(&[11], order()),
-                Mag::from_u64(4),
-                Opt::Some {
-                    value: by("the desk", 12),
-                },
-                false,
-            ),
-            Instructed::of(
-                instruction(&[], fetch()),
-                Mag::from_u64(5),
-                Opt::None,
-                false,
-            ),
-        ];
-        assert!(held_already(&held, &by("the desk", 11)));
-        assert!(held_already(&held, &by("the desk", 12)));
-        assert!(!held_already(&held, &by("the desk", 13)));
-        assert!(!held_already(&held, &by("another", 11)));
-        assert!(!held_already(&[], &by("the desk", 11)));
+    fn a_reading_is_within_a_deadline_on_its_clock_and_by_its_last() {
+        let first = boot("the first boot");
+        assert!(within(&by(100), &first, &Mag::from_u64(99)));
+        assert!(within(&by(100), &first, &Mag::from_u64(100)));
+        assert!(!within(&by(100), &first, &Mag::from_u64(101)));
+        let second = boot("the second boot");
+        assert!(!within(&by(100), &second, &Mag::from_u64(1)));
+        let other_clock = BootClock {
+            clock: Text::from_bytes(b"CLOCK_MONOTONIC"),
+            ..first
+        };
+        assert!(!within(&by(100), &other_clock, &Mag::from_u64(1)));
     }
 
-    /// The instant of a stamp is every instant within the clock's bound of its wall reading,
-    /// and an instant before the epoch where the bound reaches past it.
-    #[test]
-    fn a_stamp_stands_for_the_instants_within_the_clock_s_bound() {
-        let wall = WallClock {
-            clock: Code {
-                registry: Text::from_bytes(b"clock"),
-                code: Text::from_bytes(b"the host's wall clock"),
-            },
-            within_ns: Mag::from_u64(1_000),
-        };
-        let reading = |ticks: Int, step: u64| {
-            UtcInstant::on(
-                Clock::of(Scoped::of(b"clock", b"the host's wall clock")),
-                ticks,
-                Precision::of(PosMag::from_u64(step).expect("a step is not zero")),
-            )
-        };
-        let at = |wall_ns: u64| {
-            wall.instant_of(&Stamp {
-                wall_ns: Mag::from_u64(wall_ns),
-                monotonic_ns: Mag::zero(),
-            })
-        };
-        // From 700 to 2,700, both included: 2,001 nanoseconds.
-        assert!(at(1_700) == reading(Int::of(Sign::Pos, Mag::from_u64(700)), 2_001));
-        assert!(at(400) == reading(Int::of(Sign::Neg, Mag::from_u64(600)), 2_001));
-        // A clock held exactly stands for the one nanosecond it reads.
-        let exact = WallClock {
-            clock: Code {
-                registry: Text::from_bytes(b"clock"),
-                code: Text::from_bytes(b"the host's wall clock"),
-            },
-            within_ns: Mag::zero(),
-        };
-        let read = exact.instant_of(&Stamp {
-            wall_ns: Mag::from_u64(1_700),
-            monotonic_ns: Mag::zero(),
-        });
-        assert!(read == reading(Int::of(Sign::Pos, Mag::from_u64(1_700)), 1));
-    }
-
-    /// Every instruction is read back from its own tree as itself, for every kind of act,
-    /// first or issued after another.
+    /// Every instruction is read back from its own tree as itself, for every kind of act, first
+    /// or issued after another.
     #[test]
     fn an_instruction_is_read_back_from_its_tree() {
         for act in every_act() {
@@ -1146,8 +1666,7 @@ mod tests {
         }
     }
 
-    /// The tree of the first instruction of this act, with one part of the act's form
-    /// replaced.
+    /// The tree of the first instruction of this act, with one part of the act's form replaced.
     fn with_part(act: Intent, place: usize, part: Node) -> Node {
         let mut stated = items(instruction_to(&instruction(&[], act)));
         let mut form = items(stated.remove(1));
@@ -1157,7 +1676,7 @@ mod tests {
     }
 
     /// A tree that is not the form of an instruction is none: a side there is not, a kind of
-    /// act there is not, a part missing or one too many, a head, a mandate or a claim there
+    /// act there is not, a part missing or one too many, a head, a claim or a deadline there
     /// is not.
     #[test]
     fn a_tree_that_is_not_an_instruction_s_form_is_none() {
@@ -1182,54 +1701,149 @@ mod tests {
         no_head[0] = number("0");
         assert!(instruction_from(&Node::Array { items: no_head }).is_none());
         let mut another_claim = whole();
-        another_claim[3] = Node::Array {
+        another_claim[2] = Node::Array {
             items: vec![number("1")],
         };
         assert!(instruction_from(&Node::Array {
             items: another_claim
         })
         .is_none());
-        let mut no_mandate = whole();
-        no_mandate[2] = text("01");
-        assert!(instruction_from(&Node::Array { items: no_mandate }).is_none());
+        // A deadline whose reading has a sign, whose clock lacks a part, or that is no pair.
+        let with_deadline = |deadline: Node| {
+            let mut stated = whole();
+            stated[3] = deadline;
+            instruction_from(&Node::Array { items: stated })
+        };
+        let clock = || {
+            Node::Array {
+                items: vec![text("a host"), text("the first boot"), text("CLOCK_MONOTONIC_RAW")],
+            }
+        };
+        assert!(
+            with_deadline(Node::Array {
+                items: vec![clock(), number("1700000000000")]
+            }) == Some(instruction(&[], fetch()))
+        );
+        assert!(with_deadline(Node::Array {
+            items: vec![clock(), number("-5")]
+        })
+        .is_none());
+        assert!(with_deadline(Node::Array {
+            items: vec![
+                Node::Array {
+                    items: vec![text("a host"), text("the first boot")]
+                },
+                number("5")
+            ]
+        })
+        .is_none());
+        assert!(with_deadline(number("5")).is_none());
         assert!(instruction_from(&Node::Null).is_none());
     }
 
-    /// A tie is read back from its tree as itself, and names the one instruction it ties. A
-    /// tree that is not a tie's form is none.
-    #[test]
-    fn a_tie_names_the_instruction_it_ties() {
-        let tie = Tie {
-            instruction: digest(11),
-            key: scoped("a client order id"),
+    fn every_statement() -> Vec<Custody> {
+        let attempt = |returned: Returned| Custody::Attempt {
+            attempt: Attempt {
+                instruction: digest(11),
+                stream: Mag::from_u64(42),
+                before: Mag::from_u64(1_000),
+                returned,
+            },
         };
-        assert!(tie_from(&tie_to(&tie)) == Some(tie.clone()));
-        let ties = vec![tie];
-        assert!(tied(&ties, &digest(11)));
-        assert!(!tied(&ties, &digest(12)));
-        assert!(!tied(&[], &digest(11)));
-        let mut parts = items(tie_to(&ties[0]));
-        parts.pop();
-        assert!(tie_from(&Node::Array { items: parts }).is_none());
-        let mut not_a_digest = items(tie_to(&ties[0]));
-        not_a_digest[0] = text("11");
-        assert!(tie_from(&Node::Array {
-            items: not_a_digest
-        })
-        .is_none());
-        assert!(tie_from(&Node::Null).is_none());
+        let withhold = |why: Why| Custody::Withhold {
+            withhold: Withhold {
+                instruction: digest(11),
+                why,
+            },
+        };
+        vec![
+            Custody::Tie {
+                tie: Tie {
+                    instruction: digest(11),
+                    key: Opt::Some {
+                        value: scoped("a client order id"),
+                    },
+                },
+            },
+            Custody::Tie {
+                tie: Tie {
+                    instruction: digest(12),
+                    key: Opt::None,
+                },
+            },
+            attempt(Returned::Whole {
+                after: Mag::from_u64(1_040),
+            }),
+            attempt(Returned::Failed {
+                reason: Text::from_bytes(b"the connection was reset"),
+            }),
+            withhold(Why::Late {
+                before: Mag::from_u64(2_000),
+            }),
+            withhold(Why::Unready {
+                reason: Text::from_bytes(b"the stream ended"),
+            }),
+            withhold(Why::OutOfScope),
+        ]
     }
 
-    /// A frame on the desk's channel is an instruction beside its attestation's bytes, both.
+    /// Every statement of the custodian's is read back from its own tree as itself: a tie with
+    /// a key and without one, an attempt whose write returned whole and one that failed, and a
+    /// withhold for each of its three reasons.
     #[test]
-    fn a_desk_s_frame_is_an_instruction_and_its_attestation() {
-        let framed = |parts: Vec<Node>| desk_stated(&Node::Array { items: parts });
-        let said = || instruction_to(&instruction(&[], fetch()));
-        assert!(framed(vec![said(), text("a signature")]) == Some(instruction(&[], fetch())));
-        assert!(framed(vec![said()]).is_none());
-        assert!(framed(vec![said(), Node::Null]).is_none());
-        assert!(framed(vec![text("a signature"), said()]).is_none());
-        assert!(framed(vec![said(), text("a signature"), text("a signature")]).is_none());
-        assert!(desk_stated(&said()).is_none());
+    fn a_custodian_s_statement_is_read_back_from_its_tree() {
+        for statement in every_statement() {
+            assert!(custody_from(&custody_to(&statement)) == Some(statement));
+        }
+    }
+
+    /// A tree that is not the form of a custodian's statement is none: a kind there is not, a
+    /// part missing or one too many, an identity that is no digest, a reading with a sign, and
+    /// a why or a write's end there is not.
+    #[test]
+    fn a_tree_that_is_not_a_custodian_s_statement_is_none() {
+        let tree_of = |at: usize| items(custody_to(&every_statement()[at]));
+        let read = |parts: Vec<Node>| custody_from(&Node::Array { items: parts });
+        // The control: the attempt's tree with its stream replaced by an equal one.
+        let mut same = tree_of(2);
+        same[2] = number("42");
+        assert!(read(same) == Some(every_statement()[2].clone()));
+        let mut another_kind = tree_of(0);
+        another_kind[0] = number("3");
+        assert!(read(another_kind).is_none());
+        let mut too_many = tree_of(0);
+        too_many.push(Node::Null);
+        assert!(read(too_many).is_none());
+        let mut too_few = tree_of(2);
+        too_few.pop();
+        assert!(read(too_few).is_none());
+        let mut no_digest = tree_of(4);
+        no_digest[1] = text("11");
+        assert!(read(no_digest).is_none());
+        let mut signed_reading = tree_of(2);
+        signed_reading[3] = number("-1");
+        assert!(read(signed_reading).is_none());
+        let mut no_such_why = tree_of(6);
+        no_such_why[2] = Node::Array {
+            items: vec![number("3")],
+        };
+        assert!(read(no_such_why).is_none());
+        let mut no_such_end = tree_of(2);
+        no_such_end[4] = Node::Array {
+            items: vec![number("2"), number("1")],
+        };
+        assert!(read(no_such_end).is_none());
+        // A key's form with a key beside the number that says there is none.
+        let mut key_beside_none = tree_of(1);
+        key_beside_none[2] = Node::Array {
+            items: vec![
+                number("0"),
+                Node::Array {
+                    items: vec![text("a registry"), text("a key")],
+                },
+            ],
+        };
+        assert!(read(key_beside_none).is_none());
+        assert!(custody_from(&Node::Null).is_none());
     }
 }
