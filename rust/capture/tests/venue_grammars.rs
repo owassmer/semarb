@@ -315,6 +315,66 @@ fn the_committed_plan_is_the_default_plan_and_reads_the_polymarket_us_account() 
         }
     };
     assert!(at("pmus_rest_account_balances") < at("pmus_rest_portfolio_activities"));
+    assert!(at("kalshi_rest_portfolio_balance") < at("kalshi_rest_portfolio_fills"));
+    for (id, channel, form) in [
+        (
+            "kalshi_rest_portfolio_balance",
+            "kalshi/trade-api/v2/portfolio/balance",
+            StreamForm::Document,
+        ),
+        (
+            "kalshi_rest_portfolio_orders",
+            "kalshi/trade-api/v2/portfolio/orders",
+            StreamForm::PagedRead,
+        ),
+        (
+            "kalshi_rest_portfolio_fills",
+            "kalshi/trade-api/v2/portfolio/fills",
+            StreamForm::PagedRead,
+        ),
+        (
+            "kalshi_rest_portfolio_positions",
+            "kalshi/trade-api/v2/portfolio/positions",
+            StreamForm::PagedRead,
+        ),
+        (
+            "kalshi_rest_portfolio_settlements",
+            "kalshi/trade-api/v2/portfolio/settlements",
+            StreamForm::PagedRead,
+        ),
+        (
+            "kalshi_ws_fill",
+            kalshi_ws_v2::GRAMMAR,
+            StreamForm::NumberedPerSubscription,
+        ),
+        (
+            "kalshi_ws_user_orders",
+            kalshi_ws_v2::GRAMMAR,
+            StreamForm::NumberedPerSubscription,
+        ),
+        (
+            "kalshi_ws_market_positions",
+            kalshi_ws_v2::GRAMMAR,
+            StreamForm::NumberedPerSubscription,
+        ),
+    ] {
+        let entry = &plan.entries[at(id)];
+        assert_eq!(entry.channel, channel, "{id}");
+        assert_eq!(entry.form, form, "{id}");
+        assert!(
+            matches!(entry.authority, EntryAuthority::ReadOnly { .. }),
+            "{id} is read-only"
+        );
+        assert!(entry.auth.is_some(), "{id} is signed");
+    }
+    for channel in capture::grammars::KALSHI_CURSOR_PAGED_CHANNELS {
+        assert!(
+            plan.entries
+                .iter()
+                .any(|e| e.channel == channel && e.form == StreamForm::PagedRead),
+            "{channel} is read as a paged read"
+        );
+    }
     for (id, channel) in [
         ("pmus_rest_account_balances", "pmus/v1/account/balances"),
         (
@@ -480,6 +540,50 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
             p.next_cursor,
             Some(format!("/trade-api/v2/markets?limit=1000&cursor={cursor}"))
         );
+
+        // Kalshi's account pages, as Kalshi sent them. Its reference: "Pass the cursor exactly
+        // as it was returned, and stop when the returned `cursor` is empty." The fills page
+        // states a cursor and is read on from; the positions page states an empty one and is
+        // the last; a reply that states no cursor is not a page of the endpoint.
+        let fills = load_fixture_json("kalshi/account/rest_portfolio_fills.json");
+        let fills_cursor = fills
+            .get("payload")
+            .and_then(|p| p.get("cursor"))
+            .and_then(Value::as_str)
+            .expect("the fills page states its cursor");
+        assert!(!fills_cursor.is_empty());
+        let fills_entry = entry_for(
+            "kalshi/trade-api/v2/portfolio/fills",
+            TransportKind::Http1Tls,
+            StreamForm::PagedRead,
+            RootRule::Whole,
+        );
+        let mut fills_proj = projector_for_entry(&fills_entry).expect("kalshi fills");
+        let target = "/trade-api/v2/portfolio/fills?limit=2";
+        let on = fills_proj.project_response(target, &payload_bytes(&fills));
+        assert_eq!(on.seq, SeqField::Unsequenced);
+        assert_eq!(
+            on.next_cursor,
+            Some(format!("{target}&cursor={fills_cursor}"))
+        );
+        let none = fills_proj.project_response(target, br#"{"fills":[]}"#);
+        assert_eq!(none.seq, SeqField::Unreadable);
+        assert_eq!(none.next_cursor, None);
+
+        let positions = load_fixture_json("kalshi/account/rest_portfolio_positions.json");
+        let positions_entry = entry_for(
+            "kalshi/trade-api/v2/portfolio/positions",
+            TransportKind::Http1Tls,
+            StreamForm::PagedRead,
+            RootRule::Whole,
+        );
+        let mut positions_proj = projector_for_entry(&positions_entry).expect("kalshi positions");
+        let last = positions_proj.project_response(
+            "/trade-api/v2/portfolio/positions?limit=2",
+            &payload_bytes(&positions),
+        );
+        assert_eq!(last.seq, SeqField::Unsequenced);
+        assert_eq!(last.next_cursor, None);
     }
 
     // --- 4. Polymarket US Retail WS (Rule 5.3(n)(vii) + combo_leg edges + 100-slug bound) ---

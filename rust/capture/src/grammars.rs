@@ -81,9 +81,11 @@ pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>,
             entry.grammar_param_bool("use_yes_price")?,
             entry.max_subjects_per_connection,
         )?)),
-        kalshi_rest_v2::GRAMMAR => Ok(Box::new(KalshiRestV2Projector::new())),
+        kalshi_rest_v2::GRAMMAR => Ok(Box::new(KalshiRestV2Projector::for_channel(
+            kalshi_rest_v2::GRAMMAR,
+        ))),
         other if other.starts_with("kalshi/trade-api/v2/") => {
-            Ok(Box::new(KalshiRestV2Projector::new()))
+            Ok(Box::new(KalshiRestV2Projector::for_channel(other)))
         }
         pmus_ws_retail::GRAMMAR_MARKETS => Ok(Box::new(PmusWsRetailProjector::new(
             false,
@@ -785,14 +787,40 @@ impl FrameProjector for KalshiWsSbeV1Projector {
 
 // --- 3. Kalshi REST v2 (`kalshi/trade-api/v2`) ---------------------------------------------------
 
-#[derive(Default)]
+/// The channels of Kalshi's paged account reads: the endpoints whose replies state a `cursor`
+/// beside their list.
+pub const KALSHI_CURSOR_PAGED_CHANNELS: [&str; 4] = [
+    "kalshi/trade-api/v2/portfolio/orders",
+    "kalshi/trade-api/v2/portfolio/fills",
+    "kalshi/trade-api/v2/portfolio/positions",
+    "kalshi/trade-api/v2/portfolio/settlements",
+];
+
+/// What a Kalshi page says follows it, or how the reply is not a page as Kalshi describes one.
+/// Kalshi's API reference: "Pass the cursor exactly as it was returned, and stop when the
+/// returned `cursor` is empty."
+fn kalshi_cursor_following(bytes: &[u8]) -> Result<Following, Refusal> {
+    let page = codec::json::parse_object(bytes)?;
+    let cursor = page.req_str("cursor")?;
+    if cursor.is_empty() {
+        Ok(Following::End)
+    } else {
+        Ok(Following::Cursor(cursor.to_owned()))
+    }
+}
+
 pub struct KalshiRestV2Projector {
+    /// The entry's channel without its parameters: the endpoint whose replies this reads.
+    channel: String,
     deduper: DeltaDeduper,
 }
 
 impl KalshiRestV2Projector {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn for_channel(channel: &str) -> Self {
+        Self {
+            channel: channel.to_owned(),
+            deduper: DeltaDeduper::default(),
+        }
     }
 }
 
@@ -806,7 +834,24 @@ impl FrameProjector for KalshiRestV2Projector {
         let mut next_cursor = None;
         let mut seq = SeqField::Unsequenced;
 
-        if let Ok(page) = kalshi_rest_v2::decode_markets_page(bytes) {
+        if KALSHI_CURSOR_PAGED_CHANNELS.contains(&self.channel.as_str()) {
+            // The read goes on from the cursor the reply states until the reply states an empty
+            // one. A reply that states no cursor at all is not a page of this endpoint.
+            match kalshi_cursor_following(bytes) {
+                Ok(Following::End) => {}
+                Ok(Following::Cursor(cursor)) => {
+                    if request_target.is_empty() {
+                        seq = SeqField::Unreadable;
+                    } else {
+                        match target_with_query_updates(request_target, &[("cursor", cursor)]) {
+                            Ok(next) => next_cursor = Some(next),
+                            Err(_) => seq = SeqField::Unreadable,
+                        }
+                    }
+                }
+                Err(_) => seq = SeqField::Unreadable,
+            }
+        } else if let Ok(page) = kalshi_rest_v2::decode_markets_page(bytes) {
             for mkt in &page.markets {
                 self.deduper.emit_subject_and_refs(
                     &mkt.subject_keys,

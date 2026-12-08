@@ -876,6 +876,20 @@ fn witness_to_acquisition_effect(
     }
 }
 
+/// A step of the supervisor that failed, said on standard error with what was being done. The
+/// recording goes on: one entry's failed step does not stop the other streams. (A failure of
+/// the tape itself stops the session where it is met.) This says the failure and does not
+/// state it on the tape, which is the gap the stateless recorder closes.
+fn said<T>(doing: &str, result: Result<T, SupervisorError>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            eprintln!("capture: {doing}: {error}");
+            None
+        }
+    }
+}
+
 fn run_opened_session(
     plan: CapturePlan,
     mut supervisor: Supervisor,
@@ -966,8 +980,10 @@ fn run_opened_session(
         if let Some(ref rx) = stop_rx {
             if let Ok(reason) = rx.try_recv() {
                 stop_reason = reason;
-                let _ =
-                    supervisor.evaluate_and_issue(&receipt, &policy, Trigger::Shutdown, (clock)());
+                let _ = said(
+                    "issuing the stop",
+                    supervisor.evaluate_and_issue(&receipt, &policy, Trigger::Shutdown, (clock)()),
+                );
                 break;
             }
         }
@@ -975,8 +991,10 @@ fn run_opened_session(
         if let Some(max_dur) = max_duration {
             if started.elapsed() >= max_dur {
                 stop_reason = "max_duration_elapsed".to_owned();
-                let _ =
-                    supervisor.evaluate_and_issue(&receipt, &policy, Trigger::Shutdown, (clock)());
+                let _ = said(
+                    "issuing the stop",
+                    supervisor.evaluate_and_issue(&receipt, &policy, Trigger::Shutdown, (clock)()),
+                );
                 break;
             }
         }
@@ -987,21 +1005,28 @@ fn run_opened_session(
                 Ok(reading) => {
                     let near_floor = reading.decision == HostDiskDecision::StopNearFloor;
                     let disk_at = (clock)();
-                    if let Err(SupervisorError::Tape(shut)) =
-                        supervisor.state_host_reading(&receipt, reading, disk_at)
-                    {
-                        stop_reason = format!("tape_shut: {shut}");
-                        tape_shut_seen = true;
-                        break;
+                    match supervisor.state_host_reading(&receipt, reading, disk_at) {
+                        Ok(_) => {}
+                        Err(SupervisorError::Tape(shut)) => {
+                            stop_reason = format!("tape_shut: {shut}");
+                            tape_shut_seen = true;
+                            break;
+                        }
+                        Err(error) => {
+                            eprintln!("capture: stating the host's disk reading: {error}");
+                        }
                     }
                     if near_floor {
                         stopped_on_disk_floor = true;
                         stop_reason = "host_disk_near_floor".to_owned();
-                        let _ = supervisor.evaluate_and_issue(
-                            &receipt,
-                            &policy,
-                            Trigger::DiskCheck,
-                            disk_at,
+                        let _ = said(
+                            "issuing the stop at the disk floor",
+                            supervisor.evaluate_and_issue(
+                                &receipt,
+                                &policy,
+                                Trigger::DiskCheck,
+                                disk_at,
+                            ),
                         );
                         break;
                     }
@@ -1045,7 +1070,7 @@ fn run_opened_session(
                         tape_shut_seen = true;
                         break;
                     }
-                    Err(_) => {}
+                    Err(error) => eprintln!("capture: an act was not issued: {error}"),
                 }
             }
         }
@@ -1060,14 +1085,17 @@ fn run_opened_session(
                     at,
                 } => {
                     register_entry_stream(&mut supervisor, &entry_id, stream_id);
-                    if let Ok(handoff_seq) = supervisor.record_handoff(
-                        &receipt,
-                        open_attempt_id,
-                        Some(stream_id),
-                        statements::HandoffResult::AcceptedByTransport {
-                            sent_seq: stream_id.0,
-                        },
-                        at,
+                    if let Some(handoff_seq) = said(
+                        "recording a connect's handoff",
+                        supervisor.record_handoff(
+                            &receipt,
+                            open_attempt_id,
+                            Some(stream_id),
+                            statements::HandoffResult::AcceptedByTransport {
+                                sent_seq: stream_id.0,
+                            },
+                            at,
+                        ),
                     ) {
                         match supervisor.evaluate_and_issue(
                             &receipt,
@@ -1087,7 +1115,7 @@ fn run_opened_session(
                                 tape_shut_seen = true;
                                 break;
                             }
-                            Err(_) => {}
+                            Err(error) => eprintln!("capture: an act was not issued: {error}"),
                         }
                     }
                 }
@@ -1097,11 +1125,14 @@ fn run_opened_session(
                     reason,
                     at,
                 } => {
-                    let _ = supervisor.record_outcome(
-                        &receipt,
-                        open_attempt_id,
-                        OutcomeKind::ConnectFailed(reason),
-                        at,
+                    let _ = said(
+                        "recording a failed connect",
+                        supervisor.record_outcome(
+                            &receipt,
+                            open_attempt_id,
+                            OutcomeKind::ConnectFailed(reason),
+                            at,
+                        ),
                     );
                     workers.remove_ended_stream(&entry_id);
                 }
@@ -1111,7 +1142,10 @@ fn run_opened_session(
                     sent_seq,
                 } => {
                     register_entry_stream(&mut supervisor, &entry_id, stream_id);
-                    let _ = supervisor.register_sent_evidence(sent_seq, stream_id);
+                    let _ = said(
+                        "registering what was sent",
+                        supervisor.register_sent_evidence(sent_seq, stream_id),
+                    );
                 }
                 StreamEvent::Handoff {
                     entry_id,
@@ -1125,11 +1159,17 @@ fn run_opened_session(
                         if let statements::HandoffResult::AcceptedByTransport { sent_seq } = &result
                         {
                             if *sent_seq != sid.0 && !supervisor.is_sent_witnessed(*sent_seq) {
-                                let _ = supervisor.register_sent_evidence(*sent_seq, sid);
+                                let _ = said(
+                                    "registering what a handoff sent",
+                                    supervisor.register_sent_evidence(*sent_seq, sid),
+                                );
                             }
                         }
                     }
-                    let _ = supervisor.record_handoff(&receipt, attempt_id, stream, result, at);
+                    let _ = said(
+                        "recording a handoff",
+                        supervisor.record_handoff(&receipt, attempt_id, stream, result, at),
+                    );
                 }
                 StreamEvent::Outcome {
                     entry_id,
@@ -1142,9 +1182,15 @@ fn run_opened_session(
                         (stream, &outcome)
                     {
                         register_entry_stream(&mut supervisor, &entry_id, sid);
-                        let _ = supervisor.register_received_evidence(*ack_seq, sid);
+                        let _ = said(
+                            "registering an acknowledgement",
+                            supervisor.register_received_evidence(*ack_seq, sid),
+                        );
                     }
-                    let _ = supervisor.record_outcome(&receipt, attempt_id, outcome, at);
+                    let _ = said(
+                        "recording an outcome",
+                        supervisor.record_outcome(&receipt, attempt_id, outcome, at),
+                    );
                 }
                 StreamEvent::GraphDeltas {
                     entry_id,
@@ -1154,16 +1200,24 @@ fn run_opened_session(
                     at,
                 } => {
                     register_entry_stream(&mut supervisor, &entry_id, stream_id);
-                    if supervisor
-                        .register_received_evidence(source_seq, stream_id)
-                        .is_ok()
+                    if said(
+                        "registering what was received",
+                        supervisor.register_received_evidence(source_seq, stream_id),
+                    )
+                    .is_some()
                     {
-                        if let Err(SupervisorError::Tape(shut)) = supervisor
+                        match supervisor
                             .state_graph_deltas(&receipt, entry_id, source_seq, &deltas, at)
                         {
-                            stop_reason = format!("tape_shut: {shut}");
-                            tape_shut_seen = true;
-                            break;
+                            Ok(_) => {}
+                            Err(SupervisorError::Tape(shut)) => {
+                                stop_reason = format!("tape_shut: {shut}");
+                                tape_shut_seen = true;
+                                break;
+                            }
+                            Err(error) => {
+                                eprintln!("capture: stating graph deltas: {error}");
+                            }
                         }
                     }
                 }
@@ -1175,9 +1229,11 @@ fn run_opened_session(
                     at,
                 } => {
                     register_entry_stream(&mut supervisor, &entry_id, stream_id);
-                    if supervisor
-                        .register_received_evidence(source_seq, stream_id)
-                        .is_ok()
+                    if said(
+                        "registering what was received",
+                        supervisor.register_received_evidence(source_seq, stream_id),
+                    )
+                    .is_some()
                     {
                         match supervisor.state_cursor(
                             &receipt,
@@ -1209,7 +1265,9 @@ fn run_opened_session(
                                         tape_shut_seen = true;
                                         break;
                                     }
-                                    Err(_) => {}
+                                    Err(error) => {
+                                        eprintln!("capture: an act was not issued: {error}")
+                                    }
                                 }
                             }
                             Err(SupervisorError::Tape(shut)) => {
@@ -1217,7 +1275,7 @@ fn run_opened_session(
                                 tape_shut_seen = true;
                                 break;
                             }
-                            Err(_) => {}
+                            Err(error) => eprintln!("capture: an act was not issued: {error}"),
                         }
                     }
                 }
@@ -1271,7 +1329,7 @@ fn run_opened_session(
                             tape_shut_seen = true;
                             break;
                         }
-                        Err(_) => {}
+                        Err(error) => eprintln!("capture: an act was not issued: {error}"),
                     }
                 }
             }
@@ -1294,7 +1352,10 @@ fn run_opened_session(
                 sent_seq,
             } => {
                 register_entry_stream(&mut supervisor, &entry_id, stream_id);
-                let _ = supervisor.register_sent_evidence(sent_seq, stream_id);
+                let _ = said(
+                    "registering what was sent",
+                    supervisor.register_sent_evidence(sent_seq, stream_id),
+                );
             }
             StreamEvent::Handoff {
                 entry_id,
@@ -1307,11 +1368,17 @@ fn run_opened_session(
                     register_entry_stream(&mut supervisor, &entry_id, sid);
                     if let statements::HandoffResult::AcceptedByTransport { sent_seq } = &result {
                         if *sent_seq != sid.0 && !supervisor.is_sent_witnessed(*sent_seq) {
-                            let _ = supervisor.register_sent_evidence(*sent_seq, sid);
+                            let _ = said(
+                                "registering what a handoff sent",
+                                supervisor.register_sent_evidence(*sent_seq, sid),
+                            );
                         }
                     }
                 }
-                let _ = supervisor.record_handoff(&receipt, attempt_id, stream, result, at);
+                let _ = said(
+                    "recording a handoff",
+                    supervisor.record_handoff(&receipt, attempt_id, stream, result, at),
+                );
             }
             StreamEvent::Outcome {
                 entry_id,
@@ -1322,9 +1389,15 @@ fn run_opened_session(
             } => {
                 if let (Some(sid), OutcomeKind::SettledByOrigin { ack_seq }) = (stream, &outcome) {
                     register_entry_stream(&mut supervisor, &entry_id, sid);
-                    let _ = supervisor.register_received_evidence(*ack_seq, sid);
+                    let _ = said(
+                        "registering an acknowledgement",
+                        supervisor.register_received_evidence(*ack_seq, sid),
+                    );
                 }
-                let _ = supervisor.record_outcome(&receipt, attempt_id, outcome, at);
+                let _ = said(
+                    "recording an outcome",
+                    supervisor.record_outcome(&receipt, attempt_id, outcome, at),
+                );
             }
             StreamEvent::GraphDeltas {
                 entry_id,
@@ -1334,12 +1407,16 @@ fn run_opened_session(
                 at,
             } => {
                 register_entry_stream(&mut supervisor, &entry_id, stream_id);
-                if supervisor
-                    .register_received_evidence(source_seq, stream_id)
-                    .is_ok()
+                if said(
+                    "registering what was received while stopping",
+                    supervisor.register_received_evidence(source_seq, stream_id),
+                )
+                .is_some()
                 {
-                    let _ =
-                        supervisor.state_graph_deltas(&receipt, entry_id, source_seq, &deltas, at);
+                    let _ = said(
+                        "stating graph deltas while stopping",
+                        supervisor.state_graph_deltas(&receipt, entry_id, source_seq, &deltas, at),
+                    );
                 }
             }
             StreamEvent::PageCursor {
@@ -1352,16 +1429,21 @@ fn run_opened_session(
                 // Preserve the observed continuation cursor on tape for later resume, without
                 // issuing any post-stop act or sending another wire request!
                 register_entry_stream(&mut supervisor, &entry_id, stream_id);
-                if supervisor
-                    .register_received_evidence(source_seq, stream_id)
-                    .is_ok()
+                if said(
+                    "registering what was received while stopping",
+                    supervisor.register_received_evidence(source_seq, stream_id),
+                )
+                .is_some()
                 {
-                    let _ = supervisor.state_cursor(
-                        &receipt,
-                        entry_id,
-                        source_seq,
-                        Some(next_target),
-                        at,
+                    let _ = said(
+                        "stating a cursor while stopping",
+                        supervisor.state_cursor(
+                            &receipt,
+                            entry_id,
+                            source_seq,
+                            Some(next_target),
+                            at,
+                        ),
                     );
                 }
             }
@@ -1549,10 +1631,13 @@ pub(crate) fn split_url_host_and_target(url: &str, fallback_host: &str) -> (Stri
 /// each reply is recorded under the name of what was asked; a streaming entry's is its
 /// `rust/codec` grammar identifier.
 ///
-/// The Polymarket US account is read as its keeper states it, read-only: the balance, the
+/// Each account is read as its keeper states it, read-only. Polymarket US: the balance, the
 /// positions and the open orders each minute, the activities paged to the page that says `eof`
-/// each quarter hour (the balance entry comes first, so a balance read precedes each sweep of
-/// the history), and the private stream's balance, order and position updates as they happen.
+/// each quarter hour, and the private stream's balance, order and position updates as they
+/// happen. Kalshi: the balance each minute, the orders, fills, positions and settlements each
+/// quarter hour, paged until the reply states an empty cursor, and the stream's fills, orders
+/// and positions. In each venue the balance entry comes first, so a balance read precedes
+/// each sweep of the history.
 pub fn default_plan() -> CapturePlan {
     let kalshi_auth = Some(AuthSpec::TimestampMethodPath {
         key_id_env: "KALSHI_API_KEY_ID".to_owned(),
@@ -1614,6 +1699,57 @@ pub fn default_plan() -> CapturePlan {
         refresh_every_secs: None,
         max_subjects_per_connection: None,
         auth: pmus_auth.clone(),
+        feed: Some(feed.to_owned()),
+        initial_subjects: Vec::new(),
+        subscription_mode: SubscriptionMode::WholeChannel,
+        subprotocol: None,
+        request_headers: BTreeMap::new(),
+        grammar_params: BTreeMap::new(),
+    };
+    let kalshi_account_read =
+        |id: &str, channel: &str, target: &str, form: StreamForm, refresh_secs: u64| PlanEntry {
+            id: id.to_owned(),
+            origin: "kalshi".to_owned(),
+            channel: channel.to_owned(),
+            form,
+            transport: TransportKind::Http1Tls,
+            endpoint: format!("https://api.elections.kalshi.com{target}"),
+            connect_addr: "api.elections.kalshi.com:443".to_owned(),
+            server_name: "api.elections.kalshi.com".to_owned(),
+            allowance_key: "kalshi_rest".to_owned(),
+            authority: EntryAuthority::ReadOnly {
+                account: "kalshi-read".to_owned(),
+            },
+            root_rule: RootRule::Whole,
+            silence_timeout_ms: 30_000,
+            refresh_every_secs: Some(refresh_secs),
+            max_subjects_per_connection: None,
+            auth: kalshi_auth.clone(),
+            feed: None,
+            initial_subjects: Vec::new(),
+            subscription_mode: SubscriptionMode::WholeChannel,
+            subprotocol: None,
+            request_headers: BTreeMap::new(),
+            grammar_params: BTreeMap::new(),
+        };
+    let kalshi_account_stream = |id: &str, feed: &str| PlanEntry {
+        id: id.to_owned(),
+        origin: "kalshi".to_owned(),
+        channel: codec::kalshi_ws_v2::GRAMMAR.to_owned(),
+        form: StreamForm::NumberedPerSubscription,
+        transport: TransportKind::WebSocketTls,
+        endpoint: "wss://api.elections.kalshi.com/trade-api/ws/v2".to_owned(),
+        connect_addr: "api.elections.kalshi.com:443".to_owned(),
+        server_name: "api.elections.kalshi.com".to_owned(),
+        allowance_key: "kalshi_ws".to_owned(),
+        authority: EntryAuthority::ReadOnly {
+            account: "kalshi-read".to_owned(),
+        },
+        root_rule: RootRule::Whole,
+        silence_timeout_ms: 35_000,
+        refresh_every_secs: None,
+        max_subjects_per_connection: None,
+        auth: kalshi_auth.clone(),
         feed: Some(feed.to_owned()),
         initial_subjects: Vec::new(),
         subscription_mode: SubscriptionMode::WholeChannel,
@@ -1832,7 +1968,7 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 35_000,
                 refresh_every_secs: None,
                 max_subjects_per_connection: None,
-                auth: kalshi_auth,
+                auth: kalshi_auth.clone(),
                 feed: Some("communications".to_owned()),
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
@@ -1866,6 +2002,44 @@ pub fn default_plan() -> CapturePlan {
                 request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
+            kalshi_account_read(
+                "kalshi_rest_portfolio_balance",
+                "kalshi/trade-api/v2/portfolio/balance",
+                "/trade-api/v2/portfolio/balance",
+                StreamForm::Document,
+                60,
+            ),
+            kalshi_account_read(
+                "kalshi_rest_portfolio_orders",
+                "kalshi/trade-api/v2/portfolio/orders",
+                "/trade-api/v2/portfolio/orders?limit=100",
+                StreamForm::PagedRead,
+                900,
+            ),
+            kalshi_account_read(
+                "kalshi_rest_portfolio_fills",
+                "kalshi/trade-api/v2/portfolio/fills",
+                "/trade-api/v2/portfolio/fills?limit=100",
+                StreamForm::PagedRead,
+                900,
+            ),
+            kalshi_account_read(
+                "kalshi_rest_portfolio_positions",
+                "kalshi/trade-api/v2/portfolio/positions",
+                "/trade-api/v2/portfolio/positions?limit=100",
+                StreamForm::PagedRead,
+                900,
+            ),
+            kalshi_account_read(
+                "kalshi_rest_portfolio_settlements",
+                "kalshi/trade-api/v2/portfolio/settlements",
+                "/trade-api/v2/portfolio/settlements?limit=100",
+                StreamForm::PagedRead,
+                900,
+            ),
+            kalshi_account_stream("kalshi_ws_fill", "fill"),
+            kalshi_account_stream("kalshi_ws_user_orders", "user_orders"),
+            kalshi_account_stream("kalshi_ws_market_positions", "market_positions"),
             // --- Polymarket US ---
             PlanEntry {
                 id: "pmus_ws_markets_trades".to_owned(),

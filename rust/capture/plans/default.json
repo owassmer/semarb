@@ -319,6 +319,294 @@
       "grammar_params": {}
     },
     {
+      "id": "kalshi_rest_portfolio_balance",
+      "origin": "kalshi",
+      "channel": "kalshi/trade-api/v2/portfolio/balance",
+      "form": "document",
+      "transport": "http1_tls",
+      "endpoint": "https://api.elections.kalshi.com/trade-api/v2/portfolio/balance",
+      "connect_addr": "api.elections.kalshi.com:443",
+      "server_name": "api.elections.kalshi.com",
+      "allowance_key": "kalshi_rest",
+      "authority": {
+        "mode": "read_only",
+        "account": "kalshi-read"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 30000,
+      "refresh_every_secs": 60,
+      "max_subjects_per_connection": null,
+      "auth": {
+        "scheme": "timestamp_method_path",
+        "key_id_env": "KALSHI_API_KEY_ID",
+        "secret_env": "KALSHI_PRIVATE_KEY",
+        "secret_path_env": "KALSHI_PRIVATE_KEY_PATH",
+        "key_header": "KALSHI-ACCESS-KEY",
+        "timestamp_header": "KALSHI-ACCESS-TIMESTAMP",
+        "signature_header": "KALSHI-ACCESS-SIGNATURE"
+      },
+      "feed": null,
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {},
+      "grammar_params": {}
+    },
+    {
+      "id": "kalshi_rest_portfolio_orders",
+      "origin": "kalshi",
+      "channel": "kalshi/trade-api/v2/portfolio/orders",
+      "form": "paged_read",
+      "transport": "http1_tls",
+      "endpoint": "https://api.elections.kalshi.com/trade-api/v2/portfolio/orders?limit=100",
+      "connect_addr": "api.elections.kalshi.com:443",
+      "server_name": "api.elections.kalshi.com",
+      "allowance_key": "kalshi_rest",
+      "authority": {
+        "mode": "read_only",
+        "account": "kalshi-read"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 30000,
+      "refresh_every_secs": 900,
+      "max_subjects_per_connection": null,
+      "auth": {
+        "scheme": "timestamp_method_path",
+        "key_id_env": "KALSHI_API_KEY_ID",
+        "secret_env": "KALSHI_PRIVATE_KEY",
+        "secret_path_env": "KALSHI_PRIVATE_KEY_PATH",
+        "key_header": "KALSHI-ACCESS-KEY",
+        "timestamp_header": "KALSHI-ACCESS-TIMESTAMP",
+        "signature_header": "KALSHI-ACCESS-SIGNATURE"
+      },
+      "feed": null,
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {},
+      "grammar_params": {}
+    },
+    {
+      "id": "kalshi_rest_portfolio_fills",
+      "origin": "kalshi",
+      "channel": "kalshi/trade-api/v2/portfolio/fills",
+      "form": "paged_read",
+      "transport": "http1_tls",
+      "endpoint": "https://api.elections.kalshi.com/trade-api/v2/portfolio/fills?limit=100",
+      "connect_addr": "api.elections.kalshi.com:443",
+      "server_name": "api.elections.kalshi.com",
+      "allowance_key": "kalshi_rest",
+      "authority": {
+        "mode": "read_only",
+        "account": "kalshi-read"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 30000,
+      "refresh_every_secs": 900,
+      "max_subjects_per_connection": null,
+      "auth": {
+        "scheme": "timestamp_method_path",
+        "key_id_env": "KALSHI_API_KEY_ID",
+        "secret_env": "KALSHI_PRIVATE_KEY",
+        "secret_path_env": "KALSHI_PRIVATE_KEY_PATH",
+        "key_header": "KALSHI-ACCESS-KEY",
+        "timestamp_header": "KALSHI-ACCESS-TIMESTAMP",
+        "signature_header": "KALSHI-ACCESS-SIGNATURE"
+      },
+      "feed": null,
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {},
+      "grammar_params": {}
+    },
+    {
+      "id": "kalshi_rest_portfolio_positions",
+      "origin": "kalshi",
+      "channel": "kalshi/trade-api/v2/portfolio/positions",
+      "form": "paged_read",
+      "transport": "http1_tls",
+      "endpoint": "https://api.elections.kalshi.com/trade-api/v2/portfolio/positions?limit=100",
+      "connect_addr": "api.elections.kalshi.com:443",
+      "server_name": "api.elections.kalshi.com",
+      "allowance_key": "kalshi_rest",
+      "authority": {
+        "mode": "read_only",
+        "account": "kalshi-read"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 30000,
+      "refresh_every_secs": 900,
+      "max_subjects_per_connection": null,
+      "auth": {
+        "scheme": "timestamp_method_path",
+        "key_id_env": "KALSHI_API_KEY_ID",
+        "secret_env": "KALSHI_PRIVATE_KEY",
+        "secret_path_env": "KALSHI_PRIVATE_KEY_PATH",
+        "key_header": "KALSHI-ACCESS-KEY",
+        "timestamp_header": "KALSHI-ACCESS-TIMESTAMP",
+        "signature_header": "KALSHI-ACCESS-SIGNATURE"
+      },
+      "feed": null,
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {},
+      "grammar_params": {}
+    },
+    {
+      "id": "kalshi_rest_portfolio_settlements",
+      "origin": "kalshi",
+      "channel": "kalshi/trade-api/v2/portfolio/settlements",
+      "form": "paged_read",
+      "transport": "http1_tls",
+      "endpoint": "https://api.elections.kalshi.com/trade-api/v2/portfolio/settlements?limit=100",
+      "connect_addr": "api.elections.kalshi.com:443",
+      "server_name": "api.elections.kalshi.com",
+      "allowance_key": "kalshi_rest",
+      "authority": {
+        "mode": "read_only",
+        "account": "kalshi-read"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 30000,
+      "refresh_every_secs": 900,
+      "max_subjects_per_connection": null,
+      "auth": {
+        "scheme": "timestamp_method_path",
+        "key_id_env": "KALSHI_API_KEY_ID",
+        "secret_env": "KALSHI_PRIVATE_KEY",
+        "secret_path_env": "KALSHI_PRIVATE_KEY_PATH",
+        "key_header": "KALSHI-ACCESS-KEY",
+        "timestamp_header": "KALSHI-ACCESS-TIMESTAMP",
+        "signature_header": "KALSHI-ACCESS-SIGNATURE"
+      },
+      "feed": null,
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {},
+      "grammar_params": {}
+    },
+    {
+      "id": "kalshi_ws_fill",
+      "origin": "kalshi",
+      "channel": "kalshi/trade-api/ws/v2",
+      "form": "numbered_per_subscription",
+      "transport": "web_socket_tls",
+      "endpoint": "wss://api.elections.kalshi.com/trade-api/ws/v2",
+      "connect_addr": "api.elections.kalshi.com:443",
+      "server_name": "api.elections.kalshi.com",
+      "allowance_key": "kalshi_ws",
+      "authority": {
+        "mode": "read_only",
+        "account": "kalshi-read"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 35000,
+      "refresh_every_secs": null,
+      "max_subjects_per_connection": null,
+      "auth": {
+        "scheme": "timestamp_method_path",
+        "key_id_env": "KALSHI_API_KEY_ID",
+        "secret_env": "KALSHI_PRIVATE_KEY",
+        "secret_path_env": "KALSHI_PRIVATE_KEY_PATH",
+        "key_header": "KALSHI-ACCESS-KEY",
+        "timestamp_header": "KALSHI-ACCESS-TIMESTAMP",
+        "signature_header": "KALSHI-ACCESS-SIGNATURE"
+      },
+      "feed": "fill",
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {},
+      "grammar_params": {}
+    },
+    {
+      "id": "kalshi_ws_user_orders",
+      "origin": "kalshi",
+      "channel": "kalshi/trade-api/ws/v2",
+      "form": "numbered_per_subscription",
+      "transport": "web_socket_tls",
+      "endpoint": "wss://api.elections.kalshi.com/trade-api/ws/v2",
+      "connect_addr": "api.elections.kalshi.com:443",
+      "server_name": "api.elections.kalshi.com",
+      "allowance_key": "kalshi_ws",
+      "authority": {
+        "mode": "read_only",
+        "account": "kalshi-read"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 35000,
+      "refresh_every_secs": null,
+      "max_subjects_per_connection": null,
+      "auth": {
+        "scheme": "timestamp_method_path",
+        "key_id_env": "KALSHI_API_KEY_ID",
+        "secret_env": "KALSHI_PRIVATE_KEY",
+        "secret_path_env": "KALSHI_PRIVATE_KEY_PATH",
+        "key_header": "KALSHI-ACCESS-KEY",
+        "timestamp_header": "KALSHI-ACCESS-TIMESTAMP",
+        "signature_header": "KALSHI-ACCESS-SIGNATURE"
+      },
+      "feed": "user_orders",
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {},
+      "grammar_params": {}
+    },
+    {
+      "id": "kalshi_ws_market_positions",
+      "origin": "kalshi",
+      "channel": "kalshi/trade-api/ws/v2",
+      "form": "numbered_per_subscription",
+      "transport": "web_socket_tls",
+      "endpoint": "wss://api.elections.kalshi.com/trade-api/ws/v2",
+      "connect_addr": "api.elections.kalshi.com:443",
+      "server_name": "api.elections.kalshi.com",
+      "allowance_key": "kalshi_ws",
+      "authority": {
+        "mode": "read_only",
+        "account": "kalshi-read"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 35000,
+      "refresh_every_secs": null,
+      "max_subjects_per_connection": null,
+      "auth": {
+        "scheme": "timestamp_method_path",
+        "key_id_env": "KALSHI_API_KEY_ID",
+        "secret_env": "KALSHI_PRIVATE_KEY",
+        "secret_path_env": "KALSHI_PRIVATE_KEY_PATH",
+        "key_header": "KALSHI-ACCESS-KEY",
+        "timestamp_header": "KALSHI-ACCESS-TIMESTAMP",
+        "signature_header": "KALSHI-ACCESS-SIGNATURE"
+      },
+      "feed": "market_positions",
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {},
+      "grammar_params": {}
+    },
+    {
       "id": "pmus_ws_markets_trades",
       "origin": "polymarket-us",
       "channel": "polymarket-us/v1/ws/markets",
