@@ -224,27 +224,23 @@ fn act_of(transport_name: &str, witness: Node) -> Node {
 }
 
 /// The frames a unit is on the tape, as each transport records what it writes: an HTTP request
-/// with the fields of its head that are the transport's.
+/// with its own fields after `Host`, then the fields of its head that are the transport's.
 fn frames(unit: &Unit) -> Vec<(u8, Vec<u8>)> {
     match unit {
         Unit::Http {
             method,
             target,
+            fields,
             body,
         } => {
-            let mut bytes = format!(
-                "{method} {target} HTTP/1.1\r\nHost: origin.test\r\nAccept-Encoding: gzip, deflate\r\n"
-            )
-            .into_bytes();
+            let mut bytes =
+                format!("{method} {target} HTTP/1.1\r\nHost: origin.test\r\n").into_bytes();
+            for (name, value) in fields {
+                bytes.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+            }
+            bytes.extend_from_slice(b"Accept-Encoding: gzip, deflate\r\n");
             if let Some(body) = body {
-                bytes.extend_from_slice(
-                    format!(
-                        "Content-Type: {}\r\nContent-Length: {}\r\n",
-                        encode::HTTP_BODY_MEDIA_TYPE,
-                        body.len()
-                    )
-                    .as_bytes(),
-                );
+                bytes.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
             }
             bytes.extend_from_slice(b"\r\n");
             if let Some(body) = body {
@@ -349,6 +345,20 @@ fn write_and_read(
     let act = act_of(transport_name, make());
     let unit =
         encode::unit(transport_name, grammar, &act).map_err(|err| format!("not written: {err}"))?;
+    // A request states its body's media type, and only where it has a body.
+    if let Unit::Http { fields, body, .. } = &unit {
+        let stated: Vec<(&str, &str)> = fields
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let owed: &[(&str, &str)] = match body {
+            Some(_) => &[("Content-Type", encode::HTTP_BODY_MEDIA_TYPE)],
+            None => &[],
+        };
+        if stated != owed {
+            return Err(format!("states the fields {stated:?}"));
+        }
+    }
     let mut stream = Stream::of(catalog, origin, channel, transport_name)
         .map_err(|err| format!("no reader: {err}"))?;
     let tree = read_back(&mut stream, &unit)?;

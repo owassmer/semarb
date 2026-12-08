@@ -6,7 +6,8 @@
 //! that arrived is on the tape, no unit is too large for it, and [`codec::framing`] reads each
 //! unit whole at its end. A unit the desk sends as an act leaves only under a gate
 //! ([`tape::gate::Gate`]), on the path [`gate`] states. A credential crosses only to the socket;
-//! the tape holds its marker ([`auth`]).
+//! the tape holds its marker ([`auth`]), and the keys a run holds are found by the digest each
+//! marker names ([`ring`]).
 //!
 //! - [`http1`]: HTTP/1.1 (RFC 9112), over TLS.
 //! - [`ws`]: The WebSocket Protocol (RFC 6455), over TLS, with no extension offered.
@@ -24,6 +25,7 @@ pub mod http1;
 pub mod ntp;
 pub mod poll;
 mod recording;
+pub mod ring;
 pub mod sign;
 pub mod tls;
 pub mod tws;

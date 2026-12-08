@@ -8,7 +8,8 @@
 //!   body where the act has one, written in JSON. The act is the request
 //!   `{method, path, query, body?}` its channel's sent row describes, without `record`: that
 //!   place is the tape's, the record of the request's first sent part, and exists only once the
-//!   request is appended. The fields of the head that are the transport's (`Host`,
+//!   request is appended. The unit states the fields of the head that are the request's own (the
+//!   body's `Content-Type`, where it has a body); those that are the transport's (`Host`,
 //!   `Accept-Encoding`, `Content-Length`) and the credential's are written by the transport;
 //! - over a WebSocket, a text message, written in JSON;
 //! - over NTP, the client's datagram (RFC 5905 section 7.3), its thirteen fields in their order;
@@ -31,11 +32,13 @@ pub const HTTP_BODY_MEDIA_TYPE: &str = "application/json";
 /// An act's unit, in the form its transport takes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unit {
-    /// An HTTP/1.1 request: its method, its target, and its body in [`HTTP_BODY_MEDIA_TYPE`]
-    /// where it has one.
+    /// An HTTP/1.1 request: its method, its target, the fields of its head that are its own, and
+    /// its body in [`HTTP_BODY_MEDIA_TYPE`] where it has one.
     Http {
         method: String,
         target: String,
+        /// Each field's name and value, in order: `Content-Type` where the request has a body.
+        fields: Vec<(String, String)>,
         body: Option<Vec<u8>>,
     },
     /// A WebSocket text message.
@@ -205,9 +208,14 @@ fn http_request(grammar: &str, act: &Node) -> Result<Unit, Refusal> {
     if !same {
         return Err(not_read_back("request"));
     }
+    let fields = match &written {
+        Some(_) => vec![("Content-Type".to_owned(), HTTP_BODY_MEDIA_TYPE.to_owned())],
+        None => Vec::new(),
+    };
     Ok(Unit::Http {
         method,
         target,
+        fields,
         body: written,
     })
 }
