@@ -97661,10 +97661,15 @@
                                     "key": "id",
                                     "presence": "mayBeLeftOut",
                                     "shape": {
-                                      "kind": "notHeld",
-                                      "form": {
-                                        "kind": "text"
-                                      }
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "trade_id",
+                                        "kind": "key",
+                                        "registry": "polymarket-us trade",
+                                        "written": "text"
+                                      },
+                                      "also": [],
+                                      "unsaid": null
                                     }
                                   },
                                   {
@@ -97828,10 +97833,13 @@
                                     "key": "isAggressor",
                                     "presence": "mayBeLeftOut",
                                     "shape": {
-                                      "kind": "notHeld",
-                                      "form": {
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "is_aggressor",
                                         "kind": "flag"
-                                      }
+                                      },
+                                      "also": [],
+                                      "unsaid": null
                                     }
                                   },
                                   {
@@ -97936,6 +97944,458 @@
                                         "kind": "text"
                                       }
                                     }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "cost",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "object",
+                                      "members": [
+                                        {
+                                          "kind": "of",
+                                          "key": "value",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "token",
+                                            "read": {
+                                              "label": "cost",
+                                              "kind": "number",
+                                              "written": "text",
+                                              "exponents": {
+                                                "kind": "none"
+                                              },
+                                              "scale": {
+                                                "num": "1",
+                                                "den": "1"
+                                              },
+                                              "measure": {
+                                                "kind": "stated",
+                                                "numerator": {
+                                                  "kind": "asset",
+                                                  "asset": {
+                                                    "kind": "stated",
+                                                    "code": {
+                                                      "registry": "asset",
+                                                      "code": "USD"
+                                                    }
+                                                  }
+                                                },
+                                                "denominator": null
+                                              }
+                                            },
+                                            "also": [],
+                                            "unsaid": null
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "currency",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "token",
+                                            "read": {
+                                              "label": "cost_currency",
+                                              "kind": "keyOf",
+                                              "registry": "asset",
+                                              "table": [
+                                                {
+                                                  "token": {
+                                                    "kind": "text",
+                                                    "value": "USD"
+                                                  },
+                                                  "symbol": "USD"
+                                                }
+                                              ]
+                                            },
+                                            "also": [],
+                                            "unsaid": null
+                                          }
+                                        }
+                                      ],
+                                      "additional": {
+                                        "kind": "unread",
+                                        "by": {
+                                          "source": {
+                                            "registry": "source",
+                                            "code": "oas_3_0_3"
+                                          },
+                                          "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                                          "span": {
+                                            "start": 92433,
+                                            "stop": 92666
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "aggressor",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "object",
+                                      "members": [
+                                        {
+                                          "kind": "of",
+                                          "key": "intent",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "token",
+                                            "read": {
+                                              "label": "aggressor_intent",
+                                              "kind": "keyOf",
+                                              "registry": "polymarket-us.intent",
+                                              "table": [
+                                                {
+                                                  "token": {
+                                                    "kind": "text",
+                                                    "value": "ORDER_INTENT_BUY_LONG"
+                                                  },
+                                                  "symbol": "ORDER_INTENT_BUY_LONG"
+                                                },
+                                                {
+                                                  "token": {
+                                                    "kind": "text",
+                                                    "value": "ORDER_INTENT_BUY_SHORT"
+                                                  },
+                                                  "symbol": "ORDER_INTENT_BUY_SHORT"
+                                                },
+                                                {
+                                                  "token": {
+                                                    "kind": "text",
+                                                    "value": "ORDER_INTENT_SELL_LONG"
+                                                  },
+                                                  "symbol": "ORDER_INTENT_SELL_LONG"
+                                                },
+                                                {
+                                                  "token": {
+                                                    "kind": "text",
+                                                    "value": "ORDER_INTENT_SELL_SHORT"
+                                                  },
+                                                  "symbol": "ORDER_INTENT_SELL_SHORT"
+                                                },
+                                                {
+                                                  "token": {
+                                                    "kind": "text",
+                                                    "value": "ORDER_INTENT_UNDEFINED"
+                                                  },
+                                                  "symbol": "ORDER_INTENT_UNDEFINED"
+                                                }
+                                              ]
+                                            },
+                                            "also": [],
+                                            "unsaid": null
+                                          }
+                                        }
+                                      ],
+                                      "additional": {
+                                        "kind": "unread",
+                                        "by": {
+                                          "source": {
+                                            "registry": "source",
+                                            "code": "oas_3_0_3"
+                                          },
+                                          "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                                          "span": {
+                                            "start": 92433,
+                                            "stop": 92666
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "passive",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "object",
+                                      "members": [
+                                        {
+                                          "kind": "of",
+                                          "key": "intent",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "token",
+                                            "read": {
+                                              "label": "passive_intent",
+                                              "kind": "keyOf",
+                                              "registry": "polymarket-us.intent",
+                                              "table": [
+                                                {
+                                                  "token": {
+                                                    "kind": "text",
+                                                    "value": "ORDER_INTENT_BUY_LONG"
+                                                  },
+                                                  "symbol": "ORDER_INTENT_BUY_LONG"
+                                                },
+                                                {
+                                                  "token": {
+                                                    "kind": "text",
+                                                    "value": "ORDER_INTENT_BUY_SHORT"
+                                                  },
+                                                  "symbol": "ORDER_INTENT_BUY_SHORT"
+                                                },
+                                                {
+                                                  "token": {
+                                                    "kind": "text",
+                                                    "value": "ORDER_INTENT_SELL_LONG"
+                                                  },
+                                                  "symbol": "ORDER_INTENT_SELL_LONG"
+                                                },
+                                                {
+                                                  "token": {
+                                                    "kind": "text",
+                                                    "value": "ORDER_INTENT_SELL_SHORT"
+                                                  },
+                                                  "symbol": "ORDER_INTENT_SELL_SHORT"
+                                                },
+                                                {
+                                                  "token": {
+                                                    "kind": "text",
+                                                    "value": "ORDER_INTENT_UNDEFINED"
+                                                  },
+                                                  "symbol": "ORDER_INTENT_UNDEFINED"
+                                                }
+                                              ]
+                                            },
+                                            "also": [],
+                                            "unsaid": null
+                                          }
+                                        }
+                                      ],
+                                      "additional": {
+                                        "kind": "unread",
+                                        "by": {
+                                          "source": {
+                                            "registry": "source",
+                                            "code": "oas_3_0_3"
+                                          },
+                                          "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                                          "span": {
+                                            "start": 92433,
+                                            "stop": 92666
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "aggressorExecution",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "object",
+                                      "members": [
+                                        {
+                                          "kind": "of",
+                                          "key": "commissionNotionalCollected",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "object",
+                                            "members": [
+                                              {
+                                                "kind": "of",
+                                                "key": "value",
+                                                "presence": "mayBeLeftOut",
+                                                "shape": {
+                                                  "kind": "token",
+                                                  "read": {
+                                                    "label": "aggressor_fee",
+                                                    "kind": "number",
+                                                    "written": "text",
+                                                    "exponents": {
+                                                      "kind": "none"
+                                                    },
+                                                    "scale": {
+                                                      "num": "1",
+                                                      "den": "1"
+                                                    },
+                                                    "measure": {
+                                                      "kind": "stated",
+                                                      "numerator": {
+                                                        "kind": "asset",
+                                                        "asset": {
+                                                          "kind": "stated",
+                                                          "code": {
+                                                            "registry": "asset",
+                                                            "code": "USD"
+                                                          }
+                                                        }
+                                                      },
+                                                      "denominator": null
+                                                    }
+                                                  },
+                                                  "also": [],
+                                                  "unsaid": null
+                                                }
+                                              },
+                                              {
+                                                "kind": "of",
+                                                "key": "currency",
+                                                "presence": "mayBeLeftOut",
+                                                "shape": {
+                                                  "kind": "token",
+                                                  "read": {
+                                                    "label": "aggressor_fee_currency",
+                                                    "kind": "keyOf",
+                                                    "registry": "asset",
+                                                    "table": [
+                                                      {
+                                                        "token": {
+                                                          "kind": "text",
+                                                          "value": "USD"
+                                                        },
+                                                        "symbol": "USD"
+                                                      }
+                                                    ]
+                                                  },
+                                                  "also": [],
+                                                  "unsaid": null
+                                                }
+                                              }
+                                            ],
+                                            "additional": {
+                                              "kind": "unread",
+                                              "by": {
+                                                "source": {
+                                                  "registry": "source",
+                                                  "code": "oas_3_0_3"
+                                                },
+                                                "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                                                "span": {
+                                                  "start": 92433,
+                                                  "stop": 92666
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      ],
+                                      "additional": {
+                                        "kind": "unread",
+                                        "by": {
+                                          "source": {
+                                            "registry": "source",
+                                            "code": "oas_3_0_3"
+                                          },
+                                          "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                                          "span": {
+                                            "start": 92433,
+                                            "stop": 92666
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "passiveExecution",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "object",
+                                      "members": [
+                                        {
+                                          "kind": "of",
+                                          "key": "commissionNotionalCollected",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "object",
+                                            "members": [
+                                              {
+                                                "kind": "of",
+                                                "key": "value",
+                                                "presence": "mayBeLeftOut",
+                                                "shape": {
+                                                  "kind": "token",
+                                                  "read": {
+                                                    "label": "passive_fee",
+                                                    "kind": "number",
+                                                    "written": "text",
+                                                    "exponents": {
+                                                      "kind": "none"
+                                                    },
+                                                    "scale": {
+                                                      "num": "1",
+                                                      "den": "1"
+                                                    },
+                                                    "measure": {
+                                                      "kind": "stated",
+                                                      "numerator": {
+                                                        "kind": "asset",
+                                                        "asset": {
+                                                          "kind": "stated",
+                                                          "code": {
+                                                            "registry": "asset",
+                                                            "code": "USD"
+                                                          }
+                                                        }
+                                                      },
+                                                      "denominator": null
+                                                    }
+                                                  },
+                                                  "also": [],
+                                                  "unsaid": null
+                                                }
+                                              },
+                                              {
+                                                "kind": "of",
+                                                "key": "currency",
+                                                "presence": "mayBeLeftOut",
+                                                "shape": {
+                                                  "kind": "token",
+                                                  "read": {
+                                                    "label": "passive_fee_currency",
+                                                    "kind": "keyOf",
+                                                    "registry": "asset",
+                                                    "table": [
+                                                      {
+                                                        "token": {
+                                                          "kind": "text",
+                                                          "value": "USD"
+                                                        },
+                                                        "symbol": "USD"
+                                                      }
+                                                    ]
+                                                  },
+                                                  "also": [],
+                                                  "unsaid": null
+                                                }
+                                              }
+                                            ],
+                                            "additional": {
+                                              "kind": "unread",
+                                              "by": {
+                                                "source": {
+                                                  "registry": "source",
+                                                  "code": "oas_3_0_3"
+                                                },
+                                                "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                                                "span": {
+                                                  "start": 92433,
+                                                  "stop": 92666
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      ],
+                                      "additional": {
+                                        "kind": "unread",
+                                        "by": {
+                                          "source": {
+                                            "registry": "source",
+                                            "code": "oas_3_0_3"
+                                          },
+                                          "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                                          "span": {
+                                            "start": 92433,
+                                            "stop": 92666
+                                          }
+                                        }
+                                      }
+                                    }
                                   }
                                 ],
                                 "additional": {
@@ -97966,10 +98426,15 @@
                                     "key": "marketSlug",
                                     "presence": "mayBeLeftOut",
                                     "shape": {
-                                      "kind": "notHeld",
-                                      "form": {
-                                        "kind": "text"
-                                      }
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "resolved_market",
+                                        "kind": "key",
+                                        "registry": "polymarket-us market",
+                                        "written": "text"
+                                      },
+                                      "also": [],
+                                      "unsaid": null
                                     }
                                   },
                                   {
@@ -98278,10 +98743,28 @@
                                           "key": "netPositionDecimal",
                                           "presence": "mayBeLeftOut",
                                           "shape": {
-                                            "kind": "notHeld",
-                                            "form": {
-                                              "kind": "text"
-                                            }
+                                            "kind": "token",
+                                            "read": {
+                                              "label": "net_position",
+                                              "kind": "number",
+                                              "written": "text",
+                                              "exponents": {
+                                                "kind": "none"
+                                              },
+                                              "scale": {
+                                                "num": "1",
+                                                "den": "1"
+                                              },
+                                              "measure": {
+                                                "kind": "stated",
+                                                "numerator": {
+                                                  "kind": "count"
+                                                },
+                                                "denominator": null
+                                              }
+                                            },
+                                            "also": [],
+                                            "unsaid": null
                                           }
                                         },
                                         {
@@ -98777,6 +99260,112 @@
                                       "also": [],
                                       "unsaid": null
                                     }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "market",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "object",
+                                      "members": [
+                                        {
+                                          "kind": "of",
+                                          "key": "marketSides",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "list",
+                                            "element": {
+                                              "shape": {
+                                                "kind": "object",
+                                                "members": [
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "long",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "token",
+                                                      "read": {
+                                                        "label": "side_is_long",
+                                                        "kind": "flag"
+                                                      },
+                                                      "also": [],
+                                                      "unsaid": null
+                                                    }
+                                                  },
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "price",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "token",
+                                                      "read": {
+                                                        "label": "side_price",
+                                                        "kind": "number",
+                                                        "written": "text",
+                                                        "exponents": {
+                                                          "kind": "none"
+                                                        },
+                                                        "scale": {
+                                                          "num": "1",
+                                                          "den": "1"
+                                                        },
+                                                        "measure": {
+                                                          "kind": "stated",
+                                                          "numerator": {
+                                                            "kind": "asset",
+                                                            "asset": {
+                                                              "kind": "stated",
+                                                              "code": {
+                                                                "registry": "asset",
+                                                                "code": "USD"
+                                                              }
+                                                            }
+                                                          },
+                                                          "denominator": {
+                                                            "kind": "count"
+                                                          }
+                                                        }
+                                                      },
+                                                      "also": [],
+                                                      "unsaid": null
+                                                    }
+                                                  }
+                                                ],
+                                                "additional": {
+                                                  "kind": "unread",
+                                                  "by": {
+                                                    "source": {
+                                                      "registry": "source",
+                                                      "code": "oas_3_0_3"
+                                                    },
+                                                    "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                                                    "span": {
+                                                      "start": 92433,
+                                                      "stop": 92666
+                                                    }
+                                                  }
+                                                }
+                                              },
+                                              "instants": []
+                                            }
+                                          }
+                                        }
+                                      ],
+                                      "additional": {
+                                        "kind": "unread",
+                                        "by": {
+                                          "source": {
+                                            "registry": "source",
+                                            "code": "oas_3_0_3"
+                                          },
+                                          "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                                          "span": {
+                                            "start": 92433,
+                                            "stop": 92666
+                                          }
+                                        }
+                                      }
+                                    }
                                   }
                                 ],
                                 "additional": {
@@ -98807,10 +99396,15 @@
                                     "key": "transactionId",
                                     "presence": "mayBeLeftOut",
                                     "shape": {
-                                      "kind": "notHeld",
-                                      "form": {
-                                        "kind": "text"
-                                      }
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "balance_change",
+                                        "kind": "key",
+                                        "registry": "polymarket-us balance change",
+                                        "written": "text"
+                                      },
+                                      "also": [],
+                                      "unsaid": null
                                     }
                                   },
                                   {
@@ -98870,10 +99464,35 @@
                                           "key": "value",
                                           "presence": "always",
                                           "shape": {
-                                            "kind": "notHeld",
-                                            "form": {
-                                              "kind": "text"
-                                            }
+                                            "kind": "token",
+                                            "read": {
+                                              "label": "change_amount",
+                                              "kind": "number",
+                                              "written": "text",
+                                              "exponents": {
+                                                "kind": "none"
+                                              },
+                                              "scale": {
+                                                "num": "1",
+                                                "den": "1"
+                                              },
+                                              "measure": {
+                                                "kind": "stated",
+                                                "numerator": {
+                                                  "kind": "asset",
+                                                  "asset": {
+                                                    "kind": "stated",
+                                                    "code": {
+                                                      "registry": "asset",
+                                                      "code": "USD"
+                                                    }
+                                                  }
+                                                },
+                                                "denominator": null
+                                              }
+                                            },
+                                            "also": [],
+                                            "unsaid": null
                                           }
                                         },
                                         {
@@ -98881,10 +99500,23 @@
                                           "key": "currency",
                                           "presence": "always",
                                           "shape": {
-                                            "kind": "notHeld",
-                                            "form": {
-                                              "kind": "text"
-                                            }
+                                            "kind": "token",
+                                            "read": {
+                                              "label": "change_currency",
+                                              "kind": "keyOf",
+                                              "registry": "asset",
+                                              "table": [
+                                                {
+                                                  "token": {
+                                                    "kind": "text",
+                                                    "value": "USD"
+                                                  },
+                                                  "symbol": "USD"
+                                                }
+                                              ]
+                                            },
+                                            "also": [],
+                                            "unsaid": null
                                           }
                                         }
                                       ],
@@ -99126,6 +99758,120 @@
                                         "kind": "text"
                                       }
                                     }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "transactions",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "list",
+                                      "element": {
+                                        "shape": {
+                                          "kind": "object",
+                                          "members": [
+                                            {
+                                              "kind": "of",
+                                              "key": "advancedAmount",
+                                              "presence": "mayBeLeftOutOrNull",
+                                              "shape": {
+                                                "kind": "object",
+                                                "members": [
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "value",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "token",
+                                                      "read": {
+                                                        "label": "advanced",
+                                                        "kind": "number",
+                                                        "written": "text",
+                                                        "exponents": {
+                                                          "kind": "none"
+                                                        },
+                                                        "scale": {
+                                                          "num": "1",
+                                                          "den": "1"
+                                                        },
+                                                        "measure": {
+                                                          "kind": "stated",
+                                                          "numerator": {
+                                                            "kind": "asset",
+                                                            "asset": {
+                                                              "kind": "stated",
+                                                              "code": {
+                                                                "registry": "asset",
+                                                                "code": "USD"
+                                                              }
+                                                            }
+                                                          },
+                                                          "denominator": null
+                                                        }
+                                                      },
+                                                      "also": [],
+                                                      "unsaid": null
+                                                    }
+                                                  },
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "currency",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "token",
+                                                      "read": {
+                                                        "label": "advanced_currency",
+                                                        "kind": "keyOf",
+                                                        "registry": "asset",
+                                                        "table": [
+                                                          {
+                                                            "token": {
+                                                              "kind": "text",
+                                                              "value": "USD"
+                                                            },
+                                                            "symbol": "USD"
+                                                          }
+                                                        ]
+                                                      },
+                                                      "also": [],
+                                                      "unsaid": null
+                                                    }
+                                                  }
+                                                ],
+                                                "additional": {
+                                                  "kind": "unread",
+                                                  "by": {
+                                                    "source": {
+                                                      "registry": "source",
+                                                      "code": "oas_3_0_3"
+                                                    },
+                                                    "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                                                    "span": {
+                                                      "start": 92433,
+                                                      "stop": 92666
+                                                    }
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          ],
+                                          "additional": {
+                                            "kind": "unread",
+                                            "by": {
+                                              "source": {
+                                                "registry": "source",
+                                                "code": "oas_3_0_3"
+                                              },
+                                              "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                                              "span": {
+                                                "start": 92433,
+                                                "stop": 92666
+                                              }
+                                            }
+                                          }
+                                        },
+                                        "instants": []
+                                      }
+                                    }
                                   }
                                 ],
                                 "additional": {
@@ -99210,7 +99956,947 @@
         },
         "instants": []
       },
-      "outputs": []
+      "outputs": [
+        {
+          "scope": [
+            1
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "type",
+              "is": "ACTIVITY_TYPE_TRADE"
+            },
+            "right": {
+              "kind": "both",
+              "left": {
+                "kind": "isFlag",
+                "flag": "is_aggressor",
+                "is": true
+              },
+              "right": {
+                "kind": "either",
+                "left": {
+                  "kind": "isCode",
+                  "key": "aggressor_intent",
+                  "is": "ORDER_INTENT_BUY_LONG"
+                },
+                "right": {
+                  "kind": "isCode",
+                  "key": "aggressor_intent",
+                  "is": "ORDER_INTENT_BUY_SHORT"
+                }
+              }
+            }
+          },
+          "key": {
+            "registry": "polymarket-us trade",
+            "first": "trade_id",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "keeper",
+            "account": {
+              "kind": "credential",
+              "registry": "polymarket-us credential"
+            },
+            "entry": {
+              "kind": "posting",
+              "term": {
+                "source": {
+                  "kind": "stated",
+                  "code": {
+                    "registry": "source",
+                    "code": "pmus_rulebook_2026_09_30_pdf"
+                  }
+                },
+                "locator": {
+                  "kind": "stated",
+                  "stated": "Rule 5.1: Contracts Traded on the Trading System and Cleared on Polymarket Clearing"
+                }
+              },
+              "cause": {
+                "kind": "at",
+                "key": "trade_id"
+              },
+              "asset": {
+                "kind": "stated",
+                "code": {
+                  "registry": "asset",
+                  "code": "USD"
+                }
+              },
+              "target": {
+                "kind": "balance"
+              },
+              "posted": {
+                "kind": "neg",
+                "a": {
+                  "kind": "add",
+                  "a": {
+                    "kind": "input",
+                    "binding": "cost"
+                  },
+                  "b": {
+                    "kind": "neg",
+                    "a": {
+                      "kind": "input",
+                      "binding": "aggressor_fee"
+                    }
+                  }
+                }
+              },
+              "resultingBalance": null
+            }
+          }
+        },
+        {
+          "scope": [
+            1
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "type",
+              "is": "ACTIVITY_TYPE_TRADE"
+            },
+            "right": {
+              "kind": "both",
+              "left": {
+                "kind": "isFlag",
+                "flag": "is_aggressor",
+                "is": true
+              },
+              "right": {
+                "kind": "either",
+                "left": {
+                  "kind": "isCode",
+                  "key": "aggressor_intent",
+                  "is": "ORDER_INTENT_SELL_LONG"
+                },
+                "right": {
+                  "kind": "isCode",
+                  "key": "aggressor_intent",
+                  "is": "ORDER_INTENT_SELL_SHORT"
+                }
+              }
+            }
+          },
+          "key": {
+            "registry": "polymarket-us trade",
+            "first": "trade_id",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "keeper",
+            "account": {
+              "kind": "credential",
+              "registry": "polymarket-us credential"
+            },
+            "entry": {
+              "kind": "posting",
+              "term": {
+                "source": {
+                  "kind": "stated",
+                  "code": {
+                    "registry": "source",
+                    "code": "pmus_rulebook_2026_09_30_pdf"
+                  }
+                },
+                "locator": {
+                  "kind": "stated",
+                  "stated": "Rule 5.1: Contracts Traded on the Trading System and Cleared on Polymarket Clearing"
+                }
+              },
+              "cause": {
+                "kind": "at",
+                "key": "trade_id"
+              },
+              "asset": {
+                "kind": "stated",
+                "code": {
+                  "registry": "asset",
+                  "code": "USD"
+                }
+              },
+              "target": {
+                "kind": "balance"
+              },
+              "posted": {
+                "kind": "add",
+                "a": {
+                  "kind": "input",
+                  "binding": "cost"
+                },
+                "b": {
+                  "kind": "input",
+                  "binding": "aggressor_fee"
+                }
+              },
+              "resultingBalance": null
+            }
+          }
+        },
+        {
+          "scope": [
+            1
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "type",
+              "is": "ACTIVITY_TYPE_TRADE"
+            },
+            "right": {
+              "kind": "both",
+              "left": {
+                "kind": "isFlag",
+                "flag": "is_aggressor",
+                "is": false
+              },
+              "right": {
+                "kind": "either",
+                "left": {
+                  "kind": "isCode",
+                  "key": "passive_intent",
+                  "is": "ORDER_INTENT_BUY_LONG"
+                },
+                "right": {
+                  "kind": "isCode",
+                  "key": "passive_intent",
+                  "is": "ORDER_INTENT_BUY_SHORT"
+                }
+              }
+            }
+          },
+          "key": {
+            "registry": "polymarket-us trade",
+            "first": "trade_id",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "keeper",
+            "account": {
+              "kind": "credential",
+              "registry": "polymarket-us credential"
+            },
+            "entry": {
+              "kind": "posting",
+              "term": {
+                "source": {
+                  "kind": "stated",
+                  "code": {
+                    "registry": "source",
+                    "code": "pmus_rulebook_2026_09_30_pdf"
+                  }
+                },
+                "locator": {
+                  "kind": "stated",
+                  "stated": "Rule 5.1: Contracts Traded on the Trading System and Cleared on Polymarket Clearing"
+                }
+              },
+              "cause": {
+                "kind": "at",
+                "key": "trade_id"
+              },
+              "asset": {
+                "kind": "stated",
+                "code": {
+                  "registry": "asset",
+                  "code": "USD"
+                }
+              },
+              "target": {
+                "kind": "balance"
+              },
+              "posted": {
+                "kind": "neg",
+                "a": {
+                  "kind": "add",
+                  "a": {
+                    "kind": "input",
+                    "binding": "cost"
+                  },
+                  "b": {
+                    "kind": "neg",
+                    "a": {
+                      "kind": "input",
+                      "binding": "passive_fee"
+                    }
+                  }
+                }
+              },
+              "resultingBalance": null
+            }
+          }
+        },
+        {
+          "scope": [
+            1
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "type",
+              "is": "ACTIVITY_TYPE_TRADE"
+            },
+            "right": {
+              "kind": "both",
+              "left": {
+                "kind": "isFlag",
+                "flag": "is_aggressor",
+                "is": false
+              },
+              "right": {
+                "kind": "either",
+                "left": {
+                  "kind": "isCode",
+                  "key": "passive_intent",
+                  "is": "ORDER_INTENT_SELL_LONG"
+                },
+                "right": {
+                  "kind": "isCode",
+                  "key": "passive_intent",
+                  "is": "ORDER_INTENT_SELL_SHORT"
+                }
+              }
+            }
+          },
+          "key": {
+            "registry": "polymarket-us trade",
+            "first": "trade_id",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "keeper",
+            "account": {
+              "kind": "credential",
+              "registry": "polymarket-us credential"
+            },
+            "entry": {
+              "kind": "posting",
+              "term": {
+                "source": {
+                  "kind": "stated",
+                  "code": {
+                    "registry": "source",
+                    "code": "pmus_rulebook_2026_09_30_pdf"
+                  }
+                },
+                "locator": {
+                  "kind": "stated",
+                  "stated": "Rule 5.1: Contracts Traded on the Trading System and Cleared on Polymarket Clearing"
+                }
+              },
+              "cause": {
+                "kind": "at",
+                "key": "trade_id"
+              },
+              "asset": {
+                "kind": "stated",
+                "code": {
+                  "registry": "asset",
+                  "code": "USD"
+                }
+              },
+              "target": {
+                "kind": "balance"
+              },
+              "posted": {
+                "kind": "add",
+                "a": {
+                  "kind": "input",
+                  "binding": "cost"
+                },
+                "b": {
+                  "kind": "input",
+                  "binding": "passive_fee"
+                }
+              },
+              "resultingBalance": null
+            }
+          }
+        },
+        {
+          "scope": [
+            1
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "type",
+              "is": "ACTIVITY_TYPE_TRADE"
+            },
+            "right": {
+              "kind": "isFlag",
+              "flag": "is_aggressor",
+              "is": true
+            }
+          },
+          "key": {
+            "registry": "polymarket-us trade fee",
+            "first": "trade_id",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "keeper",
+            "account": {
+              "kind": "credential",
+              "registry": "polymarket-us credential"
+            },
+            "entry": {
+              "kind": "posting",
+              "term": {
+                "source": {
+                  "kind": "stated",
+                  "code": {
+                    "registry": "source",
+                    "code": "pmus_fees"
+                  }
+                },
+                "locator": {
+                  "kind": "stated",
+                  "stated": "Standard Fee Rules"
+                }
+              },
+              "cause": {
+                "kind": "at",
+                "key": "trade_id"
+              },
+              "asset": {
+                "kind": "stated",
+                "code": {
+                  "registry": "asset",
+                  "code": "USD"
+                }
+              },
+              "target": {
+                "kind": "balance"
+              },
+              "posted": {
+                "kind": "neg",
+                "a": {
+                  "kind": "input",
+                  "binding": "aggressor_fee"
+                }
+              },
+              "resultingBalance": null
+            }
+          }
+        },
+        {
+          "scope": [
+            1
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "type",
+              "is": "ACTIVITY_TYPE_TRADE"
+            },
+            "right": {
+              "kind": "isFlag",
+              "flag": "is_aggressor",
+              "is": false
+            }
+          },
+          "key": {
+            "registry": "polymarket-us trade fee",
+            "first": "trade_id",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "keeper",
+            "account": {
+              "kind": "credential",
+              "registry": "polymarket-us credential"
+            },
+            "entry": {
+              "kind": "posting",
+              "term": {
+                "source": {
+                  "kind": "stated",
+                  "code": {
+                    "registry": "source",
+                    "code": "pmus_fees"
+                  }
+                },
+                "locator": {
+                  "kind": "stated",
+                  "stated": "Standard Fee Rules"
+                }
+              },
+              "cause": {
+                "kind": "at",
+                "key": "trade_id"
+              },
+              "asset": {
+                "kind": "stated",
+                "code": {
+                  "registry": "asset",
+                  "code": "USD"
+                }
+              },
+              "target": {
+                "kind": "balance"
+              },
+              "posted": {
+                "kind": "neg",
+                "a": {
+                  "kind": "input",
+                  "binding": "passive_fee"
+                }
+              },
+              "resultingBalance": null
+            }
+          }
+        },
+        {
+          "scope": [
+            1,
+            0
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "type",
+              "is": "ACTIVITY_TYPE_POSITION_RESOLUTION"
+            },
+            "right": {
+              "kind": "isFlag",
+              "flag": "side_is_long",
+              "is": true
+            }
+          },
+          "key": {
+            "registry": "polymarket-us resolution",
+            "first": "resolved_market",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "keeper",
+            "account": {
+              "kind": "credential",
+              "registry": "polymarket-us credential"
+            },
+            "entry": {
+              "kind": "posting",
+              "term": {
+                "source": {
+                  "kind": "at",
+                  "key": "resolved_market"
+                },
+                "locator": {
+                  "kind": "stated",
+                  "stated": "settlement"
+                }
+              },
+              "cause": {
+                "kind": "at",
+                "key": "resolved_market"
+              },
+              "asset": {
+                "kind": "stated",
+                "code": {
+                  "registry": "asset",
+                  "code": "USD"
+                }
+              },
+              "target": {
+                "kind": "balance"
+              },
+              "posted": {
+                "kind": "mul",
+                "a": {
+                  "kind": "input",
+                  "binding": "net_position"
+                },
+                "b": {
+                  "kind": "input",
+                  "binding": "side_price"
+                }
+              },
+              "resultingBalance": null
+            }
+          }
+        },
+        {
+          "scope": [
+            1
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "type",
+              "is": "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"
+            },
+            "right": {
+              "kind": "isCode",
+              "key": "status",
+              "is": "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED"
+            }
+          },
+          "key": {
+            "registry": "polymarket-us balance change",
+            "first": "balance_change",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "keeper",
+            "account": {
+              "kind": "credential",
+              "registry": "polymarket-us credential"
+            },
+            "entry": {
+              "kind": "posting",
+              "term": {
+                "source": {
+                  "kind": "stated",
+                  "code": {
+                    "registry": "source",
+                    "code": "pmus_participant_agreement_2026_08_06_pdf"
+                  }
+                },
+                "locator": {
+                  "kind": "stated",
+                  "stated": "11: collateral transferred to or deposited with Polymarket Clearing"
+                }
+              },
+              "cause": {
+                "kind": "at",
+                "key": "balance_change"
+              },
+              "asset": {
+                "kind": "stated",
+                "code": {
+                  "registry": "asset",
+                  "code": "USD"
+                }
+              },
+              "target": {
+                "kind": "balance"
+              },
+              "posted": {
+                "kind": "input",
+                "binding": "change_amount"
+              },
+              "resultingBalance": null
+            }
+          }
+        },
+        {
+          "scope": [
+            1,
+            1
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "type",
+              "is": "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"
+            },
+            "right": {
+              "kind": "isCode",
+              "key": "status",
+              "is": "ACCOUNT_BALANCE_CHANGE_STATUS_PENDING"
+            }
+          },
+          "key": {
+            "registry": "polymarket-us balance change",
+            "first": "balance_change",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "keeper",
+            "account": {
+              "kind": "credential",
+              "registry": "polymarket-us credential"
+            },
+            "entry": {
+              "kind": "posting",
+              "term": {
+                "source": {
+                  "kind": "stated",
+                  "code": {
+                    "registry": "source",
+                    "code": "pmus_participant_agreement_2026_08_06_pdf"
+                  }
+                },
+                "locator": {
+                  "kind": "stated",
+                  "stated": "11: collateral transferred to or deposited with Polymarket Clearing"
+                }
+              },
+              "cause": {
+                "kind": "at",
+                "key": "balance_change"
+              },
+              "asset": {
+                "kind": "stated",
+                "code": {
+                  "registry": "asset",
+                  "code": "USD"
+                }
+              },
+              "target": {
+                "kind": "balance"
+              },
+              "posted": {
+                "kind": "input",
+                "binding": "advanced"
+              },
+              "resultingBalance": null
+            }
+          }
+        },
+        {
+          "scope": [
+            1
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "type",
+              "is": "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"
+            },
+            "right": {
+              "kind": "isCode",
+              "key": "status",
+              "is": "ACCOUNT_BALANCE_CHANGE_STATUS_REJECTED"
+            }
+          },
+          "key": {
+            "registry": "polymarket-us balance change",
+            "first": "balance_change",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "keeper",
+            "account": {
+              "kind": "credential",
+              "registry": "polymarket-us credential"
+            },
+            "entry": {
+              "kind": "posting",
+              "term": {
+                "source": {
+                  "kind": "stated",
+                  "code": {
+                    "registry": "source",
+                    "code": "pmus_participant_agreement_2026_08_06_pdf"
+                  }
+                },
+                "locator": {
+                  "kind": "stated",
+                  "stated": "11: collateral transferred to or deposited with Polymarket Clearing"
+                }
+              },
+              "cause": {
+                "kind": "at",
+                "key": "balance_change"
+              },
+              "asset": {
+                "kind": "stated",
+                "code": {
+                  "registry": "asset",
+                  "code": "USD"
+                }
+              },
+              "target": {
+                "kind": "balance"
+              },
+              "posted": {
+                "kind": "mul",
+                "a": {
+                  "kind": "input",
+                  "binding": "change_amount"
+                },
+                "b": {
+                  "kind": "const",
+                  "value": "0"
+                }
+              },
+              "resultingBalance": null
+            }
+          }
+        },
+        {
+          "scope": [
+            1
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "type",
+              "is": "ACTIVITY_TYPE_REFERRAL_BONUS"
+            },
+            "right": {
+              "kind": "isCode",
+              "key": "status",
+              "is": "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED"
+            }
+          },
+          "key": {
+            "registry": "polymarket-us balance change",
+            "first": "balance_change",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "keeper",
+            "account": {
+              "kind": "credential",
+              "registry": "polymarket-us credential"
+            },
+            "entry": {
+              "kind": "posting",
+              "term": {
+                "source": {
+                  "kind": "stated",
+                  "code": {
+                    "registry": "polymarket-us promotion",
+                    "code": "referral bonus"
+                  }
+                },
+                "locator": {
+                  "kind": "stated",
+                  "stated": "the bonus credited to the account"
+                }
+              },
+              "cause": {
+                "kind": "at",
+                "key": "balance_change"
+              },
+              "asset": {
+                "kind": "stated",
+                "code": {
+                  "registry": "asset",
+                  "code": "USD"
+                }
+              },
+              "target": {
+                "kind": "balance"
+              },
+              "posted": {
+                "kind": "input",
+                "binding": "change_amount"
+              },
+              "resultingBalance": null
+            }
+          }
+        },
+        {
+          "scope": [
+            1
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "type",
+              "is": "ACTIVITY_TYPE_TAKER_FEE_REBATE"
+            },
+            "right": {
+              "kind": "isCode",
+              "key": "status",
+              "is": "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED"
+            }
+          },
+          "key": {
+            "registry": "polymarket-us balance change",
+            "first": "balance_change",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "keeper",
+            "account": {
+              "kind": "credential",
+              "registry": "polymarket-us credential"
+            },
+            "entry": {
+              "kind": "posting",
+              "term": {
+                "source": {
+                  "kind": "stated",
+                  "code": {
+                    "registry": "source",
+                    "code": "pmus_fees"
+                  }
+                },
+                "locator": {
+                  "kind": "stated",
+                  "stated": "Taker fee rates"
+                }
+              },
+              "cause": {
+                "kind": "at",
+                "key": "balance_change"
+              },
+              "asset": {
+                "kind": "stated",
+                "code": {
+                  "registry": "asset",
+                  "code": "USD"
+                }
+              },
+              "target": {
+                "kind": "balance"
+              },
+              "posted": {
+                "kind": "input",
+                "binding": "change_amount"
+              },
+              "resultingBalance": null
+            }
+          }
+        }
+      ]
     },
     {
       "rowId": {
@@ -100316,15 +102002,36 @@
                               "key": "currentBalance",
                               "presence": "mayBeLeftOut",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "numeral",
+                                "kind": "token",
+                                "read": {
+                                  "label": "current_balance",
+                                  "kind": "number",
                                   "written": "number",
                                   "exponents": {
                                     "kind": "upTo",
                                     "greatest": 308
+                                  },
+                                  "scale": {
+                                    "num": "1",
+                                    "den": "1"
+                                  },
+                                  "measure": {
+                                    "kind": "stated",
+                                    "numerator": {
+                                      "kind": "asset",
+                                      "asset": {
+                                        "kind": "stated",
+                                        "code": {
+                                          "registry": "asset",
+                                          "code": "USD"
+                                        }
+                                      }
+                                    },
+                                    "denominator": null
                                   }
-                                }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -100332,10 +102039,23 @@
                               "key": "currency",
                               "presence": "mayBeLeftOut",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "balance_currency",
+                                  "kind": "keyOf",
+                                  "registry": "asset",
+                                  "table": [
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "USD"
+                                      },
+                                      "symbol": "USD"
+                                    }
+                                  ]
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -100354,15 +102074,36 @@
                               "key": "buyingPower",
                               "presence": "mayBeLeftOut",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "numeral",
+                                "kind": "token",
+                                "read": {
+                                  "label": "buying_power",
+                                  "kind": "number",
                                   "written": "number",
                                   "exponents": {
                                     "kind": "upTo",
                                     "greatest": 308
+                                  },
+                                  "scale": {
+                                    "num": "1",
+                                    "den": "1"
+                                  },
+                                  "measure": {
+                                    "kind": "stated",
+                                    "numerator": {
+                                      "kind": "asset",
+                                      "asset": {
+                                        "kind": "stated",
+                                        "code": {
+                                          "registry": "asset",
+                                          "code": "USD"
+                                        }
+                                      }
+                                    },
+                                    "denominator": null
                                   }
-                                }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -100599,6 +102340,43 @@
                                   }
                                 }
                               }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "availableToWithdraw",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "token",
+                                "read": {
+                                  "label": "withdrawable",
+                                  "kind": "number",
+                                  "written": "number",
+                                  "exponents": {
+                                    "kind": "upTo",
+                                    "greatest": 308
+                                  },
+                                  "scale": {
+                                    "num": "1",
+                                    "den": "1"
+                                  },
+                                  "measure": {
+                                    "kind": "stated",
+                                    "numerator": {
+                                      "kind": "asset",
+                                      "asset": {
+                                        "kind": "stated",
+                                        "code": {
+                                          "registry": "asset",
+                                          "code": "USD"
+                                        }
+                                      }
+                                    },
+                                    "denominator": null
+                                  }
+                                },
+                                "also": [],
+                                "unsaid": null
+                              }
                             }
                           ],
                           "additional": {
@@ -100644,7 +102422,203 @@
         },
         "instants": []
       },
-      "outputs": []
+      "outputs": [
+        {
+          "scope": [
+            0
+          ],
+          "condition": {
+            "kind": "always"
+          },
+          "key": {
+            "registry": "polymarket-us balance",
+            "first": "balance_currency",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "keeper",
+            "account": {
+              "kind": "credential",
+              "registry": "polymarket-us credential"
+            },
+            "entry": {
+              "kind": "attestation",
+              "projection": {
+                "kind": "stated",
+                "code": {
+                  "registry": "quantity",
+                  "code": "balance"
+                }
+              },
+              "asset": {
+                "kind": "stated",
+                "code": {
+                  "registry": "asset",
+                  "code": "USD"
+                }
+              },
+              "valuationBasis": {
+                "kind": "stated",
+                "code": {
+                  "registry": "quantity",
+                  "code": "cash"
+                }
+              },
+              "value": {
+                "kind": "input",
+                "binding": "current_balance"
+              },
+              "inUnit": {
+                "numerator": {
+                  "kind": "asset",
+                  "asset": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "asset",
+                      "code": "USD"
+                    }
+                  }
+                },
+                "denominator": null
+              },
+              "prospectiveAct": null
+            }
+          }
+        },
+        {
+          "scope": [
+            0
+          ],
+          "condition": {
+            "kind": "always"
+          },
+          "key": {
+            "registry": "polymarket-us buying power",
+            "first": "balance_currency",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "keeper",
+            "account": {
+              "kind": "credential",
+              "registry": "polymarket-us credential"
+            },
+            "entry": {
+              "kind": "attestation",
+              "projection": {
+                "kind": "stated",
+                "code": {
+                  "registry": "quantity",
+                  "code": "buying power"
+                }
+              },
+              "asset": {
+                "kind": "stated",
+                "code": {
+                  "registry": "asset",
+                  "code": "USD"
+                }
+              },
+              "valuationBasis": {
+                "kind": "stated",
+                "code": {
+                  "registry": "quantity",
+                  "code": "cash"
+                }
+              },
+              "value": {
+                "kind": "input",
+                "binding": "buying_power"
+              },
+              "inUnit": {
+                "numerator": {
+                  "kind": "asset",
+                  "asset": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "asset",
+                      "code": "USD"
+                    }
+                  }
+                },
+                "denominator": null
+              },
+              "prospectiveAct": null
+            }
+          }
+        },
+        {
+          "scope": [
+            0
+          ],
+          "condition": {
+            "kind": "always"
+          },
+          "key": {
+            "registry": "polymarket-us withdrawable",
+            "first": "balance_currency",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "keeper",
+            "account": {
+              "kind": "credential",
+              "registry": "polymarket-us credential"
+            },
+            "entry": {
+              "kind": "attestation",
+              "projection": {
+                "kind": "stated",
+                "code": {
+                  "registry": "quantity",
+                  "code": "withdrawable"
+                }
+              },
+              "asset": {
+                "kind": "stated",
+                "code": {
+                  "registry": "asset",
+                  "code": "USD"
+                }
+              },
+              "valuationBasis": {
+                "kind": "stated",
+                "code": {
+                  "registry": "quantity",
+                  "code": "cash"
+                }
+              },
+              "value": {
+                "kind": "input",
+                "binding": "withdrawable"
+              },
+              "inUnit": {
+                "numerator": {
+                  "kind": "asset",
+                  "asset": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "asset",
+                      "code": "USD"
+                    }
+                  }
+                },
+                "denominator": null
+              },
+              "prospectiveAct": null
+            }
+          }
+        }
+      ]
     },
     {
       "rowId": {

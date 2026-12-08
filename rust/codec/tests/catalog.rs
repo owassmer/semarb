@@ -9,13 +9,16 @@
 //! (This file makes an `Arrived` outside `intake` because the builder of the exchange tree and
 //! the compiler of its shape are both here, and this is what holds them together.)
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use codec::rows_description::LoadedCatalog;
 use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading, Stamp, Writer};
-use exact::num::Mag;
+use exact::history::{KeeperEntry, Written};
+use exact::num::{Mag, PosMag, Sign, Q};
 use exact::opt::Opt;
+use exact::schema::PostingTarget;
 use exact::text::Text;
 use exact::tree::{Member, Node, Segment};
 
@@ -81,9 +84,7 @@ fn reply(
     body: Node,
     with_record: bool,
 ) -> Establishes {
-    let mut node =
-        codec::tree::http_exchange_node(41, "GET", target, None, 200, headers, Some(body))
-            .expect("an exchange");
+    let mut node = exchange(target, headers, body);
     if !with_record {
         if let Node::Object { members } = &mut node {
             for m in members.iter_mut() {
@@ -95,21 +96,38 @@ fn reply(
             }
         }
     }
+    received(catalog, origin, channel, node, Opt::None)
+}
+
+/// The exchange tree of a reply beside its request, as `intake` builds it.
+fn exchange(target: &str, headers: &[(String, String)], body: Node) -> Node {
+    codec::tree::http_exchange_node(41, "GET", target, None, 200, headers, Some(body))
+        .expect("an exchange")
+}
+
+/// What an exchange received on `channel` establishes, its request signed by the key whose
+/// credential is `credential`, where one signed it.
+fn received(
+    catalog: &LoadedCatalog,
+    origin: &str,
+    channel: &str,
+    node: Node,
+    credential: Opt<Text>,
+) -> Establishes {
     catalog.establishes(&Arrived::from_delivered(
         Mag::from_u64(42),
         Flow::Received {
             origin: Text::from_bytes(origin.as_bytes()),
             channel: Text::from_bytes(channel.as_bytes()),
         },
-        // Nothing here reads when the record happened or which run wrote it, and nobody signed
-        // it.
+        // Nothing here reads when the record happened or which run wrote it.
         Stamp {
             wall_ns: Mag::from_u64(0),
             monotonic_ns: Mag::from_u64(0),
         },
         a_writer(),
         Opt::None,
-        Opt::None,
+        credential,
         Projected::Tree { root: node },
     ))
 }
@@ -503,14 +521,58 @@ fn pmus_s_balances_depart_from_its_schema_as_its_capture_proves() {
 /// does not state, are as it describes them.
 #[test]
 fn pmus_s_account_capture_is_as_its_documents_describe_it() {
-    let capture = root().join("rows/evidence/captures/20261205T073848Z");
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(capture.join("manifest.json")).expect("manifest"))
-            .expect("the manifest is JSON");
     let full = full_catalog();
     let pure = catalog();
     let mut read = 0;
     let mut failed: Vec<String> = Vec::new();
+    for captured in pmus_capture() {
+        for (name, catalog) in [("full", &full), ("pure", &pure)] {
+            let body = body_of(catalog, "polymarket-us", &captured.channel, &captured.bytes);
+            let got = reply(
+                catalog,
+                "polymarket-us",
+                &captured.channel,
+                &captured.target,
+                &[],
+                body,
+                true,
+            );
+            let departs =
+                name == "pure" && captured.channel == "api.polymarket.us/v1/account/balances";
+            if matches!(got, Establishes::What { .. }) == departs {
+                let mut why = said(&got);
+                why.truncate(300);
+                failed.push(format!("{name} {}: {why}", captured.file));
+            }
+        }
+        read += 1;
+    }
+    assert_eq!(read, 74, "the capture's PMUS replies");
+    let first: Vec<&String> = failed.iter().take(5).collect();
+    assert!(
+        failed.is_empty(),
+        "{} replies, the first: {first:#?}",
+        failed.len()
+    );
+}
+
+/// One PMUS reply of the 5 December capture: its file, the channel and target of the read that
+/// fetched it as the capture's manifest records the read, and its body.
+struct Captured {
+    file: String,
+    channel: String,
+    target: String,
+    bytes: Vec<u8>,
+}
+
+/// Every PMUS reply of PMUS's account capture of 5 December 2026
+/// (`rows/evidence/captures/20261205T073848Z`), in the manifest's order.
+fn pmus_capture() -> Vec<Captured> {
+    let capture = root().join("rows/evidence/captures/20261205T073848Z");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(capture.join("manifest.json")).expect("manifest"))
+            .expect("the manifest is JSON");
+    let mut replies = Vec::new();
     for entry in manifest["entries"].as_array().expect("entries") {
         let file = entry["file"].as_str().expect("file");
         if Path::new(file).parent() != Some(Path::new("pmus")) {
@@ -534,26 +596,186 @@ fn pmus_s_account_capture_is_as_its_documents_describe_it() {
         } else {
             format!("{path}?{}", query.join("&"))
         };
-        let channel = format!("api.polymarket.us{path}");
-        let bytes = fs::read(capture.join(file)).expect("a reply's body");
-        for (name, catalog) in [("full", &full), ("pure", &pure)] {
-            let body = body_of(catalog, "polymarket-us", &channel, &bytes);
-            let got = reply(catalog, "polymarket-us", &channel, &target, &[], body, true);
-            let departs = name == "pure" && path == "/v1/account/balances";
-            if matches!(got, Establishes::What { .. }) == departs {
-                let mut why = said(&got);
-                why.truncate(300);
-                failed.push(format!("{name} {file}: {why}"));
-            }
-        }
-        read += 1;
+        replies.push(Captured {
+            file: file.to_owned(),
+            channel: format!("api.polymarket.us{path}"),
+            target,
+            bytes: fs::read(capture.join(file)).expect("a reply's body"),
+        });
     }
-    assert_eq!(read, 74, "the capture's PMUS replies");
-    let first: Vec<&String> = failed.iter().take(5).collect();
+    replies
+}
+
+/// The credential the tie's replies are read under: the lowercase-hex SPKI digest of a key this
+/// test states. The capture records no key, so the account its replies name is this statement, the
+/// same in every reply; the law held is the account's, whichever key names it.
+const PMUS_KEY: &str = "4e1c2d7a90b35f68c1d0e2a7b9f4c3d5e6a7b8c9d0e1f2a3b4c5d6e7f8091a2b";
+
+/// What the keeper of an account writes across replies, each entry counted once under the key it
+/// is filed by: the postings to the balance by key, the attestations by what they project, the
+/// accounts named, and each key written with two amounts.
+struct Kept {
+    postings: BTreeMap<FiledUnder, Q>,
+    attested: BTreeMap<String, Q>,
+    accounts: BTreeMap<String, usize>,
+    conflicts: Vec<String>,
+}
+
+/// The key an entry is filed under: its registry and its code, each whole.
+type FiledUnder = (String, String);
+
+fn utf8(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Read one captured reply under the catalog the desk reads, signed by the test's key, and keep
+/// what PMUS's keeper writes in it.
+fn keep(kept: &mut Kept, catalog: &LoadedCatalog, captured: &Captured) {
+    let body = body_of(catalog, "polymarket-us", &captured.channel, &captured.bytes);
+    let got = received(
+        catalog,
+        "polymarket-us",
+        &captured.channel,
+        exchange(&captured.target, &[], body),
+        Opt::Some {
+            value: Text::from_bytes(PMUS_KEY.as_bytes()),
+        },
+    );
+    let Establishes::What { assertions } = got else {
+        panic!("{}: {}", captured.file, said(&got));
+    };
+    for assertion in &assertions {
+        let occurrence = assertion.occurrence();
+        let Written::Keeper { account, entry } = &occurrence.written else {
+            continue;
+        };
+        let named = format!(
+            "{}|{}",
+            utf8(account.id().registry()),
+            utf8(account.id().code())
+        );
+        *kept.accounts.entry(named).or_insert(0) += 1;
+        let key: FiledUnder = (
+            utf8(occurrence.key.id.registry()),
+            utf8(occurrence.key.id.code()),
+        );
+        match entry {
+            KeeperEntry::Posting {
+                amount,
+                target: PostingTarget::Balance,
+                ..
+            } => match kept.postings.get(&key) {
+                Some(held) if held != amount => kept.conflicts.push(format!("{} {}", key.0, key.1)),
+                Some(_) => {}
+                None => {
+                    kept.postings.insert(key, amount.clone());
+                }
+            },
+            KeeperEntry::Attestation {
+                projection, value, ..
+            } => {
+                kept.attested
+                    .insert(utf8(projection.id().code()), value.clone());
+            }
+            KeeperEntry::Posting { .. } | KeeperEntry::Entitlement { .. } => {}
+        }
+    }
+}
+
+/// PMUS's account, read from its own replies, ties to its own balance to the last digit it
+/// states. Across the 74 replies of the 5 December capture, read as signed by one key, the
+/// keeper's postings are each trade's notional and its commission apart (1,258 of each), each
+/// resolution's settlement (154), and each balance change (6, the pending deposit by its
+/// advance), and they sum to the balance PMUS attests, 155.4499, with nothing left over. Buying
+/// power and the withdrawable cash are attested as their own projections. A replay books
+/// nothing twice, since each entry is filed under its key. The control is the reading by status
+/// alone, which leaves the pending deposit's advance out: the balance is then exactly 10 above
+/// the postings.
+#[test]
+fn pmus_s_account_ties_to_its_own_balance() {
+    let catalog = full_catalog();
+    let replies = pmus_capture();
+    let mut kept = Kept {
+        postings: BTreeMap::new(),
+        attested: BTreeMap::new(),
+        accounts: BTreeMap::new(),
+        conflicts: Vec::new(),
+    };
+    for captured in &replies {
+        keep(&mut kept, &catalog, captured);
+    }
+    let once = kept.postings.len();
+    for captured in &replies {
+        keep(&mut kept, &catalog, captured);
+    }
+    assert_eq!(kept.postings.len(), once, "a replay booked a posting twice");
+    let first: Vec<&String> = kept.conflicts.iter().take(5).collect();
     assert!(
-        failed.is_empty(),
-        "{} replies, the first: {first:#?}",
-        failed.len()
+        kept.conflicts.is_empty(),
+        "{} keys written with two amounts, the first: {first:?}",
+        kept.conflicts.len()
+    );
+    let accounts: Vec<&String> = kept.accounts.keys().collect();
+    assert_eq!(
+        accounts,
+        vec![&format!("polymarket-us credential|{PMUS_KEY}")],
+        "the one account the key names"
+    );
+    let mut by_registry: BTreeMap<&str, usize> = BTreeMap::new();
+    for (registry, _) in kept.postings.keys() {
+        *by_registry.entry(registry.as_str()).or_insert(0) += 1;
+    }
+    let counted: Vec<(&str, usize)> = by_registry.into_iter().collect();
+    assert_eq!(
+        counted,
+        vec![
+            ("polymarket-us balance change", 6),
+            ("polymarket-us resolution", 154),
+            ("polymarket-us trade", 1258),
+            ("polymarket-us trade fee", 1258),
+        ]
+    );
+    let balance = kept.attested.get("balance").expect("the balance attested");
+    let stated = Q::from_u64_ratio(
+        Sign::Pos,
+        1_554_499,
+        PosMag::from_u64(10_000).expect("positive"),
+    );
+    assert!(*balance == stated, "PMUS attests 155.4499");
+    for projection in ["buying power", "withdrawable"] {
+        assert!(
+            kept.attested.contains_key(projection),
+            "{projection} attested apart"
+        );
+    }
+    let posted = kept
+        .postings
+        .values()
+        .fold(Q::zero(), |sum, amount| sum.add(amount));
+    assert!(
+        balance.sub(&posted).is_zero(),
+        "the postings miss the attested balance"
+    );
+    let changes: Vec<&String> = kept
+        .postings
+        .keys()
+        .filter(|(registry, _)| registry == "polymarket-us balance change")
+        .map(|(_, code)| code)
+        .collect();
+    let pending: FiledUnder = (
+        "polymarket-us balance change".to_owned(),
+        "12:E3RJW2YG001R".to_owned(),
+    );
+    let Some(advance) = kept.postings.get(&pending) else {
+        panic!("the pending deposit's advance, among {changes:?}");
+    };
+    let by_status_alone = posted.sub(advance);
+    assert!(
+        balance
+            .sub(&by_status_alone)
+            .sub(&Q::from_u64(10))
+            .is_zero(),
+        "without its advance the balance is 10 above the postings"
     );
 }
 
