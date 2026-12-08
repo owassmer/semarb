@@ -22,14 +22,14 @@ set_option maxRecDepth 2048
 namespace exact
 
 /-- [exact::amount::{impl core::clone::Clone for exact::amount::Rounding}::clone]:
-    Source: 'exact/src/amount.rs', lines 38:9-38:14
+    Source: 'exact/src/amount.rs', lines 42:9-42:14
     Visibility: public -/
 def amount.Rounding.Insts.CoreCloneClone.clone
   (self : amount.Rounding) : Result amount.Rounding := do
   ok self
 
 /-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::Rounding}]
-    Source: 'exact/src/amount.rs', lines 38:9-38:14 -/
+    Source: 'exact/src/amount.rs', lines 42:9-42:14 -/
 @[reducible]
 def amount.Rounding.Insts.CoreCloneClone : core.clone.Clone amount.Rounding
   := {
@@ -37,7 +37,7 @@ def amount.Rounding.Insts.CoreCloneClone : core.clone.Clone amount.Rounding
 }
 
 /-- Trait implementation: [exact::amount::{impl core::marker::Copy for exact::amount::Rounding}]
-    Source: 'exact/src/amount.rs', lines 38:16-38:20 -/
+    Source: 'exact/src/amount.rs', lines 42:16-42:20 -/
 @[reducible]
 def amount.Rounding.Insts.CoreMarkerCopy : core.marker.Copy amount.Rounding
   := {
@@ -45,7 +45,7 @@ def amount.Rounding.Insts.CoreMarkerCopy : core.marker.Copy amount.Rounding
 }
 
 /-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::Rounding> for exact::amount::Rounding}::eq]:
-    Source: 'exact/src/amount.rs', lines 38:22-38:31
+    Source: 'exact/src/amount.rs', lines 42:22-42:31
     Visibility: public -/
 def amount.Rounding.Insts.CoreCmpPartialEqRounding.eq
   (self : amount.Rounding) (other : amount.Rounding) : Result Bool := do
@@ -54,7 +54,7 @@ def amount.Rounding.Insts.CoreCmpPartialEqRounding.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::Rounding> for exact::amount::Rounding}]
-    Source: 'exact/src/amount.rs', lines 38:22-38:31 -/
+    Source: 'exact/src/amount.rs', lines 42:22-42:31 -/
 @[reducible]
 def amount.Rounding.Insts.CoreCmpPartialEqRounding : core.cmp.PartialEq
   amount.Rounding amount.Rounding := {
@@ -62,14 +62,14 @@ def amount.Rounding.Insts.CoreCmpPartialEqRounding : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::Rounding}]
-    Source: 'exact/src/amount.rs', lines 38:22-38:31 -/
+    Source: 'exact/src/amount.rs', lines 42:22-42:31 -/
 @[reducible]
 def amount.Rounding.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq amount.Rounding := {
 }
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::Rounding}]
-    Source: 'exact/src/amount.rs', lines 38:33-38:35 -/
+    Source: 'exact/src/amount.rs', lines 42:33-42:35 -/
 @[reducible]
 impl_def amount.Rounding.Insts.CoreCmpEq : core.cmp.Eq amount.Rounding := {
   partialEqInst := amount.Rounding.Insts.CoreCmpPartialEqRounding
@@ -78,7 +78,7 @@ impl_def amount.Rounding.Insts.CoreCmpEq : core.cmp.Eq amount.Rounding := {
 }
 
 /-- [exact::amount::{exact::amount::Rounding}::goes_up]:
-    Source: 'exact/src/amount.rs', lines 53:4-70:5 -/
+    Source: 'exact/src/amount.rs', lines 57:4-74:5 -/
 def amount.Rounding.goes_up
   (self : amount.Rounding) (part : num.Part) (floor_is_even : Bool) :
   Result Bool
@@ -1481,7 +1481,7 @@ def num.Int.is_even (self : num.Int) : Result Bool := do
                         num.Mag.is_even m
 
 /-- [exact::amount::{exact::amount::Rounding}::apply]:
-    Source: 'exact/src/amount.rs', lines 73:4-81:5
+    Source: 'exact/src/amount.rs', lines 77:4-85:5
     Visibility: public -/
 def amount.Rounding.apply
   (self : amount.Rounding) (quantum : num.PosQ) (x : num.Q) :
@@ -1498,14 +1498,14 @@ def amount.Rounding.apply
   num.Q.scaled q1 num.Sign.Pos quantum
 
 /-- [exact::amount::{impl core::clone::Clone for exact::amount::LegCombine}::clone]:
-    Source: 'exact/src/amount.rs', lines 85:9-85:14
+    Source: 'exact/src/amount.rs', lines 89:9-89:14
     Visibility: public -/
 def amount.LegCombine.Insts.CoreCloneClone.clone
   (self : amount.LegCombine) : Result amount.LegCombine := do
   ok self
 
 /-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::LegCombine}]
-    Source: 'exact/src/amount.rs', lines 85:9-85:14 -/
+    Source: 'exact/src/amount.rs', lines 89:9-89:14 -/
 @[reducible]
 def amount.LegCombine.Insts.CoreCloneClone : core.clone.Clone amount.LegCombine
   := {
@@ -1513,7 +1513,7 @@ def amount.LegCombine.Insts.CoreCloneClone : core.clone.Clone amount.LegCombine
 }
 
 /-- Trait implementation: [exact::amount::{impl core::marker::Copy for exact::amount::LegCombine}]
-    Source: 'exact/src/amount.rs', lines 85:16-85:20 -/
+    Source: 'exact/src/amount.rs', lines 89:16-89:20 -/
 @[reducible]
 def amount.LegCombine.Insts.CoreMarkerCopy : core.marker.Copy amount.LegCombine
   := {
@@ -1521,7 +1521,7 @@ def amount.LegCombine.Insts.CoreMarkerCopy : core.marker.Copy amount.LegCombine
 }
 
 /-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::LegCombine> for exact::amount::LegCombine}::eq]:
-    Source: 'exact/src/amount.rs', lines 85:22-85:31
+    Source: 'exact/src/amount.rs', lines 89:22-89:31
     Visibility: public -/
 def amount.LegCombine.Insts.CoreCmpPartialEqLegCombine.eq
   (self : amount.LegCombine) (other : amount.LegCombine) : Result Bool := do
@@ -1530,7 +1530,7 @@ def amount.LegCombine.Insts.CoreCmpPartialEqLegCombine.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::LegCombine> for exact::amount::LegCombine}]
-    Source: 'exact/src/amount.rs', lines 85:22-85:31 -/
+    Source: 'exact/src/amount.rs', lines 89:22-89:31 -/
 @[reducible]
 def amount.LegCombine.Insts.CoreCmpPartialEqLegCombine : core.cmp.PartialEq
   amount.LegCombine amount.LegCombine := {
@@ -1538,14 +1538,14 @@ def amount.LegCombine.Insts.CoreCmpPartialEqLegCombine : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::LegCombine}]
-    Source: 'exact/src/amount.rs', lines 85:22-85:31 -/
+    Source: 'exact/src/amount.rs', lines 89:22-89:31 -/
 @[reducible]
 def amount.LegCombine.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq amount.LegCombine := {
 }
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::LegCombine}]
-    Source: 'exact/src/amount.rs', lines 85:33-85:35 -/
+    Source: 'exact/src/amount.rs', lines 89:33-89:35 -/
 @[reducible]
 impl_def amount.LegCombine.Insts.CoreCmpEq : core.cmp.Eq amount.LegCombine := {
   partialEqInst := amount.LegCombine.Insts.CoreCmpPartialEqLegCombine
@@ -1702,7 +1702,7 @@ def num.Q.min (self : num.Q) (other : num.Q) : Result num.Q := do
   | num.Cmp.Greater => num.Q.Insts.CoreCloneClone.clone other
 
 /-- [exact::amount::{exact::amount::LegCombine}::step]:
-    Source: 'exact/src/amount.rs', lines 94:4-101:5
+    Source: 'exact/src/amount.rs', lines 98:4-105:5
     Visibility: public -/
 def amount.LegCombine.step
   (self : amount.LegCombine) (acc : num.Q) (x : num.Q) : Result num.Q := do
@@ -1713,7 +1713,7 @@ def amount.LegCombine.step
   | amount.LegCombine.Greatest => num.Q.max acc x
 
 /-- [exact::amount::{exact::amount::LegCombine}::fold]: loop body 0:
-    Source: 'exact/src/amount.rs', lines 110:8-113:9
+    Source: 'exact/src/amount.rs', lines 114:8-117:9
     Visibility: public -/
 @[rust_loop_body]
 def amount.LegCombine.fold_loop.body
@@ -1731,7 +1731,7 @@ def amount.LegCombine.fold_loop.body
   else ok (done acc)
 
 /-- [exact::amount::{exact::amount::LegCombine}::fold]: loop 0:
-    Source: 'exact/src/amount.rs', lines 110:8-113:9
+    Source: 'exact/src/amount.rs', lines 114:8-117:9
     Visibility: public -/
 @[rust_loop]
 def amount.LegCombine.fold_loop
@@ -1744,7 +1744,7 @@ def amount.LegCombine.fold_loop
     (acc, i)
 
 /-- [exact::amount::{exact::amount::LegCombine}::fold]:
-    Source: 'exact/src/amount.rs', lines 104:4-115:5
+    Source: 'exact/src/amount.rs', lines 108:4-119:5
     Visibility: public -/
 def amount.LegCombine.fold
   (self : amount.LegCombine) (empty_value : num.Q) (items : Slice num.Q) :
@@ -1758,91 +1758,8 @@ def amount.LegCombine.fold
     let acc ← num.Q.Insts.CoreCloneClone.clone q
     amount.LegCombine.fold_loop self items acc 1#usize
 
-/-- [exact::text::{impl core::clone::Clone for exact::text::Text}::clone]:
-    Source: 'exact/src/text.rs', lines 10:9-10:14
-    Visibility: public -/
-def text.Text.Insts.CoreCloneClone.clone
-  (self : text.Text) : Result text.Text := do
-  let v ← alloc.vec.CloneVec.clone core.clone.CloneU8 self.bytes
-  ok { bytes := v }
-
-/-- [exact::name::{impl core::clone::Clone for exact::name::Scoped}::clone]:
-    Source: 'exact/src/name.rs', lines 21:9-21:14
-    Visibility: public -/
-def name.Scoped.Insts.CoreCloneClone.clone
-  (self : name.Scoped) : Result name.Scoped := do
-  let t ← text.Text.Insts.CoreCloneClone.clone self.registry
-  let t1 ← text.Text.Insts.CoreCloneClone.clone self.code
-  ok { registry := t, code := t1 }
-
-/-- [exact::name::{impl core::clone::Clone for exact::name::Asset}::clone]:
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
-    Visibility: public -/
-def name.Asset.Insts.CoreCloneClone.clone
-  (self : name.Asset) : Result name.Asset := do
-  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
-  ok { id := s }
-
-/-- [exact::unit::{impl core::clone::Clone for exact::unit::Base}::clone]:
-    Source: 'exact/src/unit.rs', lines 98:9-98:14
-    Visibility: public -/
-def unit.Base.Insts.CoreCloneClone.clone
-  (self : unit.Base) : Result unit.Base := do
-  match self with
-  | unit.Base.Asset __self_0 =>
-    let a ← name.Asset.Insts.CoreCloneClone.clone __self_0
-    ok (unit.Base.Asset a)
-  | unit.Base.Nanoseconds => ok unit.Base.Nanoseconds
-  | unit.Base.Probability => ok unit.Base.Probability
-
-/-- [exact::unit::{impl core::clone::Clone for exact::unit::Factor}::clone]:
-    Source: 'exact/src/unit.rs', lines 130:9-130:14
-    Visibility: public -/
-def unit.Factor.Insts.CoreCloneClone.clone
-  (self : unit.Factor) : Result unit.Factor := do
-  let b ← unit.Base.Insts.CoreCloneClone.clone self.base
-  let i ← lift (core.clone.impls.CloneUsize.clone self.power)
-  ok { base := b, power := i }
-
-/-- Trait implementation: [exact::unit::{impl core::clone::Clone for exact::unit::Factor}]
-    Source: 'exact/src/unit.rs', lines 130:9-130:14 -/
-@[reducible]
-def unit.Factor.Insts.CoreCloneClone : core.clone.Clone unit.Factor := {
-  clone := unit.Factor.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::unit::{impl core::clone::Clone for exact::unit::Shape}::clone]:
-    Source: 'exact/src/unit.rs', lines 138:9-138:14
-    Visibility: public -/
-def unit.Shape.Insts.CoreCloneClone.clone
-  (self : unit.Shape) : Result unit.Shape := do
-  let v ← alloc.vec.CloneVec.clone unit.Factor.Insts.CoreCloneClone self.over
-  let v1 ←
-    alloc.vec.CloneVec.clone unit.Factor.Insts.CoreCloneClone self.under
-  ok { over := v, under := v1 }
-
-/-- [exact::amount::{impl core::clone::Clone for exact::amount::Dimensioned}::clone]:
-    Source: 'exact/src/amount.rs', lines 129:9-129:14
-    Visibility: public -/
-def amount.Dimensioned.Insts.CoreCloneClone.clone
-  (self : amount.Dimensioned) : Result amount.Dimensioned := do
-  match self with
-  | amount.Dimensioned.Of __self_0 =>
-    let s ← unit.Shape.Insts.CoreCloneClone.clone __self_0
-    ok (amount.Dimensioned.Of s)
-  | amount.Dimensioned.Unequal => ok amount.Dimensioned.Unequal
-  | amount.Dimensioned.Unknown => ok amount.Dimensioned.Unknown
-
-/-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::Dimensioned}]
-    Source: 'exact/src/amount.rs', lines 129:9-129:14 -/
-@[reducible]
-def amount.Dimensioned.Insts.CoreCloneClone : core.clone.Clone
-  amount.Dimensioned := {
-  clone := amount.Dimensioned.Insts.CoreCloneClone.clone
-}
-
 /-- [exact::amount::{impl core::clone::Clone for exact::amount::ScalarExpr<I>}::clone]:
-    Source: 'exact/src/amount.rs', lines 140:9-140:14
+    Source: 'exact/src/amount.rs', lines 133:9-133:14
     Visibility: public -/
 def amount.ScalarExpr.Insts.CoreCloneClone.clone
   {I : Type _} (corecloneCloneInst : core.clone.Clone I)
@@ -1911,7 +1828,7 @@ def amount.ScalarExpr.Insts.CoreCloneClone.clone
 partial_fixpoint
 
 /-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::ScalarExpr<I>}]
-    Source: 'exact/src/amount.rs', lines 140:9-140:14 -/
+    Source: 'exact/src/amount.rs', lines 133:9-133:14 -/
 @[reducible]
 def amount.ScalarExpr.Insts.CoreCloneClone {I : Type _} (corecloneCloneInst :
   core.clone.Clone I) : core.clone.Clone (amount.ScalarExpr I) := {
@@ -2027,7 +1944,7 @@ def num.Q.Insts.CoreCmpPartialEqQ : core.cmp.PartialEq num.Q num.Q := {
 }
 
 /-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::ScalarExpr<I>> for exact::amount::ScalarExpr<I>}::eq]:
-    Source: 'exact/src/amount.rs', lines 140:16-140:25
+    Source: 'exact/src/amount.rs', lines 133:16-133:25
     Visibility: public -/
 def amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
   {I : Type _} (corecmpPartialEqInst : core.cmp.PartialEq I I)
@@ -2245,7 +2162,7 @@ def amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr.eq
 partial_fixpoint
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::ScalarExpr<I>> for exact::amount::ScalarExpr<I>}]
-    Source: 'exact/src/amount.rs', lines 140:16-140:25 -/
+    Source: 'exact/src/amount.rs', lines 133:16-133:25 -/
 @[reducible]
 def amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr {I : Type _}
   (corecmpPartialEqInst : core.cmp.PartialEq I I) : core.cmp.PartialEq
@@ -2255,7 +2172,7 @@ def amount.ScalarExpr.Insts.CoreCmpPartialEqScalarExpr {I : Type _}
 }
 
 /-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::ScalarExpr<I>}]
-    Source: 'exact/src/amount.rs', lines 140:16-140:25 -/
+    Source: 'exact/src/amount.rs', lines 133:16-133:25 -/
 @[reducible]
 def amount.ScalarExpr.Insts.CoreMarkerStructuralPartialEq {I : Type _}
   (corecmpPartialEqInst : core.cmp.PartialEq I I) :
@@ -2263,7 +2180,7 @@ def amount.ScalarExpr.Insts.CoreMarkerStructuralPartialEq {I : Type _}
 }
 
 /-- [exact::amount::{impl core::cmp::Eq for exact::amount::ScalarExpr<I>}::assert_fields_are_eq]:
-    Source: 'exact/src/amount.rs', lines 140:27-140:29
+    Source: 'exact/src/amount.rs', lines 133:27-133:29
     Visibility: public -/
 def amount.ScalarExpr.Insts.CoreCmpEq.assert_fields_are_eq
   {I : Type _} (corecmpEqInst : core.cmp.Eq I) (self : amount.ScalarExpr I) :
@@ -2272,7 +2189,7 @@ def amount.ScalarExpr.Insts.CoreCmpEq.assert_fields_are_eq
   ok ()
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::ScalarExpr<I>}]
-    Source: 'exact/src/amount.rs', lines 140:27-140:29 -/
+    Source: 'exact/src/amount.rs', lines 133:27-133:29 -/
 @[reducible]
 def amount.ScalarExpr.Insts.CoreCmpEq {I : Type _} (corecmpEqInst : core.cmp.Eq
   I) : core.cmp.Eq (amount.ScalarExpr I) := {
@@ -2281,29 +2198,6 @@ def amount.ScalarExpr.Insts.CoreCmpEq {I : Type _} (corecmpEqInst : core.cmp.Eq
   assert_fields_are_eq :=
     amount.ScalarExpr.Insts.CoreCmpEq.assert_fields_are_eq corecmpEqInst
 }
-
-/-- [exact::amount::pair]:
-    Source: 'exact/src/amount.rs', lines 195:0-209:1 -/
-def amount.pair
-  (left : amount.Dimensioned) (right : amount.Dimensioned) :
-  Result amount.Pair
-  := do
-  match left with
-  | amount.Dimensioned.Of left1 =>
-    match right with
-    | amount.Dimensioned.Of right1 => ok (amount.Pair.Both left1 right1)
-    | amount.Dimensioned.Unequal => ok amount.Pair.Unequal
-    | amount.Dimensioned.Unknown => ok amount.Pair.Unknown
-  | amount.Dimensioned.Unequal =>
-    match right with
-    | amount.Dimensioned.Of _ => ok amount.Pair.Unequal
-    | amount.Dimensioned.Unequal => ok amount.Pair.Unequal
-    | amount.Dimensioned.Unknown => ok amount.Pair.Unknown
-  | amount.Dimensioned.Unknown =>
-    match right with
-    | amount.Dimensioned.Of _ => ok amount.Pair.Unknown
-    | amount.Dimensioned.Unequal => ok amount.Pair.Unknown
-    | amount.Dimensioned.Unknown => ok amount.Pair.Unknown
 
 /-- [exact::text::{impl core::cmp::PartialEq<exact::text::Text> for exact::text::Text}::eq]:
     Source: 'exact/src/text.rs', lines 10:16-10:25
@@ -2314,7 +2208,7 @@ def text.Text.Insts.CoreCmpPartialEqText.eq
     other.bytes
 
 /-- [exact::name::{impl core::cmp::PartialEq<exact::name::Scoped> for exact::name::Scoped}::eq]:
-    Source: 'exact/src/name.rs', lines 21:16-21:25
+    Source: 'exact/src/name.rs', lines 24:16-24:25
     Visibility: public -/
 def name.Scoped.Insts.CoreCmpPartialEqScoped.eq
   (self : name.Scoped) (other : name.Scoped) : Result Bool := do
@@ -2324,15 +2218,56 @@ def name.Scoped.Insts.CoreCmpPartialEqScoped.eq
   then text.Text.Insts.CoreCmpPartialEqText.eq self.code other.code
   else ok false
 
+/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Scoped> for exact::name::Scoped}]
+    Source: 'exact/src/name.rs', lines 24:16-24:25 -/
+@[reducible]
+def name.Scoped.Insts.CoreCmpPartialEqScoped : core.cmp.PartialEq name.Scoped
+  name.Scoped := {
+  eq := name.Scoped.Insts.CoreCmpPartialEqScoped.eq
+}
+
+/-- [exact::unit::{impl core::cmp::PartialEq<exact::unit::Called> for exact::unit::Called}::eq]:
+    Source: 'exact/src/unit.rs', lines 106:16-106:25
+    Visibility: public -/
+def unit.Called.Insts.CoreCmpPartialEqCalled.eq
+  (self : unit.Called) (other : unit.Called) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | unit.Called.Code __self_0 =>
+      match other with
+      | unit.Called.Code __arg1_0 =>
+        name.Scoped.Insts.CoreCmpPartialEqScoped.eq __self_0 __arg1_0
+      | unit.Called.At _ _ => fail panic
+    | unit.Called.At __self_0 __self_1 =>
+      match other with
+      | unit.Called.Code _ => fail panic
+      | unit.Called.At __arg1_0 __arg1_1 =>
+        let b ← lift (core.cmp.impls.PartialEqUsize.eq __self_0 __arg1_0)
+        if b
+        then lift (core.cmp.impls.PartialEqUsize.eq __self_1 __arg1_1)
+        else ok false
+  else ok false
+
+/-- Trait implementation: [exact::unit::{impl core::cmp::PartialEq<exact::unit::Called> for exact::unit::Called}]
+    Source: 'exact/src/unit.rs', lines 106:16-106:25 -/
+@[reducible]
+def unit.Called.Insts.CoreCmpPartialEqCalled : core.cmp.PartialEq unit.Called
+  unit.Called := {
+  eq := unit.Called.Insts.CoreCmpPartialEqCalled.eq
+}
+
 /-- [exact::name::{impl core::cmp::PartialEq<exact::name::Asset> for exact::name::Asset}::eq]:
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Asset.Insts.CoreCmpPartialEqAsset.eq
   (self : name.Asset) (other : name.Asset) : Result Bool := do
   name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
 
 /-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Asset> for exact::name::Asset}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Asset.Insts.CoreCmpPartialEqAsset : core.cmp.PartialEq name.Asset
   name.Asset := {
@@ -2340,7 +2275,7 @@ def name.Asset.Insts.CoreCmpPartialEqAsset : core.cmp.PartialEq name.Asset
 }
 
 /-- [exact::unit::{impl core::cmp::PartialEq<exact::unit::Base> for exact::unit::Base}::eq]:
-    Source: 'exact/src/unit.rs', lines 98:16-98:25
+    Source: 'exact/src/unit.rs', lines 116:16-116:25
     Visibility: public -/
 def unit.Base.Insts.CoreCmpPartialEqBase.eq
   (self : unit.Base) (other : unit.Base) : Result Bool := do
@@ -2355,12 +2290,55 @@ def unit.Base.Insts.CoreCmpPartialEqBase.eq
         name.Asset.Insts.CoreCmpPartialEqAsset.eq __self_0 __arg1_0
       | unit.Base.Nanoseconds => ok true
       | unit.Base.Probability => ok true
+      | unit.Base.AssetAt _ _ => ok true
+      | unit.Base.SubjectPrice => ok true
+      | unit.Base.SubjectQuantity => ok true
+      | unit.Base.Named _ => ok true
+      | unit.Base.PriceOf _ => ok true
     | unit.Base.Nanoseconds => ok true
     | unit.Base.Probability => ok true
+    | unit.Base.AssetAt __self_0 __self_1 =>
+      match other with
+      | unit.Base.Asset _ => ok true
+      | unit.Base.Nanoseconds => ok true
+      | unit.Base.Probability => ok true
+      | unit.Base.AssetAt __arg1_0 __arg1_1 =>
+        let b ← lift (core.cmp.impls.PartialEqUsize.eq __self_0 __arg1_0)
+        if b
+        then lift (core.cmp.impls.PartialEqUsize.eq __self_1 __arg1_1)
+        else ok false
+      | unit.Base.SubjectPrice => ok true
+      | unit.Base.SubjectQuantity => ok true
+      | unit.Base.Named _ => ok true
+      | unit.Base.PriceOf _ => ok true
+    | unit.Base.SubjectPrice => ok true
+    | unit.Base.SubjectQuantity => ok true
+    | unit.Base.Named __self_0 =>
+      match other with
+      | unit.Base.Asset _ => ok true
+      | unit.Base.Nanoseconds => ok true
+      | unit.Base.Probability => ok true
+      | unit.Base.AssetAt _ _ => ok true
+      | unit.Base.SubjectPrice => ok true
+      | unit.Base.SubjectQuantity => ok true
+      | unit.Base.Named __arg1_0 =>
+        unit.Called.Insts.CoreCmpPartialEqCalled.eq __self_0 __arg1_0
+      | unit.Base.PriceOf _ => ok true
+    | unit.Base.PriceOf __self_0 =>
+      match other with
+      | unit.Base.Asset _ => ok true
+      | unit.Base.Nanoseconds => ok true
+      | unit.Base.Probability => ok true
+      | unit.Base.AssetAt _ _ => ok true
+      | unit.Base.SubjectPrice => ok true
+      | unit.Base.SubjectQuantity => ok true
+      | unit.Base.Named _ => ok true
+      | unit.Base.PriceOf __arg1_0 =>
+        unit.Called.Insts.CoreCmpPartialEqCalled.eq __self_0 __arg1_0
   else ok false
 
 /-- [exact::unit::power_where]:
-    Source: 'exact/src/unit.rs', lines 149:0-155:1 -/
+    Source: 'exact/src/unit.rs', lines 186:0-192:1 -/
 def unit.power_where
   (factor : unit.Factor) (base : unit.Base) (otherwise : Std.Usize) :
   Result Std.Usize
@@ -2371,7 +2349,7 @@ def unit.power_where
   else ok otherwise
 
 /-- [exact::unit::power_in]: loop body 0:
-    Source: 'exact/src/unit.rs', lines 161:4-164:5 -/
+    Source: 'exact/src/unit.rs', lines 198:4-201:5 -/
 @[rust_loop_body]
 def unit.power_in_loop.body
   (factors : Slice unit.Factor) (base : unit.Base) (power : Std.Usize)
@@ -2388,7 +2366,7 @@ def unit.power_in_loop.body
   else ok (done power)
 
 /-- [exact::unit::power_in]: loop 0:
-    Source: 'exact/src/unit.rs', lines 161:4-164:5 -/
+    Source: 'exact/src/unit.rs', lines 198:4-201:5 -/
 @[rust_loop]
 def unit.power_in_loop
   (factors : Slice unit.Factor) (base : unit.Base) (power : Std.Usize)
@@ -2400,14 +2378,14 @@ def unit.power_in_loop
     (power, i)
 
 /-- [exact::unit::power_in]:
-    Source: 'exact/src/unit.rs', lines 158:0-166:1 -/
+    Source: 'exact/src/unit.rs', lines 195:0-203:1 -/
 @[reducible]
 def unit.power_in
   (factors : Slice unit.Factor) (base : unit.Base) : Result Std.Usize := do
   unit.power_in_loop factors base 0#usize 0#usize
 
 /-- [exact::unit::and_within]:
-    Source: 'exact/src/unit.rs', lines 227:0-233:1 -/
+    Source: 'exact/src/unit.rs', lines 264:0-270:1 -/
 def unit.and_within
   (so_far : Bool) (factor : unit.Factor) (others : Slice unit.Factor) :
   Result Bool
@@ -2418,7 +2396,7 @@ def unit.and_within
   else ok false
 
 /-- [exact::unit::within]: loop body 0:
-    Source: 'exact/src/unit.rs', lines 239:4-242:5 -/
+    Source: 'exact/src/unit.rs', lines 276:4-279:5 -/
 @[rust_loop_body]
 def unit.within_loop.body
   (left : Slice unit.Factor) (right : Slice unit.Factor) (all : Bool)
@@ -2435,7 +2413,7 @@ def unit.within_loop.body
   else ok (done all)
 
 /-- [exact::unit::within]: loop 0:
-    Source: 'exact/src/unit.rs', lines 239:4-242:5 -/
+    Source: 'exact/src/unit.rs', lines 276:4-279:5 -/
 @[rust_loop]
 def unit.within_loop
   (left : Slice unit.Factor) (right : Slice unit.Factor) (all : Bool)
@@ -2447,14 +2425,14 @@ def unit.within_loop
     (all, i)
 
 /-- [exact::unit::within]:
-    Source: 'exact/src/unit.rs', lines 236:0-244:1 -/
+    Source: 'exact/src/unit.rs', lines 273:0-281:1 -/
 @[reducible]
 def unit.within
   (left : Slice unit.Factor) (right : Slice unit.Factor) : Result Bool := do
   unit.within_loop left right true 0#usize
 
 /-- [exact::unit::{exact::unit::Shape}::same]:
-    Source: 'exact/src/unit.rs', lines 316:4-321:5
+    Source: 'exact/src/unit.rs', lines 358:4-363:5
     Visibility: public -/
 def unit.Shape.same
   (self : unit.Shape) (other : unit.Shape) : Result Bool := do
@@ -2480,24 +2458,149 @@ def unit.Shape.same
     else ok false
   else ok false
 
-/-- [exact::amount::one_shape]:
-    Source: 'exact/src/amount.rs', lines 212:0-224:1 -/
-def amount.one_shape
-  (left : amount.Dimensioned) (right : amount.Dimensioned) :
-  Result amount.Dimensioned
+/-- [exact::amount::{exact::amount::Dim}::is]:
+    Source: 'exact/src/amount.rs', lines 189:4-194:5
+    Visibility: public -/
+def amount.Dim.is
+  (self : amount.Dim) (expected : unit.Shape) : Result Bool := do
+  match self with
+  | amount.Dim.Any => ok true
+  | amount.Dim.Of shape => unit.Shape.same shape expected
+
+/-- [exact::unit::{exact::unit::Shape}::pure]:
+    Source: 'exact/src/unit.rs', lines 285:4-290:5
+    Visibility: public -/
+def unit.Shape.pure : Result unit.Shape := do
+  ok
+    {
+      over := (alloc.vec.Vec.new unit.Factor),
+      under := (alloc.vec.Vec.new unit.Factor)
+    }
+
+/-- [exact::amount::constant_dim]:
+    Source: 'exact/src/amount.rs', lines 198:0-205:1 -/
+def amount.constant_dim (value : num.Q) : Result amount.Dim := do
+  match value with
+  | num.Q.Zero => ok amount.Dim.Any
+  | num.Q.Of _ _ => let s ← unit.Shape.pure
+                    ok (amount.Dim.Of s)
+
+/-- [exact::amount::input_dim]:
+    Source: 'exact/src/amount.rs', lines 207:0-212:1 -/
+def amount.input_dim
+  (shape : Option unit.Shape) : Result (Option amount.Dim) := do
+  match shape with
+  | none => ok none
+  | some shape1 => ok (some (amount.Dim.Of shape1))
+
+/-- [exact::amount::pair]:
+    Source: 'exact/src/amount.rs', lines 220:0-228:1 -/
+def amount.pair
+  (left : Option amount.Dim) (right : Option amount.Dim) :
+  Result (Option amount.Pair)
   := do
-  let p ← amount.pair left right
-  match p with
-  | amount.Pair.Both left1 right1 =>
-    let b ← unit.Shape.same left1 right1
-    if b
-    then ok (amount.Dimensioned.Of left1)
-    else ok amount.Dimensioned.Unequal
-  | amount.Pair.Unequal => ok amount.Dimensioned.Unequal
-  | amount.Pair.Unknown => ok amount.Dimensioned.Unknown
+  match left with
+  | none => ok none
+  | some left1 =>
+    match right with
+    | none => ok none
+    | some right1 => ok (some { left := left1, right := right1 })
+
+/-- [exact::amount::one_dim]:
+    Source: 'exact/src/amount.rs', lines 231:0-251:1 -/
+def amount.one_dim
+  (left : Option amount.Dim) (right : Option amount.Dim) :
+  Result (Option amount.Dim)
+  := do
+  let o ← amount.pair left right
+  match o with
+  | none => ok none
+  | some both =>
+    match both.left with
+    | amount.Dim.Any => ok (some both.right)
+    | amount.Dim.Of of_left =>
+      match both.right with
+      | amount.Dim.Any => ok (some both.left)
+      | amount.Dim.Of of_right =>
+        let b ← unit.Shape.same of_left of_right
+        if b
+        then ok (some both.left)
+        else ok none
+
+/-- [exact::text::{impl core::clone::Clone for exact::text::Text}::clone]:
+    Source: 'exact/src/text.rs', lines 10:9-10:14
+    Visibility: public -/
+def text.Text.Insts.CoreCloneClone.clone
+  (self : text.Text) : Result text.Text := do
+  let v ← alloc.vec.CloneVec.clone core.clone.CloneU8 self.bytes
+  ok { bytes := v }
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::Scoped}::clone]:
+    Source: 'exact/src/name.rs', lines 24:9-24:14
+    Visibility: public -/
+def name.Scoped.Insts.CoreCloneClone.clone
+  (self : name.Scoped) : Result name.Scoped := do
+  let t ← text.Text.Insts.CoreCloneClone.clone self.registry
+  let t1 ← text.Text.Insts.CoreCloneClone.clone self.code
+  ok { registry := t, code := t1 }
+
+/-- [exact::unit::{impl core::clone::Clone for exact::unit::Called}::clone]:
+    Source: 'exact/src/unit.rs', lines 106:9-106:14
+    Visibility: public -/
+def unit.Called.Insts.CoreCloneClone.clone
+  (self : unit.Called) : Result unit.Called := do
+  match self with
+  | unit.Called.Code __self_0 =>
+    let s ← name.Scoped.Insts.CoreCloneClone.clone __self_0
+    ok (unit.Called.Code s)
+  | unit.Called.At __self_0 __self_1 =>
+    let i ← lift (core.clone.impls.CloneUsize.clone __self_0)
+    let i1 ← lift (core.clone.impls.CloneUsize.clone __self_1)
+    ok (unit.Called.At i i1)
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::Asset}::clone]:
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
+    Visibility: public -/
+def name.Asset.Insts.CoreCloneClone.clone
+  (self : name.Asset) : Result name.Asset := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
+
+/-- [exact::unit::{impl core::clone::Clone for exact::unit::Base}::clone]:
+    Source: 'exact/src/unit.rs', lines 116:9-116:14
+    Visibility: public -/
+def unit.Base.Insts.CoreCloneClone.clone
+  (self : unit.Base) : Result unit.Base := do
+  match self with
+  | unit.Base.Asset __self_0 =>
+    let a ← name.Asset.Insts.CoreCloneClone.clone __self_0
+    ok (unit.Base.Asset a)
+  | unit.Base.Nanoseconds => ok unit.Base.Nanoseconds
+  | unit.Base.Probability => ok unit.Base.Probability
+  | unit.Base.AssetAt __self_0 __self_1 =>
+    let i ← lift (core.clone.impls.CloneUsize.clone __self_0)
+    let i1 ← lift (core.clone.impls.CloneUsize.clone __self_1)
+    ok (unit.Base.AssetAt i i1)
+  | unit.Base.SubjectPrice => ok unit.Base.SubjectPrice
+  | unit.Base.SubjectQuantity => ok unit.Base.SubjectQuantity
+  | unit.Base.Named __self_0 =>
+    let c ← unit.Called.Insts.CoreCloneClone.clone __self_0
+    ok (unit.Base.Named c)
+  | unit.Base.PriceOf __self_0 =>
+    let c ← unit.Called.Insts.CoreCloneClone.clone __self_0
+    ok (unit.Base.PriceOf c)
+
+/-- [exact::unit::{impl core::clone::Clone for exact::unit::Factor}::clone]:
+    Source: 'exact/src/unit.rs', lines 167:9-167:14
+    Visibility: public -/
+def unit.Factor.Insts.CoreCloneClone.clone
+  (self : unit.Factor) : Result unit.Factor := do
+  let b ← unit.Base.Insts.CoreCloneClone.clone self.base
+  let i ← lift (core.clone.impls.CloneUsize.clone self.power)
+  ok { base := b, power := i }
 
 /-- [exact::unit::copied]: loop body 0:
-    Source: 'exact/src/unit.rs', lines 202:4-205:5 -/
+    Source: 'exact/src/unit.rs', lines 239:4-242:5 -/
 @[rust_loop_body]
 def unit.copied_loop.body
   (factors : Slice unit.Factor) (out : alloc.vec.Vec unit.Factor)
@@ -2516,7 +2619,7 @@ def unit.copied_loop.body
   else ok (done out)
 
 /-- [exact::unit::copied]: loop 0:
-    Source: 'exact/src/unit.rs', lines 202:4-205:5 -/
+    Source: 'exact/src/unit.rs', lines 239:4-242:5 -/
 @[rust_loop]
 def unit.copied_loop
   (factors : Slice unit.Factor) (out : alloc.vec.Vec unit.Factor)
@@ -2528,14 +2631,14 @@ def unit.copied_loop
     (out, i)
 
 /-- [exact::unit::copied]:
-    Source: 'exact/src/unit.rs', lines 199:0-207:1 -/
+    Source: 'exact/src/unit.rs', lines 236:0-244:1 -/
 @[reducible]
 def unit.copied
   (factors : Slice unit.Factor) : Result (alloc.vec.Vec unit.Factor) := do
   unit.copied_loop factors (alloc.vec.Vec.new unit.Factor) 0#usize
 
 /-- [exact::unit::{exact::unit::Shape}::inverse]:
-    Source: 'exact/src/unit.rs', lines 256:4-261:5 -/
+    Source: 'exact/src/unit.rs', lines 293:4-298:5 -/
 def unit.Shape.inverse (self : unit.Shape) : Result unit.Shape := do
   let s := alloc.vec.Vec.deref self.under
   let v ← unit.copied s
@@ -2544,7 +2647,7 @@ def unit.Shape.inverse (self : unit.Shape) : Result unit.Shape := do
   ok { over := v, under := v1 }
 
 /-- [exact::unit::kept_unless]:
-    Source: 'exact/src/unit.rs', lines 173:0-180:1 -/
+    Source: 'exact/src/unit.rs', lines 210:0-217:1 -/
 def unit.kept_unless
   (kept : alloc.vec.Vec unit.Factor) (factor : unit.Factor) (base : unit.Base)
   :
@@ -2558,7 +2661,7 @@ def unit.kept_unless
     alloc.vec.Vec.push kept f
 
 /-- [exact::unit::with_power]: loop body 0:
-    Source: 'exact/src/unit.rs', lines 186:4-189:5 -/
+    Source: 'exact/src/unit.rs', lines 223:4-226:5 -/
 @[rust_loop_body]
 def unit.with_power_loop.body
   (factors : Slice unit.Factor) (base : unit.Base)
@@ -2576,7 +2679,7 @@ def unit.with_power_loop.body
   else ok (done out)
 
 /-- [exact::unit::with_power]: loop 0:
-    Source: 'exact/src/unit.rs', lines 186:4-189:5 -/
+    Source: 'exact/src/unit.rs', lines 223:4-226:5 -/
 @[rust_loop]
 def unit.with_power_loop
   (factors : Slice unit.Factor) (base : unit.Base)
@@ -2588,7 +2691,7 @@ def unit.with_power_loop
     (out, i)
 
 /-- [exact::unit::with_power]:
-    Source: 'exact/src/unit.rs', lines 183:0-197:1 -/
+    Source: 'exact/src/unit.rs', lines 220:0-234:1 -/
 def unit.with_power
   (factors : Slice unit.Factor) (base : unit.Base) (power : Std.Usize) :
   Result (alloc.vec.Vec unit.Factor)
@@ -2602,7 +2705,7 @@ def unit.with_power
   else ok out
 
 /-- [exact::unit::multiplied]:
-    Source: 'exact/src/unit.rs', lines 211:0-224:1 -/
+    Source: 'exact/src/unit.rs', lines 248:0-261:1 -/
 def unit.multiplied
   (over : Slice unit.Factor) (under : Slice unit.Factor) (base : unit.Base) :
   Result unit.Shape
@@ -2622,7 +2725,7 @@ def unit.multiplied
     ok { over := v, under := v1 }
 
 /-- [exact::unit::{exact::unit::Shape}::by_base]:
-    Source: 'exact/src/unit.rs', lines 264:4-270:5 -/
+    Source: 'exact/src/unit.rs', lines 306:4-312:5 -/
 def unit.Shape.by_base
   (self : unit.Shape) (base : unit.Base) (on_top : Bool) :
   Result unit.Shape
@@ -2638,8 +2741,25 @@ def unit.Shape.by_base
     let s2 ← unit.multiplied s s1 base
     unit.Shape.inverse s2
 
+/-- Trait implementation: [exact::unit::{impl core::clone::Clone for exact::unit::Factor}]
+    Source: 'exact/src/unit.rs', lines 167:9-167:14 -/
+@[reducible]
+def unit.Factor.Insts.CoreCloneClone : core.clone.Clone unit.Factor := {
+  clone := unit.Factor.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::unit::{impl core::clone::Clone for exact::unit::Shape}::clone]:
+    Source: 'exact/src/unit.rs', lines 175:9-175:14
+    Visibility: public -/
+def unit.Shape.Insts.CoreCloneClone.clone
+  (self : unit.Shape) : Result unit.Shape := do
+  let v ← alloc.vec.CloneVec.clone unit.Factor.Insts.CoreCloneClone self.over
+  let v1 ←
+    alloc.vec.CloneVec.clone unit.Factor.Insts.CoreCloneClone self.under
+  ok { over := v, under := v1 }
+
 /-- [exact::unit::{exact::unit::Shape}::by_factor]: loop body 0:
-    Source: 'exact/src/unit.rs', lines 285:8-288:9 -/
+    Source: 'exact/src/unit.rs', lines 327:8-330:9 -/
 @[rust_loop_body]
 def unit.Shape.by_factor_loop.body
   (factor : unit.Factor) (on_top : Bool) (shape : unit.Shape) (k : Std.Usize) :
@@ -2653,7 +2773,7 @@ def unit.Shape.by_factor_loop.body
   else ok (done shape)
 
 /-- [exact::unit::{exact::unit::Shape}::by_factor]: loop 0:
-    Source: 'exact/src/unit.rs', lines 285:8-288:9 -/
+    Source: 'exact/src/unit.rs', lines 327:8-330:9 -/
 @[rust_loop]
 def unit.Shape.by_factor_loop
   (factor : unit.Factor) (on_top : Bool) (shape : unit.Shape) (k : Std.Usize) :
@@ -2665,7 +2785,7 @@ def unit.Shape.by_factor_loop
     (shape, k)
 
 /-- [exact::unit::{exact::unit::Shape}::by_factor]:
-    Source: 'exact/src/unit.rs', lines 282:4-290:5 -/
+    Source: 'exact/src/unit.rs', lines 324:4-332:5 -/
 def unit.Shape.by_factor
   (self : unit.Shape) (factor : unit.Factor) (on_top : Bool) :
   Result unit.Shape
@@ -2674,7 +2794,7 @@ def unit.Shape.by_factor
   unit.Shape.by_factor_loop factor on_top shape 0#usize
 
 /-- [exact::unit::{exact::unit::Shape}::by_factors]: loop body 0:
-    Source: 'exact/src/unit.rs', lines 296:8-299:9 -/
+    Source: 'exact/src/unit.rs', lines 338:8-341:9 -/
 @[rust_loop_body]
 def unit.Shape.by_factors_loop.body
   (factors : Slice unit.Factor) (on_top : Bool) (shape : unit.Shape)
@@ -2691,7 +2811,7 @@ def unit.Shape.by_factors_loop.body
   else ok (done shape)
 
 /-- [exact::unit::{exact::unit::Shape}::by_factors]: loop 0:
-    Source: 'exact/src/unit.rs', lines 296:8-299:9 -/
+    Source: 'exact/src/unit.rs', lines 338:8-341:9 -/
 @[rust_loop]
 def unit.Shape.by_factors_loop
   (factors : Slice unit.Factor) (on_top : Bool) (shape : unit.Shape)
@@ -2704,7 +2824,7 @@ def unit.Shape.by_factors_loop
     (shape, i)
 
 /-- [exact::unit::{exact::unit::Shape}::by_factors]:
-    Source: 'exact/src/unit.rs', lines 293:4-301:5 -/
+    Source: 'exact/src/unit.rs', lines 335:4-343:5 -/
 def unit.Shape.by_factors
   (self : unit.Shape) (factors : Slice unit.Factor) (on_top : Bool) :
   Result unit.Shape
@@ -2713,7 +2833,7 @@ def unit.Shape.by_factors
   unit.Shape.by_factors_loop factors on_top shape 0#usize
 
 /-- [exact::unit::{exact::unit::Shape}::times]:
-    Source: 'exact/src/unit.rs', lines 304:4-307:5
+    Source: 'exact/src/unit.rs', lines 346:4-349:5
     Visibility: public -/
 def unit.Shape.times
   (self : unit.Shape) (other : unit.Shape) : Result unit.Shape := do
@@ -2722,22 +2842,27 @@ def unit.Shape.times
   let s2 := alloc.vec.Vec.deref other.under
   unit.Shape.by_factors s1 s2 false
 
-/-- [exact::amount::product_shape]:
-    Source: 'exact/src/amount.rs', lines 227:0-235:1 -/
-def amount.product_shape
-  (left : amount.Dimensioned) (right : amount.Dimensioned) :
-  Result amount.Dimensioned
+/-- [exact::amount::product_dim]:
+    Source: 'exact/src/amount.rs', lines 254:0-270:1 -/
+def amount.product_dim
+  (left : Option amount.Dim) (right : Option amount.Dim) :
+  Result (Option amount.Dim)
   := do
-  let p ← amount.pair left right
-  match p with
-  | amount.Pair.Both left1 right1 =>
-    let s ← unit.Shape.times left1 right1
-    ok (amount.Dimensioned.Of s)
-  | amount.Pair.Unequal => ok amount.Dimensioned.Unequal
-  | amount.Pair.Unknown => ok amount.Dimensioned.Unknown
+  let o ← amount.pair left right
+  match o with
+  | none => ok none
+  | some both =>
+    match both.left with
+    | amount.Dim.Any => ok (some amount.Dim.Any)
+    | amount.Dim.Of of_left =>
+      match both.right with
+      | amount.Dim.Any => ok (some amount.Dim.Any)
+      | amount.Dim.Of of_right =>
+        let s ← unit.Shape.times of_left of_right
+        ok (some (amount.Dim.Of s))
 
 /-- [exact::unit::{exact::unit::Shape}::per]:
-    Source: 'exact/src/unit.rs', lines 310:4-313:5
+    Source: 'exact/src/unit.rs', lines 352:4-355:5
     Visibility: public -/
 def unit.Shape.per
   (self : unit.Shape) (other : unit.Shape) : Result unit.Shape := do
@@ -2746,19 +2871,24 @@ def unit.Shape.per
   let s2 := alloc.vec.Vec.deref other.under
   unit.Shape.by_factors s1 s2 true
 
-/-- [exact::amount::quotient_shape]:
-    Source: 'exact/src/amount.rs', lines 238:0-246:1 -/
-def amount.quotient_shape
-  (left : amount.Dimensioned) (right : amount.Dimensioned) :
-  Result amount.Dimensioned
+/-- [exact::amount::quotient_dim]:
+    Source: 'exact/src/amount.rs', lines 274:0-290:1 -/
+def amount.quotient_dim
+  (left : Option amount.Dim) (right : Option amount.Dim) :
+  Result (Option amount.Dim)
   := do
-  let p ← amount.pair left right
-  match p with
-  | amount.Pair.Both left1 right1 =>
-    let s ← unit.Shape.per left1 right1
-    ok (amount.Dimensioned.Of s)
-  | amount.Pair.Unequal => ok amount.Dimensioned.Unequal
-  | amount.Pair.Unknown => ok amount.Dimensioned.Unknown
+  let o ← amount.pair left right
+  match o with
+  | none => ok none
+  | some both =>
+    match both.left with
+    | amount.Dim.Any => ok (some amount.Dim.Any)
+    | amount.Dim.Of of_left =>
+      match both.right with
+      | amount.Dim.Any => ok (some amount.Dim.Any)
+      | amount.Dim.Of of_right =>
+        let s ← unit.Shape.per of_left of_right
+        ok (some (amount.Dim.Of s))
 
 /-- [exact::num::{exact::num::Sign}::flip]:
     Source: 'exact/src/num.rs', lines 52:4-57:5
@@ -2780,7 +2910,7 @@ def num.Q.neg (self : num.Q) : Result num.Q := do
     ok (num.Q.Of s pq)
 
 /-- [exact::amount::{exact::amount::ScalarExpr<I>}::eval]:
-    Source: 'exact/src/amount.rs', lines 250:4-274:5
+    Source: 'exact/src/amount.rs', lines 294:4-318:5
     Visibility: public -/
 def amount.ScalarExpr.eval
   {I : Type _} {E : Type _} (InputsInst : amount.Inputs E I)
@@ -2829,73 +2959,60 @@ def amount.ScalarExpr.eval
     amount.Rounding.apply mode quantum q
 partial_fixpoint
 
-/-- [exact::unit::{exact::unit::Shape}::pure]:
-    Source: 'exact/src/unit.rs', lines 248:4-253:5
-    Visibility: public -/
-def unit.Shape.pure : Result unit.Shape := do
-  ok
-    {
-      over := (alloc.vec.Vec.new unit.Factor),
-      under := (alloc.vec.Vec.new unit.Factor)
-    }
-
 /-- [exact::amount::{exact::amount::ScalarExpr<I>}::shape]:
-    Source: 'exact/src/amount.rs', lines 277:4-313:5
+    Source: 'exact/src/amount.rs', lines 321:4-349:5
     Visibility: public -/
 def amount.ScalarExpr.shape
   {I : Type _} {S : Type _} (ShapesInst : amount.Shapes S I)
   (self : amount.ScalarExpr I) (shapes : S) :
-  Result amount.Dimensioned
+  Result (Option amount.Dim)
   := do
   match self with
-  | amount.ScalarExpr.Const _ =>
-    let s ← unit.Shape.pure
-    ok (amount.Dimensioned.Of s)
+  | amount.ScalarExpr.Const value =>
+    let d ← amount.constant_dim value
+    ok (some d)
   | amount.ScalarExpr.Input «name» =>
     let o ← ShapesInst.shape shapes «name»
-    match o with
-    | none => ok amount.Dimensioned.Unknown
-    | some shape => ok (amount.Dimensioned.Of shape)
+    amount.input_dim o
   | amount.ScalarExpr.Add a b =>
-    let d ← amount.ScalarExpr.shape ShapesInst a shapes
-    let d1 ← amount.ScalarExpr.shape ShapesInst b shapes
-    amount.one_shape d d1
+    let o ← amount.ScalarExpr.shape ShapesInst a shapes
+    let o1 ← amount.ScalarExpr.shape ShapesInst b shapes
+    amount.one_dim o o1
   | amount.ScalarExpr.Mul a b =>
-    let d ← amount.ScalarExpr.shape ShapesInst a shapes
-    let d1 ← amount.ScalarExpr.shape ShapesInst b shapes
-    amount.product_shape d d1
+    let o ← amount.ScalarExpr.shape ShapesInst a shapes
+    let o1 ← amount.ScalarExpr.shape ShapesInst b shapes
+    amount.product_dim o o1
   | amount.ScalarExpr.Neg a => amount.ScalarExpr.shape ShapesInst a shapes
   | amount.ScalarExpr.DivOr a b otherwise =>
-    let d ← amount.ScalarExpr.shape ShapesInst a shapes
-    let d1 ← amount.ScalarExpr.shape ShapesInst b shapes
-    let d2 ← amount.quotient_shape d d1
-    let d3 ← amount.ScalarExpr.shape ShapesInst otherwise shapes
-    amount.one_shape d2 d3
+    let o ← amount.ScalarExpr.shape ShapesInst a shapes
+    let o1 ← amount.ScalarExpr.shape ShapesInst b shapes
+    let o2 ← amount.quotient_dim o o1
+    let o3 ← amount.ScalarExpr.shape ShapesInst otherwise shapes
+    amount.one_dim o2 o3
   | amount.ScalarExpr.Least a b =>
-    let d ← amount.ScalarExpr.shape ShapesInst a shapes
-    let d1 ← amount.ScalarExpr.shape ShapesInst b shapes
-    amount.one_shape d d1
+    let o ← amount.ScalarExpr.shape ShapesInst a shapes
+    let o1 ← amount.ScalarExpr.shape ShapesInst b shapes
+    amount.one_dim o o1
   | amount.ScalarExpr.Greatest a b =>
-    let d ← amount.ScalarExpr.shape ShapesInst a shapes
-    let d1 ← amount.ScalarExpr.shape ShapesInst b shapes
-    amount.one_shape d d1
+    let o ← amount.ScalarExpr.shape ShapesInst a shapes
+    let o1 ← amount.ScalarExpr.shape ShapesInst b shapes
+    amount.one_dim o o1
   | amount.ScalarExpr.IfLe a b when_le otherwise =>
-    let d ← amount.ScalarExpr.shape ShapesInst a shapes
-    let d1 ← amount.ScalarExpr.shape ShapesInst b shapes
-    let d2 ← amount.one_shape d d1
-    match d2 with
-    | amount.Dimensioned.Of _ =>
-      let d3 ← amount.ScalarExpr.shape ShapesInst when_le shapes
-      let d4 ← amount.ScalarExpr.shape ShapesInst otherwise shapes
-      amount.one_shape d3 d4
-    | amount.Dimensioned.Unequal => ok amount.Dimensioned.Unequal
-    | amount.Dimensioned.Unknown => ok amount.Dimensioned.Unknown
+    let o ← amount.ScalarExpr.shape ShapesInst a shapes
+    let o1 ← amount.ScalarExpr.shape ShapesInst b shapes
+    let o2 ← amount.one_dim o o1
+    match o2 with
+    | none => ok none
+    | some _ =>
+      let o3 ← amount.ScalarExpr.shape ShapesInst when_le shapes
+      let o4 ← amount.ScalarExpr.shape ShapesInst otherwise shapes
+      amount.one_dim o3 o4
   | amount.ScalarExpr.Round _ _ a =>
     amount.ScalarExpr.shape ShapesInst a shapes
 partial_fixpoint
 
 /-- [exact::amount::{impl core::clone::Clone for exact::amount::Scoped<I, K>}::clone]:
-    Source: 'exact/src/amount.rs', lines 318:9-318:14
+    Source: 'exact/src/amount.rs', lines 354:9-354:14
     Visibility: public -/
 def amount.Scoped.Insts.CoreCloneClone.clone
   {I : Type _} {K : Type _} (corecloneCloneInst : core.clone.Clone I)
@@ -2911,7 +3028,7 @@ def amount.Scoped.Insts.CoreCloneClone.clone
     ok (amount.Scoped.Leg t)
 
 /-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::Scoped<I, K>}]
-    Source: 'exact/src/amount.rs', lines 318:9-318:14 -/
+    Source: 'exact/src/amount.rs', lines 354:9-354:14 -/
 @[reducible]
 def amount.Scoped.Insts.CoreCloneClone {I : Type _} {K : Type _}
   (corecloneCloneInst : core.clone.Clone I) (corecloneCloneInst1 :
@@ -2921,7 +3038,7 @@ def amount.Scoped.Insts.CoreCloneClone {I : Type _} {K : Type _}
 }
 
 /-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::Scoped<I, K>> for exact::amount::Scoped<I, K>}::eq]:
-    Source: 'exact/src/amount.rs', lines 318:16-318:25
+    Source: 'exact/src/amount.rs', lines 354:16-354:25
     Visibility: public -/
 def amount.Scoped.Insts.CoreCmpPartialEqScoped.eq
   {I : Type _} {K : Type _} (corecmpPartialEqInst : core.cmp.PartialEq I I)
@@ -2949,7 +3066,7 @@ def amount.Scoped.Insts.CoreCmpPartialEqScoped.eq
   else ok false
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::Scoped<I, K>> for exact::amount::Scoped<I, K>}]
-    Source: 'exact/src/amount.rs', lines 318:16-318:25 -/
+    Source: 'exact/src/amount.rs', lines 354:16-354:25 -/
 @[reducible]
 def amount.Scoped.Insts.CoreCmpPartialEqScoped {I : Type _} {K : Type _}
   (corecmpPartialEqInst : core.cmp.PartialEq I I) (corecmpPartialEqInst1 :
@@ -2960,7 +3077,7 @@ def amount.Scoped.Insts.CoreCmpPartialEqScoped {I : Type _} {K : Type _}
 }
 
 /-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::Scoped<I, K>}]
-    Source: 'exact/src/amount.rs', lines 318:16-318:25 -/
+    Source: 'exact/src/amount.rs', lines 354:16-354:25 -/
 @[reducible]
 def amount.Scoped.Insts.CoreMarkerStructuralPartialEq {I : Type _} {K : Type _}
   (corecmpPartialEqInst : core.cmp.PartialEq I I) (corecmpPartialEqInst1 :
@@ -2969,7 +3086,7 @@ def amount.Scoped.Insts.CoreMarkerStructuralPartialEq {I : Type _} {K : Type _}
 }
 
 /-- [exact::amount::{impl core::cmp::Eq for exact::amount::Scoped<I, K>}::assert_fields_are_eq]:
-    Source: 'exact/src/amount.rs', lines 318:27-318:29
+    Source: 'exact/src/amount.rs', lines 354:27-354:29
     Visibility: public -/
 def amount.Scoped.Insts.CoreCmpEq.assert_fields_are_eq
   {I : Type _} {K : Type _} (corecmpEqInst : core.cmp.Eq I) (corecmpEqInst1 :
@@ -2979,7 +3096,7 @@ def amount.Scoped.Insts.CoreCmpEq.assert_fields_are_eq
   ok ()
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::Scoped<I, K>}]
-    Source: 'exact/src/amount.rs', lines 318:27-318:29 -/
+    Source: 'exact/src/amount.rs', lines 354:27-354:29 -/
 @[reducible]
 def amount.Scoped.Insts.CoreCmpEq {I : Type _} {K : Type _} (corecmpEqInst :
   core.cmp.Eq I) (corecmpEqInst1 : core.cmp.Eq K) : core.cmp.Eq (amount.Scoped
@@ -2991,7 +3108,7 @@ def amount.Scoped.Insts.CoreCmpEq {I : Type _} {K : Type _} (corecmpEqInst :
 }
 
 /-- [exact::amount::{impl exact::amount::Inputs<exact::amount::Scoped<I, K>> for exact::amount::InLeg<'_0, E, L>}::value]:
-    Source: 'exact/src/amount.rs', lines 331:4-336:5
+    Source: 'exact/src/amount.rs', lines 367:4-372:5
     Visibility: public -/
 def amount.InLeg.Insts.ExactAmountInputsScoped.value
   {I : Type _} {K : Type _} {E : Type _} {L : Type _} (InputsInst :
@@ -3004,7 +3121,7 @@ def amount.InLeg.Insts.ExactAmountInputsScoped.value
   | amount.Scoped.Leg input1 => InputsInst1.value self.leg input1
 
 /-- Trait implementation: [exact::amount::{impl exact::amount::Inputs<exact::amount::Scoped<I, K>> for exact::amount::InLeg<'_0, E, L>}]
-    Source: 'exact/src/amount.rs', lines 330:0-337:1 -/
+    Source: 'exact/src/amount.rs', lines 366:0-373:1 -/
 @[reducible]
 def amount.InLeg.Insts.ExactAmountInputsScoped {I : Type _} {K : Type _} {E :
   Type _} {L : Type _} (InputsInst : amount.Inputs E I) (InputsInst1 :
@@ -3015,7 +3132,7 @@ def amount.InLeg.Insts.ExactAmountInputsScoped {I : Type _} {K : Type _} {E :
 }
 
 /-- [exact::amount::{impl core::clone::Clone for exact::amount::Expr<I, K>}::clone]:
-    Source: 'exact/src/amount.rs', lines 340:9-340:14
+    Source: 'exact/src/amount.rs', lines 376:9-376:14
     Visibility: public -/
 def amount.Expr.Insts.CoreCloneClone.clone
   {I : Type _} {K : Type _} (corecloneCloneInst : core.clone.Clone I)
@@ -3109,7 +3226,7 @@ def amount.Expr.Insts.CoreCloneClone.clone
 partial_fixpoint
 
 /-- Trait implementation: [exact::amount::{impl core::clone::Clone for exact::amount::Expr<I, K>}]
-    Source: 'exact/src/amount.rs', lines 340:9-340:14 -/
+    Source: 'exact/src/amount.rs', lines 376:9-376:14 -/
 @[reducible]
 def amount.Expr.Insts.CoreCloneClone {I : Type _} {K : Type _}
   (corecloneCloneInst : core.clone.Clone I) (corecloneCloneInst1 :
@@ -3119,7 +3236,7 @@ def amount.Expr.Insts.CoreCloneClone {I : Type _} {K : Type _}
 }
 
 /-- [exact::amount::{impl core::cmp::PartialEq<exact::amount::Expr<I, K>> for exact::amount::Expr<I, K>}::eq]:
-    Source: 'exact/src/amount.rs', lines 340:16-340:25
+    Source: 'exact/src/amount.rs', lines 376:16-376:25
     Visibility: public -/
 def amount.Expr.Insts.CoreCmpPartialEqExpr.eq
   {I : Type _} {K : Type _} (corecmpPartialEqInst : core.cmp.PartialEq I I)
@@ -3374,7 +3491,7 @@ def amount.Expr.Insts.CoreCmpPartialEqExpr.eq
 partial_fixpoint
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::PartialEq<exact::amount::Expr<I, K>> for exact::amount::Expr<I, K>}]
-    Source: 'exact/src/amount.rs', lines 340:16-340:25 -/
+    Source: 'exact/src/amount.rs', lines 376:16-376:25 -/
 @[reducible]
 def amount.Expr.Insts.CoreCmpPartialEqExpr {I : Type _} {K : Type _}
   (corecmpPartialEqInst : core.cmp.PartialEq I I) (corecmpPartialEqInst1 :
@@ -3385,7 +3502,7 @@ def amount.Expr.Insts.CoreCmpPartialEqExpr {I : Type _} {K : Type _}
 }
 
 /-- Trait implementation: [exact::amount::{impl core::marker::StructuralPartialEq for exact::amount::Expr<I, K>}]
-    Source: 'exact/src/amount.rs', lines 340:16-340:25 -/
+    Source: 'exact/src/amount.rs', lines 376:16-376:25 -/
 @[reducible]
 def amount.Expr.Insts.CoreMarkerStructuralPartialEq {I : Type _} {K : Type _}
   (corecmpPartialEqInst : core.cmp.PartialEq I I) (corecmpPartialEqInst1 :
@@ -3394,7 +3511,7 @@ def amount.Expr.Insts.CoreMarkerStructuralPartialEq {I : Type _} {K : Type _}
 }
 
 /-- [exact::amount::{impl core::cmp::Eq for exact::amount::Expr<I, K>}::assert_fields_are_eq]:
-    Source: 'exact/src/amount.rs', lines 340:27-340:29
+    Source: 'exact/src/amount.rs', lines 376:27-376:29
     Visibility: public -/
 def amount.Expr.Insts.CoreCmpEq.assert_fields_are_eq
   {I : Type _} {K : Type _} (corecmpEqInst : core.cmp.Eq I) (corecmpEqInst1 :
@@ -3404,7 +3521,7 @@ def amount.Expr.Insts.CoreCmpEq.assert_fields_are_eq
   ok ()
 
 /-- Trait implementation: [exact::amount::{impl core::cmp::Eq for exact::amount::Expr<I, K>}]
-    Source: 'exact/src/amount.rs', lines 340:27-340:29 -/
+    Source: 'exact/src/amount.rs', lines 376:27-376:29 -/
 @[reducible]
 def amount.Expr.Insts.CoreCmpEq {I : Type _} {K : Type _} (corecmpEqInst :
   core.cmp.Eq I) (corecmpEqInst1 : core.cmp.Eq K) : core.cmp.Eq (amount.Expr I
@@ -3416,7 +3533,7 @@ def amount.Expr.Insts.CoreCmpEq {I : Type _} {K : Type _} (corecmpEqInst :
 }
 
 /-- [exact::amount::{exact::amount::Expr<I, K>}::eval]: loop body 0:
-    Source: 'exact/src/amount.rs', lines 425:16-432:17
+    Source: 'exact/src/amount.rs', lines 461:16-468:17
     Visibility: public -/
 @[rust_loop_body]
 def amount.Expr.eval_loop.body
@@ -3440,7 +3557,7 @@ def amount.Expr.eval_loop.body
   else ok (done values)
 
 /-- [exact::amount::{exact::amount::Expr<I, K>}::eval]: loop 0:
-    Source: 'exact/src/amount.rs', lines 425:16-432:17
+    Source: 'exact/src/amount.rs', lines 461:16-468:17
     Visibility: public -/
 @[rust_loop]
 def amount.Expr.eval_loop
@@ -3456,7 +3573,7 @@ def amount.Expr.eval_loop
     (values, i)
 
 /-- [exact::amount::{exact::amount::Expr<I, K>}::eval]:
-    Source: 'exact/src/amount.rs', lines 395:4-436:5
+    Source: 'exact/src/amount.rs', lines 431:4-472:5
     Visibility: public -/
 def amount.Expr.eval
   {I : Type _} {K : Type _} {E : Type _} {L : Type _} (InputsInst :
@@ -3514,14 +3631,14 @@ def amount.Expr.eval
 partial_fixpoint
 
 /-- [exact::decimal::{impl core::clone::Clone for exact::decimal::Exponents}::clone]:
-    Source: 'exact/src/decimal.rs', lines 35:9-35:14
+    Source: 'exact/src/decimal.rs', lines 36:9-36:14
     Visibility: public -/
 def decimal.Exponents.Insts.CoreCloneClone.clone
   (self : decimal.Exponents) : Result decimal.Exponents := do
   ok self
 
 /-- Trait implementation: [exact::decimal::{impl core::clone::Clone for exact::decimal::Exponents}]
-    Source: 'exact/src/decimal.rs', lines 35:9-35:14 -/
+    Source: 'exact/src/decimal.rs', lines 36:9-36:14 -/
 @[reducible]
 def decimal.Exponents.Insts.CoreCloneClone : core.clone.Clone decimal.Exponents
   := {
@@ -3529,7 +3646,7 @@ def decimal.Exponents.Insts.CoreCloneClone : core.clone.Clone decimal.Exponents
 }
 
 /-- Trait implementation: [exact::decimal::{impl core::marker::Copy for exact::decimal::Exponents}]
-    Source: 'exact/src/decimal.rs', lines 35:16-35:20 -/
+    Source: 'exact/src/decimal.rs', lines 36:16-36:20 -/
 @[reducible]
 def decimal.Exponents.Insts.CoreMarkerCopy : core.marker.Copy decimal.Exponents
   := {
@@ -3537,7 +3654,7 @@ def decimal.Exponents.Insts.CoreMarkerCopy : core.marker.Copy decimal.Exponents
 }
 
 /-- [exact::decimal::{impl core::cmp::PartialEq<exact::decimal::Exponents> for exact::decimal::Exponents}::eq]:
-    Source: 'exact/src/decimal.rs', lines 35:22-35:31
+    Source: 'exact/src/decimal.rs', lines 36:22-36:31
     Visibility: public -/
 def decimal.Exponents.Insts.CoreCmpPartialEqExponents.eq
   (self : decimal.Exponents) (other : decimal.Exponents) : Result Bool := do
@@ -3555,7 +3672,7 @@ def decimal.Exponents.Insts.CoreCmpPartialEqExponents.eq
   else ok false
 
 /-- Trait implementation: [exact::decimal::{impl core::cmp::PartialEq<exact::decimal::Exponents> for exact::decimal::Exponents}]
-    Source: 'exact/src/decimal.rs', lines 35:22-35:31 -/
+    Source: 'exact/src/decimal.rs', lines 36:22-36:31 -/
 @[reducible]
 def decimal.Exponents.Insts.CoreCmpPartialEqExponents : core.cmp.PartialEq
   decimal.Exponents decimal.Exponents := {
@@ -3563,21 +3680,21 @@ def decimal.Exponents.Insts.CoreCmpPartialEqExponents : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::decimal::{impl core::marker::StructuralPartialEq for exact::decimal::Exponents}]
-    Source: 'exact/src/decimal.rs', lines 35:22-35:31 -/
+    Source: 'exact/src/decimal.rs', lines 36:22-36:31 -/
 @[reducible]
 def decimal.Exponents.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq decimal.Exponents := {
 }
 
 /-- [exact::decimal::{impl core::cmp::Eq for exact::decimal::Exponents}::assert_fields_are_eq]:
-    Source: 'exact/src/decimal.rs', lines 35:33-35:35
+    Source: 'exact/src/decimal.rs', lines 36:33-36:35
     Visibility: public -/
 def decimal.Exponents.Insts.CoreCmpEq.assert_fields_are_eq
   (self : decimal.Exponents) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::decimal::{impl core::cmp::Eq for exact::decimal::Exponents}]
-    Source: 'exact/src/decimal.rs', lines 35:33-35:35 -/
+    Source: 'exact/src/decimal.rs', lines 36:33-36:35 -/
 @[reducible]
 def decimal.Exponents.Insts.CoreCmpEq : core.cmp.Eq decimal.Exponents := {
   partialEqInst := decimal.Exponents.Insts.CoreCmpPartialEqExponents
@@ -3585,106 +3702,29 @@ def decimal.Exponents.Insts.CoreCmpEq : core.cmp.Eq decimal.Exponents := {
     decimal.Exponents.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::decimal::{impl core::clone::Clone for exact::decimal::Decimal}::clone]:
-    Source: 'exact/src/decimal.rs', lines 44:9-44:14
-    Visibility: public -/
-def decimal.Decimal.Insts.CoreCloneClone.clone
-  (self : decimal.Decimal) : Result decimal.Decimal := do
-  match self with
-  | decimal.Decimal.Value __self_0 =>
-    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
-    ok (decimal.Decimal.Value q)
-  | decimal.Decimal.Malformed __self_0 =>
-    let i ← lift (core.clone.impls.CloneUsize.clone __self_0)
-    ok (decimal.Decimal.Malformed i)
-  | decimal.Decimal.Beyond => ok decimal.Decimal.Beyond
-
-/-- Trait implementation: [exact::decimal::{impl core::clone::Clone for exact::decimal::Decimal}]
-    Source: 'exact/src/decimal.rs', lines 44:9-44:14 -/
-@[reducible]
-def decimal.Decimal.Insts.CoreCloneClone : core.clone.Clone decimal.Decimal
-  := {
-  clone := decimal.Decimal.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::decimal::{impl core::cmp::PartialEq<exact::decimal::Decimal> for exact::decimal::Decimal}::eq]:
-    Source: 'exact/src/decimal.rs', lines 44:16-44:25
-    Visibility: public -/
-def decimal.Decimal.Insts.CoreCmpPartialEqDecimal.eq
-  (self : decimal.Decimal) (other : decimal.Decimal) : Result Bool := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | decimal.Decimal.Value __self_0 =>
-      match other with
-      | decimal.Decimal.Value __arg1_0 =>
-        num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
-      | decimal.Decimal.Malformed _ => ok true
-      | decimal.Decimal.Beyond => ok true
-    | decimal.Decimal.Malformed __self_0 =>
-      match other with
-      | decimal.Decimal.Value _ => ok true
-      | decimal.Decimal.Malformed __arg1_0 =>
-        lift (core.cmp.impls.PartialEqUsize.eq __self_0 __arg1_0)
-      | decimal.Decimal.Beyond => ok true
-    | decimal.Decimal.Beyond => ok true
-  else ok false
-
-/-- Trait implementation: [exact::decimal::{impl core::cmp::PartialEq<exact::decimal::Decimal> for exact::decimal::Decimal}]
-    Source: 'exact/src/decimal.rs', lines 44:16-44:25 -/
-@[reducible]
-def decimal.Decimal.Insts.CoreCmpPartialEqDecimal : core.cmp.PartialEq
-  decimal.Decimal decimal.Decimal := {
-  eq := decimal.Decimal.Insts.CoreCmpPartialEqDecimal.eq
-}
-
-/-- Trait implementation: [exact::decimal::{impl core::marker::StructuralPartialEq for exact::decimal::Decimal}]
-    Source: 'exact/src/decimal.rs', lines 44:16-44:25 -/
-@[reducible]
-def decimal.Decimal.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq decimal.Decimal := {
-}
-
-/-- [exact::decimal::{impl core::cmp::Eq for exact::decimal::Decimal}::assert_fields_are_eq]:
-    Source: 'exact/src/decimal.rs', lines 44:27-44:29
-    Visibility: public -/
-def decimal.Decimal.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : decimal.Decimal) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::decimal::{impl core::cmp::Eq for exact::decimal::Decimal}]
-    Source: 'exact/src/decimal.rs', lines 44:27-44:29 -/
-@[reducible]
-def decimal.Decimal.Insts.CoreCmpEq : core.cmp.Eq decimal.Decimal := {
-  partialEqInst := decimal.Decimal.Insts.CoreCmpPartialEqDecimal
-  assert_fields_are_eq := decimal.Decimal.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
 /-- [exact::decimal::{impl core::clone::Clone for exact::decimal::Digit}::clone]:
-    Source: 'exact/src/decimal.rs', lines 56:9-56:14
+    Source: 'exact/src/decimal.rs', lines 46:9-46:14
     Visibility: public -/
 def decimal.Digit.Insts.CoreCloneClone.clone
   (self : decimal.Digit) : Result decimal.Digit := do
   ok self
 
 /-- Trait implementation: [exact::decimal::{impl core::clone::Clone for exact::decimal::Digit}]
-    Source: 'exact/src/decimal.rs', lines 56:9-56:14 -/
+    Source: 'exact/src/decimal.rs', lines 46:9-46:14 -/
 @[reducible]
 def decimal.Digit.Insts.CoreCloneClone : core.clone.Clone decimal.Digit := {
   clone := decimal.Digit.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::decimal::{impl core::marker::Copy for exact::decimal::Digit}]
-    Source: 'exact/src/decimal.rs', lines 56:16-56:20 -/
+    Source: 'exact/src/decimal.rs', lines 46:16-46:20 -/
 @[reducible]
 def decimal.Digit.Insts.CoreMarkerCopy : core.marker.Copy decimal.Digit := {
   cloneInst := decimal.Digit.Insts.CoreCloneClone
 }
 
 /-- [exact::decimal::digit]:
-    Source: 'exact/src/decimal.rs', lines 63:0-87:1 -/
+    Source: 'exact/src/decimal.rs', lines 53:0-77:1 -/
 def decimal.digit (byte : Std.U8) : Result (Option decimal.Digit) := do
   if byte = 48#u8
   then ok (some { word := 0#u64, count := 0#usize })
@@ -3732,7 +3772,7 @@ def num.Mag.from_u64 (value : Std.U64) : Result num.Mag := do
   ok (num.Mag.Small value)
 
 /-- [exact::decimal::ten_to]: loop body 0:
-    Source: 'exact/src/decimal.rs', lines 94:4-97:5 -/
+    Source: 'exact/src/decimal.rs', lines 84:4-87:5 -/
 @[rust_loop_body]
 def decimal.ten_to_loop.body
   (power : Std.Usize) (ten : num.PosMag) (out : num.PosMag) (i : Std.Usize) :
@@ -3746,7 +3786,7 @@ def decimal.ten_to_loop.body
   else ok (done out)
 
 /-- [exact::decimal::ten_to]: loop 0:
-    Source: 'exact/src/decimal.rs', lines 94:4-97:5 -/
+    Source: 'exact/src/decimal.rs', lines 84:4-87:5 -/
 @[rust_loop]
 def decimal.ten_to_loop
   (power : Std.Usize) (ten : num.PosMag) (out : num.PosMag) (i : Std.Usize) :
@@ -3757,7 +3797,7 @@ def decimal.ten_to_loop
     (out, i)
 
 /-- [exact::decimal::ten_to]:
-    Source: 'exact/src/decimal.rs', lines 90:0-99:1 -/
+    Source: 'exact/src/decimal.rs', lines 80:0-89:1 -/
 def decimal.ten_to (power : Std.Usize) : Result num.PosMag := do
   let m ← num.Mag.from_u64 9#u64
   let ten ← num.PosMag.after m
@@ -3765,7 +3805,7 @@ def decimal.ten_to (power : Std.Usize) : Result num.PosMag := do
   decimal.ten_to_loop power ten out 0#usize
 
 /-- [exact::decimal::run_of_digits]: loop body 0:
-    Source: 'exact/src/decimal.rs', lines 113:4-134:1 -/
+    Source: 'exact/src/decimal.rs', lines 103:4-124:1 -/
 @[rust_loop_body]
 def decimal.run_of_digits_loop.body
   (bytes : Slice Std.U8) (ten : num.Mag) (digits : num.Mag) (count : Std.Usize)
@@ -3790,7 +3830,7 @@ def decimal.run_of_digits_loop.body
   else ok (done (digits, count, i))
 
 /-- [exact::decimal::run_of_digits]: loop 0:
-    Source: 'exact/src/decimal.rs', lines 113:4-134:1 -/
+    Source: 'exact/src/decimal.rs', lines 103:4-124:1 -/
 @[rust_loop]
 def decimal.run_of_digits_loop
   (bytes : Slice Std.U8) (ten : num.Mag) (digits : num.Mag) (count : Std.Usize)
@@ -3803,7 +3843,7 @@ def decimal.run_of_digits_loop
     (digits, count, i)
 
 /-- [exact::decimal::run_of_digits]:
-    Source: 'exact/src/decimal.rs', lines 108:0-134:1 -/
+    Source: 'exact/src/decimal.rs', lines 98:0-124:1 -/
 def decimal.run_of_digits
   (bytes : Slice Std.U8) (start : Std.Usize) (before : num.Mag) :
   Result decimal.Run
@@ -3813,28 +3853,28 @@ def decimal.run_of_digits
   ok { digits := m, count := i, «end» := i1 }
 
 /-- [exact::decimal::{impl core::clone::Clone for exact::decimal::Extent}::clone]:
-    Source: 'exact/src/decimal.rs', lines 138:9-138:14
+    Source: 'exact/src/decimal.rs', lines 128:9-128:14
     Visibility: public -/
 def decimal.Extent.Insts.CoreCloneClone.clone
   (self : decimal.Extent) : Result decimal.Extent := do
   ok self
 
 /-- Trait implementation: [exact::decimal::{impl core::clone::Clone for exact::decimal::Extent}]
-    Source: 'exact/src/decimal.rs', lines 138:9-138:14 -/
+    Source: 'exact/src/decimal.rs', lines 128:9-128:14 -/
 @[reducible]
 def decimal.Extent.Insts.CoreCloneClone : core.clone.Clone decimal.Extent := {
   clone := decimal.Extent.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::decimal::{impl core::marker::Copy for exact::decimal::Extent}]
-    Source: 'exact/src/decimal.rs', lines 138:16-138:20 -/
+    Source: 'exact/src/decimal.rs', lines 128:16-128:20 -/
 @[reducible]
 def decimal.Extent.Insts.CoreMarkerCopy : core.marker.Copy decimal.Extent := {
   cloneInst := decimal.Extent.Insts.CoreCloneClone
 }
 
 /-- [exact::decimal::with_digit]:
-    Source: 'exact/src/decimal.rs', lines 145:0-163:1 -/
+    Source: 'exact/src/decimal.rs', lines 135:0-153:1 -/
 def decimal.with_digit
   (extent : decimal.Extent) (digit : Std.Usize) (greatest : Std.Usize) :
   Result decimal.Extent
@@ -3855,7 +3895,7 @@ def decimal.with_digit
   | decimal.Extent.Past => ok decimal.Extent.Past
 
 /-- [exact::decimal::exponent_digits]: loop body 0:
-    Source: 'exact/src/decimal.rs', lines 177:4-198:1 -/
+    Source: 'exact/src/decimal.rs', lines 167:4-188:1 -/
 @[rust_loop_body]
 def decimal.exponent_digits_loop.body
   (bytes : Slice Std.U8) (greatest : Std.Usize) (extent : decimal.Extent)
@@ -3878,7 +3918,7 @@ def decimal.exponent_digits_loop.body
   else ok (done (extent, count, i))
 
 /-- [exact::decimal::exponent_digits]: loop 0:
-    Source: 'exact/src/decimal.rs', lines 177:4-198:1 -/
+    Source: 'exact/src/decimal.rs', lines 167:4-188:1 -/
 @[rust_loop]
 def decimal.exponent_digits_loop
   (bytes : Slice Std.U8) (greatest : Std.Usize) (extent : decimal.Extent)
@@ -3891,7 +3931,7 @@ def decimal.exponent_digits_loop
     (extent, count, i)
 
 /-- [exact::decimal::exponent_digits]:
-    Source: 'exact/src/decimal.rs', lines 173:0-198:1 -/
+    Source: 'exact/src/decimal.rs', lines 163:0-188:1 -/
 def decimal.exponent_digits
   (bytes : Slice Std.U8) (start : Std.Usize) (greatest : Std.Usize) :
   Result decimal.Exponent
@@ -3910,11 +3950,11 @@ def num.Q.from_ratio
   num.int_over i denom
 
 /-- [exact::decimal::read]:
-    Source: 'exact/src/decimal.rs', lines 201:0-275:1
+    Source: 'exact/src/decimal.rs', lines 192:0-262:1
     Visibility: public -/
 def decimal.read
   (bytes : Slice Std.U8) (exponents : decimal.Exponents) :
-  Result decimal.Decimal
+  Result (Option num.Q)
   := do
   let i := Slice.len bytes
   let («at», sign) ←
@@ -3962,7 +4002,7 @@ def decimal.read
       else ok (whole.end, whole.digits, whole.count, 0#usize)
     else ok (whole.end, whole.digits, whole.count, 0#usize)
   if digit_count = 0#usize
-  then ok (decimal.Decimal.Malformed at1)
+  then ok none
   else
     let i2 := Slice.len bytes
     if at1 < i2
@@ -3971,7 +4011,7 @@ def decimal.read
       if i3 = 101#u8
       then
         match exponents with
-        | decimal.Exponents.None => ok (decimal.Decimal.Malformed at1)
+        | decimal.Exponents.None => ok none
         | decimal.Exponents.UpTo greatest =>
           let at2 ← at1 + 1#usize
           let i4 := Slice.len bytes
@@ -4005,11 +4045,11 @@ def decimal.read
               else ok (at2, true)
           let read ← decimal.exponent_digits bytes at3 greatest
           if read.count = 0#usize
-          then ok (decimal.Decimal.Malformed at3)
+          then ok none
           else
             let i5 := Slice.len bytes
             if read.end < i5
-            then ok (decimal.Decimal.Malformed read.end)
+            then ok none
             else
               match read.extent with
               | decimal.Extent.Within exponent =>
@@ -4020,16 +4060,16 @@ def decimal.read
                 if exponent_up
                 then
                   let q ← num.Q.scaled before_exponent num.Sign.Pos «by»
-                  ok (decimal.Decimal.Value q)
+                  ok (some q)
                 else
                   let q ← num.Q.over before_exponent num.Sign.Pos «by»
-                  ok (decimal.Decimal.Value q)
-              | decimal.Extent.Past => ok decimal.Decimal.Beyond
+                  ok (some q)
+              | decimal.Extent.Past => ok none
       else
         if i3 = 69#u8
         then
           match exponents with
-          | decimal.Exponents.None => ok (decimal.Decimal.Malformed at1)
+          | decimal.Exponents.None => ok none
           | decimal.Exponents.UpTo greatest =>
             let at2 ← at1 + 1#usize
             let i4 := Slice.len bytes
@@ -4063,11 +4103,11 @@ def decimal.read
                 else ok (at2, true)
             let read ← decimal.exponent_digits bytes at3 greatest
             if read.count = 0#usize
-            then ok (decimal.Decimal.Malformed at3)
+            then ok none
             else
               let i5 := Slice.len bytes
               if read.end < i5
-              then ok (decimal.Decimal.Malformed read.end)
+              then ok none
               else
                 match read.extent with
                 | decimal.Extent.Within exponent =>
@@ -4078,36 +4118,10001 @@ def decimal.read
                   if exponent_up
                   then
                     let q ← num.Q.scaled before_exponent num.Sign.Pos «by»
-                    ok (decimal.Decimal.Value q)
+                    ok (some q)
                   else
                     let q ← num.Q.over before_exponent num.Sign.Pos «by»
-                    ok (decimal.Decimal.Value q)
-                | decimal.Extent.Past => ok decimal.Decimal.Beyond
+                    ok (some q)
+                | decimal.Extent.Past => ok none
         else
           let i4 := Slice.len bytes
           if at1 < i4
-          then ok (decimal.Decimal.Malformed at1)
+          then ok none
           else
             let pm ← decimal.ten_to fraction_count
             let before_exponent ← num.Q.from_ratio sign digits pm
             let pm1 ← decimal.ten_to 0#usize
             let «by» ← num.PosQ.whole pm1
             let q ← num.Q.scaled before_exponent num.Sign.Pos «by»
-            ok (decimal.Decimal.Value q)
+            ok (some q)
     else
       let i3 := Slice.len bytes
       if at1 < i3
-      then ok (decimal.Decimal.Malformed at1)
+      then ok none
       else
         let pm ← decimal.ten_to fraction_count
         let before_exponent ← num.Q.from_ratio sign digits pm
         let pm1 ← decimal.ten_to 0#usize
         let «by» ← num.PosQ.whole pm1
         let q ← num.Q.scaled before_exponent num.Sign.Pos «by»
-        ok (decimal.Decimal.Value q)
+        ok (some q)
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::Code}::clone]:
+    Source: 'exact/src/description.rs', lines 73:9-73:14
+    Visibility: public -/
+def description.Code.Insts.CoreCloneClone.clone
+  (self : description.Code) : Result description.Code := do
+  let t ← text.Text.Insts.CoreCloneClone.clone self.registry
+  let t1 ← text.Text.Insts.CoreCloneClone.clone self.code
+  ok { registry := t, code := t1 }
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::Code}]
+    Source: 'exact/src/description.rs', lines 73:9-73:14 -/
+@[reducible]
+def description.Code.Insts.CoreCloneClone : core.clone.Clone description.Code
+  := {
+  clone := description.Code.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::ByteSpan}::clone]:
+    Source: 'exact/src/schema.rs', lines 64:9-64:14
+    Visibility: public -/
+def schema.ByteSpan.Insts.CoreCloneClone.clone
+  (self : schema.ByteSpan) : Result schema.ByteSpan := do
+  let m ← num.Mag.Insts.CoreCloneClone.clone self.start
+  let m1 ← num.Mag.Insts.CoreCloneClone.clone self.stop
+  ok { start := m, stop := m1 }
+
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::Digest}::clone]:
+    Source: 'exact/src/schema.rs', lines 34:9-34:14
+    Visibility: public -/
+def schema.Digest.Insts.CoreCloneClone.clone
+  (self : schema.Digest) : Result schema.Digest := do
+  let t ← text.Text.Insts.CoreCloneClone.clone self.bytes
+  ok { bytes := t }
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::Citation}::clone]:
+    Source: 'exact/src/description.rs', lines 80:9-80:14
+    Visibility: public -/
+def description.Citation.Insts.CoreCloneClone.clone
+  (self : description.Citation) : Result description.Citation := do
+  let c ← description.Code.Insts.CoreCloneClone.clone self.source
+  let d ← schema.Digest.Insts.CoreCloneClone.clone self.version
+  let bs ← schema.ByteSpan.Insts.CoreCloneClone.clone self.span
+  ok { source := c, version := d, span := bs }
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::Citation}]
+    Source: 'exact/src/description.rs', lines 80:9-80:14 -/
+@[reducible]
+def description.Citation.Insts.CoreCloneClone : core.clone.Clone
+  description.Citation := {
+  clone := description.Citation.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::BasisAt}::clone]:
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1
+    Visibility: public -/
+def description.BasisAt.Insts.CoreCloneClone.clone
+  (self : description.BasisAt) : Result description.BasisAt := do
+  ok self
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::BasisAt}]
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.BasisAt.Insts.CoreCloneClone : core.clone.Clone
+  description.BasisAt := {
+  clone := description.BasisAt.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::CountAt}::clone]:
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1
+    Visibility: public -/
+def description.CountAt.Insts.CoreCloneClone.clone
+  (self : description.CountAt) : Result description.CountAt := do
+  ok self
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::CountAt}]
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.CountAt.Insts.CoreCloneClone : core.clone.Clone
+  description.CountAt := {
+  clone := description.CountAt.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::DigestAt}::clone]:
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1
+    Visibility: public -/
+def description.DigestAt.Insts.CoreCloneClone.clone
+  (self : description.DigestAt) : Result description.DigestAt := do
+  ok self
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::DigestAt}]
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.DigestAt.Insts.CoreCloneClone : core.clone.Clone
+  description.DigestAt := {
+  clone := description.DigestAt.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::DirectionAt}::clone]:
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1
+    Visibility: public -/
+def description.DirectionAt.Insts.CoreCloneClone.clone
+  (self : description.DirectionAt) : Result description.DirectionAt := do
+  ok self
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::DirectionAt}]
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.DirectionAt.Insts.CoreCloneClone : core.clone.Clone
+  description.DirectionAt := {
+  clone := description.DirectionAt.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::FlagAt}::clone]:
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1
+    Visibility: public -/
+def description.FlagAt.Insts.CoreCloneClone.clone
+  (self : description.FlagAt) : Result description.FlagAt := do
+  ok self
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::FlagAt}]
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.FlagAt.Insts.CoreCloneClone : core.clone.Clone
+  description.FlagAt := {
+  clone := description.FlagAt.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::InstantAt}::clone]:
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1
+    Visibility: public -/
+def description.InstantAt.Insts.CoreCloneClone.clone
+  (self : description.InstantAt) : Result description.InstantAt := do
+  ok self
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::InstantAt}]
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.InstantAt.Insts.CoreCloneClone : core.clone.Clone
+  description.InstantAt := {
+  clone := description.InstantAt.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::KeyAt}::clone]:
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1
+    Visibility: public -/
+def description.KeyAt.Insts.CoreCloneClone.clone
+  (self : description.KeyAt) : Result description.KeyAt := do
+  ok self
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::KeyAt}]
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.KeyAt.Insts.CoreCloneClone : core.clone.Clone description.KeyAt
+  := {
+  clone := description.KeyAt.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::NumberAt}::clone]:
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1
+    Visibility: public -/
+def description.NumberAt.Insts.CoreCloneClone.clone
+  (self : description.NumberAt) : Result description.NumberAt := do
+  ok self
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::NumberAt}]
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.NumberAt.Insts.CoreCloneClone : core.clone.Clone
+  description.NumberAt := {
+  clone := description.NumberAt.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::SideAt}::clone]:
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1
+    Visibility: public -/
+def description.SideAt.Insts.CoreCloneClone.clone
+  (self : description.SideAt) : Result description.SideAt := do
+  ok self
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::SideAt}]
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.SideAt.Insts.CoreCloneClone : core.clone.Clone
+  description.SideAt := {
+  clone := description.SideAt.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::TextAt}::clone]:
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1
+    Visibility: public -/
+def description.TextAt.Insts.CoreCloneClone.clone
+  (self : description.TextAt) : Result description.TextAt := do
+  ok self
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::TextAt}]
+    Source: 'exact/src/description.rs', lines 91:21-91:26; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.TextAt.Insts.CoreCloneClone : core.clone.Clone
+  description.TextAt := {
+  clone := description.TextAt.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::Copy for exact::description::BasisAt}]
+    Source: 'exact/src/description.rs', lines 91:28-91:32; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.BasisAt.Insts.CoreMarkerCopy : core.marker.Copy
+  description.BasisAt := {
+  cloneInst := description.BasisAt.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::Copy for exact::description::CountAt}]
+    Source: 'exact/src/description.rs', lines 91:28-91:32; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.CountAt.Insts.CoreMarkerCopy : core.marker.Copy
+  description.CountAt := {
+  cloneInst := description.CountAt.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::Copy for exact::description::DigestAt}]
+    Source: 'exact/src/description.rs', lines 91:28-91:32; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.DigestAt.Insts.CoreMarkerCopy : core.marker.Copy
+  description.DigestAt := {
+  cloneInst := description.DigestAt.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::Copy for exact::description::DirectionAt}]
+    Source: 'exact/src/description.rs', lines 91:28-91:32; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.DirectionAt.Insts.CoreMarkerCopy : core.marker.Copy
+  description.DirectionAt := {
+  cloneInst := description.DirectionAt.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::Copy for exact::description::FlagAt}]
+    Source: 'exact/src/description.rs', lines 91:28-91:32; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.FlagAt.Insts.CoreMarkerCopy : core.marker.Copy
+  description.FlagAt := {
+  cloneInst := description.FlagAt.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::Copy for exact::description::InstantAt}]
+    Source: 'exact/src/description.rs', lines 91:28-91:32; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.InstantAt.Insts.CoreMarkerCopy : core.marker.Copy
+  description.InstantAt := {
+  cloneInst := description.InstantAt.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::Copy for exact::description::KeyAt}]
+    Source: 'exact/src/description.rs', lines 91:28-91:32; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.KeyAt.Insts.CoreMarkerCopy : core.marker.Copy description.KeyAt
+  := {
+  cloneInst := description.KeyAt.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::Copy for exact::description::NumberAt}]
+    Source: 'exact/src/description.rs', lines 91:28-91:32; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.NumberAt.Insts.CoreMarkerCopy : core.marker.Copy
+  description.NumberAt := {
+  cloneInst := description.NumberAt.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::Copy for exact::description::SideAt}]
+    Source: 'exact/src/description.rs', lines 91:28-91:32; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.SideAt.Insts.CoreMarkerCopy : core.marker.Copy
+  description.SideAt := {
+  cloneInst := description.SideAt.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::Copy for exact::description::TextAt}]
+    Source: 'exact/src/description.rs', lines 91:28-91:32; this code is generated from a macro invocation at: 'exact/src/description.rs', lines 100:0-121:1 -/
+@[reducible]
+def description.TextAt.Insts.CoreMarkerCopy : core.marker.Copy
+  description.TextAt := {
+  cloneInst := description.TextAt.Insts.CoreCloneClone
+}
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::Presence}::clone]:
+    Source: 'exact/src/description.rs', lines 167:9-167:14
+    Visibility: public -/
+def description.Presence.Insts.CoreCloneClone.clone
+  (self : description.Presence) : Result description.Presence := do
+  ok self
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::Presence}]
+    Source: 'exact/src/description.rs', lines 167:9-167:14 -/
+@[reducible]
+def description.Presence.Insts.CoreCloneClone : core.clone.Clone
+  description.Presence := {
+  clone := description.Presence.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::Copy for exact::description::Presence}]
+    Source: 'exact/src/description.rs', lines 167:16-167:20 -/
+@[reducible]
+def description.Presence.Insts.CoreMarkerCopy : core.marker.Copy
+  description.Presence := {
+  cloneInst := description.Presence.Insts.CoreCloneClone
+}
+
+/-- [exact::description::{impl core::cmp::PartialEq<exact::description::Presence> for exact::description::Presence}::eq]:
+    Source: 'exact/src/description.rs', lines 167:22-167:31
+    Visibility: public -/
+def description.Presence.Insts.CoreCmpPartialEqPresence.eq
+  (self : description.Presence) (other : description.Presence) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [exact::description::{impl core::cmp::PartialEq<exact::description::Presence> for exact::description::Presence}]
+    Source: 'exact/src/description.rs', lines 167:22-167:31 -/
+@[reducible]
+def description.Presence.Insts.CoreCmpPartialEqPresence : core.cmp.PartialEq
+  description.Presence description.Presence := {
+  eq := description.Presence.Insts.CoreCmpPartialEqPresence.eq
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::StructuralPartialEq for exact::description::Presence}]
+    Source: 'exact/src/description.rs', lines 167:22-167:31 -/
+@[reducible]
+def description.Presence.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq description.Presence := {
+}
+
+/-- Trait implementation: [exact::description::{impl core::cmp::Eq for exact::description::Presence}]
+    Source: 'exact/src/description.rs', lines 167:33-167:35 -/
+@[reducible]
+impl_def description.Presence.Insts.CoreCmpEq : core.cmp.Eq
+  description.Presence := {
+  partialEqInst := description.Presence.Insts.CoreCmpPartialEqPresence
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    description.Presence.Insts.CoreCmpEq
+}
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::Place}::clone]:
+    Source: 'exact/src/description.rs', lines 212:9-212:14
+    Visibility: public -/
+def description.Place.Insts.CoreCloneClone.clone
+  (self : description.Place) : Result description.Place := do
+  ok self
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::Place}]
+    Source: 'exact/src/description.rs', lines 212:9-212:14 -/
+@[reducible]
+def description.Place.Insts.CoreCloneClone : core.clone.Clone description.Place
+  := {
+  clone := description.Place.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::Copy for exact::description::Place}]
+    Source: 'exact/src/description.rs', lines 212:16-212:20 -/
+@[reducible]
+def description.Place.Insts.CoreMarkerCopy : core.marker.Copy description.Place
+  := {
+  cloneInst := description.Place.Insts.CoreCloneClone
+}
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::NameSlot}::clone]:
+    Source: 'exact/src/description.rs', lines 286:9-286:14
+    Visibility: public -/
+def description.NameSlot.Insts.CoreCloneClone.clone
+  (self : description.NameSlot) : Result description.NameSlot := do
+  match self with
+  | description.NameSlot.At __self_0 =>
+    let ka ← description.KeyAt.Insts.CoreCloneClone.clone __self_0
+    ok (description.NameSlot.At ka)
+  | description.NameSlot.Stated __self_0 =>
+    let c ← description.Code.Insts.CoreCloneClone.clone __self_0
+    ok (description.NameSlot.Stated c)
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::NameSlot}]
+    Source: 'exact/src/description.rs', lines 286:9-286:14 -/
+@[reducible]
+def description.NameSlot.Insts.CoreCloneClone : core.clone.Clone
+  description.NameSlot := {
+  clone := description.NameSlot.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::description::{exact::description::Part}::key]:
+    Source: 'exact/src/description.rs', lines 526:4-539:5
+    Visibility: public -/
+def description.Part.key (self : description.Part) : Result text.Text := do
+  match self with
+  | description.Part.Of key _ _ => ok key
+  | description.Part.ListOrNone key _ _ => ok key
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::Written}::clone]:
+    Source: 'exact/src/description.rs', lines 543:9-543:14
+    Visibility: public -/
+def description.Written.Insts.CoreCloneClone.clone
+  (self : description.Written) : Result description.Written := do
+  ok self
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::Written}]
+    Source: 'exact/src/description.rs', lines 543:9-543:14 -/
+@[reducible]
+def description.Written.Insts.CoreCloneClone : core.clone.Clone
+  description.Written := {
+  clone := description.Written.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::Copy for exact::description::Written}]
+    Source: 'exact/src/description.rs', lines 543:16-543:20 -/
+@[reducible]
+def description.Written.Insts.CoreMarkerCopy : core.marker.Copy
+  description.Written := {
+  cloneInst := description.Written.Insts.CoreCloneClone
+}
+
+/-- [exact::description::{impl core::cmp::PartialEq<exact::description::Written> for exact::description::Written}::eq]:
+    Source: 'exact/src/description.rs', lines 543:22-543:31
+    Visibility: public -/
+def description.Written.Insts.CoreCmpPartialEqWritten.eq
+  (self : description.Written) (other : description.Written) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [exact::description::{impl core::cmp::PartialEq<exact::description::Written> for exact::description::Written}]
+    Source: 'exact/src/description.rs', lines 543:22-543:31 -/
+@[reducible]
+def description.Written.Insts.CoreCmpPartialEqWritten : core.cmp.PartialEq
+  description.Written description.Written := {
+  eq := description.Written.Insts.CoreCmpPartialEqWritten.eq
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::StructuralPartialEq for exact::description::Written}]
+    Source: 'exact/src/description.rs', lines 543:22-543:31 -/
+@[reducible]
+def description.Written.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq description.Written := {
+}
+
+/-- Trait implementation: [exact::description::{impl core::cmp::Eq for exact::description::Written}]
+    Source: 'exact/src/description.rs', lines 543:33-543:35 -/
+@[reducible]
+impl_def description.Written.Insts.CoreCmpEq : core.cmp.Eq description.Written
+  := {
+  partialEqInst := description.Written.Insts.CoreCmpPartialEqWritten
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    description.Written.Insts.CoreCmpEq
+}
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::Direction}::clone]:
+    Source: 'exact/src/description.rs', lines 551:9-551:14
+    Visibility: public -/
+def description.Direction.Insts.CoreCloneClone.clone
+  (self : description.Direction) : Result description.Direction := do
+  ok self
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::Direction}]
+    Source: 'exact/src/description.rs', lines 551:9-551:14 -/
+@[reducible]
+def description.Direction.Insts.CoreCloneClone : core.clone.Clone
+  description.Direction := {
+  clone := description.Direction.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::Copy for exact::description::Direction}]
+    Source: 'exact/src/description.rs', lines 551:16-551:20 -/
+@[reducible]
+def description.Direction.Insts.CoreMarkerCopy : core.marker.Copy
+  description.Direction := {
+  cloneInst := description.Direction.Insts.CoreCloneClone
+}
+
+/-- [exact::description::{impl core::cmp::PartialEq<exact::description::Direction> for exact::description::Direction}::eq]:
+    Source: 'exact/src/description.rs', lines 551:22-551:31
+    Visibility: public -/
+def description.Direction.Insts.CoreCmpPartialEqDirection.eq
+  (self : description.Direction) (other : description.Direction) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [exact::description::{impl core::cmp::PartialEq<exact::description::Direction> for exact::description::Direction}]
+    Source: 'exact/src/description.rs', lines 551:22-551:31 -/
+@[reducible]
+def description.Direction.Insts.CoreCmpPartialEqDirection : core.cmp.PartialEq
+  description.Direction description.Direction := {
+  eq := description.Direction.Insts.CoreCmpPartialEqDirection.eq
+}
+
+/-- Trait implementation: [exact::description::{impl core::marker::StructuralPartialEq for exact::description::Direction}]
+    Source: 'exact/src/description.rs', lines 551:22-551:31 -/
+@[reducible]
+def description.Direction.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq description.Direction := {
+}
+
+/-- Trait implementation: [exact::description::{impl core::cmp::Eq for exact::description::Direction}]
+    Source: 'exact/src/description.rs', lines 551:33-551:35 -/
+@[reducible]
+impl_def description.Direction.Insts.CoreCmpEq : core.cmp.Eq
+  description.Direction := {
+  partialEqInst := description.Direction.Insts.CoreCmpPartialEqDirection
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    description.Direction.Insts.CoreCmpEq
+}
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::StatedDimension}::clone]:
+    Source: 'exact/src/description.rs', lines 567:9-567:14
+    Visibility: public -/
+def description.StatedDimension.Insts.CoreCloneClone.clone
+  (self : description.StatedDimension) :
+  Result description.StatedDimension
+  := do
+  match self with
+  | description.StatedDimension.Asset __self_0 =>
+    let ns ← description.NameSlot.Insts.CoreCloneClone.clone __self_0
+    ok (description.StatedDimension.Asset ns)
+  | description.StatedDimension.Nanoseconds =>
+    ok description.StatedDimension.Nanoseconds
+  | description.StatedDimension.Ratio => ok description.StatedDimension.Ratio
+  | description.StatedDimension.Probability =>
+    ok description.StatedDimension.Probability
+  | description.StatedDimension.Count => ok description.StatedDimension.Count
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::StatedDimension}]
+    Source: 'exact/src/description.rs', lines 567:9-567:14 -/
+@[reducible]
+def description.StatedDimension.Insts.CoreCloneClone : core.clone.Clone
+  description.StatedDimension := {
+  clone := description.StatedDimension.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::opt::{impl core::clone::Clone for exact::opt::Opt<T>}::clone]:
+    Source: 'exact/src/opt.rs', lines 13:9-13:14
+    Visibility: public -/
+def opt.Opt.Insts.CoreCloneClone.clone
+  {T : Type _} (corecloneCloneInst : core.clone.Clone T) (self : opt.Opt T) :
+  Result (opt.Opt T)
+  := do
+  match self with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some __self_0 =>
+    let t ← corecloneCloneInst.clone __self_0
+    ok (opt.Opt.Some t)
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::Measure}::clone]:
+    Source: 'exact/src/description.rs', lines 585:9-585:14
+    Visibility: public -/
+def description.Measure.Insts.CoreCloneClone.clone
+  (self : description.Measure) : Result description.Measure := do
+  match self with
+  | description.Measure.SubjectPrice => ok description.Measure.SubjectPrice
+  | description.Measure.SubjectQuantity =>
+    ok description.Measure.SubjectQuantity
+  | description.Measure.SubjectNamed __self_0 =>
+    let ns ← description.NameSlot.Insts.CoreCloneClone.clone __self_0
+    ok (description.Measure.SubjectNamed ns)
+  | description.Measure.PriceOf __self_0 =>
+    let ns ← description.NameSlot.Insts.CoreCloneClone.clone __self_0
+    ok (description.Measure.PriceOf ns)
+  | description.Measure.Stated __self_0 __self_1 =>
+    let sd ← description.StatedDimension.Insts.CoreCloneClone.clone __self_0
+    let o ←
+      opt.Opt.Insts.CoreCloneClone.clone
+        description.StatedDimension.Insts.CoreCloneClone __self_1
+    ok (description.Measure.Stated sd o)
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::Measure}]
+    Source: 'exact/src/description.rs', lines 585:9-585:14 -/
+@[reducible]
+def description.Measure.Insts.CoreCloneClone : core.clone.Clone
+  description.Measure := {
+  clone := description.Measure.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::instant::{impl core::clone::Clone for exact::instant::Offset}::clone]:
+    Source: 'exact/src/instant.rs', lines 185:9-185:14
+    Visibility: public -/
+def instant.Offset.Insts.CoreCloneClone.clone
+  (self : instant.Offset) : Result instant.Offset := do
+  match self with
+  | instant.Offset.Universal => ok instant.Offset.Universal
+  | instant.Offset.Ahead __self_0 __self_1 =>
+    let m ← num.Mag.Insts.CoreCloneClone.clone __self_0
+    let m1 ← num.Mag.Insts.CoreCloneClone.clone __self_1
+    ok (instant.Offset.Ahead m m1)
+  | instant.Offset.Behind __self_0 __self_1 =>
+    let m ← num.Mag.Insts.CoreCloneClone.clone __self_0
+    let m1 ← num.Mag.Insts.CoreCloneClone.clone __self_1
+    ok (instant.Offset.Behind m m1)
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::OffsetFrom}::clone]:
+    Source: 'exact/src/description.rs', lines 645:9-645:14
+    Visibility: public -/
+def description.OffsetFrom.Insts.CoreCloneClone.clone
+  (self : description.OffsetFrom) : Result description.OffsetFrom := do
+  match self with
+  | description.OffsetFrom.Stated __self_0 =>
+    let o ← instant.Offset.Insts.CoreCloneClone.clone __self_0
+    ok (description.OffsetFrom.Stated o)
+  | description.OffsetFrom.Message __self_0 __self_1 __self_2 =>
+    let da ← description.DirectionAt.Insts.CoreCloneClone.clone __self_0
+    let ca ← description.CountAt.Insts.CoreCloneClone.clone __self_1
+    let ca1 ← description.CountAt.Insts.CoreCloneClone.clone __self_2
+    ok (description.OffsetFrom.Message da ca ca1)
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::OffsetFrom}]
+    Source: 'exact/src/description.rs', lines 645:9-645:14 -/
+@[reducible]
+def description.OffsetFrom.Insts.CoreCloneClone : core.clone.Clone
+  description.OffsetFrom := {
+  clone := description.OffsetFrom.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::instant::{impl core::clone::Clone for exact::instant::Precision}::clone]:
+    Source: 'exact/src/instant.rs', lines 46:9-46:14
+    Visibility: public -/
+def instant.Precision.Insts.CoreCloneClone.clone
+  (self : instant.Precision) : Result instant.Precision := do
+  let pm ← num.PosMag.Insts.CoreCloneClone.clone self.step_ns
+  ok { step_ns := pm }
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::Made}::clone]:
+    Source: 'exact/src/description.rs', lines 659:9-659:14
+    Visibility: public -/
+def description.Made.Insts.CoreCloneClone.clone
+  (self : description.Made) : Result description.Made := do
+  match self with
+  | description.Made.Count __self_0 __self_1 =>
+    let na ← description.NumberAt.Insts.CoreCloneClone.clone __self_0
+    let p ← instant.Precision.Insts.CoreCloneClone.clone __self_1
+    ok (description.Made.Count na p)
+  | description.Made.Date __self_0 __self_1 __self_2 __self_3 =>
+    let ca ← description.CountAt.Insts.CoreCloneClone.clone __self_0
+    let ca1 ← description.CountAt.Insts.CoreCloneClone.clone __self_1
+    let ca2 ← description.CountAt.Insts.CoreCloneClone.clone __self_2
+    let of ← description.OffsetFrom.Insts.CoreCloneClone.clone __self_3
+    ok (description.Made.Date ca ca1 ca2 of)
+  | description.Made.DateTime __self_0 __self_1 __self_2 __self_3 __self_4
+    __self_5 __self_6 =>
+    let ca ← description.CountAt.Insts.CoreCloneClone.clone __self_0
+    let ca1 ← description.CountAt.Insts.CoreCloneClone.clone __self_1
+    let ca2 ← description.CountAt.Insts.CoreCloneClone.clone __self_2
+    let ca3 ← description.CountAt.Insts.CoreCloneClone.clone __self_3
+    let ca4 ← description.CountAt.Insts.CoreCloneClone.clone __self_4
+    let na ← description.NumberAt.Insts.CoreCloneClone.clone __self_5
+    let of ← description.OffsetFrom.Insts.CoreCloneClone.clone __self_6
+    ok (description.Made.DateTime ca ca1 ca2 ca3 ca4 na of)
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::Made}]
+    Source: 'exact/src/description.rs', lines 659:9-659:14 -/
+@[reducible]
+def description.Made.Insts.CoreCloneClone : core.clone.Clone description.Made
+  := {
+  clone := description.Made.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::description::{impl core::clone::Clone for exact::description::Instant}::clone]:
+    Source: 'exact/src/description.rs', lines 683:9-683:14
+    Visibility: public -/
+def description.Instant.Insts.CoreCloneClone.clone
+  (self : description.Instant) : Result description.Instant := do
+  let c ← description.Code.Insts.CoreCloneClone.clone self.clock
+  let p ← instant.Precision.Insts.CoreCloneClone.clone self.precision
+  let m ← description.Made.Insts.CoreCloneClone.clone self.made
+  ok { clock := c, precision := p, made := m }
+
+/-- Trait implementation: [exact::description::{impl core::clone::Clone for exact::description::Instant}]
+    Source: 'exact/src/description.rs', lines 683:9-683:14 -/
+@[reducible]
+def description.Instant.Insts.CoreCloneClone : core.clone.Clone
+  description.Instant := {
+  clone := description.Instant.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::establish::both_said]:
+    Source: 'exact/src/establish.rs', lines 71:0-79:1 -/
+def establish.both_said
+  {A : Type _} {B : Type _} (left : Option A) (right : Option B) :
+  Result (Option (establish.Pair A B))
+  := do
+  match left with
+  | none => ok none
+  | some left1 =>
+    match right with
+    | none => ok none
+    | some right1 => ok (some { left := left1, right := right1 })
+
+/-- [exact::fit::group_at]:
+    Source: 'exact/src/fit.rs', lines 138:0-140:1 -/
+def fit.group_at
+  (env : Slice fit.Values) (out : Std.Usize) : Result fit.Values := do
+  let i := Slice.len env
+  let i1 ← i - 1#usize
+  let i2 ← i1 - out
+  Slice.index_usize env i2
+
+/-- [exact::establish::key_at]:
+    Source: 'exact/src/establish.rs', lines 84:0-89:1 -/
+def establish.key_at
+  (env : Slice fit.Values) (place : description.KeyAt) :
+  Result (Option name.Scoped)
+  := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      name.Scoped)) v.keys place.at
+  match o with
+  | opt.Opt.None => ok none
+  | opt.Opt.Some value =>
+    let s ← name.Scoped.Insts.CoreCloneClone.clone value
+    ok (some s)
+
+/-- [exact::establish::number_at]:
+    Source: 'exact/src/establish.rs', lines 91:0-96:1 -/
+def establish.number_at
+  (env : Slice fit.Values) (place : description.NumberAt) :
+  Result (Option num.Q)
+  := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt num.Q))
+      v.numbers place.at
+  match o with
+  | opt.Opt.None => ok none
+  | opt.Opt.Some value =>
+    let q ← num.Q.Insts.CoreCloneClone.clone value
+    ok (some q)
+
+/-- [exact::establish::count_at]:
+    Source: 'exact/src/establish.rs', lines 98:0-103:1 -/
+def establish.count_at
+  (env : Slice fit.Values) (place : description.CountAt) :
+  Result (Option num.Mag)
+  := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      num.Mag)) v.counts place.at
+  match o with
+  | opt.Opt.None => ok none
+  | opt.Opt.Some value =>
+    let m ← num.Mag.Insts.CoreCloneClone.clone value
+    ok (some m)
+
+/-- [exact::establish::side_at]:
+    Source: 'exact/src/establish.rs', lines 105:0-110:1 -/
+def establish.side_at
+  (env : Slice fit.Values) (place : description.SideAt) :
+  Result (Option history.Side)
+  := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      history.Side)) v.sides place.at
+  match o with
+  | opt.Opt.None => ok none
+  | opt.Opt.Some value => ok (some value)
+
+/-- [exact::num::{impl core::clone::Clone for exact::num::Int}::clone]:
+    Source: 'exact/src/num.rs', lines 575:9-575:14
+    Visibility: public -/
+def num.Int.Insts.CoreCloneClone.clone (self : num.Int) : Result num.Int := do
+  match self with
+  | num.Int.Zero => ok num.Int.Zero
+  | num.Int.Of __self_0 __self_1 =>
+    let s ← num.Sign.Insts.CoreCloneClone.clone __self_0
+    let pm ← num.PosMag.Insts.CoreCloneClone.clone __self_1
+    ok (num.Int.Of s pm)
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::Clock}::clone]:
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
+    Visibility: public -/
+def name.Clock.Insts.CoreCloneClone.clone
+  (self : name.Clock) : Result name.Clock := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
+
+/-- [exact::instant::{impl core::clone::Clone for exact::instant::UtcInstant}::clone]:
+    Source: 'exact/src/instant.rs', lines 63:9-63:14
+    Visibility: public -/
+def instant.UtcInstant.Insts.CoreCloneClone.clone
+  (self : instant.UtcInstant) : Result instant.UtcInstant := do
+  let c ← name.Clock.Insts.CoreCloneClone.clone self.clock
+  let i ← num.Int.Insts.CoreCloneClone.clone self.ticks_ns
+  let p ← instant.Precision.Insts.CoreCloneClone.clone self.precision
+  ok { clock := c, ticks_ns := i, precision := p }
+
+/-- [exact::establish::instant_at]:
+    Source: 'exact/src/establish.rs', lines 112:0-117:1 -/
+def establish.instant_at
+  (env : Slice fit.Values) (place : description.InstantAt) :
+  Result (Option instant.UtcInstant)
+  := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      instant.UtcInstant)) v.instants place.at
+  match o with
+  | opt.Opt.None => ok none
+  | opt.Opt.Some value =>
+    let ui ← instant.UtcInstant.Insts.CoreCloneClone.clone value
+    ok (some ui)
+
+/-- [exact::establish::is_said]:
+    Source: 'exact/src/establish.rs', lines 119:0-124:1 -/
+def establish.is_said {T : Type _} (held : opt.Opt T) : Result Bool := do
+  match held with
+  | opt.Opt.None => ok false
+  | opt.Opt.Some _ => ok true
+
+/-- [exact::establish::text_is_said]:
+    Source: 'exact/src/establish.rs', lines 126:0-128:1 -/
+def establish.text_is_said
+  (env : Slice fit.Values) (place : description.TextAt) : Result Bool := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      text.Text)) v.texts place.at
+  establish.is_said o
+
+/-- [exact::establish::flag_at]:
+    Source: 'exact/src/establish.rs', lines 130:0-135:1 -/
+def establish.flag_at
+  (env : Slice fit.Values) (place : description.FlagAt) :
+  Result (Option Bool)
+  := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt Bool))
+      v.flags place.at
+  match o with
+  | opt.Opt.None => ok none
+  | opt.Opt.Some value => ok (some value)
+
+/-- [exact::establish::basis_is_said]:
+    Source: 'exact/src/establish.rs', lines 137:0-139:1 -/
+def establish.basis_is_said
+  (env : Slice fit.Values) (place : description.BasisAt) : Result Bool := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      history.FixBasis)) v.bases place.at
+  establish.is_said o
+
+/-- [exact::establish::direction_is_said]:
+    Source: 'exact/src/establish.rs', lines 141:0-143:1 -/
+def establish.direction_is_said
+  (env : Slice fit.Values) (place : description.DirectionAt) :
+  Result Bool
+  := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      description.Direction)) v.directions place.at
+  establish.is_said o
+
+/-- [exact::establish::digest_is_said]:
+    Source: 'exact/src/establish.rs', lines 145:0-147:1 -/
+def establish.digest_is_said
+  (env : Slice fit.Values) (place : description.DigestAt) : Result Bool := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      schema.Digest)) v.digests place.at
+  establish.is_said o
+
+/-- [exact::establish::was_said]:
+    Source: 'exact/src/establish.rs', lines 149:0-151:1 -/
+def establish.was_said {T : Type _} (held : Option T) : Result Bool := do
+  ok (core.option.Option.is_some held)
+
+/-- [exact::establish::said]:
+    Source: 'exact/src/establish.rs', lines 154:0-167:1 -/
+def establish.said
+  (env : Slice fit.Values) (place : description.Place) : Result Bool := do
+  match place with
+  | description.Place.Key «at» =>
+    let o ← establish.key_at env «at»
+    establish.was_said o
+  | description.Place.Number «at» =>
+    let o ← establish.number_at env «at»
+    establish.was_said o
+  | description.Place.Count «at» =>
+    let o ← establish.count_at env «at»
+    establish.was_said o
+  | description.Place.Text «at» => establish.text_is_said env «at»
+  | description.Place.Flag «at» =>
+    let o ← establish.flag_at env «at»
+    establish.was_said o
+  | description.Place.Side «at» =>
+    let o ← establish.side_at env «at»
+    establish.was_said o
+  | description.Place.Basis «at» => establish.basis_is_said env «at»
+  | description.Place.Direction «at» =>
+    establish.direction_is_said env «at»
+  | description.Place.Digest «at» => establish.digest_is_said env «at»
+  | description.Place.Instant «at» =>
+    let o ← establish.instant_at env «at»
+    establish.was_said o
+
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::Side> for exact::history::Side}::eq]:
+    Source: 'exact/src/history.rs', lines 100:22-100:31
+    Visibility: public -/
+def history.Side.Insts.CoreCmpPartialEqSide.eq
+  (self : history.Side) (other : history.Side) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- [exact::establish::is_this_side]:
+    Source: 'exact/src/establish.rs', lines 169:0-174:1 -/
+def establish.is_this_side
+  (held : Option history.Side) (is : history.Side) : Result Bool := do
+  match held with
+  | none => ok false
+  | some side => history.Side.Insts.CoreCmpPartialEqSide.eq side is
+
+/-- [exact::establish::is_this_flag]:
+    Source: 'exact/src/establish.rs', lines 176:0-181:1 -/
+def establish.is_this_flag (held : Option Bool) (is : Bool) : Result Bool := do
+  match held with
+  | none => ok false
+  | some flag => ok (flag = is)
+
+/-- [exact::establish::is_this_count]:
+    Source: 'exact/src/establish.rs', lines 183:0-188:1 -/
+def establish.is_this_count
+  (held : Option num.Mag) (is : num.Mag) : Result Bool := do
+  match held with
+  | none => ok false
+  | some count => num.Mag.Insts.CoreCmpPartialEqMag.eq count is
+
+/-- [exact::text::same_bytes]: loop body 0:
+    Source: 'exact/src/text.rs', lines 48:4-55:1
+    Visibility: public -/
+@[rust_loop_body]
+def text.same_bytes_loop.body
+  (left : Slice Std.U8) (right : Slice Std.U8) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len left
+  if i < i1
+  then
+    let i2 ← Slice.index_usize left i
+    let i3 ← Slice.index_usize right i
+    if i2 != i3
+    then ok (done false)
+    else let i4 ← i + 1#usize
+         ok (cont i4)
+  else ok (done true)
+
+/-- [exact::text::same_bytes]: loop 0:
+    Source: 'exact/src/text.rs', lines 48:4-55:1
+    Visibility: public -/
+@[rust_loop]
+def text.same_bytes_loop
+  (left : Slice Std.U8) (right : Slice Std.U8) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun i1 => text.same_bytes_loop.body left right i1)
+    i
+
+/-- [exact::text::same_bytes]:
+    Source: 'exact/src/text.rs', lines 43:0-55:1
+    Visibility: public -/
+def text.same_bytes
+  (left : Slice Std.U8) (right : Slice Std.U8) : Result Bool := do
+  let i := Slice.len left
+  let i1 := Slice.len right
+  if i != i1
+  then ok false
+  else text.same_bytes_loop left right 0#usize
+
+/-- [exact::text::{exact::text::Text}::bytes]:
+    Source: 'exact/src/text.rs', lines 32:4-34:5
+    Visibility: public -/
+def text.Text.impl.bytes (self : text.Text) : Result (Slice Std.U8) := do
+  ok (alloc.vec.Vec.deref self.bytes)
+
+/-- [exact::name::{exact::name::Scoped}::code]:
+    Source: 'exact/src/name.rs', lines 43:4-45:5
+    Visibility: public -/
+def name.Scoped.impl.code (self : name.Scoped) : Result (Slice Std.U8) := do
+  text.Text.impl.bytes self.code
+
+/-- [exact::establish::is_this_code]:
+    Source: 'exact/src/establish.rs', lines 190:0-195:1 -/
+def establish.is_this_code
+  (held : Option name.Scoped) (is : Slice Std.U8) : Result Bool := do
+  match held with
+  | none => ok false
+  | some code => let s ← name.Scoped.impl.code code
+                 text.same_bytes s is
+
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::FixBasis> for exact::history::FixBasis}::eq]:
+    Source: 'exact/src/history.rs', lines 147:22-147:31
+    Visibility: public -/
+def history.FixBasis.Insts.CoreCmpPartialEqFixBasis.eq
+  (self : history.FixBasis) (other : history.FixBasis) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- [exact::establish::is_this_basis]:
+    Source: 'exact/src/establish.rs', lines 197:0-202:1 -/
+def establish.is_this_basis
+  (env : Slice fit.Values) (place : description.BasisAt)
+  (is : history.FixBasis) :
+  Result Bool
+  := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      history.FixBasis)) v.bases place.at
+  match o with
+  | opt.Opt.None => ok false
+  | opt.Opt.Some value =>
+    history.FixBasis.Insts.CoreCmpPartialEqFixBasis.eq value is
+
+/-- [exact::establish::is_this_direction]:
+    Source: 'exact/src/establish.rs', lines 204:0-213:1 -/
+def establish.is_this_direction
+  (env : Slice fit.Values) (place : description.DirectionAt)
+  (is : description.Direction) :
+  Result Bool
+  := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      description.Direction)) v.directions place.at
+  match o with
+  | opt.Opt.None => ok false
+  | opt.Opt.Some value =>
+    description.Direction.Insts.CoreCmpPartialEqDirection.eq value is
+
+/-- [exact::establish::both]:
+    Source: 'exact/src/establish.rs', lines 215:0-221:1 -/
+def establish.both (left : Bool) (right : Bool) : Result Bool := do
+  if left
+  then ok right
+  else ok false
+
+/-- [exact::establish::either]:
+    Source: 'exact/src/establish.rs', lines 223:0-229:1 -/
+def establish.either (left : Bool) (right : Bool) : Result Bool := do
+  if left
+  then ok true
+  else ok right
+
+/-- [exact::establish::holds]:
+    Source: 'exact/src/establish.rs', lines 232:0-254:1 -/
+def establish.holds
+  (condition : description.Condition) (env : Slice fit.Values) :
+  Result Bool
+  := do
+  match condition with
+  | description.Condition.Always => ok true
+  | description.Condition.Said place => establish.said env place
+  | description.Condition.NotSaid place =>
+    let b ← establish.said env place
+    ok (¬ b)
+  | description.Condition.IsSide side is =>
+    let o ← establish.side_at env side
+    establish.is_this_side o is
+  | description.Condition.IsFlag flag is =>
+    let o ← establish.flag_at env flag
+    establish.is_this_flag o is
+  | description.Condition.IsBasis basis is =>
+    establish.is_this_basis env basis is
+  | description.Condition.IsDirection direction is =>
+    establish.is_this_direction env direction is
+  | description.Condition.IsCount count is =>
+    let o ← establish.count_at env count
+    establish.is_this_count o is
+  | description.Condition.IsCode key is =>
+    let o ← establish.key_at env key
+    let s ← text.Text.impl.bytes is
+    establish.is_this_code o s
+  | description.Condition.Both left right =>
+    let of_left ← establish.holds left env
+    let of_right ← establish.holds right env
+    establish.both of_left of_right
+  | description.Condition.Either left right =>
+    let of_left ← establish.holds left env
+    let of_right ← establish.holds right env
+    establish.either of_left of_right
+partial_fixpoint
+
+/-- [exact::text::{exact::text::Text}::from_bytes]: loop body 0:
+    Source: 'exact/src/text.rs', lines 25:8-28:9
+    Visibility: public -/
+@[rust_loop_body]
+def text.Text.from_bytes_loop.body
+  (bytes : Slice Std.U8) (held : alloc.vec.Vec Std.U8) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  let i1 := Slice.len bytes
+  if i < i1
+  then
+    let i2 ← Slice.index_usize bytes i
+    let held1 ← alloc.vec.Vec.push held i2
+    let i3 ← i + 1#usize
+    ok (cont (held1, i3))
+  else ok (done held)
+
+/-- [exact::text::{exact::text::Text}::from_bytes]: loop 0:
+    Source: 'exact/src/text.rs', lines 25:8-28:9
+    Visibility: public -/
+@[rust_loop]
+def text.Text.from_bytes_loop
+  (bytes : Slice Std.U8) (held : alloc.vec.Vec Std.U8) (i : Std.Usize) :
+  Result (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (held1, i1) => text.Text.from_bytes_loop.body bytes held1 i1)
+    (held, i)
+
+/-- [exact::text::{exact::text::Text}::from_bytes]:
+    Source: 'exact/src/text.rs', lines 22:4-30:5
+    Visibility: public -/
+def text.Text.from_bytes (bytes : Slice Std.U8) : Result text.Text := do
+  let held ←
+    text.Text.from_bytes_loop bytes (alloc.vec.Vec.new Std.U8) 0#usize
+  ok { bytes := held }
+
+/-- [exact::name::{exact::name::Scoped}::of]:
+    Source: 'exact/src/name.rs', lines 31:4-36:5 -/
+def name.Scoped.of
+  (registry : Slice Std.U8) (code : Slice Std.U8) : Result name.Scoped := do
+  let t ← text.Text.from_bytes registry
+  let t1 ← text.Text.from_bytes code
+  ok { registry := t, code := t1 }
+
+/-- [exact::establish::code_of_name]:
+    Source: 'exact/src/establish.rs', lines 259:0-264:1 -/
+def establish.code_of_name
+  (slot : description.NameSlot) (env : Slice fit.Values) :
+  Result (Option name.Scoped)
+  := do
+  match slot with
+  | description.NameSlot.At key => establish.key_at env key
+  | description.NameSlot.Stated code =>
+    let s ← text.Text.impl.bytes code.registry
+    let s1 ← text.Text.impl.bytes code.code
+    let s2 ← name.Scoped.of s s1
+    ok (some s2)
+
+/-- [exact::establish::code_of]:
+    Source: 'exact/src/establish.rs', lines 266:0-271:1 -/
+def establish.code_of
+  (slot : description.CodeSlot) (env : Slice fit.Values) :
+  Result (Option name.Scoped)
+  := do
+  match slot with
+  | description.CodeSlot.At key => establish.key_at env key
+  | description.CodeSlot.Stated code =>
+    let s ← text.Text.impl.bytes code.registry
+    let s1 ← text.Text.impl.bytes code.code
+    let s2 ← name.Scoped.of s s1
+    ok (some s2)
+
+/-- [exact::establish::side_of]:
+    Source: 'exact/src/establish.rs', lines 273:0-278:1 -/
+def establish.side_of
+  (slot : description.SideSlot) (env : Slice fit.Values) :
+  Result (Option history.Side)
+  := do
+  match slot with
+  | description.SideSlot.At side => establish.side_at env side
+  | description.SideSlot.Stated side => ok (some side)
+
+/-- [exact::establish::count_of]:
+    Source: 'exact/src/establish.rs', lines 280:0-285:1 -/
+def establish.count_of
+  (slot : description.CountSlot) (env : Slice fit.Values) :
+  Result (Option num.Mag)
+  := do
+  match slot with
+  | description.CountSlot.At count => establish.count_at env count
+  | description.CountSlot.Stated count =>
+    let m ← num.Mag.Insts.CoreCloneClone.clone count
+    ok (some m)
+
+/-- [exact::establish::{impl exact::amount::Inputs<usize> for exact::establish::Gathered}::value]:
+    Source: 'exact/src/establish.rs', lines 293:4-295:5
+    Visibility: public -/
+def establish.Gathered.Insts.ExactAmountInputsUsize.value
+  (self : establish.Gathered) (input : Std.Usize) : Result num.Q := do
+  let q ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice num.Q)
+      self.values input
+  num.Q.Insts.CoreCloneClone.clone q
+
+/-- Trait implementation: [exact::establish::{impl exact::amount::Inputs<usize> for exact::establish::Gathered}]
+    Source: 'exact/src/establish.rs', lines 292:0-296:1 -/
+@[reducible]
+def establish.Gathered.Insts.ExactAmountInputsUsize : amount.Inputs
+  establish.Gathered Std.Usize := {
+  value := establish.Gathered.Insts.ExactAmountInputsUsize.value
+}
+
+/-- [exact::establish::and_number]:
+    Source: 'exact/src/establish.rs', lines 299:0-309:1 -/
+def establish.and_number
+  (so_far : Option (alloc.vec.Vec num.Q)) (value : Option num.Q) :
+  Result (Option (alloc.vec.Vec num.Q))
+  := do
+  let o ← establish.both_said so_far value
+  match o with
+  | none => ok none
+  | some pair =>
+    let left ← alloc.vec.Vec.push pair.left pair.right
+    ok (some left)
+
+/-- [exact::establish::gathered]: loop body 0:
+    Source: 'exact/src/establish.rs', lines 314:4-318:5 -/
+@[rust_loop_body]
+def establish.gathered_loop.body
+  (inputs : Slice description.NumberAt) (env : Slice fit.Values)
+  (so_far : Option (alloc.vec.Vec num.Q)) (i : Std.Usize) :
+  Result (ControlFlow ((Option (alloc.vec.Vec num.Q)) × Std.Usize) (Option
+    (alloc.vec.Vec num.Q)))
+  := do
+  let i1 := Slice.len inputs
+  if i < i1
+  then
+    let na ← Slice.index_usize inputs i
+    let value ← establish.number_at env na
+    let so_far1 ← establish.and_number so_far value
+    let i2 ← i + 1#usize
+    ok (cont (so_far1, i2))
+  else ok (done so_far)
+
+/-- [exact::establish::gathered]: loop 0:
+    Source: 'exact/src/establish.rs', lines 314:4-318:5 -/
+@[rust_loop]
+def establish.gathered_loop
+  (inputs : Slice description.NumberAt) (env : Slice fit.Values)
+  (so_far : Option (alloc.vec.Vec num.Q)) (i : Std.Usize) :
+  Result (Option (alloc.vec.Vec num.Q))
+  := do
+  loop
+    (fun (so_far1, i1) => establish.gathered_loop.body inputs env so_far1 i1)
+    (so_far, i)
+
+/-- [exact::establish::gathered]:
+    Source: 'exact/src/establish.rs', lines 311:0-320:1 -/
+@[reducible]
+def establish.gathered
+  (inputs : Slice description.NumberAt) (env : Slice fit.Values) :
+  Result (Option (alloc.vec.Vec num.Q))
+  := do
+  establish.gathered_loop inputs env (some (alloc.vec.Vec.new num.Q)) 0#usize
+
+/-- [exact::establish::number_of]:
+    Source: 'exact/src/establish.rs', lines 323:0-328:1 -/
+def establish.number_of
+  (slot : description.NumberSlot) (env : Slice fit.Values) :
+  Result (Option num.Q)
+  := do
+  let s := alloc.vec.Vec.deref slot.inputs
+  let o ← establish.gathered s env
+  match o with
+  | none => ok none
+  | some values =>
+    let q ←
+      amount.ScalarExpr.eval establish.Gathered.Insts.ExactAmountInputsUsize
+        slot.expr { values }
+    ok (some q)
+
+/-- [exact::establish::optional_number_of]:
+    Source: 'exact/src/establish.rs', lines 331:0-339:1 -/
+def establish.optional_number_of
+  (slot : opt.Opt description.NumberSlot) (env : Slice fit.Values) :
+  Result (opt.Opt num.Q)
+  := do
+  match slot with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some value =>
+    let o ← establish.number_of value env
+    match o with
+    | none => ok opt.Opt.None
+    | some number => ok (opt.Opt.Some number)
+
+/-- [exact::establish::optional_instant_of]:
+    Source: 'exact/src/establish.rs', lines 341:0-351:1 -/
+def establish.optional_instant_of
+  (place : opt.Opt description.InstantAt) (env : Slice fit.Values) :
+  Result (opt.Opt instant.UtcInstant)
+  := do
+  match place with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some value =>
+    let o ← establish.instant_at env value
+    match o with
+    | none => ok opt.Opt.None
+    | some instant_said => ok (opt.Opt.Some instant_said)
+
+/-- [exact::establish::optional_count_of]:
+    Source: 'exact/src/establish.rs', lines 353:0-361:1 -/
+def establish.optional_count_of
+  (place : opt.Opt description.CountAt) (env : Slice fit.Values) :
+  Result (opt.Opt num.Mag)
+  := do
+  match place with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some value =>
+    let o ← establish.count_at env value
+    match o with
+    | none => ok opt.Opt.None
+    | some count => ok (opt.Opt.Some count)
+
+/-- [exact::establish::DIGITS]
+    Source: 'exact/src/establish.rs', lines 366:0-366:40 -/
+@[global_simps, irreducible]
+def establish.DIGITS : Array Std.U8 10#usize :=
+  Array.make 10#usize [
+    48#u8, 49#u8, 50#u8, 51#u8, 52#u8, 53#u8, 54#u8, 55#u8, 56#u8, 57#u8
+    ]
+
+/-- [exact::establish::digits_of]: loop body 0:
+    Source: 'exact/src/establish.rs', lines 374:4-377:5 -/
+@[rust_loop_body]
+def establish.digits_of_loop.body
+  (digits : alloc.vec.Vec Std.U8) (rest : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  if rest > 0#usize
+  then
+    let i ← rest % 10#usize
+    let i1 ← Array.index_usize establish.DIGITS i
+    let digits1 ← alloc.vec.Vec.push digits i1
+    let rest1 ← rest / 10#usize
+    ok (cont (digits1, rest1))
+  else ok (done digits)
+
+/-- [exact::establish::digits_of]: loop 0:
+    Source: 'exact/src/establish.rs', lines 374:4-377:5 -/
+@[rust_loop]
+def establish.digits_of_loop
+  (digits : alloc.vec.Vec Std.U8) (rest : Std.Usize) :
+  Result (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (digits1, rest1) => establish.digits_of_loop.body digits1 rest1)
+    (digits, rest)
+
+/-- [exact::establish::digits_of]:
+    Source: 'exact/src/establish.rs', lines 369:0-379:1 -/
+def establish.digits_of
+  (length : Std.Usize) : Result (alloc.vec.Vec Std.U8) := do
+  let i ← length % 10#usize
+  let i1 ← Array.index_usize establish.DIGITS i
+  let digits ← alloc.vec.Vec.push (alloc.vec.Vec.new Std.U8) i1
+  let rest ← length / 10#usize
+  establish.digits_of_loop digits rest
+
+/-- [exact::establish::with_part]: loop body 0:
+    Source: 'exact/src/establish.rs', lines 386:4-389:5 -/
+@[rust_loop_body]
+def establish.with_part_loop0.body
+  (digits : alloc.vec.Vec Std.U8) (out : alloc.vec.Vec Std.U8)
+  (left : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  if left > 0#usize
+  then
+    let left1 ← left - 1#usize
+    let i ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.U8) digits
+        left1
+    let out1 ← alloc.vec.Vec.push out i
+    ok (cont (out1, left1))
+  else ok (done out)
+
+/-- [exact::establish::with_part]: loop 0:
+    Source: 'exact/src/establish.rs', lines 386:4-389:5 -/
+@[rust_loop]
+def establish.with_part_loop0
+  (out : alloc.vec.Vec Std.U8) (digits : alloc.vec.Vec Std.U8)
+  (left : Std.Usize) :
+  Result (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (out1, left1) => establish.with_part_loop0.body digits out1 left1)
+    (out, left)
+
+/-- [exact::establish::with_part]: loop body 1:
+    Source: 'exact/src/establish.rs', lines 392:4-395:5 -/
+@[rust_loop_body]
+def establish.with_part_loop1.body
+  (part : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  let i1 := Slice.len part
+  if i < i1
+  then
+    let i2 ← Slice.index_usize part i
+    let out1 ← alloc.vec.Vec.push out i2
+    let i3 ← i + 1#usize
+    ok (cont (out1, i3))
+  else ok (done out)
+
+/-- [exact::establish::with_part]: loop 1:
+    Source: 'exact/src/establish.rs', lines 392:4-395:5 -/
+@[rust_loop]
+def establish.with_part_loop1
+  (part : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (i : Std.Usize) :
+  Result (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (out1, i1) => establish.with_part_loop1.body part out1 i1)
+    (out, i)
+
+/-- [exact::establish::with_part]:
+    Source: 'exact/src/establish.rs', lines 382:0-397:1 -/
+def establish.with_part
+  (so_far : alloc.vec.Vec Std.U8) (part : Slice Std.U8) :
+  Result (alloc.vec.Vec Std.U8)
+  := do
+  let i := Slice.len part
+  let digits ← establish.digits_of i
+  let left := alloc.vec.Vec.len digits
+  let out ← establish.with_part_loop0 so_far digits left
+  let out1 ← alloc.vec.Vec.push out 58#u8
+  establish.with_part_loop1 part out1 0#usize
+
+/-- [exact::establish::and_part]:
+    Source: 'exact/src/establish.rs', lines 399:0-404:1 -/
+def establish.and_part
+  (so_far : Option (alloc.vec.Vec Std.U8)) (part : Option name.Scoped) :
+  Result (Option (alloc.vec.Vec Std.U8))
+  := do
+  let o ← establish.both_said so_far part
+  match o with
+  | none => ok none
+  | some pair =>
+    let s ← name.Scoped.impl.code pair.right
+    let v ← establish.with_part pair.left s
+    ok (some v)
+
+/-- [exact::establish::identifier]: loop body 0:
+    Source: 'exact/src/establish.rs', lines 410:4-414:5 -/
+@[rust_loop_body]
+def establish.identifier_loop.body
+  (v : alloc.vec.Vec description.KeyAt) (env : Slice fit.Values)
+  (so_far : Option (alloc.vec.Vec Std.U8)) (i : Std.Usize) :
+  Result (ControlFlow ((Option (alloc.vec.Vec Std.U8)) × Std.Usize) (Option
+    (alloc.vec.Vec Std.U8)))
+  := do
+  let i1 := alloc.vec.Vec.len v
+  if i < i1
+  then
+    let ka ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        description.KeyAt) v i
+    let part ← establish.key_at env ka
+    let so_far1 ← establish.and_part so_far part
+    let i2 ← i + 1#usize
+    ok (cont (so_far1, i2))
+  else ok (done so_far)
+
+/-- [exact::establish::identifier]: loop 0:
+    Source: 'exact/src/establish.rs', lines 410:4-414:5 -/
+@[rust_loop]
+def establish.identifier_loop
+  (v : alloc.vec.Vec description.KeyAt) (env : Slice fit.Values)
+  (so_far : Option (alloc.vec.Vec Std.U8)) (i : Std.Usize) :
+  Result (Option (alloc.vec.Vec Std.U8))
+  := do
+  loop
+    (fun (so_far1, i1) => establish.identifier_loop.body v env so_far1 i1)
+    (so_far, i)
+
+/-- [exact::establish::identifier]:
+    Source: 'exact/src/establish.rs', lines 407:0-416:1 -/
+def establish.identifier
+  (key : description.Key) (env : Slice fit.Values) :
+  Result (Option (alloc.vec.Vec Std.U8))
+  := do
+  let o ← establish.key_at env key.first
+  let so_far ← establish.and_part (some (alloc.vec.Vec.new Std.U8)) o
+  establish.identifier_loop key.more env so_far 0#usize
+
+/-- [exact::establish::key_of]:
+    Source: 'exact/src/establish.rs', lines 418:0-427:1 -/
+def establish.key_of
+  (key : description.Key) (env : Slice fit.Values) :
+  Result (Option history.EntryKey)
+  := do
+  let o ← establish.identifier key env
+  match o with
+  | none => ok none
+  | some bytes =>
+    let s ← text.Text.impl.bytes key.registry
+    let s1 := alloc.vec.Vec.deref bytes
+    let s2 ← name.Scoped.of s s1
+    let o1 ← establish.optional_instant_of key.at env
+    let o2 ← establish.optional_count_of key.seq env
+    ok (some { id := s2, at_utc := o1, seq := o2 })
+
+/-- [exact::establish::level_of]:
+    Source: 'exact/src/establish.rs', lines 432:0-443:1 -/
+def establish.level_of
+  (levels : description.Levels) (inner : Slice fit.Values) :
+  Result (Option history.BookLevel)
+  := do
+  let o ← establish.number_of levels.each.price inner
+  let o1 ← establish.number_of levels.each.qty inner
+  let o2 ← establish.both_said o o1
+  match o2 with
+  | none => ok none
+  | some pair => ok (some { price := pair.left, qty := pair.right })
+
+/-- Trait implementation: [exact::text::{impl core::clone::Clone for exact::text::Text}]
+    Source: 'exact/src/text.rs', lines 10:9-10:14 -/
+@[reducible]
+def text.Text.Insts.CoreCloneClone : core.clone.Clone text.Text := {
+  clone := text.Text.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::Digest}]
+    Source: 'exact/src/schema.rs', lines 34:9-34:14 -/
+@[reducible]
+def schema.Digest.Insts.CoreCloneClone : core.clone.Clone schema.Digest := {
+  clone := schema.Digest.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::opt::{impl core::clone::Clone for exact::opt::Opt<T>}]
+    Source: 'exact/src/opt.rs', lines 13:9-13:14 -/
+@[reducible]
+def opt.Opt.Insts.CoreCloneClone {T : Type _} (corecloneCloneInst :
+  core.clone.Clone T) : core.clone.Clone (opt.Opt T) := {
+  clone := opt.Opt.Insts.CoreCloneClone.clone corecloneCloneInst
+}
+
+/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Q}]
+    Source: 'exact/src/num.rs', lines 822:9-822:14 -/
+@[reducible]
+def num.Q.Insts.CoreCloneClone : core.clone.Clone num.Q := {
+  clone := num.Q.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Mag}]
+    Source: 'exact/src/num.rs', lines 120:9-120:14 -/
+@[reducible]
+def num.Mag.Insts.CoreCloneClone : core.clone.Clone num.Mag := {
+  clone := num.Mag.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Scoped}]
+    Source: 'exact/src/name.rs', lines 24:9-24:14 -/
+@[reducible]
+def name.Scoped.Insts.CoreCloneClone : core.clone.Clone name.Scoped := {
+  clone := name.Scoped.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::UtcInstant}]
+    Source: 'exact/src/instant.rs', lines 63:9-63:14 -/
+@[reducible]
+def instant.UtcInstant.Insts.CoreCloneClone : core.clone.Clone
+  instant.UtcInstant := {
+  clone := instant.UtcInstant.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::FixBasis}::clone]:
+    Source: 'exact/src/history.rs', lines 147:9-147:14
+    Visibility: public -/
+def history.FixBasis.Insts.CoreCloneClone.clone
+  (self : history.FixBasis) : Result history.FixBasis := do
+  ok self
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::FixBasis}]
+    Source: 'exact/src/history.rs', lines 147:9-147:14 -/
+@[reducible]
+def history.FixBasis.Insts.CoreCloneClone : core.clone.Clone history.FixBasis
+  := {
+  clone := history.FixBasis.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::Side}::clone]:
+    Source: 'exact/src/history.rs', lines 100:9-100:14
+    Visibility: public -/
+def history.Side.Insts.CoreCloneClone.clone
+  (self : history.Side) : Result history.Side := do
+  ok self
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::Side}]
+    Source: 'exact/src/history.rs', lines 100:9-100:14 -/
+@[reducible]
+def history.Side.Insts.CoreCloneClone : core.clone.Clone history.Side := {
+  clone := history.Side.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::fit::{impl core::clone::Clone for exact::fit::Values}::clone]:
+    Source: 'exact/src/fit.rs', lines 85:9-85:14
+    Visibility: public -/
+def fit.Values.Insts.CoreCloneClone.clone
+  (self : fit.Values) : Result fit.Values := do
+  let v ←
+    alloc.vec.CloneVec.clone (opt.Opt.Insts.CoreCloneClone
+      name.Scoped.Insts.CoreCloneClone) self.keys
+  let v1 ←
+    alloc.vec.CloneVec.clone (opt.Opt.Insts.CoreCloneClone
+      num.Q.Insts.CoreCloneClone) self.numbers
+  let v2 ←
+    alloc.vec.CloneVec.clone (opt.Opt.Insts.CoreCloneClone
+      num.Mag.Insts.CoreCloneClone) self.counts
+  let v3 ←
+    alloc.vec.CloneVec.clone (opt.Opt.Insts.CoreCloneClone
+      text.Text.Insts.CoreCloneClone) self.texts
+  let v4 ←
+    alloc.vec.CloneVec.clone (opt.Opt.Insts.CoreCloneClone
+      core.clone.CloneBool) self.flags
+  let v5 ←
+    alloc.vec.CloneVec.clone (opt.Opt.Insts.CoreCloneClone
+      history.Side.Insts.CoreCloneClone) self.sides
+  let v6 ←
+    alloc.vec.CloneVec.clone (opt.Opt.Insts.CoreCloneClone
+      history.FixBasis.Insts.CoreCloneClone) self.bases
+  let v7 ←
+    alloc.vec.CloneVec.clone (opt.Opt.Insts.CoreCloneClone
+      description.Direction.Insts.CoreCloneClone) self.directions
+  let v8 ←
+    alloc.vec.CloneVec.clone (opt.Opt.Insts.CoreCloneClone
+      schema.Digest.Insts.CoreCloneClone) self.digests
+  let v9 ←
+    alloc.vec.CloneVec.clone (opt.Opt.Insts.CoreCloneClone
+      instant.UtcInstant.Insts.CoreCloneClone) self.instants
+  ok
+    {
+      keys := v,
+      numbers := v1,
+      counts := v2,
+      texts := v3,
+      flags := v4,
+      sides := v5,
+      bases := v6,
+      directions := v7,
+      digests := v8,
+      instants := v9
+    }
+
+/-- [exact::fit::within]: loop body 0:
+    Source: 'exact/src/fit.rs', lines 129:4-132:5 -/
+@[rust_loop_body]
+def fit.within_loop.body
+  (around : Slice fit.Values) (env : alloc.vec.Vec fit.Values) (i : Std.Usize)
+  :
+  Result (ControlFlow ((alloc.vec.Vec fit.Values) × Std.Usize) (alloc.vec.Vec
+    fit.Values))
+  := do
+  let i1 := Slice.len around
+  if i < i1
+  then
+    let v ← Slice.index_usize around i
+    let v1 ← fit.Values.Insts.CoreCloneClone.clone v
+    let env1 ← alloc.vec.Vec.push env v1
+    let i2 ← i + 1#usize
+    ok (cont (env1, i2))
+  else ok (done env)
+
+/-- [exact::fit::within]: loop 0:
+    Source: 'exact/src/fit.rs', lines 129:4-132:5 -/
+@[rust_loop]
+def fit.within_loop
+  (around : Slice fit.Values) (env : alloc.vec.Vec fit.Values) (i : Std.Usize)
+  :
+  Result (alloc.vec.Vec fit.Values)
+  := do
+  loop
+    (fun (env1, i1) => fit.within_loop.body around env1 i1)
+    (env, i)
+
+/-- [exact::fit::within]:
+    Source: 'exact/src/fit.rs', lines 126:0-135:1 -/
+def fit.within
+  (around : Slice fit.Values) (own : fit.Values) :
+  Result (alloc.vec.Vec fit.Values)
+  := do
+  let env ← fit.within_loop around (alloc.vec.Vec.new fit.Values) 0#usize
+  let v ← fit.Values.Insts.CoreCloneClone.clone own
+  alloc.vec.Vec.push env v
+
+/-- [exact::establish::and_level]:
+    Source: 'exact/src/establish.rs', lines 447:0-467:1 -/
+def establish.and_level
+  (so_far : Option (alloc.vec.Vec history.BookLevel))
+  (levels : description.Levels) (env : Slice fit.Values) (element : fit.Scope)
+  :
+  Result (Option (alloc.vec.Vec history.BookLevel))
+  := do
+  let inner ← fit.within env element.values
+  let s := alloc.vec.Vec.deref inner
+  let b ← establish.holds levels.when s
+  if b
+  then
+    let s1 := alloc.vec.Vec.deref inner
+    let o ← establish.level_of levels s1
+    let o1 ← establish.both_said so_far o
+    match o1 with
+    | none => ok none
+    | some pair =>
+      let left ← alloc.vec.Vec.push pair.left pair.right
+      ok (some left)
+  else ok so_far
+
+/-- [exact::establish::levels_in]: loop body 0:
+    Source: 'exact/src/establish.rs', lines 472:4-475:5 -/
+@[rust_loop_body]
+def establish.levels_in_loop.body
+  (levels : description.Levels) (env : Slice fit.Values)
+  (elements : Slice fit.Scope)
+  (so_far : Option (alloc.vec.Vec history.BookLevel)) (i : Std.Usize) :
+  Result (ControlFlow ((Option (alloc.vec.Vec history.BookLevel)) × Std.Usize)
+    (Option (alloc.vec.Vec history.BookLevel)))
+  := do
+  let i1 := Slice.len elements
+  if i < i1
+  then
+    let s ← Slice.index_usize elements i
+    let so_far1 ← establish.and_level so_far levels env s
+    let i2 ← i + 1#usize
+    ok (cont (so_far1, i2))
+  else ok (done so_far)
+
+/-- [exact::establish::levels_in]: loop 0:
+    Source: 'exact/src/establish.rs', lines 472:4-475:5 -/
+@[rust_loop]
+def establish.levels_in_loop
+  (levels : description.Levels) (env : Slice fit.Values)
+  (elements : Slice fit.Scope)
+  (so_far : Option (alloc.vec.Vec history.BookLevel)) (i : Std.Usize) :
+  Result (Option (alloc.vec.Vec history.BookLevel))
+  := do
+  loop
+    (fun (so_far1, i1) => establish.levels_in_loop.body levels env elements
+      so_far1 i1)
+    (so_far, i)
+
+/-- [exact::establish::levels_in]:
+    Source: 'exact/src/establish.rs', lines 469:0-477:1 -/
+@[reducible]
+def establish.levels_in
+  (levels : description.Levels) (env : Slice fit.Values)
+  (elements : Slice fit.Scope) :
+  Result (Option (alloc.vec.Vec history.BookLevel))
+  := do
+  establish.levels_in_loop levels env elements (some (alloc.vec.Vec.new
+    history.BookLevel)) 0#usize
+
+/-- [exact::establish::levels_of]:
+    Source: 'exact/src/establish.rs', lines 480:0-485:1 -/
+def establish.levels_of
+  (levels : description.Levels) (env : Slice fit.Values) (own : fit.Scope) :
+  Result (Option (alloc.vec.Vec history.BookLevel))
+  := do
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      (alloc.vec.Vec fit.Scope))) own.lists levels.list
+  match o with
+  | opt.Opt.None => ok none
+  | opt.Opt.Some value =>
+    let s := alloc.vec.Vec.deref value
+    establish.levels_in levels env s
+
+/-- [exact::name::{exact::name::Asset}::of]:
+    Source: 'exact/src/name.rs', lines 74:16-76:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 115:0-117:1 -/
+def name.Asset.of (id : name.Scoped) : Result name.Asset := do
+  ok { id }
+
+/-- [exact::establish::leg_of]:
+    Source: 'exact/src/establish.rs', lines 487:0-499:1 -/
+def establish.leg_of
+  (legs : description.Legs) (inner : Slice fit.Values) :
+  Result (Option history.LegDelivery)
+  := do
+  let o ← establish.code_of_name legs.each.instrument inner
+  let o1 ← establish.number_of legs.each.signed_qty inner
+  let o2 ← establish.both_said o o1
+  match o2 with
+  | none => ok none
+  | some pair =>
+    let a ← name.Asset.of pair.left
+    let o3 ← establish.optional_number_of legs.each.price inner
+    ok (some { instrument := a, signed_qty := pair.right, price := o3 })
+
+/-- [exact::establish::and_leg]:
+    Source: 'exact/src/establish.rs', lines 501:0-517:1 -/
+def establish.and_leg
+  (so_far : Option (alloc.vec.Vec history.LegDelivery))
+  (legs : description.Legs) (env : Slice fit.Values) (element : fit.Scope) :
+  Result (Option (alloc.vec.Vec history.LegDelivery))
+  := do
+  let inner ← fit.within env element.values
+  let s := alloc.vec.Vec.deref inner
+  let o ← establish.leg_of legs s
+  let o1 ← establish.both_said so_far o
+  match o1 with
+  | none => ok none
+  | some pair =>
+    let left ← alloc.vec.Vec.push pair.left pair.right
+    ok (some left)
+
+/-- [exact::establish::legs_in]: loop body 0:
+    Source: 'exact/src/establish.rs', lines 522:4-525:5 -/
+@[rust_loop_body]
+def establish.legs_in_loop.body
+  (legs : description.Legs) (env : Slice fit.Values)
+  (elements : Slice fit.Scope)
+  (so_far : Option (alloc.vec.Vec history.LegDelivery)) (i : Std.Usize) :
+  Result (ControlFlow ((Option (alloc.vec.Vec history.LegDelivery)) ×
+    Std.Usize) (Option (alloc.vec.Vec history.LegDelivery)))
+  := do
+  let i1 := Slice.len elements
+  if i < i1
+  then
+    let s ← Slice.index_usize elements i
+    let so_far1 ← establish.and_leg so_far legs env s
+    let i2 ← i + 1#usize
+    ok (cont (so_far1, i2))
+  else ok (done so_far)
+
+/-- [exact::establish::legs_in]: loop 0:
+    Source: 'exact/src/establish.rs', lines 522:4-525:5 -/
+@[rust_loop]
+def establish.legs_in_loop
+  (legs : description.Legs) (env : Slice fit.Values)
+  (elements : Slice fit.Scope)
+  (so_far : Option (alloc.vec.Vec history.LegDelivery)) (i : Std.Usize) :
+  Result (Option (alloc.vec.Vec history.LegDelivery))
+  := do
+  loop
+    (fun (so_far1, i1) => establish.legs_in_loop.body legs env elements so_far1
+      i1)
+    (so_far, i)
+
+/-- [exact::establish::legs_in]:
+    Source: 'exact/src/establish.rs', lines 519:0-527:1 -/
+@[reducible]
+def establish.legs_in
+  (legs : description.Legs) (env : Slice fit.Values)
+  (elements : Slice fit.Scope) :
+  Result (Option (alloc.vec.Vec history.LegDelivery))
+  := do
+  establish.legs_in_loop legs env elements (some (alloc.vec.Vec.new
+    history.LegDelivery)) 0#usize
+
+/-- [exact::establish::legs_of]:
+    Source: 'exact/src/establish.rs', lines 529:0-534:1 -/
+def establish.legs_of
+  (legs : description.Legs) (env : Slice fit.Values) (own : fit.Scope) :
+  Result (Option (alloc.vec.Vec history.LegDelivery))
+  := do
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      (alloc.vec.Vec fit.Scope))) own.lists legs.list
+  match o with
+  | opt.Opt.None => ok none
+  | opt.Opt.Some value =>
+    let s := alloc.vec.Vec.deref value
+    establish.legs_in legs env s
+
+/-- [exact::establish::optional_legs_of]:
+    Source: 'exact/src/establish.rs', lines 538:0-546:1 -/
+def establish.optional_legs_of
+  (legs : opt.Opt description.Legs) (env : Slice fit.Values) (own : fit.Scope)
+  :
+  Result (opt.Opt (alloc.vec.Vec history.LegDelivery))
+  := do
+  match legs with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some value =>
+    let o ← establish.legs_of value env own
+    match o with
+    | none => ok opt.Opt.None
+    | some delivered => ok (opt.Opt.Some delivered)
+
+/-- [exact::establish::text_at]:
+    Source: 'exact/src/establish.rs', lines 550:0-555:1 -/
+def establish.text_at
+  (env : Slice fit.Values) (place : description.TextAt) :
+  Result (Option text.Text)
+  := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      text.Text)) v.texts place.at
+  match o with
+  | opt.Opt.None => ok none
+  | opt.Opt.Some value =>
+    let t ← text.Text.Insts.CoreCloneClone.clone value
+    ok (some t)
+
+/-- [exact::establish::basis_at]:
+    Source: 'exact/src/establish.rs', lines 557:0-562:1 -/
+def establish.basis_at
+  (env : Slice fit.Values) (place : description.BasisAt) :
+  Result (Option history.FixBasis)
+  := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      history.FixBasis)) v.bases place.at
+  match o with
+  | opt.Opt.None => ok none
+  | opt.Opt.Some value => ok (some value)
+
+/-- [exact::establish::digest_at]:
+    Source: 'exact/src/establish.rs', lines 564:0-569:1 -/
+def establish.digest_at
+  (env : Slice fit.Values) (place : description.DigestAt) :
+  Result (Option schema.Digest)
+  := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      schema.Digest)) v.digests place.at
+  match o with
+  | opt.Opt.None => ok none
+  | opt.Opt.Some value =>
+    let d ← schema.Digest.Insts.CoreCloneClone.clone value
+    ok (some d)
+
+/-- [exact::name::{exact::name::Agreement}::of]:
+    Source: 'exact/src/name.rs', lines 74:16-76:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 115:0-117:1 -/
+def name.Agreement.of (id : name.Scoped) : Result name.Agreement := do
+  ok { id }
+
+/-- [exact::establish::agreement_or_none]:
+    Source: 'exact/src/establish.rs', lines 571:0-578:1 -/
+def establish.agreement_or_none
+  (code : Option name.Scoped) : Result (opt.Opt name.Agreement) := do
+  match code with
+  | none => ok opt.Opt.None
+  | some code1 => let a ← name.Agreement.of code1
+                  ok (opt.Opt.Some a)
+
+/-- [exact::name::{exact::name::Interest}::of]:
+    Source: 'exact/src/name.rs', lines 74:16-76:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 115:0-117:1 -/
+def name.Interest.of (id : name.Scoped) : Result name.Interest := do
+  ok { id }
+
+/-- [exact::establish::interest_or_none]:
+    Source: 'exact/src/establish.rs', lines 580:0-587:1 -/
+def establish.interest_or_none
+  (code : Option name.Scoped) : Result (opt.Opt name.Interest) := do
+  match code with
+  | none => ok opt.Opt.None
+  | some code1 => let i ← name.Interest.of code1
+                  ok (opt.Opt.Some i)
+
+/-- [exact::name::{exact::name::Role}::of]:
+    Source: 'exact/src/name.rs', lines 74:16-76:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 115:0-117:1 -/
+def name.Role.of (id : name.Scoped) : Result name.Role := do
+  ok { id }
+
+/-- [exact::establish::role_or_none]:
+    Source: 'exact/src/establish.rs', lines 589:0-596:1 -/
+def establish.role_or_none
+  (code : Option name.Scoped) : Result (opt.Opt name.Role) := do
+  match code with
+  | none => ok opt.Opt.None
+  | some code1 => let r ← name.Role.of code1
+                  ok (opt.Opt.Some r)
+
+/-- [exact::establish::optional_agreement_of]:
+    Source: 'exact/src/establish.rs', lines 598:0-603:1 -/
+def establish.optional_agreement_of
+  (slot : opt.Opt description.NameSlot) (env : Slice fit.Values) :
+  Result (opt.Opt name.Agreement)
+  := do
+  match slot with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some value =>
+    let o ← establish.code_of_name value env
+    establish.agreement_or_none o
+
+/-- [exact::establish::optional_interest_of]:
+    Source: 'exact/src/establish.rs', lines 605:0-610:1 -/
+def establish.optional_interest_of
+  (slot : opt.Opt description.NameSlot) (env : Slice fit.Values) :
+  Result (opt.Opt name.Interest)
+  := do
+  match slot with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some value =>
+    let o ← establish.code_of_name value env
+    establish.interest_or_none o
+
+/-- [exact::establish::optional_role_of]:
+    Source: 'exact/src/establish.rs', lines 612:0-617:1 -/
+def establish.optional_role_of
+  (slot : opt.Opt description.NameSlot) (env : Slice fit.Values) :
+  Result (opt.Opt name.Role)
+  := do
+  match slot with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some value =>
+    let o ← establish.code_of_name value env
+    establish.role_or_none o
+
+/-- [exact::establish::or_none]:
+    Source: 'exact/src/establish.rs', lines 620:0-625:1 -/
+def establish.or_none {T : Type _} (said : Option T) : Result (opt.Opt T) := do
+  match said with
+  | none => ok opt.Opt.None
+  | some value => ok (opt.Opt.Some value)
+
+/-- [exact::establish::optional_code_of]:
+    Source: 'exact/src/establish.rs', lines 627:0-632:1 -/
+def establish.optional_code_of
+  (slot : opt.Opt description.CodeSlot) (env : Slice fit.Values) :
+  Result (opt.Opt name.Scoped)
+  := do
+  match slot with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some value =>
+    let o ← establish.code_of value env
+    establish.or_none o
+
+/-- [exact::establish::flag_of]:
+    Source: 'exact/src/establish.rs', lines 634:0-639:1 -/
+def establish.flag_of
+  (slot : description.FlagSlot) (env : Slice fit.Values) :
+  Result (Option Bool)
+  := do
+  match slot with
+  | description.FlagSlot.At flag => establish.flag_at env flag
+  | description.FlagSlot.Stated flag => ok (some flag)
+
+/-- [exact::establish::optional_flag_of]:
+    Source: 'exact/src/establish.rs', lines 641:0-646:1 -/
+def establish.optional_flag_of
+  (slot : opt.Opt description.FlagSlot) (env : Slice fit.Values) :
+  Result (opt.Opt Bool)
+  := do
+  match slot with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some value =>
+    let o ← establish.flag_of value env
+    establish.or_none o
+
+/-- [exact::establish::basis_of]:
+    Source: 'exact/src/establish.rs', lines 648:0-653:1 -/
+def establish.basis_of
+  (slot : description.BasisSlot) (env : Slice fit.Values) :
+  Result (Option history.FixBasis)
+  := do
+  match slot with
+  | description.BasisSlot.At basis => establish.basis_at env basis
+  | description.BasisSlot.Stated basis => ok (some basis)
+
+/-- [exact::establish::text_of]:
+    Source: 'exact/src/establish.rs', lines 655:0-660:1 -/
+def establish.text_of
+  (slot : description.TextSlot) (env : Slice fit.Values) :
+  Result (Option text.Text)
+  := do
+  match slot with
+  | description.TextSlot.At «at» => establish.text_at env «at»
+  | description.TextSlot.Stated stated =>
+    let t ← text.Text.Insts.CoreCloneClone.clone stated
+    ok (some t)
+
+/-- [exact::establish::optional_text_of]:
+    Source: 'exact/src/establish.rs', lines 662:0-667:1 -/
+def establish.optional_text_of
+  (slot : opt.Opt description.TextSlot) (env : Slice fit.Values) :
+  Result (opt.Opt text.Text)
+  := do
+  match slot with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some value =>
+    let o ← establish.text_of value env
+    establish.or_none o
+
+/-- [exact::establish::asset_dimension]:
+    Source: 'exact/src/establish.rs', lines 669:0-676:1 -/
+def establish.asset_dimension
+  (code : Option name.Scoped) : Result (Option unit.Dimension) := do
+  match code with
+  | none => ok none
+  | some code1 =>
+    let a ← name.Asset.of code1
+    ok (some (unit.Dimension.Asset a))
+
+/-- [exact::establish::dimension_of]:
+    Source: 'exact/src/establish.rs', lines 680:0-688:1 -/
+def establish.dimension_of
+  (stated : description.StatedDimension) (env : Slice fit.Values) :
+  Result (Option unit.Dimension)
+  := do
+  match stated with
+  | description.StatedDimension.Asset asset =>
+    let o ← establish.code_of_name asset env
+    establish.asset_dimension o
+  | description.StatedDimension.Nanoseconds =>
+    ok (some unit.Dimension.Nanoseconds)
+  | description.StatedDimension.Ratio => ok (some unit.Dimension.Ratio)
+  | description.StatedDimension.Probability =>
+    ok (some unit.Dimension.Probability)
+  | description.StatedDimension.Count => ok (some unit.Dimension.Count)
+
+/-- [exact::establish::per]:
+    Source: 'exact/src/establish.rs', lines 690:0-695:1 -/
+def establish.per
+  (under : Option unit.Dimension) : Result (Option unit.Denominator) := do
+  match under with
+  | none => ok none
+  | some dimension => ok (some (unit.Denominator.Of dimension))
+
+/-- [exact::establish::denominator_of]:
+    Source: 'exact/src/establish.rs', lines 697:0-702:1 -/
+def establish.denominator_of
+  (stated : opt.Opt description.StatedDimension) (env : Slice fit.Values) :
+  Result (Option unit.Denominator)
+  := do
+  match stated with
+  | opt.Opt.None => ok (some unit.Denominator.One)
+  | opt.Opt.Some value =>
+    let o ← establish.dimension_of value env
+    establish.per o
+
+/-- [exact::unit::{exact::unit::UnitSpec}::of]:
+    Source: 'exact/src/unit.rs', lines 68:4-74:5 -/
+def unit.UnitSpec.of
+  (numerator : unit.Dimension) (denominator : unit.Denominator)
+  (scale : num.PosQ) :
+  Result unit.UnitSpec
+  := do
+  ok { numerator, denominator, scale }
+
+/-- [exact::num::{exact::num::PosQ}::one]:
+    Source: 'exact/src/num.rs', lines 775:4-777:5
+    Visibility: public -/
+def num.PosQ.one : Result num.PosQ := do
+  let pm ← num.PosMag.one
+  num.PosQ.whole pm
+
+/-- [exact::establish::unit_of]:
+    Source: 'exact/src/establish.rs', lines 706:0-714:1 -/
+def establish.unit_of
+  (slot : description.UnitSlot) (env : Slice fit.Values) :
+  Result (Option unit.UnitSpec)
+  := do
+  let o ← establish.dimension_of slot.numerator env
+  let o1 ← establish.denominator_of slot.denominator env
+  let o2 ← establish.both_said o o1
+  match o2 with
+  | none => ok none
+  | some said =>
+    let pq ← num.PosQ.one
+    let us ← unit.UnitSpec.of said.left said.right pq
+    ok (some us)
+
+/-- [exact::name::{exact::name::Source}::of]:
+    Source: 'exact/src/name.rs', lines 74:16-76:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 115:0-117:1 -/
+def name.Source.of (id : name.Scoped) : Result name.Source := do
+  ok { id }
+
+/-- [exact::establish::provision_of]:
+    Source: 'exact/src/establish.rs', lines 716:0-724:1 -/
+def establish.provision_of
+  (slot : description.ProvisionSlot) (env : Slice fit.Values) :
+  Result (Option schema.ProvisionId)
+  := do
+  let o ← establish.code_of_name slot.source env
+  let o1 ← establish.text_of slot.locator env
+  let o2 ← establish.both_said o o1
+  match o2 with
+  | none => ok none
+  | some said =>
+    let s ← name.Source.of said.left
+    ok (some { source := s, locator := said.right })
+
+/-- [exact::establish::encumbrance_for]:
+    Source: 'exact/src/establish.rs', lines 726:0-731:1 -/
+def establish.encumbrance_for
+  (purpose : Option schema.ProvisionId) :
+  Result (Option schema.PostingTarget)
+  := do
+  match purpose with
+  | none => ok none
+  | some purpose1 => ok (some (schema.PostingTarget.Encumbrance purpose1))
+
+/-- [exact::establish::target_of]:
+    Source: 'exact/src/establish.rs', lines 733:0-738:1 -/
+def establish.target_of
+  (slot : description.TargetSlot) (env : Slice fit.Values) :
+  Result (Option schema.PostingTarget)
+  := do
+  match slot with
+  | description.TargetSlot.Balance => ok (some schema.PostingTarget.Balance)
+  | description.TargetSlot.Encumbrance purpose =>
+    let o ← establish.provision_of purpose env
+    establish.encumbrance_for o
+
+/-- [exact::establish::version_of]:
+    Source: 'exact/src/establish.rs', lines 740:0-748:1 -/
+def establish.version_of
+  (slot : description.VersionSlot) (env : Slice fit.Values) :
+  Result (Option schema.SourceVersion)
+  := do
+  let o ← establish.code_of_name slot.source env
+  let o1 ← establish.digest_at env slot.digest
+  let o2 ← establish.both_said o o1
+  match o2 with
+  | none => ok none
+  | some said =>
+    let s ← name.Source.of said.left
+    ok (some { source := s, digest := said.right })
+
+/-- [exact::name::{exact::name::Quantity}::of]:
+    Source: 'exact/src/name.rs', lines 74:16-76:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 115:0-117:1 -/
+def name.Quantity.of (id : name.Scoped) : Result name.Quantity := do
+  ok { id }
+
+/-- [exact::establish::and_named]:
+    Source: 'exact/src/establish.rs', lines 751:0-766:1 -/
+def establish.and_named
+  (so_far : alloc.vec.Vec history.NamedNumber) (slot : description.NamedSlot)
+  (env : Slice fit.Values) :
+  Result (alloc.vec.Vec history.NamedNumber)
+  := do
+  let o ← establish.code_of_name slot.quantity env
+  let o1 ← establish.number_of slot.value env
+  let o2 ← establish.both_said o o1
+  match o2 with
+  | none => ok so_far
+  | some said =>
+    let q ← name.Quantity.of said.left
+    alloc.vec.Vec.push so_far ({ quantity := q, value := said.right } :
+      history.NamedNumber)
+
+/-- [exact::establish::named_of]: loop body 0:
+    Source: 'exact/src/establish.rs', lines 772:4-775:5 -/
+@[rust_loop_body]
+def establish.named_of_loop.body
+  (named : Slice description.NamedSlot) (env : Slice fit.Values)
+  (held : alloc.vec.Vec history.NamedNumber) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec history.NamedNumber) × Std.Usize)
+    (alloc.vec.Vec history.NamedNumber))
+  := do
+  let i1 := Slice.len named
+  if i < i1
+  then
+    let ns ← Slice.index_usize named i
+    let held1 ← establish.and_named held ns env
+    let i2 ← i + 1#usize
+    ok (cont (held1, i2))
+  else ok (done held)
+
+/-- [exact::establish::named_of]: loop 0:
+    Source: 'exact/src/establish.rs', lines 772:4-775:5 -/
+@[rust_loop]
+def establish.named_of_loop
+  (named : Slice description.NamedSlot) (env : Slice fit.Values)
+  (held : alloc.vec.Vec history.NamedNumber) (i : Std.Usize) :
+  Result (alloc.vec.Vec history.NamedNumber)
+  := do
+  loop
+    (fun (held1, i1) => establish.named_of_loop.body named env held1 i1)
+    (held, i)
+
+/-- [exact::establish::named_of]:
+    Source: 'exact/src/establish.rs', lines 769:0-777:1 -/
+@[reducible]
+def establish.named_of
+  (named : Slice description.NamedSlot) (env : Slice fit.Values) :
+  Result (alloc.vec.Vec history.NamedNumber)
+  := do
+  establish.named_of_loop named env (alloc.vec.Vec.new history.NamedNumber)
+    0#usize
+
+/-- [exact::name::{exact::name::State}::of]:
+    Source: 'exact/src/name.rs', lines 74:16-76:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 115:0-117:1 -/
+def name.State.of (id : name.Scoped) : Result name.State := do
+  ok { id }
+
+/-- [exact::establish::state_or_none]:
+    Source: 'exact/src/establish.rs', lines 779:0-786:1 -/
+def establish.state_or_none
+  (code : Option name.Scoped) : Result (opt.Opt name.State) := do
+  match code with
+  | none => ok opt.Opt.None
+  | some code1 => let s ← name.State.of code1
+                  ok (opt.Opt.Some s)
+
+/-- [exact::establish::optional_state_of]:
+    Source: 'exact/src/establish.rs', lines 788:0-793:1 -/
+def establish.optional_state_of
+  (slot : opt.Opt description.NameSlot) (env : Slice fit.Values) :
+  Result (opt.Opt name.State)
+  := do
+  match slot with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some value =>
+    let o ← establish.code_of_name value env
+    establish.state_or_none o
+
+/-- [exact::establish::value_of]:
+    Source: 'exact/src/establish.rs', lines 796:0-823:1 -/
+def establish.value_of
+  (slot : description.ValueSlot) (env : Slice fit.Values) :
+  Result (Option schema.ParamValue)
+  := do
+  match slot with
+  | description.ValueSlot.Number value =>
+    let o ← establish.number_of value env
+    match o with
+    | none => ok none
+    | some value1 => ok (some (schema.ParamValue.Scalar value1))
+  | description.ValueSlot.Instant «at» =>
+    let o ← establish.instant_at env «at»
+    match o with
+    | none => ok none
+    | some value => ok (some (schema.ParamValue.Instant value))
+  | description.ValueSlot.Asset asset =>
+    let o ← establish.code_of_name asset env
+    match o with
+    | none => ok none
+    | some code =>
+      let a ← name.Asset.of code
+      ok (some (schema.ParamValue.Asset a))
+  | description.ValueSlot.Quantity quantity =>
+    let o ← establish.code_of_name quantity env
+    match o with
+    | none => ok none
+    | some code =>
+      let q ← name.Quantity.of code
+      ok (some (schema.ParamValue.Quantity q))
+  | description.ValueSlot.Flag flag =>
+    let o ← establish.flag_of flag env
+    match o with
+    | none => ok none
+    | some value => ok (some (schema.ParamValue.Flag value))
+
+/-- [exact::establish::and_param]:
+    Source: 'exact/src/establish.rs', lines 826:0-841:1 -/
+def establish.and_param
+  (so_far : alloc.vec.Vec schema.Param) (slot : description.ParamSlot)
+  (env : Slice fit.Values) :
+  Result (alloc.vec.Vec schema.Param)
+  := do
+  let o ← establish.code_of_name slot.quantity env
+  let o1 ← establish.value_of slot.value env
+  let o2 ← establish.both_said o o1
+  match o2 with
+  | none => ok so_far
+  | some said =>
+    let q ← name.Quantity.of said.left
+    alloc.vec.Vec.push so_far ({ quantity := q, value := said.right } :
+      schema.Param)
+
+/-- [exact::establish::params_of]: loop body 0:
+    Source: 'exact/src/establish.rs', lines 847:4-850:5 -/
+@[rust_loop_body]
+def establish.params_of_loop.body
+  (params : Slice description.ParamSlot) (env : Slice fit.Values)
+  (held : alloc.vec.Vec schema.Param) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec schema.Param) × Std.Usize)
+    (alloc.vec.Vec schema.Param))
+  := do
+  let i1 := Slice.len params
+  if i < i1
+  then
+    let ps ← Slice.index_usize params i
+    let held1 ← establish.and_param held ps env
+    let i2 ← i + 1#usize
+    ok (cont (held1, i2))
+  else ok (done held)
+
+/-- [exact::establish::params_of]: loop 0:
+    Source: 'exact/src/establish.rs', lines 847:4-850:5 -/
+@[rust_loop]
+def establish.params_of_loop
+  (params : Slice description.ParamSlot) (env : Slice fit.Values)
+  (held : alloc.vec.Vec schema.Param) (i : Std.Usize) :
+  Result (alloc.vec.Vec schema.Param)
+  := do
+  loop
+    (fun (held1, i1) => establish.params_of_loop.body params env held1 i1)
+    (held, i)
+
+/-- [exact::establish::params_of]:
+    Source: 'exact/src/establish.rs', lines 844:0-852:1 -/
+@[reducible]
+def establish.params_of
+  (params : Slice description.ParamSlot) (env : Slice fit.Values) :
+  Result (alloc.vec.Vec schema.Param)
+  := do
+  establish.params_of_loop params env (alloc.vec.Vec.new schema.Param) 0#usize
+
+/-- [exact::name::{exact::name::Step}::of]:
+    Source: 'exact/src/name.rs', lines 74:16-76:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 115:0-117:1 -/
+def name.Step.of (id : name.Scoped) : Result name.Step := do
+  ok { id }
+
+/-- [exact::name::{exact::name::Protocol}::of]:
+    Source: 'exact/src/name.rs', lines 74:16-76:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 115:0-117:1 -/
+def name.Protocol.of (id : name.Scoped) : Result name.Protocol := do
+  ok { id }
+
+/-- [exact::establish::venue_entry_of]:
+    Source: 'exact/src/table.rs', lines 684:8-690:9; this code is generated from a macro invocation at: 'exact/src/establish.rs', lines 856:0-856:24 -/
+def establish.venue_entry_of
+  (entry : description.VenueTemplate) (env : Slice fit.Values)
+  (own : fit.Scope) :
+  Result (Option history.VenueEntry)
+  := do
+  match entry with
+  | description.VenueTemplate.BookSnapshot protocol bids asks =>
+    let o ← establish.code_of_name protocol env
+    match o with
+    | none => ok none
+    | some code =>
+      let protocol1 ← name.Protocol.of code
+      let o1 ← establish.levels_of bids env own
+      match o1 with
+      | none => ok none
+      | some bids1 =>
+        let o2 ← establish.levels_of asks env own
+        match o2 with
+        | none => ok none
+        | some asks1 =>
+          ok (some (history.VenueEntry.BookSnapshot protocol1 bids1 asks1))
+  | description.VenueTemplate.LevelNow protocol side price qty =>
+    let o ← establish.code_of_name protocol env
+    match o with
+    | none => ok none
+    | some code =>
+      let protocol1 ← name.Protocol.of code
+      let o1 ← establish.side_of side env
+      match o1 with
+      | none => ok none
+      | some side1 =>
+        let o2 ← establish.number_of price env
+        match o2 with
+        | none => ok none
+        | some price1 =>
+          let o3 ← establish.number_of qty env
+          match o3 with
+          | none => ok none
+          | some qty1 =>
+            ok (some (history.VenueEntry.LevelNow protocol1 side1 price1 qty1))
+  | description.VenueTemplate.LevelChange protocol side price «by» =>
+    let o ← establish.code_of_name protocol env
+    match o with
+    | none => ok none
+    | some code =>
+      let protocol1 ← name.Protocol.of code
+      let o1 ← establish.side_of side env
+      match o1 with
+      | none => ok none
+      | some side1 =>
+        let o2 ← establish.number_of price env
+        match o2 with
+        | none => ok none
+        | some price1 =>
+          let o3 ← establish.number_of «by» env
+          match o3 with
+          | none => ok none
+          | some by1 =>
+            ok (some (history.VenueEntry.LevelChange protocol1 side1 price1
+              by1))
+  | description.VenueTemplate.RowInserted protocol side position price qty =>
+    let o ← establish.code_of_name protocol env
+    match o with
+    | none => ok none
+    | some code =>
+      let protocol1 ← name.Protocol.of code
+      let o1 ← establish.side_of side env
+      match o1 with
+      | none => ok none
+      | some side1 =>
+        let o2 ← establish.count_of position env
+        match o2 with
+        | none => ok none
+        | some position1 =>
+          let o3 ← establish.number_of price env
+          match o3 with
+          | none => ok none
+          | some price1 =>
+            let o4 ← establish.number_of qty env
+            match o4 with
+            | none => ok none
+            | some qty1 =>
+              ok (some (history.VenueEntry.RowInserted protocol1 side1
+                position1 price1 qty1))
+  | description.VenueTemplate.RowUpdated protocol side position price qty =>
+    let o ← establish.code_of_name protocol env
+    match o with
+    | none => ok none
+    | some code =>
+      let protocol1 ← name.Protocol.of code
+      let o1 ← establish.side_of side env
+      match o1 with
+      | none => ok none
+      | some side1 =>
+        let o2 ← establish.count_of position env
+        match o2 with
+        | none => ok none
+        | some position1 =>
+          let o3 ← establish.number_of price env
+          match o3 with
+          | none => ok none
+          | some price1 =>
+            let o4 ← establish.number_of qty env
+            match o4 with
+            | none => ok none
+            | some qty1 =>
+              ok (some (history.VenueEntry.RowUpdated protocol1 side1 position1
+                price1 qty1))
+  | description.VenueTemplate.RowDeleted protocol side position =>
+    let o ← establish.code_of_name protocol env
+    match o with
+    | none => ok none
+    | some code =>
+      let protocol1 ← name.Protocol.of code
+      let o1 ← establish.side_of side env
+      match o1 with
+      | none => ok none
+      | some side1 =>
+        let o2 ← establish.count_of position env
+        match o2 with
+        | none => ok none
+        | some position1 =>
+          ok (some (history.VenueEntry.RowDeleted protocol1 side1 position1))
+  | description.VenueTemplate.Trade protocol trade_id aggressor_side price qty
+    legs =>
+    let o ← establish.code_of_name protocol env
+    match o with
+    | none => ok none
+    | some code =>
+      let protocol1 ← name.Protocol.of code
+      let o1 ← establish.code_of trade_id env
+      match o1 with
+      | none => ok none
+      | some trade_id1 =>
+        let o2 ← establish.side_of aggressor_side env
+        match o2 with
+        | none => ok none
+        | some aggressor_side1 =>
+          let o3 ← establish.number_of price env
+          match o3 with
+          | none => ok none
+          | some price1 =>
+            let o4 ← establish.number_of qty env
+            match o4 with
+            | none => ok none
+            | some qty1 =>
+              let legs1 ← establish.optional_legs_of legs env own
+              ok (some (history.VenueEntry.Trade protocol1 trade_id1
+                aggressor_side1 price1 qty1 legs1))
+  | description.VenueTemplate.Fill interest account liquidity_role trade_id
+    price qty delivered_legs spawned_interest =>
+    let o ← establish.code_of_name interest env
+    match o with
+    | none => ok none
+    | some code =>
+      let interest1 ← name.Interest.of code
+      let o1 ← establish.code_of_name account env
+      match o1 with
+      | none => ok none
+      | some code1 =>
+        let account1 ← name.Agreement.of code1
+        let liquidity_role1 ← establish.optional_role_of liquidity_role env
+        let o2 ← establish.code_of trade_id env
+        match o2 with
+        | none => ok none
+        | some trade_id1 =>
+          let o3 ← establish.number_of price env
+          match o3 with
+          | none => ok none
+          | some price1 =>
+            let o4 ← establish.number_of qty env
+            match o4 with
+            | none => ok none
+            | some qty1 =>
+              let delivered_legs1 ←
+                establish.optional_legs_of delivered_legs env own
+              let spawned_interest1 ←
+                establish.optional_interest_of spawned_interest env
+              ok (some (history.VenueEntry.Fill interest1 account1
+                liquidity_role1 trade_id1 price1 qty1 delivered_legs1
+                spawned_interest1))
+  | description.VenueTemplate.InterestStep interest protocol step account
+    fields deadline causing_act spawned_interest =>
+    let o ← establish.code_of_name interest env
+    match o with
+    | none => ok none
+    | some code =>
+      let interest1 ← name.Interest.of code
+      let o1 ← establish.code_of_name protocol env
+      match o1 with
+      | none => ok none
+      | some code1 =>
+        let protocol1 ← name.Protocol.of code1
+        let o2 ← establish.code_of_name step env
+        match o2 with
+        | none => ok none
+        | some code2 =>
+          let step1 ← name.Step.of code2
+          let account1 ← establish.optional_agreement_of account env
+          let s := alloc.vec.Vec.deref fields
+          let fields1 ← establish.named_of s env
+          let deadline1 ← establish.optional_instant_of deadline env
+          let causing_act1 ← establish.optional_code_of causing_act env
+          let spawned_interest1 ←
+            establish.optional_interest_of spawned_interest env
+          ok (some (history.VenueEntry.InterestStep interest1 protocol1 step1
+            account1 fields1 deadline1 causing_act1 spawned_interest1))
+  | description.VenueTemplate.Refusal causing_act code reason =>
+    let o ← establish.code_of causing_act env
+    match o with
+    | none => ok none
+    | some causing_act1 =>
+      let o1 ← establish.text_of code env
+      match o1 with
+      | none => ok none
+      | some code1 =>
+        let o2 ← establish.text_of reason env
+        match o2 with
+        | none => ok none
+        | some reason1 =>
+          ok (some (history.VenueEntry.Refusal causing_act1 code1 reason1))
+  | description.VenueTemplate.ListingTerms params trading_state =>
+    let s := alloc.vec.Vec.deref params
+    let params1 ← establish.params_of s env
+    let trading_state1 ← establish.optional_state_of trading_state env
+    ok (some (history.VenueEntry.ListingTerms params1 opt.Opt.None
+      trading_state1))
+  | description.VenueTemplate.Attestation projection value =>
+    let o ← establish.code_of_name projection env
+    match o with
+    | none => ok none
+    | some code =>
+      let projection1 ← name.Quantity.of code
+      let o1 ← establish.number_of value env
+      match o1 with
+      | none => ok none
+      | some value1 =>
+        ok (some (history.VenueEntry.Attestation projection1 value1))
+
+/-- [exact::establish::report_of]:
+    Source: 'exact/src/table.rs', lines 684:8-690:9; this code is generated from a macro invocation at: 'exact/src/establish.rs', lines 857:0-857:25 -/
+def establish.report_of
+  (entry : description.ReportTemplate) (env : Slice fit.Values)
+  (own : fit.Scope) :
+  Result (Option history.ReportEntry)
+  := do
+  match entry with
+  | description.ReportTemplate.Number value in_unit revises =>
+    let o ← establish.number_of value env
+    match o with
+    | none => ok none
+    | some value1 =>
+      let o1 ← establish.unit_of in_unit env
+      match o1 with
+      | none => ok none
+      | some in_unit1 =>
+        let revises1 ← establish.optional_code_of revises env
+        ok (some
+          {
+            reported := (history.Reported.Number value1 in_unit1),
+            revises := revises1
+          })
+  | description.ReportTemplate.Code code revises =>
+    let o ← establish.code_of code env
+    match o with
+    | none => ok none
+    | some code1 =>
+      let revises1 ← establish.optional_code_of revises env
+      ok (some
+        { reported := (history.Reported.Code code1), revises := revises1 })
+  | description.ReportTemplate.Instant «at» revises =>
+    let o ← establish.instant_at env «at»
+    match o with
+    | none => ok none
+    | some at1 =>
+      let revises1 ← establish.optional_code_of revises env
+      ok (some
+        { reported := (history.Reported.Instant at1), revises := revises1 })
+
+/-- [exact::establish::exercise_of]:
+    Source: 'exact/src/table.rs', lines 684:8-690:9; this code is generated from a macro invocation at: 'exact/src/establish.rs', lines 858:0-858:27 -/
+def establish.exercise_of
+  (entry : description.ExerciseTemplate) (env : Slice fit.Values)
+  (own : fit.Scope) :
+  Result (Option history.ExerciseEntry)
+  := do
+  match entry with
+  | description.ExerciseTemplate.Fix value in_unit basis preliminary revises
+    result_label =>
+    let o ← establish.number_of value env
+    match o with
+    | none => ok none
+    | some value1 =>
+      let o1 ← establish.unit_of in_unit env
+      match o1 with
+      | none => ok none
+      | some in_unit1 =>
+        let o2 ← establish.basis_of basis env
+        match o2 with
+        | none => ok none
+        | some basis1 =>
+          let preliminary1 ← establish.optional_flag_of preliminary env
+          let revises1 ← establish.optional_code_of revises env
+          let result_label1 ← establish.optional_text_of result_label env
+          ok (some (history.ExerciseEntry.Fix value1 in_unit1 basis1
+            preliminary1 revises1 result_label1))
+  | description.ExerciseTemplate.Halt halted =>
+    let o ← establish.flag_of halted env
+    match o with
+    | none => ok none
+    | some halted1 => ok (some (history.ExerciseEntry.Halt halted1))
+  | description.ExerciseTemplate.Bust trade_id reason =>
+    let o ← establish.code_of trade_id env
+    match o with
+    | none => ok none
+    | some trade_id1 =>
+      let o1 ← establish.text_of reason env
+      match o1 with
+      | none => ok none
+      | some reason1 =>
+        ok (some (history.ExerciseEntry.Bust trade_id1 reason1))
+  | description.ExerciseTemplate.Amend updated_params =>
+    let s := alloc.vec.Vec.deref updated_params
+    let updated_params1 ← establish.params_of s env
+    ok (some (history.ExerciseEntry.Amend updated_params1 opt.Opt.None))
+  | description.ExerciseTemplate.Terminate effective_at =>
+    let o ← establish.instant_at env effective_at
+    match o with
+    | none => ok none
+    | some effective_at1 =>
+      ok (some (history.ExerciseEntry.Terminate effective_at1))
+
+/-- [exact::establish::keeper_entry_of]:
+    Source: 'exact/src/table.rs', lines 684:8-690:9; this code is generated from a macro invocation at: 'exact/src/establish.rs', lines 859:0-859:25 -/
+def establish.keeper_entry_of
+  (entry : description.KeeperTemplate) (env : Slice fit.Values)
+  (own : fit.Scope) :
+  Result (Option history.KeeperEntry)
+  := do
+  match entry with
+  | description.KeeperTemplate.Posting term cause asset target posted
+    resulting_balance =>
+    let o ← establish.provision_of term env
+    match o with
+    | none => ok none
+    | some term1 =>
+      let o1 ← establish.code_of cause env
+      match o1 with
+      | none => ok none
+      | some cause1 =>
+        let o2 ← establish.code_of_name asset env
+        match o2 with
+        | none => ok none
+        | some code =>
+          let asset1 ← name.Asset.of code
+          let o3 ← establish.target_of target env
+          match o3 with
+          | none => ok none
+          | some target1 =>
+            let o4 ← establish.number_of posted env
+            match o4 with
+            | none => ok none
+            | some posted1 =>
+              let resulting_balance1 ←
+                establish.optional_number_of resulting_balance env
+              ok (some (history.KeeperEntry.Posting term1 cause1 asset1 target1
+                posted1 resulting_balance1))
+  | description.KeeperTemplate.Attestation projection asset valuation_basis
+    value in_unit prospective_act =>
+    let o ← establish.code_of_name projection env
+    match o with
+    | none => ok none
+    | some code =>
+      let projection1 ← name.Quantity.of code
+      let o1 ← establish.code_of_name asset env
+      match o1 with
+      | none => ok none
+      | some code1 =>
+        let asset1 ← name.Asset.of code1
+        let o2 ← establish.code_of_name valuation_basis env
+        match o2 with
+        | none => ok none
+        | some code2 =>
+          let valuation_basis1 ← name.Quantity.of code2
+          let o3 ← establish.number_of value env
+          match o3 with
+          | none => ok none
+          | some value1 =>
+            let o4 ← establish.unit_of in_unit env
+            match o4 with
+            | none => ok none
+            | some in_unit1 =>
+              let prospective_act1 ←
+                establish.optional_code_of prospective_act env
+              ok (some (history.KeeperEntry.Attestation projection1 asset1
+                valuation_basis1 value1 in_unit1 prospective_act1))
+
+/-- [exact::establish::issuer_entry_of]:
+    Source: 'exact/src/table.rs', lines 684:8-690:9; this code is generated from a macro invocation at: 'exact/src/establish.rs', lines 860:0-860:25 -/
+def establish.issuer_entry_of
+  (entry : description.IssuerTemplate) (env : Slice fit.Values)
+  (own : fit.Scope) :
+  Result (Option history.IssuerEntry)
+  := do
+  match entry with
+  | description.IssuerTemplate.VersionIssued version effective_at =>
+    let o ← establish.version_of version env
+    match o with
+    | none => ok none
+    | some version1 =>
+      let o1 ← establish.instant_at env effective_at
+      match o1 with
+      | none => ok none
+      | some effective_at1 =>
+        ok (some (history.IssuerEntry.VersionIssued version1 effective_at1))
+  | description.IssuerTemplate.Withdrawn version effective_at =>
+    let o ← establish.version_of version env
+    match o with
+    | none => ok none
+    | some version1 =>
+      let o1 ← establish.instant_at env effective_at
+      match o1 with
+      | none => ok none
+      | some effective_at1 =>
+        ok (some (history.IssuerEntry.Withdrawn version1 effective_at1))
+
+/-- [exact::name::{exact::name::Party}::of]:
+    Source: 'exact/src/name.rs', lines 74:16-76:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 115:0-117:1 -/
+def name.Party.of (id : name.Scoped) : Result name.Party := do
+  ok { id }
+
+/-- [exact::establish::parties_entry_of]:
+    Source: 'exact/src/table.rs', lines 684:8-690:9; this code is generated from a macro invocation at: 'exact/src/establish.rs', lines 861:0-861:26 -/
+def establish.parties_entry_of
+  (entry : description.PartiesTemplate) (env : Slice fit.Values)
+  (own : fit.Scope) :
+  Result (Option history.PartiesEntry)
+  := do
+  match entry with
+  | description.PartiesTemplate.RoleAssigned role party effective_at =>
+    let o ← establish.code_of_name role env
+    match o with
+    | none => ok none
+    | some code =>
+      let role1 ← name.Role.of code
+      let o1 ← establish.code_of_name party env
+      match o1 with
+      | none => ok none
+      | some code1 =>
+        let party1 ← name.Party.of code1
+        let o2 ← establish.instant_at env effective_at
+        match o2 with
+        | none => ok none
+        | some effective_at1 =>
+          ok (some (history.PartiesEntry.RoleAssigned role1 party1
+            effective_at1))
+  | description.PartiesTemplate.Ended effective_at =>
+    let o ← establish.instant_at env effective_at
+    match o with
+    | none => ok none
+    | some effective_at1 =>
+      ok (some (history.PartiesEntry.Ended effective_at1))
+
+/-- [exact::establish::written_of]:
+    Source: 'exact/src/establish.rs', lines 863:0-935:1 -/
+def establish.written_of
+  (written : description.Template) (env : Slice fit.Values) (own : fit.Scope) :
+  Result (Option history.Written)
+  := do
+  match written with
+  | description.Template.Publisher party quantity entry =>
+    let o ← establish.code_of_name party env
+    let o1 ← establish.code_of_name quantity env
+    let o2 ← establish.both_said o o1
+    let o3 ← establish.report_of entry env own
+    let o4 ← establish.both_said o2 o3
+    match o4 with
+    | none => ok none
+    | some said =>
+      let p ← name.Party.of said.left.left
+      let q ← name.Quantity.of said.left.right
+      ok (some (history.Written.Publisher p q said.right))
+  | description.Template.Power agreement provision entry =>
+    let o ← establish.code_of_name agreement env
+    let o1 ← establish.provision_of provision env
+    let o2 ← establish.both_said o o1
+    let o3 ← establish.exercise_of entry env own
+    let o4 ← establish.both_said o2 o3
+    match o4 with
+    | none => ok none
+    | some said =>
+      let a ← name.Agreement.of said.left.left
+      ok (some (history.Written.Power a said.left.right said.right))
+  | description.Template.Venue listing entry =>
+    let o ← establish.code_of_name listing env
+    let o1 ← establish.venue_entry_of entry env own
+    let o2 ← establish.both_said o o1
+    match o2 with
+    | none => ok none
+    | some said =>
+      let a ← name.Agreement.of said.left
+      ok (some (history.Written.Venue a said.right))
+  | description.Template.Keeper account entry =>
+    let o ← establish.code_of_name account env
+    let o1 ← establish.keeper_entry_of entry env own
+    let o2 ← establish.both_said o o1
+    match o2 with
+    | none => ok none
+    | some said =>
+      let a ← name.Agreement.of said.left
+      ok (some (history.Written.Keeper a said.right))
+  | description.Template.Issuer source entry =>
+    let o ← establish.code_of_name source env
+    let o1 ← establish.issuer_entry_of entry env own
+    let o2 ← establish.both_said o o1
+    match o2 with
+    | none => ok none
+    | some said =>
+      let s ← name.Source.of said.left
+      ok (some (history.Written.Issuer s said.right))
+  | description.Template.Parties agreement entry =>
+    let o ← establish.code_of_name agreement env
+    let o1 ← establish.parties_entry_of entry env own
+    let o2 ← establish.both_said o o1
+    match o2 with
+    | none => ok none
+    | some said =>
+      let a ← name.Agreement.of said.left
+      ok (some (history.Written.Parties a said.right))
+
+/-- [exact::establish::occurrence_of]:
+    Source: 'exact/src/establish.rs', lines 937:0-948:1 -/
+def establish.occurrence_of
+  (output : description.Output) (env : Slice fit.Values) (own : fit.Scope) :
+  Result (Option history.Occurrence)
+  := do
+  let o ← establish.key_of output.key env
+  let o1 ← establish.written_of output.written env own
+  let o2 ← establish.both_said o o1
+  match o2 with
+  | none => ok none
+  | some said => ok (some { key := said.left, written := said.right })
+
+/-- [exact::establish::given_at]:
+    Source: 'exact/src/establish.rs', lines 952:0-968:1 -/
+def establish.given_at
+  (output : description.Output) (env : Slice fit.Values) (own : fit.Scope)
+  (so_far : alloc.vec.Vec establish.Given) :
+  Result (alloc.vec.Vec establish.Given)
+  := do
+  let b ← establish.holds output.condition env
+  if b
+  then
+    let o ← establish.occurrence_of output env own
+    match o with
+    | none => ok so_far
+    | some occurrence =>
+      let o1 ← establish.optional_instant_of output.valid env
+      alloc.vec.Vec.push so_far ({ occurrence, valid := o1 } : establish.Given)
+  else ok so_far
+
+mutual
+
+/-- [exact::establish::given_under]:
+    Source: 'exact/src/establish.rs', lines 975:0-991:1 -/
+def establish.given_under
+  (output : description.Output) (depth : Std.Usize) (around : Slice fit.Values)
+  (here : fit.Scope) (so_far : alloc.vec.Vec establish.Given) :
+  Result (alloc.vec.Vec establish.Given)
+  := do
+  let env ← fit.within around here.values
+  let i := alloc.vec.Vec.len output.scope
+  if depth < i
+  then
+    let i1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        output.scope depth
+    let o ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+        (alloc.vec.Vec fit.Scope))) here.lists i1
+    match o with
+    | opt.Opt.None => ok so_far
+    | opt.Opt.Some value =>
+      let i2 ← depth + 1#usize
+      let s := alloc.vec.Vec.deref env
+      let s1 := alloc.vec.Vec.deref value
+      establish.given_in output i2 s s1 0#usize so_far
+  else let s := alloc.vec.Vec.deref env
+       establish.given_at output s here so_far
+partial_fixpoint
+
+/-- [exact::establish::given_in]:
+    Source: 'exact/src/establish.rs', lines 993:0-1013:1 -/
+def establish.given_in
+  (output : description.Output) (depth : Std.Usize) (around : Slice fit.Values)
+  (elements : Slice fit.Scope) («from» : Std.Usize)
+  (so_far : alloc.vec.Vec establish.Given) :
+  Result (alloc.vec.Vec establish.Given)
+  := do
+  let i := Slice.len elements
+  if «from» < i
+  then
+    let i1 ← «from» + 1#usize
+    let s ← Slice.index_usize elements «from»
+    let v ← establish.given_under output depth around s so_far
+    establish.given_in output depth around elements i1 v
+  else ok so_far
+partial_fixpoint
+
+end
+
+/-- [exact::row::{exact::row::Row}::written]:
+    Source: 'exact/src/row.rs', lines 56:4-58:5
+    Visibility: public -/
+def row.Row.impl.written
+  (self : row.Row) : Result description.Description := do
+  ok self.written
+
+/-- [exact::establish::establish]: loop body 0:
+    Source: 'exact/src/establish.rs', lines 1021:4-1024:5
+    Visibility: public -/
+@[rust_loop_body]
+def establish.establish_loop.body
+  (bound : fit.Scope) (outputs : alloc.vec.Vec description.Output)
+  (around : alloc.vec.Vec fit.Values) (entries : alloc.vec.Vec establish.Given)
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec establish.Given) × Std.Usize)
+    (alloc.vec.Vec establish.Given))
+  := do
+  let i1 := alloc.vec.Vec.len outputs
+  if i < i1
+  then
+    let o ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        description.Output) outputs i
+    let s := alloc.vec.Vec.deref around
+    let entries1 ← establish.given_under o 0#usize s bound entries
+    let i2 ← i + 1#usize
+    ok (cont (entries1, i2))
+  else ok (done entries)
+
+/-- [exact::establish::establish]: loop 0:
+    Source: 'exact/src/establish.rs', lines 1021:4-1024:5
+    Visibility: public -/
+@[rust_loop]
+def establish.establish_loop
+  (bound : fit.Scope) (outputs : alloc.vec.Vec description.Output)
+  (around : alloc.vec.Vec fit.Values) (entries : alloc.vec.Vec establish.Given)
+  (i : Std.Usize) :
+  Result (alloc.vec.Vec establish.Given)
+  := do
+  loop
+    (fun (entries1, i1) => establish.establish_loop.body bound outputs around
+      entries1 i1)
+    (entries, i)
+
+/-- [exact::establish::establish]:
+    Source: 'exact/src/establish.rs', lines 1016:0-1026:1
+    Visibility: public -/
+def establish.establish
+  (described : row.Row) (bound : fit.Scope) :
+  Result establish.Established
+  := do
+  let d ← row.Row.impl.written described
+  let entries ←
+    establish.establish_loop bound d.outputs (alloc.vec.Vec.new fit.Values)
+      (alloc.vec.Vec.new establish.Given) 0#usize
+  ok { entries }
+
+/-- [exact::evidence::{impl core::clone::Clone for exact::evidence::Flow}::clone]:
+    Source: 'exact/src/evidence.rs', lines 68:9-68:14
+    Visibility: public -/
+def evidence.Flow.Insts.CoreCloneClone.clone
+  (self : evidence.Flow) : Result evidence.Flow := do
+  match self with
+  | evidence.Flow.Received __self_0 __self_1 =>
+    let t ← text.Text.Insts.CoreCloneClone.clone __self_0
+    let t1 ← text.Text.Insts.CoreCloneClone.clone __self_1
+    ok (evidence.Flow.Received t t1)
+  | evidence.Flow.Sent __self_0 __self_1 =>
+    let t ← text.Text.Insts.CoreCloneClone.clone __self_0
+    let t1 ← text.Text.Insts.CoreCloneClone.clone __self_1
+    ok (evidence.Flow.Sent t t1)
+  | evidence.Flow.Stated __self_0 =>
+    let t ← text.Text.Insts.CoreCloneClone.clone __self_0
+    ok (evidence.Flow.Stated t)
+
+/-- Trait implementation: [exact::evidence::{impl core::clone::Clone for exact::evidence::Flow}]
+    Source: 'exact/src/evidence.rs', lines 68:9-68:14 -/
+@[reducible]
+def evidence.Flow.Insts.CoreCloneClone : core.clone.Clone evidence.Flow := {
+  clone := evidence.Flow.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::evidence::{impl core::clone::Clone for exact::evidence::Taken}::clone]:
+    Source: 'exact/src/evidence.rs', lines 103:9-103:14
+    Visibility: public -/
+def evidence.Taken.Insts.CoreCloneClone.clone
+  (self : evidence.Taken) : Result evidence.Taken := do
+  ok self
+
+/-- Trait implementation: [exact::evidence::{impl core::clone::Clone for exact::evidence::Taken}]
+    Source: 'exact/src/evidence.rs', lines 103:9-103:14 -/
+@[reducible]
+def evidence.Taken.Insts.CoreCloneClone : core.clone.Clone evidence.Taken := {
+  clone := evidence.Taken.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::evidence::{impl core::marker::Copy for exact::evidence::Taken}]
+    Source: 'exact/src/evidence.rs', lines 103:16-103:20 -/
+@[reducible]
+def evidence.Taken.Insts.CoreMarkerCopy : core.marker.Copy evidence.Taken := {
+  cloneInst := evidence.Taken.Insts.CoreCloneClone
+}
+
+/-- [exact::evidence::{impl core::cmp::PartialEq<exact::evidence::Taken> for exact::evidence::Taken}::eq]:
+    Source: 'exact/src/evidence.rs', lines 103:22-103:31
+    Visibility: public -/
+def evidence.Taken.Insts.CoreCmpPartialEqTaken.eq
+  (self : evidence.Taken) (other : evidence.Taken) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [exact::evidence::{impl core::cmp::PartialEq<exact::evidence::Taken> for exact::evidence::Taken}]
+    Source: 'exact/src/evidence.rs', lines 103:22-103:31 -/
+@[reducible]
+def evidence.Taken.Insts.CoreCmpPartialEqTaken : core.cmp.PartialEq
+  evidence.Taken evidence.Taken := {
+  eq := evidence.Taken.Insts.CoreCmpPartialEqTaken.eq
+}
+
+/-- Trait implementation: [exact::evidence::{impl core::marker::StructuralPartialEq for exact::evidence::Taken}]
+    Source: 'exact/src/evidence.rs', lines 103:22-103:31 -/
+@[reducible]
+def evidence.Taken.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq evidence.Taken := {
+}
+
+/-- Trait implementation: [exact::evidence::{impl core::cmp::Eq for exact::evidence::Taken}]
+    Source: 'exact/src/evidence.rs', lines 103:33-103:35 -/
+@[reducible]
+impl_def evidence.Taken.Insts.CoreCmpEq : core.cmp.Eq evidence.Taken := {
+  partialEqInst := evidence.Taken.Insts.CoreCmpPartialEqTaken
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    evidence.Taken.Insts.CoreCmpEq
+}
+
+/-- [exact::evidence::{exact::evidence::Arrived}::from_delivered]:
+    Source: 'exact/src/evidence.rs', lines 121:4-128:5
+    Visibility: public -/
+def evidence.Arrived.from_delivered
+  (position : num.Mag) (flow : evidence.Flow) (taken : evidence.Taken)
+  (frame : evidence.Projected) :
+  Result evidence.Arrived
+  := do
+  ok { position, flow, taken, frame }
+
+/-- [exact::evidence::{exact::evidence::Arrived}::position]:
+    Source: 'exact/src/evidence.rs', lines 130:4-132:5
+    Visibility: public -/
+def evidence.Arrived.impl.position
+  (self : evidence.Arrived) : Result num.Mag := do
+  ok self.position
+
+/-- [exact::evidence::{exact::evidence::Arrived}::flow]:
+    Source: 'exact/src/evidence.rs', lines 134:4-136:5
+    Visibility: public -/
+def evidence.Arrived.impl.flow
+  (self : evidence.Arrived) : Result evidence.Flow := do
+  ok self.flow
+
+/-- [exact::evidence::{exact::evidence::Arrived}::taken]:
+    Source: 'exact/src/evidence.rs', lines 138:4-140:5
+    Visibility: public -/
+def evidence.Arrived.impl.taken
+  (self : evidence.Arrived) : Result evidence.Taken := do
+  ok self.taken
+
+/-- [exact::evidence::{exact::evidence::Assertion}::occurrence]:
+    Source: 'exact/src/evidence.rs', lines 154:4-156:5
+    Visibility: public -/
+def evidence.Assertion.impl.occurrence
+  (self : evidence.Assertion) : Result history.Occurrence := do
+  ok self.occurrence
+
+/-- [exact::evidence::{exact::evidence::Assertion}::valid]:
+    Source: 'exact/src/evidence.rs', lines 158:4-160:5
+    Visibility: public -/
+def evidence.Assertion.impl.valid
+  (self : evidence.Assertion) : Result (opt.Opt instant.UtcInstant) := do
+  ok self.valid
+
+/-- [exact::evidence::{exact::evidence::Assertion}::position]:
+    Source: 'exact/src/evidence.rs', lines 162:4-164:5
+    Visibility: public -/
+def evidence.Assertion.impl.position
+  (self : evidence.Assertion) : Result num.Mag := do
+  ok self.position
+
+/-- [exact::evidence::{exact::evidence::Assertion}::party]:
+    Source: 'exact/src/evidence.rs', lines 166:4-168:5
+    Visibility: public -/
+def evidence.Assertion.impl.party
+  (self : evidence.Assertion) : Result name.Party := do
+  ok self.party
+
+/-- [exact::evidence::both]:
+    Source: 'exact/src/evidence.rs', lines 187:0-193:1 -/
+def evidence.both (left : Bool) (right : Bool) : Result Bool := do
+  if left
+  then ok right
+  else ok false
+
+/-- [exact::evidence::either]:
+    Source: 'exact/src/evidence.rs', lines 195:0-201:1 -/
+def evidence.either (left : Bool) (right : Bool) : Result Bool := do
+  if left
+  then ok true
+  else ok right
+
+/-- [exact::text::{exact::text::Text}::is]:
+    Source: 'exact/src/text.rs', lines 37:4-39:5
+    Visibility: public -/
+def text.Text.is (self : text.Text) (bytes : Slice Std.U8) : Result Bool := do
+  let s := alloc.vec.Vec.deref self.bytes
+  text.same_bytes s bytes
+
+/-- [exact::evidence::same_stream]:
+    Source: 'exact/src/evidence.rs', lines 203:0-207:1 -/
+def evidence.same_stream
+  (origin : text.Text) (channel : text.Text) (other_origin : text.Text)
+  (other_channel : text.Text) :
+  Result Bool
+  := do
+  let s ← text.Text.impl.bytes other_origin
+  let of_origin ← text.Text.is origin s
+  let s1 ← text.Text.impl.bytes other_channel
+  let of_channel ← text.Text.is channel s1
+  evidence.both of_origin of_channel
+
+/-- [exact::evidence::same_flow]:
+    Source: 'exact/src/evidence.rs', lines 210:0-248:1 -/
+def evidence.same_flow
+  (left : evidence.Flow) (right : evidence.Flow) : Result Bool := do
+  match left with
+  | evidence.Flow.Received origin channel =>
+    match right with
+    | evidence.Flow.Received other_origin other_channel =>
+      evidence.same_stream origin channel other_origin other_channel
+    | evidence.Flow.Sent _ _ => ok false
+    | evidence.Flow.Stated _ => ok false
+  | evidence.Flow.Sent origin channel =>
+    match right with
+    | evidence.Flow.Received _ _ => ok false
+    | evidence.Flow.Sent other_origin other_channel =>
+      evidence.same_stream origin channel other_origin other_channel
+    | evidence.Flow.Stated _ => ok false
+  | evidence.Flow.Stated channel =>
+    match right with
+    | evidence.Flow.Received _ _ => ok false
+    | evidence.Flow.Sent _ _ => ok false
+    | evidence.Flow.Stated other_channel =>
+      let s ← text.Text.impl.bytes other_channel
+      text.Text.is channel s
+
+/-- [exact::evidence::described_before]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 253:4-257:5 -/
+@[rust_loop_body]
+def evidence.described_before_loop.body
+  (channels : Slice evidence.Channel) (before : Std.Usize)
+  (flow : evidence.Flow) (found : Bool) (j : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if j < before
+  then
+    let c ← Slice.index_usize channels j
+    let same ← evidence.same_flow c.flow flow
+    let found1 ← evidence.either found same
+    let j1 ← j + 1#usize
+    ok (cont (found1, j1))
+  else ok (done found)
+
+/-- [exact::evidence::described_before]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 253:4-257:5 -/
+@[rust_loop]
+def evidence.described_before_loop
+  (channels : Slice evidence.Channel) (before : Std.Usize)
+  (flow : evidence.Flow) (found : Bool) (j : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (found1, j1) => evidence.described_before_loop.body channels before
+      flow found1 j1)
+    (found, j)
+
+/-- [exact::evidence::described_before]:
+    Source: 'exact/src/evidence.rs', lines 250:0-259:1 -/
+@[reducible]
+def evidence.described_before
+  (channels : Slice evidence.Channel) (before : Std.Usize)
+  (flow : evidence.Flow) :
+  Result Bool
+  := do
+  evidence.described_before_loop channels before flow false 0#usize
+
+/-- [exact::evidence::flows_are_distinct]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 265:4-269:5 -/
+@[rust_loop_body]
+def evidence.flows_are_distinct_loop.body
+  (channels : Slice evidence.Channel) (twice : Bool) (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len channels
+  if i < i1
+  then
+    let c ← Slice.index_usize channels i
+    let again ← evidence.described_before channels i c.flow
+    let twice1 ← evidence.either twice again
+    let i2 ← i + 1#usize
+    ok (cont (twice1, i2))
+  else ok (done twice)
+
+/-- [exact::evidence::flows_are_distinct]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 265:4-269:5 -/
+@[rust_loop]
+def evidence.flows_are_distinct_loop
+  (channels : Slice evidence.Channel) (twice : Bool) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (twice1, i1) => evidence.flows_are_distinct_loop.body channels twice1
+      i1)
+    (twice, i)
+
+/-- [exact::evidence::flows_are_distinct]:
+    Source: 'exact/src/evidence.rs', lines 262:0-271:1 -/
+def evidence.flows_are_distinct
+  (channels : Slice evidence.Channel) : Result Bool := do
+  let twice ← evidence.flows_are_distinct_loop channels false 0#usize
+  ok (¬ twice)
+
+/-- [exact::row::same_token]:
+    Source: 'exact/src/row.rs', lines 351:0-372:1 -/
+def row.same_token
+  (left : description.Token) (right : description.Token) : Result Bool := do
+  match left with
+  | description.Token.Text bytes =>
+    match right with
+    | description.Token.Text other =>
+      let s ← text.Text.impl.bytes other
+      text.Text.is bytes s
+    | description.Token.Number _ => ok false
+    | description.Token.Flag _ => ok false
+    | description.Token.Null => ok false
+  | description.Token.Number value =>
+    match right with
+    | description.Token.Text _ => ok false
+    | description.Token.Number other =>
+      num.Q.Insts.CoreCmpPartialEqQ.eq value other
+    | description.Token.Flag _ => ok false
+    | description.Token.Null => ok false
+  | description.Token.Flag value =>
+    match right with
+    | description.Token.Text _ => ok false
+    | description.Token.Number _ => ok false
+    | description.Token.Flag other => ok (value = other)
+    | description.Token.Null => ok false
+  | description.Token.Null =>
+    match right with
+    | description.Token.Text _ => ok false
+    | description.Token.Number _ => ok false
+    | description.Token.Flag _ => ok false
+    | description.Token.Null => ok true
+
+/-- [exact::evidence::told_before]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 276:4-280:5 -/
+@[rust_loop_body]
+def evidence.told_before_loop.body
+  (kinds : Slice description.Told) (before : Std.Usize)
+  (told : description.Told) (found : Bool) (j : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if j < before
+  then
+    let t ← Slice.index_usize kinds j
+    let same ← row.same_token t.token told.token
+    let found1 ← evidence.either found same
+    let j1 ← j + 1#usize
+    ok (cont (found1, j1))
+  else ok (done found)
+
+/-- [exact::evidence::told_before]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 276:4-280:5 -/
+@[rust_loop]
+def evidence.told_before_loop
+  (kinds : Slice description.Told) (before : Std.Usize)
+  (told : description.Told) (found : Bool) (j : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (found1, j1) => evidence.told_before_loop.body kinds before told
+      found1 j1)
+    (found, j)
+
+/-- [exact::evidence::told_before]:
+    Source: 'exact/src/evidence.rs', lines 273:0-282:1 -/
+@[reducible]
+def evidence.told_before
+  (kinds : Slice description.Told) (before : Std.Usize)
+  (told : description.Told) :
+  Result Bool
+  := do
+  evidence.told_before_loop kinds before told false 0#usize
+
+/-- [exact::evidence::tokens_are_distinct]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 287:4-291:5 -/
+@[rust_loop_body]
+def evidence.tokens_are_distinct_loop.body
+  (kinds : Slice description.Told) (twice : Bool) (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len kinds
+  if i < i1
+  then
+    let t ← Slice.index_usize kinds i
+    let again ← evidence.told_before kinds i t
+    let twice1 ← evidence.either twice again
+    let i2 ← i + 1#usize
+    ok (cont (twice1, i2))
+  else ok (done twice)
+
+/-- [exact::evidence::tokens_are_distinct]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 287:4-291:5 -/
+@[rust_loop]
+def evidence.tokens_are_distinct_loop
+  (kinds : Slice description.Told) (twice : Bool) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (twice1, i1) => evidence.tokens_are_distinct_loop.body kinds twice1
+      i1)
+    (twice, i)
+
+/-- [exact::evidence::tokens_are_distinct]:
+    Source: 'exact/src/evidence.rs', lines 284:0-293:1 -/
+def evidence.tokens_are_distinct
+  (kinds : Slice description.Told) : Result Bool := do
+  let twice ← evidence.tokens_are_distinct_loop kinds false 0#usize
+  ok (¬ twice)
+
+/-- [exact::evidence::keyed_before]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 298:4-302:5 -/
+@[rust_loop_body]
+def evidence.keyed_before_loop.body
+  (kinds : Slice description.ToldByKey) (before : Std.Usize)
+  (key : Slice Std.U8) (found : Bool) (j : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if j < before
+  then
+    let tbk ← Slice.index_usize kinds j
+    let same ← text.Text.is tbk.key key
+    let found1 ← evidence.either found same
+    let j1 ← j + 1#usize
+    ok (cont (found1, j1))
+  else ok (done found)
+
+/-- [exact::evidence::keyed_before]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 298:4-302:5 -/
+@[rust_loop]
+def evidence.keyed_before_loop
+  (kinds : Slice description.ToldByKey) (before : Std.Usize)
+  (key : Slice Std.U8) (found : Bool) (j : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (found1, j1) => evidence.keyed_before_loop.body kinds before key
+      found1 j1)
+    (found, j)
+
+/-- [exact::evidence::keyed_before]:
+    Source: 'exact/src/evidence.rs', lines 295:0-304:1 -/
+@[reducible]
+def evidence.keyed_before
+  (kinds : Slice description.ToldByKey) (before : Std.Usize)
+  (key : Slice Std.U8) :
+  Result Bool
+  := do
+  evidence.keyed_before_loop kinds before key false 0#usize
+
+/-- [exact::evidence::keys_are_distinct]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 309:4-313:5 -/
+@[rust_loop_body]
+def evidence.keys_are_distinct_loop.body
+  (kinds : Slice description.ToldByKey) (twice : Bool) (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len kinds
+  if i < i1
+  then
+    let tbk ← Slice.index_usize kinds i
+    let s ← text.Text.impl.bytes tbk.key
+    let again ← evidence.keyed_before kinds i s
+    let twice1 ← evidence.either twice again
+    let i2 ← i + 1#usize
+    ok (cont (twice1, i2))
+  else ok (done twice)
+
+/-- [exact::evidence::keys_are_distinct]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 309:4-313:5 -/
+@[rust_loop]
+def evidence.keys_are_distinct_loop
+  (kinds : Slice description.ToldByKey) (twice : Bool) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (twice1, i1) => evidence.keys_are_distinct_loop.body kinds twice1 i1)
+    (twice, i)
+
+/-- [exact::evidence::keys_are_distinct]:
+    Source: 'exact/src/evidence.rs', lines 306:0-315:1 -/
+def evidence.keys_are_distinct
+  (kinds : Slice description.ToldByKey) : Result Bool := do
+  let twice ← evidence.keys_are_distinct_loop kinds false 0#usize
+  ok (¬ twice)
+
+/-- [exact::evidence::{impl core::clone::Clone for exact::evidence::Found}::clone]:
+    Source: 'exact/src/evidence.rs', lines 320:9-320:14
+    Visibility: public -/
+def evidence.Found.Insts.CoreCloneClone.clone
+  (self : evidence.Found) : Result evidence.Found := do
+  ok self
+
+/-- Trait implementation: [exact::evidence::{impl core::clone::Clone for exact::evidence::Found}]
+    Source: 'exact/src/evidence.rs', lines 320:9-320:14 -/
+@[reducible]
+def evidence.Found.Insts.CoreCloneClone : core.clone.Clone evidence.Found := {
+  clone := evidence.Found.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::evidence::{impl core::marker::Copy for exact::evidence::Found}]
+    Source: 'exact/src/evidence.rs', lines 320:16-320:20 -/
+@[reducible]
+def evidence.Found.Insts.CoreMarkerCopy : core.marker.Copy evidence.Found := {
+  cloneInst := evidence.Found.Insts.CoreCloneClone
+}
+
+/-- [exact::evidence::looked]:
+    Source: 'exact/src/evidence.rs', lines 326:0-337:1 -/
+def evidence.looked
+  (found : evidence.Found) (place : Std.Usize) (is_it : Bool) :
+  Result evidence.Found
+  := do
+  match found with
+  | evidence.Found.NotYet =>
+    if is_it
+    then ok (evidence.Found.At place)
+    else ok evidence.Found.NotYet
+  | evidence.Found.At _ => ok found
+
+/-- [exact::evidence::member_of]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 342:4-346:5 -/
+@[rust_loop_body]
+def evidence.member_of_loop.body
+  (members : Slice description.Part) (key : Slice Std.U8)
+  (found : evidence.Found) (i : Std.Usize) :
+  Result (ControlFlow (evidence.Found × Std.Usize) evidence.Found)
+  := do
+  let i1 := Slice.len members
+  if i < i1
+  then
+    let p ← Slice.index_usize members i
+    let t ← description.Part.key p
+    let is_it ← text.Text.is t key
+    let found1 ← evidence.looked found i is_it
+    let i2 ← i + 1#usize
+    ok (cont (found1, i2))
+  else ok (done found)
+
+/-- [exact::evidence::member_of]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 342:4-346:5 -/
+@[rust_loop]
+def evidence.member_of_loop
+  (members : Slice description.Part) (key : Slice Std.U8)
+  (found : evidence.Found) (i : Std.Usize) :
+  Result evidence.Found
+  := do
+  loop
+    (fun (found1, i1) => evidence.member_of_loop.body members key found1 i1)
+    (found, i)
+
+/-- [exact::evidence::member_of]:
+    Source: 'exact/src/evidence.rs', lines 339:0-348:1 -/
+@[reducible]
+def evidence.member_of
+  (members : Slice description.Part) (key : Slice Std.U8) :
+  Result evidence.Found
+  := do
+  evidence.member_of_loop members key evidence.Found.NotYet 0#usize
+
+/-- [exact::evidence::is_member]:
+    Source: 'exact/src/evidence.rs', lines 690:0-695:1 -/
+def evidence.is_member
+  (members : Slice description.Part) (key : Slice Std.U8) : Result Bool := do
+  let f ← evidence.member_of members key
+  match f with
+  | evidence.Found.NotYet => ok false
+  | evidence.Found.At _ => ok true
+
+/-- [exact::evidence::always_there]:
+    Source: 'exact/src/evidence.rs', lines 524:0-537:1 -/
+def evidence.always_there (part : description.Part) : Result Bool := do
+  match part with
+  | description.Part.Of _ presence _ =>
+    description.Presence.Insts.CoreCmpPartialEqPresence.eq presence
+      description.Presence.Always
+  | description.Part.ListOrNone _ _ _ => ok false
+
+/-- [exact::evidence::is_always_member]:
+    Source: 'exact/src/evidence.rs', lines 683:0-688:1 -/
+def evidence.is_always_member
+  (members : Slice description.Part) (key : Slice Std.U8) : Result Bool := do
+  let f ← evidence.member_of members key
+  match f with
+  | evidence.Found.NotYet => ok false
+  | evidence.Found.At place =>
+    let p ← Slice.index_usize members place
+    evidence.always_there p
+
+/-- [exact::evidence::key_is_as_told]:
+    Source: 'exact/src/evidence.rs', lines 710:0-716:1 -/
+def evidence.key_is_as_told
+  (members : Slice description.Part) (key : Slice Std.U8) (is_chosen : Bool) :
+  Result Bool
+  := do
+  if is_chosen
+  then evidence.is_always_member members key
+  else let b ← evidence.is_member members key
+       ok (¬ b)
+
+/-- [exact::evidence::chosen_only]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 701:4-705:5 -/
+@[rust_loop_body]
+def evidence.chosen_only_loop.body
+  (members : Slice description.Part) (keys : Slice text.Text)
+  (chosen : Std.Usize) (all : Bool) (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len keys
+  if i < i1
+  then
+    let t ← Slice.index_usize keys i
+    let s ← text.Text.impl.bytes t
+    let as_told ← evidence.key_is_as_told members s (i = chosen)
+    let all1 ← evidence.both all as_told
+    let i2 ← i + 1#usize
+    ok (cont (all1, i2))
+  else ok (done all)
+
+/-- [exact::evidence::chosen_only]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 701:4-705:5 -/
+@[rust_loop]
+def evidence.chosen_only_loop
+  (members : Slice description.Part) (keys : Slice text.Text)
+  (chosen : Std.Usize) (all : Bool) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (all1, i1) => evidence.chosen_only_loop.body members keys chosen all1
+      i1)
+    (all, i)
+
+/-- [exact::evidence::chosen_only]:
+    Source: 'exact/src/evidence.rs', lines 698:0-707:1 -/
+@[reducible]
+def evidence.chosen_only
+  (members : Slice description.Part) (keys : Slice text.Text)
+  (chosen : Std.Usize) :
+  Result Bool
+  := do
+  evidence.chosen_only_loop members keys chosen true 0#usize
+
+/-- [exact::evidence::is_wanted]:
+    Source: 'exact/src/evidence.rs', lines 358:0-393:1 -/
+def evidence.is_wanted
+  (shape : description.Shape) (wanted : evidence.Wanted) : Result Bool := do
+  match wanted with
+  | evidence.Wanted.TellingPart =>
+    match shape with
+    | description.Shape.Object _ _ => ok false
+    | description.Shape.List _ => ok false
+    | description.Shape.Tuple _ => ok false
+    | description.Shape.Token _ _ _ => ok false
+    | description.Shape.Map _ _ => ok false
+    | description.Shape.Telling => ok true
+    | description.Shape.NotHeld _ => ok false
+  | evidence.Wanted.Holding keys chosen =>
+    match shape with
+    | description.Shape.Object members _ =>
+      let s := alloc.vec.Vec.deref members
+      let s1 := alloc.vec.Vec.deref keys
+      evidence.chosen_only s s1 chosen
+    | description.Shape.List _ => ok false
+    | description.Shape.Tuple _ => ok false
+    | description.Shape.Token _ _ _ => ok false
+    | description.Shape.Map _ _ => ok false
+    | description.Shape.Telling => ok false
+    | description.Shape.NotHeld _ => ok false
+
+mutual
+
+/-- [exact::evidence::under_member]:
+    Source: 'exact/src/evidence.rs', lines 398:0-411:1 -/
+def evidence.under_member
+  (part : description.Part) (path : Slice tree.Segment) («from» : Std.Usize)
+  (wanted : evidence.Wanted) :
+  Result Bool
+  := do
+  match part with
+  | description.Part.Of _ _ shape =>
+    evidence.leads_to shape path «from» wanted
+  | description.Part.ListOrNone _ _ _ => ok false
+partial_fixpoint
+
+/-- [exact::evidence::under_key]:
+    Source: 'exact/src/evidence.rs', lines 413:0-418:1 -/
+def evidence.under_key
+  (members : Slice description.Part) (key : Slice Std.U8)
+  (path : Slice tree.Segment) («from» : Std.Usize) (wanted : evidence.Wanted)
+  :
+  Result Bool
+  := do
+  let f ← evidence.member_of members key
+  match f with
+  | evidence.Found.NotYet => ok false
+  | evidence.Found.At place =>
+    let p ← Slice.index_usize members place
+    evidence.under_member p path «from» wanted
+partial_fixpoint
+
+/-- [exact::evidence::at_position]:
+    Source: 'exact/src/evidence.rs', lines 420:0-432:1 -/
+def evidence.at_position
+  (parts : Slice description.Shape) (position : Std.Usize)
+  (path : Slice tree.Segment) («from» : Std.Usize) (wanted : evidence.Wanted)
+  :
+  Result Bool
+  := do
+  let i := Slice.len parts
+  if position < i
+  then
+    let s ← Slice.index_usize parts position
+    evidence.leads_to s path «from» wanted
+  else ok false
+partial_fixpoint
+
+/-- [exact::evidence::leads_to]:
+    Source: 'exact/src/evidence.rs', lines 434:0-465:1 -/
+def evidence.leads_to
+  (shape : description.Shape) (path : Slice tree.Segment)
+  («from» : Std.Usize) (wanted : evidence.Wanted) :
+  Result Bool
+  := do
+  let i := Slice.len path
+  if «from» < i
+  then
+    match shape with
+    | description.Shape.Object members _ =>
+      let s ← Slice.index_usize path «from»
+      match s with
+      | tree.Segment.Key key =>
+        let s1 := alloc.vec.Vec.deref members
+        let s2 ← text.Text.impl.bytes key
+        let i1 ← «from» + 1#usize
+        evidence.under_key s1 s2 path i1 wanted
+      | tree.Segment.Position _ => ok false
+    | description.Shape.List _ => ok false
+    | description.Shape.Tuple parts =>
+      let s ← Slice.index_usize path «from»
+      match s with
+      | tree.Segment.Key _ => ok false
+      | tree.Segment.Position position =>
+        let s1 := alloc.vec.Vec.deref parts
+        let i1 ← «from» + 1#usize
+        evidence.at_position s1 position path i1 wanted
+    | description.Shape.Token _ _ _ => ok false
+    | description.Shape.Map _ _ => ok false
+    | description.Shape.Telling => ok false
+    | description.Shape.NotHeld _ => ok false
+  else evidence.is_wanted shape wanted
+partial_fixpoint
+
+end
+
+mutual
+
+/-- [exact::evidence::telling_parts]:
+    Source: 'exact/src/evidence.rs', lines 470:0-487:1 -/
+def evidence.telling_parts
+  (shape : description.Shape) (so_far : Std.Usize) : Result Std.Usize := do
+  match shape with
+  | description.Shape.Object members _ =>
+    let s := alloc.vec.Vec.deref members
+    evidence.telling_parts_of_members s 0#usize so_far
+  | description.Shape.List _ => ok so_far
+  | description.Shape.Tuple parts =>
+    let s := alloc.vec.Vec.deref parts
+    evidence.telling_parts_of_parts s 0#usize so_far
+  | description.Shape.Token _ _ _ => ok so_far
+  | description.Shape.Map _ _ => ok so_far
+  | description.Shape.Telling => so_far + 1#usize
+  | description.Shape.NotHeld _ => ok so_far
+partial_fixpoint
+
+/-- [exact::evidence::telling_parts_of_part]:
+    Source: 'exact/src/evidence.rs', lines 489:0-502:1 -/
+def evidence.telling_parts_of_part
+  (part : description.Part) (so_far : Std.Usize) : Result Std.Usize := do
+  match part with
+  | description.Part.Of _ _ shape => evidence.telling_parts shape so_far
+  | description.Part.ListOrNone _ _ _ => ok so_far
+partial_fixpoint
+
+/-- [exact::evidence::telling_parts_of_members]:
+    Source: 'exact/src/evidence.rs', lines 504:0-514:1 -/
+def evidence.telling_parts_of_members
+  (members : Slice description.Part) («from» : Std.Usize)
+  (so_far : Std.Usize) :
+  Result Std.Usize
+  := do
+  let i := Slice.len members
+  if «from» < i
+  then
+    let i1 ← «from» + 1#usize
+    let p ← Slice.index_usize members «from»
+    let i2 ← evidence.telling_parts_of_part p so_far
+    evidence.telling_parts_of_members members i1 i2
+  else ok so_far
+partial_fixpoint
+
+/-- [exact::evidence::telling_parts_of_parts]:
+    Source: 'exact/src/evidence.rs', lines 516:0-522:1 -/
+def evidence.telling_parts_of_parts
+  (parts : Slice description.Shape) («from» : Std.Usize) (so_far : Std.Usize)
+  :
+  Result Std.Usize
+  := do
+  let i := Slice.len parts
+  if «from» < i
+  then
+    let i1 ← «from» + 1#usize
+    let s ← Slice.index_usize parts «from»
+    let i2 ← evidence.telling_parts s so_far
+    evidence.telling_parts_of_parts parts i1 i2
+  else ok so_far
+partial_fixpoint
+
+end
+
+/-- [exact::evidence::copied_keys]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 630:4-633:5 -/
+@[rust_loop_body]
+def evidence.copied_keys_loop.body
+  (keys : Slice text.Text) (out : alloc.vec.Vec text.Text) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec text.Text) × Std.Usize) (alloc.vec.Vec
+    text.Text))
+  := do
+  let i1 := Slice.len keys
+  if i < i1
+  then
+    let t ← Slice.index_usize keys i
+    let t1 ← text.Text.Insts.CoreCloneClone.clone t
+    let out1 ← alloc.vec.Vec.push out t1
+    let i2 ← i + 1#usize
+    ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [exact::evidence::copied_keys]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 630:4-633:5 -/
+@[rust_loop]
+def evidence.copied_keys_loop
+  (keys : Slice text.Text) (out : alloc.vec.Vec text.Text) (i : Std.Usize) :
+  Result (alloc.vec.Vec text.Text)
+  := do
+  loop
+    (fun (out1, i1) => evidence.copied_keys_loop.body keys out1 i1)
+    (out, i)
+
+/-- [exact::evidence::copied_keys]:
+    Source: 'exact/src/evidence.rs', lines 627:0-635:1 -/
+@[reducible]
+def evidence.copied_keys
+  (keys : Slice text.Text) : Result (alloc.vec.Vec text.Text) := do
+  evidence.copied_keys_loop keys (alloc.vec.Vec.new text.Text) 0#usize
+
+/-- [exact::evidence::way_is_as_told]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 723:4-727:5 -/
+@[rust_loop_body]
+def evidence.way_is_as_told_loop0.body
+  (shape : description.Shape) (v : alloc.vec.Vec (alloc.vec.Vec tree.Segment))
+  (all : Bool) (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := alloc.vec.Vec.len v
+  if i < i1
+  then
+    let v1 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (alloc.vec.Vec
+        tree.Segment)) v i
+    let s := alloc.vec.Vec.deref v1
+    let part ← evidence.leads_to shape s 0#usize evidence.Wanted.TellingPart
+    let all1 ← evidence.both all part
+    let i2 ← i + 1#usize
+    ok (cont (all1, i2))
+  else ok (done all)
+
+/-- [exact::evidence::way_is_as_told]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 723:4-727:5 -/
+@[rust_loop]
+def evidence.way_is_as_told_loop0
+  (shape : description.Shape) (v : alloc.vec.Vec (alloc.vec.Vec tree.Segment))
+  (all : Bool) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (all1, i1) => evidence.way_is_as_told_loop0.body shape v all1 i1)
+    (all, i)
+
+/-- [exact::evidence::way_is_as_told]: loop body 1:
+    Source: 'exact/src/evidence.rs', lines 729:4-737:5 -/
+@[rust_loop_body]
+def evidence.way_is_as_told_loop1.body
+  (shape : description.Shape) (v : alloc.vec.Vec evidence.Keyed) (all : Bool)
+  (j : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i := alloc.vec.Vec.len v
+  if j < i
+  then
+    let k ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        evidence.Keyed) v j
+    let s := alloc.vec.Vec.deref k.keys
+    let v1 ← evidence.copied_keys s
+    let s1 := alloc.vec.Vec.deref k.path
+    let keyed ←
+      evidence.leads_to shape s1 0#usize (evidence.Wanted.Holding v1 k.chosen)
+    let all1 ← evidence.both all keyed
+    let j1 ← j + 1#usize
+    ok (cont (all1, j1))
+  else ok (done all)
+
+/-- [exact::evidence::way_is_as_told]: loop 1:
+    Source: 'exact/src/evidence.rs', lines 729:4-737:5 -/
+@[rust_loop]
+def evidence.way_is_as_told_loop1
+  (shape : description.Shape) (v : alloc.vec.Vec evidence.Keyed) (all : Bool)
+  (j : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (all1, j1) => evidence.way_is_as_told_loop1.body shape v all1 j1)
+    (all, j)
+
+/-- [exact::evidence::way_is_as_told]:
+    Source: 'exact/src/evidence.rs', lines 720:0-739:1 -/
+def evidence.way_is_as_told
+  (shape : description.Shape) (routes : evidence.Routes) : Result Bool := do
+  let i ← evidence.telling_parts shape 0#usize
+  let i1 := alloc.vec.Vec.len routes.tokens
+  let all ←
+    evidence.way_is_as_told_loop0 shape routes.tokens (i = i1) 0#usize
+  evidence.way_is_as_told_loop1 shape routes.keyed all 0#usize
+
+/-- [exact::evidence::keys_of]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 663:4-666:5 -/
+@[rust_loop_body]
+def evidence.keys_of_loop.body
+  (kinds : Slice description.ToldByKey) (out : alloc.vec.Vec text.Text)
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec text.Text) × Std.Usize) (alloc.vec.Vec
+    text.Text))
+  := do
+  let i1 := Slice.len kinds
+  if i < i1
+  then
+    let tbk ← Slice.index_usize kinds i
+    let t ← text.Text.Insts.CoreCloneClone.clone tbk.key
+    let out1 ← alloc.vec.Vec.push out t
+    let i2 ← i + 1#usize
+    ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [exact::evidence::keys_of]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 663:4-666:5 -/
+@[rust_loop]
+def evidence.keys_of_loop
+  (kinds : Slice description.ToldByKey) (out : alloc.vec.Vec text.Text)
+  (i : Std.Usize) :
+  Result (alloc.vec.Vec text.Text)
+  := do
+  loop
+    (fun (out1, i1) => evidence.keys_of_loop.body kinds out1 i1)
+    (out, i)
+
+/-- [exact::evidence::keys_of]:
+    Source: 'exact/src/evidence.rs', lines 660:0-668:1 -/
+@[reducible]
+def evidence.keys_of
+  (kinds : Slice description.ToldByKey) :
+  Result (alloc.vec.Vec text.Text)
+  := do
+  evidence.keys_of_loop kinds (alloc.vec.Vec.new text.Text) 0#usize
+
+/-- [exact::tree::{impl core::clone::Clone for exact::tree::Segment}::clone]:
+    Source: 'exact/src/tree.rs', lines 50:9-50:14
+    Visibility: public -/
+def tree.Segment.Insts.CoreCloneClone.clone
+  (self : tree.Segment) : Result tree.Segment := do
+  match self with
+  | tree.Segment.Key __self_0 =>
+    let t ← text.Text.Insts.CoreCloneClone.clone __self_0
+    ok (tree.Segment.Key t)
+  | tree.Segment.Position __self_0 =>
+    let i ← lift (core.clone.impls.CloneUsize.clone __self_0)
+    ok (tree.Segment.Position i)
+
+/-- [exact::evidence::copied]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 610:4-613:5 -/
+@[rust_loop_body]
+def evidence.copied_loop.body
+  (path : Slice tree.Segment) (out : alloc.vec.Vec tree.Segment)
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec tree.Segment) × Std.Usize)
+    (alloc.vec.Vec tree.Segment))
+  := do
+  let i1 := Slice.len path
+  if i < i1
+  then
+    let s ← Slice.index_usize path i
+    let s1 ← tree.Segment.Insts.CoreCloneClone.clone s
+    let out1 ← alloc.vec.Vec.push out s1
+    let i2 ← i + 1#usize
+    ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [exact::evidence::copied]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 610:4-613:5 -/
+@[rust_loop]
+def evidence.copied_loop
+  (path : Slice tree.Segment) (out : alloc.vec.Vec tree.Segment)
+  (i : Std.Usize) :
+  Result (alloc.vec.Vec tree.Segment)
+  := do
+  loop
+    (fun (out1, i1) => evidence.copied_loop.body path out1 i1)
+    (out, i)
+
+/-- [exact::evidence::copied]:
+    Source: 'exact/src/evidence.rs', lines 607:0-615:1 -/
+@[reducible]
+def evidence.copied
+  (path : Slice tree.Segment) : Result (alloc.vec.Vec tree.Segment) := do
+  evidence.copied_loop path (alloc.vec.Vec.new tree.Segment) 0#usize
+
+/-- [exact::evidence::copied_keyed]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 640:4-647:5 -/
+@[rust_loop_body]
+def evidence.copied_keyed_loop.body
+  (keyed : Slice evidence.Keyed) (out : alloc.vec.Vec evidence.Keyed)
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec evidence.Keyed) × Std.Usize)
+    (alloc.vec.Vec evidence.Keyed))
+  := do
+  let i1 := Slice.len keyed
+  if i < i1
+  then
+    let k ← Slice.index_usize keyed i
+    let s := alloc.vec.Vec.deref k.path
+    let v ← evidence.copied s
+    let s1 := alloc.vec.Vec.deref k.keys
+    let v1 ← evidence.copied_keys s1
+    let out1 ← alloc.vec.Vec.push out { k with path := v, keys := v1 }
+    let i2 ← i + 1#usize
+    ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [exact::evidence::copied_keyed]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 640:4-647:5 -/
+@[rust_loop]
+def evidence.copied_keyed_loop
+  (keyed : Slice evidence.Keyed) (out : alloc.vec.Vec evidence.Keyed)
+  (i : Std.Usize) :
+  Result (alloc.vec.Vec evidence.Keyed)
+  := do
+  loop
+    (fun (out1, i1) => evidence.copied_keyed_loop.body keyed out1 i1)
+    (out, i)
+
+/-- [exact::evidence::copied_keyed]:
+    Source: 'exact/src/evidence.rs', lines 637:0-649:1 -/
+@[reducible]
+def evidence.copied_keyed
+  (keyed : Slice evidence.Keyed) : Result (alloc.vec.Vec evidence.Keyed) := do
+  evidence.copied_keyed_loop keyed (alloc.vec.Vec.new evidence.Keyed) 0#usize
+
+/-- [exact::evidence::copied_paths]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 620:4-623:5 -/
+@[rust_loop_body]
+def evidence.copied_paths_loop.body
+  (paths : Slice (alloc.vec.Vec tree.Segment))
+  (out : alloc.vec.Vec (alloc.vec.Vec tree.Segment)) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec (alloc.vec.Vec tree.Segment)) ×
+    Std.Usize) (alloc.vec.Vec (alloc.vec.Vec tree.Segment)))
+  := do
+  let i1 := Slice.len paths
+  if i < i1
+  then
+    let v ← Slice.index_usize paths i
+    let s := alloc.vec.Vec.deref v
+    let v1 ← evidence.copied s
+    let out1 ← alloc.vec.Vec.push out v1
+    let i2 ← i + 1#usize
+    ok (cont (out1, i2))
+  else ok (done out)
+
+/-- [exact::evidence::copied_paths]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 620:4-623:5 -/
+@[rust_loop]
+def evidence.copied_paths_loop
+  (paths : Slice (alloc.vec.Vec tree.Segment))
+  (out : alloc.vec.Vec (alloc.vec.Vec tree.Segment)) (i : Std.Usize) :
+  Result (alloc.vec.Vec (alloc.vec.Vec tree.Segment))
+  := do
+  loop
+    (fun (out1, i1) => evidence.copied_paths_loop.body paths out1 i1)
+    (out, i)
+
+/-- [exact::evidence::copied_paths]:
+    Source: 'exact/src/evidence.rs', lines 617:0-625:1 -/
+@[reducible]
+def evidence.copied_paths
+  (paths : Slice (alloc.vec.Vec tree.Segment)) :
+  Result (alloc.vec.Vec (alloc.vec.Vec tree.Segment))
+  := do
+  evidence.copied_paths_loop paths (alloc.vec.Vec.new (alloc.vec.Vec
+    tree.Segment)) 0#usize
+
+/-- [exact::evidence::with_key]:
+    Source: 'exact/src/evidence.rs', lines 670:0-681:1 -/
+def evidence.with_key
+  (routes : evidence.Routes) (path : Slice tree.Segment)
+  (kinds : Slice description.ToldByKey) (chosen : Std.Usize) :
+  Result evidence.Routes
+  := do
+  let s := alloc.vec.Vec.deref routes.keyed
+  let keyed ← evidence.copied_keyed s
+  let v ← evidence.copied path
+  let v1 ← evidence.keys_of kinds
+  let keyed1 ←
+    alloc.vec.Vec.push keyed ({ path := v, keys := v1, chosen } :
+      evidence.Keyed)
+  let s1 := alloc.vec.Vec.deref routes.tokens
+  let v2 ← evidence.copied_paths s1
+  ok { tokens := v2, keyed := keyed1 }
+
+/-- [exact::evidence::with_token]:
+    Source: 'exact/src/evidence.rs', lines 651:0-658:1 -/
+def evidence.with_token
+  (routes : evidence.Routes) (path : Slice tree.Segment) :
+  Result evidence.Routes
+  := do
+  let s := alloc.vec.Vec.deref routes.tokens
+  let tokens ← evidence.copied_paths s
+  let v ← evidence.copied path
+  let tokens1 ← alloc.vec.Vec.push tokens v
+  let s1 := alloc.vec.Vec.deref routes.keyed
+  let v1 ← evidence.copied_keyed s1
+  ok { tokens := tokens1, keyed := v1 }
+
+mutual
+
+/-- [exact::evidence::telling_is_sound]:
+    Source: 'exact/src/evidence.rs', lines 542:0-562:1 -/
+def evidence.telling_is_sound
+  (telling : description.Telling) (rows : Slice row.Row)
+  (routes : evidence.Routes) :
+  Result Bool
+  := do
+  match telling with
+  | description.Telling.Row index =>
+    let i := Slice.len rows
+    if index < i
+    then
+      let r ← Slice.index_usize rows index
+      let d ← row.Row.impl.written r
+      evidence.way_is_as_told d.message.shape routes
+    else ok false
+  | description.Telling.ByToken path kinds =>
+    let s := alloc.vec.Vec.deref kinds
+    let distinct ← evidence.tokens_are_distinct s
+    let s1 := alloc.vec.Vec.deref kinds
+    let s2 := alloc.vec.Vec.deref path
+    let r ← evidence.with_token routes s2
+    let within ← evidence.tokens_are_sound s1 0#usize rows r
+    evidence.both distinct within
+  | description.Telling.ByKey path kinds =>
+    let s := alloc.vec.Vec.deref kinds
+    let distinct ← evidence.keys_are_distinct s
+    let s1 := alloc.vec.Vec.deref path
+    let s2 := alloc.vec.Vec.deref kinds
+    let within ← evidence.keys_are_sound s1 s2 0#usize rows routes
+    evidence.both distinct within
+partial_fixpoint
+
+/-- [exact::evidence::tokens_are_sound]:
+    Source: 'exact/src/evidence.rs', lines 564:0-572:1 -/
+def evidence.tokens_are_sound
+  (kinds : Slice description.Told) («from» : Std.Usize)
+  (rows : Slice row.Row) (routes : evidence.Routes) :
+  Result Bool
+  := do
+  let i := Slice.len kinds
+  if «from» < i
+  then
+    let t ← Slice.index_usize kinds «from»
+    let this ← evidence.telling_is_sound t.telling rows routes
+    let i1 ← «from» + 1#usize
+    let rest ← evidence.tokens_are_sound kinds i1 rows routes
+    evidence.both this rest
+  else ok true
+partial_fixpoint
+
+/-- [exact::evidence::keys_are_sound]:
+    Source: 'exact/src/evidence.rs', lines 574:0-592:1 -/
+def evidence.keys_are_sound
+  (path : Slice tree.Segment) (kinds : Slice description.ToldByKey)
+  («from» : Std.Usize) (rows : Slice row.Row) (routes : evidence.Routes) :
+  Result Bool
+  := do
+  let i := Slice.len kinds
+  if «from» < i
+  then
+    let tbk ← Slice.index_usize kinds «from»
+    let r ← evidence.with_key routes path kinds «from»
+    let this ← evidence.telling_is_sound tbk.telling rows r
+    let i1 ← «from» + 1#usize
+    let rest ← evidence.keys_are_sound path kinds i1 rows routes
+    evidence.both this rest
+  else ok true
+partial_fixpoint
+
+end
+
+/-- [exact::evidence::channels_are_sound]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 744:4-752:5 -/
+@[rust_loop_body]
+def evidence.channels_are_sound_loop.body
+  (channels : Slice evidence.Channel) (rows : Slice row.Row) (all : Bool)
+  (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len channels
+  if i < i1
+  then
+    let c ← Slice.index_usize channels i
+    let sound ←
+      evidence.telling_is_sound c.telling rows
+        {
+          tokens := (alloc.vec.Vec.new (alloc.vec.Vec tree.Segment)),
+          keyed := (alloc.vec.Vec.new evidence.Keyed)
+        }
+    let all1 ← evidence.both all sound
+    let i2 ← i + 1#usize
+    ok (cont (all1, i2))
+  else ok (done all)
+
+/-- [exact::evidence::channels_are_sound]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 744:4-752:5 -/
+@[rust_loop]
+def evidence.channels_are_sound_loop
+  (channels : Slice evidence.Channel) (rows : Slice row.Row) (all : Bool)
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (all1, i1) => evidence.channels_are_sound_loop.body channels rows all1
+      i1)
+    (all, i)
+
+/-- [exact::evidence::channels_are_sound]:
+    Source: 'exact/src/evidence.rs', lines 741:0-754:1 -/
+def evidence.channels_are_sound
+  (channels : Slice evidence.Channel) (rows : Slice row.Row) :
+  Result Bool
+  := do
+  let all ← evidence.flows_are_distinct channels
+  evidence.channels_are_sound_loop channels rows all 0#usize
+
+/-- [exact::row::both]:
+    Source: 'exact/src/row.rs', lines 254:0-260:1 -/
+def row.both (left : Bool) (right : Bool) : Result Bool := do
+  if left
+  then ok right
+  else ok false
+
+/-- [exact::row::parties_entry_is_measured]:
+    Source: 'exact/src/table.rs', lines 492:8-504:9; this code is generated from a macro invocation at: 'exact/src/row.rs', lines 1720:0-1720:29 -/
+def row.parties_entry_is_measured
+  (entry : description.PartiesTemplate) (root : row.Counted)
+  (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  match entry with
+  | description.PartiesTemplate.RoleAssigned _ _ _ =>
+    let all ← row.both true true
+    let all1 ← row.both all true
+    row.both all1 true
+  | description.PartiesTemplate.Ended _ => row.both true true
+
+/-- [exact::row::issuer_entry_is_measured]:
+    Source: 'exact/src/table.rs', lines 492:8-504:9; this code is generated from a macro invocation at: 'exact/src/row.rs', lines 1719:0-1719:28 -/
+def row.issuer_entry_is_measured
+  (entry : description.IssuerTemplate) (root : row.Counted)
+  (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  match entry with
+  | description.IssuerTemplate.VersionIssued _ _ =>
+    let all ← row.both true true
+    row.both all true
+  | description.IssuerTemplate.Withdrawn _ _ =>
+    let all ← row.both true true
+    row.both all true
+
+/-- [exact::row::copy_of]:
+    Source: 'exact/src/row.rs', lines 1495:0-1500:1 -/
+def row.copy_of (shape : Option unit.Shape) : Result (Option unit.Shape) := do
+  match shape with
+  | none => ok none
+  | some shape1 =>
+    let s ← unit.Shape.Insts.CoreCloneClone.clone shape1
+    ok (some s)
+
+/-- [exact::row::number_along]:
+    Source: 'exact/src/row.rs', lines 1504:0-1527:1 -/
+def row.number_along
+  (here : row.Counted) (path : Slice Std.Usize) («from» : Std.Usize)
+  (depth : Std.Usize) («at» : Std.Usize) :
+  Result (Option unit.Shape)
+  := do
+  if «from» < depth
+  then
+    let i := Slice.len path
+    if «from» < i
+    then
+      let list ← Slice.index_usize path «from»
+      let i1 := alloc.vec.Vec.len here.lists
+      if list < i1
+      then
+        let c ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            row.Counted) here.lists list
+        let i2 ← «from» + 1#usize
+        row.number_along c path i2 depth «at»
+      else ok none
+    else ok none
+  else
+    let i := alloc.vec.Vec.len here.numbers
+    if «at» < i
+    then
+      let o ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option
+          unit.Shape)) here.numbers «at»
+      row.copy_of o
+    else ok none
+partial_fixpoint
+
+/-- [exact::row::input_shape]:
+    Source: 'exact/src/row.rs', lines 1530:0-1536:1 -/
+def row.input_shape
+  (root : row.Counted) (path : Slice Std.Usize) (place : description.NumberAt)
+  :
+  Result (Option unit.Shape)
+  := do
+  let i := Slice.len path
+  if place.out <= i
+  then
+    let i1 := Slice.len path
+    let i2 ← i1 - place.out
+    row.number_along root path 0#usize i2 place.at
+  else ok none
+
+/-- [exact::row::gathered]: loop body 0:
+    Source: 'exact/src/row.rs', lines 1556:4-1560:5 -/
+@[rust_loop_body]
+def row.gathered_loop.body
+  (slot : description.NumberSlot) (root : row.Counted) (path : Slice Std.Usize)
+  (shapes : alloc.vec.Vec (Option unit.Shape)) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec (Option unit.Shape)) × Std.Usize)
+    (alloc.vec.Vec (Option unit.Shape)))
+  := do
+  let i1 := alloc.vec.Vec.len slot.inputs
+  if i < i1
+  then
+    let na ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        description.NumberAt) slot.inputs i
+    let of_input ← row.input_shape root path na
+    let shapes1 ← alloc.vec.Vec.push shapes of_input
+    let i2 ← i + 1#usize
+    ok (cont (shapes1, i2))
+  else ok (done shapes)
+
+/-- [exact::row::gathered]: loop 0:
+    Source: 'exact/src/row.rs', lines 1556:4-1560:5 -/
+@[rust_loop]
+def row.gathered_loop
+  (slot : description.NumberSlot) (root : row.Counted) (path : Slice Std.Usize)
+  (shapes : alloc.vec.Vec (Option unit.Shape)) (i : Std.Usize) :
+  Result (alloc.vec.Vec (Option unit.Shape))
+  := do
+  loop
+    (fun (shapes1, i1) => row.gathered_loop.body slot root path shapes1 i1)
+    (shapes, i)
+
+/-- [exact::row::gathered]:
+    Source: 'exact/src/row.rs', lines 1553:0-1562:1 -/
+def row.gathered
+  (slot : description.NumberSlot) (root : row.Counted) (path : Slice Std.Usize)
+  :
+  Result row.Gathered
+  := do
+  let shapes ←
+    row.gathered_loop slot root path (alloc.vec.Vec.new (Option unit.Shape))
+      0#usize
+  ok { shapes }
+
+/-- [exact::row::{impl exact::amount::Shapes<usize> for exact::row::Gathered}::shape]:
+    Source: 'exact/src/row.rs', lines 1544:4-1550:5
+    Visibility: public -/
+def row.Gathered.Insts.ExactAmountShapesUsize.shape
+  (self : row.Gathered) (input : Std.Usize) : Result (Option unit.Shape) := do
+  let i := alloc.vec.Vec.len self.shapes
+  if input < i
+  then
+    let o ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (Option
+        unit.Shape)) self.shapes input
+    row.copy_of o
+  else ok none
+
+/-- Trait implementation: [exact::row::{impl exact::amount::Shapes<usize> for exact::row::Gathered}]
+    Source: 'exact/src/row.rs', lines 1543:0-1551:1 -/
+@[reducible]
+def row.Gathered.Insts.ExactAmountShapesUsize : amount.Shapes row.Gathered
+  Std.Usize := {
+  shape := row.Gathered.Insts.ExactAmountShapesUsize.shape
+}
+
+/-- [exact::row::number_is_in]:
+    Source: 'exact/src/row.rs', lines 1565:0-1579:1 -/
+def row.number_is_in
+  (slot : description.NumberSlot) (root : row.Counted) (path : Slice Std.Usize)
+  (takes : Option unit.Shape) :
+  Result Bool
+  := do
+  let inputs ← row.gathered slot root path
+  match takes with
+  | none => ok false
+  | some expected =>
+    let o ←
+      amount.ScalarExpr.shape row.Gathered.Insts.ExactAmountShapesUsize
+        slot.expr inputs
+    match o with
+    | none => ok false
+    | some dim => amount.Dim.is dim expected
+
+/-- [exact::row::by_asset]:
+    Source: 'exact/src/row.rs', lines 697:0-702:1 -/
+def row.by_asset
+  (so_far : unit.Shape) (base : Option unit.Base) (on_top : Bool) :
+  Result (Option unit.Shape)
+  := do
+  match base with
+  | none => ok none
+  | some base1 => let s ← unit.Shape.by_base so_far base1 on_top
+                  ok (some s)
+
+/-- [exact::row::asset_called]:
+    Source: 'exact/src/row.rs', lines 657:0-664:1 -/
+def row.asset_called (known : unit.Called) : Result unit.Base := do
+  match known with
+  | unit.Called.Code id => let a ← name.Asset.of id
+                           ok (unit.Base.Asset a)
+  | unit.Called.At depth «at» => ok (unit.Base.AssetAt depth «at»)
+
+/-- [exact::row::called]:
+    Source: 'exact/src/row.rs', lines 639:0-655:1 -/
+def row.called
+  (slot : description.NameSlot) (depth : Std.Usize) :
+  Result (Option unit.Called)
+  := do
+  match slot with
+  | description.NameSlot.At key =>
+    if key.out <= depth
+    then let i ← depth - key.out
+         ok (some (unit.Called.At i key.at))
+    else ok none
+  | description.NameSlot.Stated code =>
+    let s ← text.Text.impl.bytes code.registry
+    let s1 ← text.Text.impl.bytes code.code
+    let s2 ← name.Scoped.of s s1
+    ok (some (unit.Called.Code s2))
+
+/-- [exact::row::asset_base]:
+    Source: 'exact/src/row.rs', lines 667:0-672:1 -/
+def row.asset_base
+  (slot : description.NameSlot) (depth : Std.Usize) :
+  Result (Option unit.Base)
+  := do
+  let o ← row.called slot depth
+  match o with
+  | none => ok none
+  | some known => let b ← row.asset_called known
+                  ok (some b)
+
+/-- [exact::row::by_stated]:
+    Source: 'exact/src/row.rs', lines 706:0-718:1 -/
+def row.by_stated
+  (so_far : unit.Shape) (stated : description.StatedDimension)
+  (depth : Std.Usize) (on_top : Bool) :
+  Result (Option unit.Shape)
+  := do
+  match stated with
+  | description.StatedDimension.Asset asset =>
+    let o ← row.asset_base asset depth
+    row.by_asset so_far o on_top
+  | description.StatedDimension.Nanoseconds =>
+    let s ← unit.Shape.by_base so_far unit.Base.Nanoseconds on_top
+    ok (some s)
+  | description.StatedDimension.Ratio => ok (some so_far)
+  | description.StatedDimension.Probability =>
+    let s ← unit.Shape.by_base so_far unit.Base.Probability on_top
+    ok (some s)
+  | description.StatedDimension.Count => ok (some so_far)
+
+/-- [exact::row::stated_shape]:
+    Source: 'exact/src/row.rs', lines 721:0-733:1 -/
+def row.stated_shape
+  (numerator : description.StatedDimension)
+  (denominator : opt.Opt description.StatedDimension) (depth : Std.Usize) :
+  Result (Option unit.Shape)
+  := do
+  let s ← unit.Shape.pure
+  let o ← row.by_stated s numerator depth true
+  match o with
+  | none => ok none
+  | some over =>
+    match denominator with
+    | opt.Opt.None => ok o
+    | opt.Opt.Some value => row.by_stated over value depth false
+
+/-- [exact::row::number_is_in_unit]:
+    Source: 'exact/src/row.rs', lines 1617:0-1624:1 -/
+def row.number_is_in_unit
+  (slot : description.NumberSlot) (of : description.UnitSlot)
+  (root : row.Counted) (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  let i := Slice.len path
+  let o ← row.stated_shape of.numerator of.denominator i
+  row.number_is_in slot root path o
+
+/-- [exact::unit::{exact::unit::Shape}::atom]:
+    Source: 'exact/src/unit.rs', lines 301:4-303:5 -/
+def unit.Shape.atom (base : unit.Base) : Result unit.Shape := do
+  let s ← unit.Shape.pure
+  unit.Shape.by_base s base true
+
+/-- [exact::row::atom_of]:
+    Source: 'exact/src/row.rs', lines 690:0-695:1 -/
+def row.atom_of (base : Option unit.Base) : Result (Option unit.Shape) := do
+  match base with
+  | none => ok none
+  | some base1 => let s ← unit.Shape.atom base1
+                  ok (some s)
+
+/-- [exact::row::amount_is_of]:
+    Source: 'exact/src/row.rs', lines 1600:0-1602:1 -/
+def row.amount_is_of
+  (slot : description.NumberSlot) (of : description.NameSlot)
+  (root : row.Counted) (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  let i := Slice.len path
+  let o ← row.asset_base of i
+  let o1 ← row.atom_of o
+  row.number_is_in slot root path o1
+
+/-- [exact::row::optional_amount_is_of]:
+    Source: 'exact/src/row.rs', lines 1604:0-1614:1 -/
+def row.optional_amount_is_of
+  (slot : opt.Opt description.NumberSlot) (of : description.NameSlot)
+  (root : row.Counted) (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  match slot with
+  | opt.Opt.None => ok true
+  | opt.Opt.Some value => row.amount_is_of value of root path
+
+/-- [exact::row::keeper_entry_is_measured]:
+    Source: 'exact/src/table.rs', lines 492:8-504:9; this code is generated from a macro invocation at: 'exact/src/row.rs', lines 1718:0-1718:28 -/
+def row.keeper_entry_is_measured
+  (entry : description.KeeperTemplate) (root : row.Counted)
+  (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  match entry with
+  | description.KeeperTemplate.Posting _ _ asset _ posted resulting_balance =>
+    let all ← row.both true true
+    let all1 ← row.both all true
+    let all2 ← row.both all1 true
+    let all3 ← row.both all2 true
+    let measured ← row.amount_is_of posted asset root path
+    let all4 ← row.both all3 measured
+    let measured1 ←
+      row.optional_amount_is_of resulting_balance asset root path
+    row.both all4 measured1
+  | description.KeeperTemplate.Attestation _ _ _ value in_unit _ =>
+    let all ← row.both true true
+    let all1 ← row.both all true
+    let all2 ← row.both all1 true
+    let measured ← row.number_is_in_unit value in_unit root path
+    let all3 ← row.both all2 measured
+    let all4 ← row.both all3 true
+    row.both all4 true
+
+/-- [exact::row::quantity_base]:
+    Source: 'exact/src/row.rs', lines 675:0-680:1 -/
+def row.quantity_base
+  (slot : description.NameSlot) (depth : Std.Usize) :
+  Result (Option unit.Base)
+  := do
+  let o ← row.called slot depth
+  match o with
+  | none => ok none
+  | some known => ok (some (unit.Base.Named known))
+
+/-- [exact::row::number_is_of_quantity]:
+    Source: 'exact/src/row.rs', lines 1627:0-1629:1 -/
+def row.number_is_of_quantity
+  (slot : description.NumberSlot) (of : description.NameSlot)
+  (root : row.Counted) (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  let i := Slice.len path
+  let o ← row.quantity_base of i
+  let o1 ← row.atom_of o
+  row.number_is_in slot root path o1
+
+/-- [exact::row::value_is_measured]:
+    Source: 'exact/src/row.rs', lines 1693:0-1701:1 -/
+def row.value_is_measured
+  (slot : description.ValueSlot) (of : description.NameSlot)
+  (root : row.Counted) (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  match slot with
+  | description.ValueSlot.Number value =>
+    row.number_is_of_quantity value of root path
+  | description.ValueSlot.Instant _ => ok true
+  | description.ValueSlot.Asset _ => ok true
+  | description.ValueSlot.Quantity _ => ok true
+  | description.ValueSlot.Flag _ => ok true
+
+/-- [exact::row::params_are_measured]: loop body 0:
+    Source: 'exact/src/row.rs', lines 1706:4-1710:5 -/
+@[rust_loop_body]
+def row.params_are_measured_loop.body
+  (params : Slice description.ParamSlot) (root : row.Counted)
+  (path : Slice Std.Usize) (all : Bool) (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len params
+  if i < i1
+  then
+    let ps ← Slice.index_usize params i
+    let of_its_name ← row.value_is_measured ps.value ps.quantity root path
+    let all1 ← row.both all of_its_name
+    let i2 ← i + 1#usize
+    ok (cont (all1, i2))
+  else ok (done all)
+
+/-- [exact::row::params_are_measured]: loop 0:
+    Source: 'exact/src/row.rs', lines 1706:4-1710:5 -/
+@[rust_loop]
+def row.params_are_measured_loop
+  (params : Slice description.ParamSlot) (root : row.Counted)
+  (path : Slice Std.Usize) (all : Bool) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (all1, i1) => row.params_are_measured_loop.body params root path all1
+      i1)
+    (all, i)
+
+/-- [exact::row::params_are_measured]:
+    Source: 'exact/src/row.rs', lines 1703:0-1712:1 -/
+@[reducible]
+def row.params_are_measured
+  (params : Slice description.ParamSlot) (root : row.Counted)
+  (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  row.params_are_measured_loop params root path true 0#usize
+
+/-- [exact::row::exercise_is_measured]:
+    Source: 'exact/src/table.rs', lines 492:8-504:9; this code is generated from a macro invocation at: 'exact/src/row.rs', lines 1717:0-1717:30 -/
+def row.exercise_is_measured
+  (entry : description.ExerciseTemplate) (root : row.Counted)
+  (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  match entry with
+  | description.ExerciseTemplate.Fix value in_unit _ _ _ _ =>
+    let measured ← row.number_is_in_unit value in_unit root path
+    let all ← row.both true measured
+    let all1 ← row.both all true
+    let all2 ← row.both all1 true
+    let all3 ← row.both all2 true
+    let all4 ← row.both all3 true
+    row.both all4 true
+  | description.ExerciseTemplate.Halt _ => row.both true true
+  | description.ExerciseTemplate.Bust _ _ =>
+    let all ← row.both true true
+    row.both all true
+  | description.ExerciseTemplate.Amend updated_params =>
+    let s := alloc.vec.Vec.deref updated_params
+    let measured ← row.params_are_measured s root path
+    row.both true measured
+  | description.ExerciseTemplate.Terminate _ => row.both true true
+
+/-- [exact::row::report_is_measured]:
+    Source: 'exact/src/table.rs', lines 492:8-504:9; this code is generated from a macro invocation at: 'exact/src/row.rs', lines 1716:0-1716:28 -/
+def row.report_is_measured
+  (entry : description.ReportTemplate) (root : row.Counted)
+  (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  match entry with
+  | description.ReportTemplate.Number value in_unit _ =>
+    let measured ← row.number_is_in_unit value in_unit root path
+    let all ← row.both true measured
+    let all1 ← row.both all true
+    row.both all1 true
+  | description.ReportTemplate.Code _ _ =>
+    let all ← row.both true true
+    row.both all true
+  | description.ReportTemplate.Instant _ _ =>
+    let all ← row.both true true
+    row.both all true
+
+/-- [exact::row::named_are_measured]: loop body 0:
+    Source: 'exact/src/row.rs', lines 1683:4-1687:5 -/
+@[rust_loop_body]
+def row.named_are_measured_loop.body
+  (named : Slice description.NamedSlot) (root : row.Counted)
+  (path : Slice Std.Usize) (all : Bool) (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len named
+  if i < i1
+  then
+    let ns ← Slice.index_usize named i
+    let of_its_name ←
+      row.number_is_of_quantity ns.value ns.quantity root path
+    let all1 ← row.both all of_its_name
+    let i2 ← i + 1#usize
+    ok (cont (all1, i2))
+  else ok (done all)
+
+/-- [exact::row::named_are_measured]: loop 0:
+    Source: 'exact/src/row.rs', lines 1683:4-1687:5 -/
+@[rust_loop]
+def row.named_are_measured_loop
+  (named : Slice description.NamedSlot) (root : row.Counted)
+  (path : Slice Std.Usize) (all : Bool) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (all1, i1) => row.named_are_measured_loop.body named root path all1
+      i1)
+    (all, i)
+
+/-- [exact::row::named_are_measured]:
+    Source: 'exact/src/row.rs', lines 1680:0-1689:1 -/
+@[reducible]
+def row.named_are_measured
+  (named : Slice description.NamedSlot) (root : row.Counted)
+  (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  row.named_are_measured_loop named root path true 0#usize
+
+/-- [exact::row::price_base]:
+    Source: 'exact/src/row.rs', lines 683:0-688:1 -/
+def row.price_base
+  (slot : description.NameSlot) (depth : Std.Usize) :
+  Result (Option unit.Base)
+  := do
+  let o ← row.called slot depth
+  match o with
+  | none => ok none
+  | some known => ok (some (unit.Base.PriceOf known))
+
+/-- [exact::row::optional_price_is_of]:
+    Source: 'exact/src/row.rs', lines 1652:0-1662:1 -/
+def row.optional_price_is_of
+  (slot : opt.Opt description.NumberSlot) (of : description.NameSlot)
+  (root : row.Counted) (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  match slot with
+  | opt.Opt.None => ok true
+  | opt.Opt.Some value =>
+    let i := Slice.len path
+    let o ← row.price_base of i
+    let o1 ← row.atom_of o
+    row.number_is_in value root path o1
+
+/-- [exact::row::extended]: loop body 0:
+    Source: 'exact/src/row.rs', lines 1635:4-1638:5 -/
+@[rust_loop_body]
+def row.extended_loop.body
+  (path : Slice Std.Usize) (inner : alloc.vec.Vec Std.Usize) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.Usize) × Std.Usize) (alloc.vec.Vec
+    Std.Usize))
+  := do
+  let i1 := Slice.len path
+  if i < i1
+  then
+    let i2 ← Slice.index_usize path i
+    let inner1 ← alloc.vec.Vec.push inner i2
+    let i3 ← i + 1#usize
+    ok (cont (inner1, i3))
+  else ok (done inner)
+
+/-- [exact::row::extended]: loop 0:
+    Source: 'exact/src/row.rs', lines 1635:4-1638:5 -/
+@[rust_loop]
+def row.extended_loop
+  (path : Slice Std.Usize) (inner : alloc.vec.Vec Std.Usize) (i : Std.Usize) :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  loop
+    (fun (inner1, i1) => row.extended_loop.body path inner1 i1)
+    (inner, i)
+
+/-- [exact::row::extended]:
+    Source: 'exact/src/row.rs', lines 1632:0-1641:1 -/
+def row.extended
+  (path : Slice Std.Usize) (list : Std.Usize) :
+  Result (alloc.vec.Vec Std.Usize)
+  := do
+  let inner ← row.extended_loop path (alloc.vec.Vec.new Std.Usize) 0#usize
+  alloc.vec.Vec.push inner list
+
+/-- [exact::row::legs_are_measured]:
+    Source: 'exact/src/row.rs', lines 1665:0-1670:1 -/
+def row.legs_are_measured
+  (legs : description.Legs) (root : row.Counted) (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  let inner ← row.extended path legs.list
+  let s := alloc.vec.Vec.deref inner
+  let signed_qty ←
+    row.amount_is_of legs.each.signed_qty legs.each.instrument root s
+  let s1 := alloc.vec.Vec.deref inner
+  let price ←
+    row.optional_price_is_of legs.each.price legs.each.instrument root s1
+  row.both signed_qty price
+
+/-- [exact::row::optional_legs_are_measured]:
+    Source: 'exact/src/row.rs', lines 1672:0-1677:1 -/
+def row.optional_legs_are_measured
+  (legs : opt.Opt description.Legs) (root : row.Counted)
+  (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  match legs with
+  | opt.Opt.None => ok true
+  | opt.Opt.Some value => row.legs_are_measured value root path
+
+/-- [exact::row::number_is_a_quantity]:
+    Source: 'exact/src/row.rs', lines 1590:0-1597:1 -/
+def row.number_is_a_quantity
+  (slot : description.NumberSlot) (root : row.Counted) (path : Slice Std.Usize)
+  :
+  Result Bool
+  := do
+  let s ← unit.Shape.atom unit.Base.SubjectQuantity
+  row.number_is_in slot root path (some s)
+
+/-- [exact::row::number_is_a_price]:
+    Source: 'exact/src/row.rs', lines 1581:0-1588:1 -/
+def row.number_is_a_price
+  (slot : description.NumberSlot) (root : row.Counted) (path : Slice Std.Usize)
+  :
+  Result Bool
+  := do
+  let s ← unit.Shape.atom unit.Base.SubjectPrice
+  row.number_is_in slot root path (some s)
+
+/-- [exact::row::levels_are_measured]:
+    Source: 'exact/src/row.rs', lines 1644:0-1649:1 -/
+def row.levels_are_measured
+  (levels : description.Levels) (root : row.Counted) (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  let inner ← row.extended path levels.list
+  let s := alloc.vec.Vec.deref inner
+  let price ← row.number_is_a_price levels.each.price root s
+  let s1 := alloc.vec.Vec.deref inner
+  let qty ← row.number_is_a_quantity levels.each.qty root s1
+  row.both price qty
+
+/-- [exact::row::venue_entry_is_measured]:
+    Source: 'exact/src/table.rs', lines 492:8-504:9; this code is generated from a macro invocation at: 'exact/src/row.rs', lines 1715:0-1715:27 -/
+def row.venue_entry_is_measured
+  (entry : description.VenueTemplate) (root : row.Counted)
+  (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  match entry with
+  | description.VenueTemplate.BookSnapshot _ bids asks =>
+    let all ← row.both true true
+    let measured ← row.levels_are_measured bids root path
+    let all1 ← row.both all measured
+    let measured1 ← row.levels_are_measured asks root path
+    row.both all1 measured1
+  | description.VenueTemplate.LevelNow _ _ price qty =>
+    let all ← row.both true true
+    let all1 ← row.both all true
+    let measured ← row.number_is_a_price price root path
+    let all2 ← row.both all1 measured
+    let measured1 ← row.number_is_a_quantity qty root path
+    row.both all2 measured1
+  | description.VenueTemplate.LevelChange _ _ price «by» =>
+    let all ← row.both true true
+    let all1 ← row.both all true
+    let measured ← row.number_is_a_price price root path
+    let all2 ← row.both all1 measured
+    let measured1 ← row.number_is_a_quantity «by» root path
+    row.both all2 measured1
+  | description.VenueTemplate.RowInserted _ _ _ price qty =>
+    let all ← row.both true true
+    let all1 ← row.both all true
+    let all2 ← row.both all1 true
+    let measured ← row.number_is_a_price price root path
+    let all3 ← row.both all2 measured
+    let measured1 ← row.number_is_a_quantity qty root path
+    row.both all3 measured1
+  | description.VenueTemplate.RowUpdated _ _ _ price qty =>
+    let all ← row.both true true
+    let all1 ← row.both all true
+    let all2 ← row.both all1 true
+    let measured ← row.number_is_a_price price root path
+    let all3 ← row.both all2 measured
+    let measured1 ← row.number_is_a_quantity qty root path
+    row.both all3 measured1
+  | description.VenueTemplate.RowDeleted _ _ _ =>
+    let all ← row.both true true
+    let all1 ← row.both all true
+    row.both all1 true
+  | description.VenueTemplate.Trade _ _ _ price qty legs =>
+    let all ← row.both true true
+    let all1 ← row.both all true
+    let all2 ← row.both all1 true
+    let measured ← row.number_is_a_price price root path
+    let all3 ← row.both all2 measured
+    let measured1 ← row.number_is_a_quantity qty root path
+    let all4 ← row.both all3 measured1
+    let measured2 ← row.optional_legs_are_measured legs root path
+    row.both all4 measured2
+  | description.VenueTemplate.Fill _ _ _ _ price qty delivered_legs _ =>
+    let all ← row.both true true
+    let all1 ← row.both all true
+    let all2 ← row.both all1 true
+    let all3 ← row.both all2 true
+    let measured ← row.number_is_a_price price root path
+    let all4 ← row.both all3 measured
+    let measured1 ← row.number_is_a_quantity qty root path
+    let all5 ← row.both all4 measured1
+    let measured2 ← row.optional_legs_are_measured delivered_legs root path
+    let all6 ← row.both all5 measured2
+    row.both all6 true
+  | description.VenueTemplate.InterestStep _ _ _ _ fields _ _ _ =>
+    let all ← row.both true true
+    let all1 ← row.both all true
+    let all2 ← row.both all1 true
+    let all3 ← row.both all2 true
+    let s := alloc.vec.Vec.deref fields
+    let measured ← row.named_are_measured s root path
+    let all4 ← row.both all3 measured
+    let all5 ← row.both all4 true
+    let all6 ← row.both all5 true
+    row.both all6 true
+  | description.VenueTemplate.Refusal _ _ _ =>
+    let all ← row.both true true
+    let all1 ← row.both all true
+    row.both all1 true
+  | description.VenueTemplate.ListingTerms params _ =>
+    let s := alloc.vec.Vec.deref params
+    let measured ← row.params_are_measured s root path
+    let all ← row.both true measured
+    row.both all true
+  | description.VenueTemplate.Attestation projection value =>
+    let all ← row.both true true
+    let measured ← row.number_is_of_quantity value projection root path
+    row.both all measured
+
+/-- [exact::row::template_is_measured]:
+    Source: 'exact/src/row.rs', lines 1723:0-1743:1 -/
+def row.template_is_measured
+  (written : description.Template) (root : row.Counted)
+  (path : Slice Std.Usize) :
+  Result Bool
+  := do
+  match written with
+  | description.Template.Publisher _ _ entry =>
+    row.report_is_measured entry root path
+  | description.Template.Power _ _ entry =>
+    row.exercise_is_measured entry root path
+  | description.Template.Venue _ entry =>
+    row.venue_entry_is_measured entry root path
+  | description.Template.Keeper _ entry =>
+    row.keeper_entry_is_measured entry root path
+  | description.Template.Issuer _ entry =>
+    row.issuer_entry_is_measured entry root path
+  | description.Template.Parties _ entry =>
+    row.parties_entry_is_measured entry root path
+
+/-- [exact::row::outputs_are_measured]: loop body 0:
+    Source: 'exact/src/row.rs', lines 1748:4-1752:5 -/
+@[rust_loop_body]
+def row.outputs_are_measured_loop.body
+  (outputs : Slice description.Output) (root : row.Counted) (all : Bool)
+  (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len outputs
+  if i < i1
+  then
+    let o ← Slice.index_usize outputs i
+    let s := alloc.vec.Vec.deref o.scope
+    let of_slots ← row.template_is_measured o.written root s
+    let all1 ← row.both all of_slots
+    let i2 ← i + 1#usize
+    ok (cont (all1, i2))
+  else ok (done all)
+
+/-- [exact::row::outputs_are_measured]: loop 0:
+    Source: 'exact/src/row.rs', lines 1748:4-1752:5 -/
+@[rust_loop]
+def row.outputs_are_measured_loop
+  (outputs : Slice description.Output) (root : row.Counted) (all : Bool)
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (all1, i1) => row.outputs_are_measured_loop.body outputs root all1 i1)
+    (all, i)
+
+/-- [exact::row::outputs_are_measured]:
+    Source: 'exact/src/row.rs', lines 1745:0-1754:1 -/
+@[reducible]
+def row.outputs_are_measured
+  (outputs : Slice description.Output) (root : row.Counted) : Result Bool := do
+  row.outputs_are_measured_loop outputs root true 0#usize
+
+/-- [exact::row::nothing]:
+    Source: 'exact/src/row.rs', lines 77:0-91:1 -/
+def row.nothing : Result row.Counts := do
+  ok
+    {
+      keys := 0#usize,
+      numbers := 0#usize,
+      counts := 0#usize,
+      texts := 0#usize,
+      flags := 0#usize,
+      sides := 0#usize,
+      bases := 0#usize,
+      directions := 0#usize,
+      digests := 0#usize,
+      instants := 0#usize,
+      lists := 0#usize
+    }
+
+/-- [exact::row::group_at]:
+    Source: 'exact/src/row.rs', lines 246:0-252:1 -/
+def row.group_at
+  (env : Slice row.Counts) (out : Std.Usize) : Result row.Counts := do
+  let i := Slice.len env
+  if out < i
+  then
+    let i1 := Slice.len env
+    let i2 ← i1 - 1#usize
+    let i3 ← i2 - out
+    Slice.index_usize env i3
+  else row.nothing
+
+/-- [exact::row::is_key]:
+    Source: 'exact/src/row.rs', lines 986:0-988:1 -/
+def row.is_key
+  (env : Slice row.Counts) (place : description.KeyAt) : Result Bool := do
+  let c ← row.group_at env place.out
+  ok (place.at < c.keys)
+
+/-- [exact::row::name_is_placed]:
+    Source: 'exact/src/row.rs', lines 1054:0-1059:1 -/
+def row.name_is_placed
+  (slot : description.NameSlot) (env : Slice row.Counts) : Result Bool := do
+  match slot with
+  | description.NameSlot.At key => row.is_key env key
+  | description.NameSlot.Stated _ => ok true
+
+/-- [exact::row::is_instant]:
+    Source: 'exact/src/row.rs', lines 1010:0-1012:1 -/
+def row.is_instant
+  (env : Slice row.Counts) (place : description.InstantAt) : Result Bool := do
+  let c ← row.group_at env place.out
+  ok (place.at < c.instants)
+
+/-- [exact::row::parties_entry_is_placed]:
+    Source: 'exact/src/table.rs', lines 368:8-379:9; this code is generated from a macro invocation at: 'exact/src/row.rs', lines 1406:0-1406:27 -/
+def row.parties_entry_is_placed
+  (entry : description.PartiesTemplate) (here : row.Counted)
+  (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match entry with
+  | description.PartiesTemplate.RoleAssigned role party effective_at =>
+    let placed ← row.name_is_placed role env
+    let all ← row.both true placed
+    let placed1 ← row.name_is_placed party env
+    let all1 ← row.both all placed1
+    let placed2 ← row.is_instant env effective_at
+    row.both all1 placed2
+  | description.PartiesTemplate.Ended effective_at =>
+    let placed ← row.is_instant env effective_at
+    row.both true placed
+
+/-- [exact::row::is_digest]:
+    Source: 'exact/src/row.rs', lines 1006:0-1008:1 -/
+def row.is_digest
+  (env : Slice row.Counts) (place : description.DigestAt) : Result Bool := do
+  let c ← row.group_at env place.out
+  ok (place.at < c.digests)
+
+/-- [exact::row::version_is_placed]:
+    Source: 'exact/src/row.rs', lines 1360:0-1364:1 -/
+def row.version_is_placed
+  (slot : description.VersionSlot) (env : Slice row.Counts) : Result Bool := do
+  let of_source ← row.name_is_placed slot.source env
+  let digested ← row.is_digest env slot.digest
+  row.both of_source digested
+
+/-- [exact::row::issuer_entry_is_placed]:
+    Source: 'exact/src/table.rs', lines 368:8-379:9; this code is generated from a macro invocation at: 'exact/src/row.rs', lines 1405:0-1405:26 -/
+def row.issuer_entry_is_placed
+  (entry : description.IssuerTemplate) (here : row.Counted)
+  (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match entry with
+  | description.IssuerTemplate.VersionIssued version effective_at =>
+    let placed ← row.version_is_placed version env
+    let all ← row.both true placed
+    let placed1 ← row.is_instant env effective_at
+    row.both all placed1
+  | description.IssuerTemplate.Withdrawn version effective_at =>
+    let placed ← row.version_is_placed version env
+    let all ← row.both true placed
+    let placed1 ← row.is_instant env effective_at
+    row.both all placed1
+
+/-- [exact::row::is_text]:
+    Source: 'exact/src/row.rs', lines 990:0-992:1 -/
+def row.is_text
+  (env : Slice row.Counts) (place : description.TextAt) : Result Bool := do
+  let c ← row.group_at env place.out
+  ok (place.at < c.texts)
+
+/-- [exact::row::text_is_placed]:
+    Source: 'exact/src/row.rs', lines 1248:0-1253:1 -/
+def row.text_is_placed
+  (slot : description.TextSlot) (env : Slice row.Counts) : Result Bool := do
+  match slot with
+  | description.TextSlot.At «at» => row.is_text env «at»
+  | description.TextSlot.Stated _ => ok true
+
+/-- [exact::row::provision_is_placed]:
+    Source: 'exact/src/row.rs', lines 1347:0-1351:1 -/
+def row.provision_is_placed
+  (slot : description.ProvisionSlot) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  let of_source ← row.name_is_placed slot.source env
+  let located ← row.text_is_placed slot.locator env
+  row.both of_source located
+
+/-- [exact::row::target_is_placed]:
+    Source: 'exact/src/row.rs', lines 1353:0-1358:1 -/
+def row.target_is_placed
+  (slot : description.TargetSlot) (env : Slice row.Counts) : Result Bool := do
+  match slot with
+  | description.TargetSlot.Balance => ok true
+  | description.TargetSlot.Encumbrance purpose =>
+    row.provision_is_placed purpose env
+
+/-- [exact::row::dimension_is_placed]:
+    Source: 'exact/src/row.rs', lines 1263:0-1271:1 -/
+def row.dimension_is_placed
+  (stated : description.StatedDimension) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match stated with
+  | description.StatedDimension.Asset asset => row.name_is_placed asset env
+  | description.StatedDimension.Nanoseconds => ok true
+  | description.StatedDimension.Ratio => ok true
+  | description.StatedDimension.Probability => ok true
+  | description.StatedDimension.Count => ok true
+
+/-- [exact::row::optional_dimension_is_placed]:
+    Source: 'exact/src/row.rs', lines 1273:0-1278:1 -/
+def row.optional_dimension_is_placed
+  (stated : opt.Opt description.StatedDimension) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match stated with
+  | opt.Opt.None => ok true
+  | opt.Opt.Some value => row.dimension_is_placed value env
+
+/-- [exact::row::unit_is_placed]:
+    Source: 'exact/src/row.rs', lines 1280:0-1284:1 -/
+def row.unit_is_placed
+  (slot : description.UnitSlot) (env : Slice row.Counts) : Result Bool := do
+  let over ← row.dimension_is_placed slot.numerator env
+  let under ← row.optional_dimension_is_placed slot.denominator env
+  row.both over under
+
+/-- [exact::row::code_is_placed]:
+    Source: 'exact/src/row.rs', lines 1061:0-1066:1 -/
+def row.code_is_placed
+  (slot : description.CodeSlot) (env : Slice row.Counts) : Result Bool := do
+  match slot with
+  | description.CodeSlot.At key => row.is_key env key
+  | description.CodeSlot.Stated _ => ok true
+
+/-- [exact::row::optional_code_is_placed]:
+    Source: 'exact/src/row.rs', lines 1220:0-1225:1 -/
+def row.optional_code_is_placed
+  (slot : opt.Opt description.CodeSlot) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match slot with
+  | opt.Opt.None => ok true
+  | opt.Opt.Some value => row.code_is_placed value env
+
+/-- [exact::row::reads_within]:
+    Source: 'exact/src/row.rs', lines 1083:0-1132:1 -/
+def row.reads_within
+  (expr : amount.ScalarExpr Std.Usize) (gathered : Std.Usize) :
+  Result Bool
+  := do
+  match expr with
+  | amount.ScalarExpr.Const _ => ok true
+  | amount.ScalarExpr.Input input => ok (input < gathered)
+  | amount.ScalarExpr.Add a b =>
+    let of_a ← row.reads_within a gathered
+    let of_b ← row.reads_within b gathered
+    row.both of_a of_b
+  | amount.ScalarExpr.Mul a b =>
+    let of_a ← row.reads_within a gathered
+    let of_b ← row.reads_within b gathered
+    row.both of_a of_b
+  | amount.ScalarExpr.Neg a => row.reads_within a gathered
+  | amount.ScalarExpr.DivOr a b otherwise =>
+    let of_a ← row.reads_within a gathered
+    let of_b ← row.reads_within b gathered
+    let of_otherwise ← row.reads_within otherwise gathered
+    let b1 ← row.both of_b of_otherwise
+    row.both of_a b1
+  | amount.ScalarExpr.Least a b =>
+    let of_a ← row.reads_within a gathered
+    let of_b ← row.reads_within b gathered
+    row.both of_a of_b
+  | amount.ScalarExpr.Greatest a b =>
+    let of_a ← row.reads_within a gathered
+    let of_b ← row.reads_within b gathered
+    row.both of_a of_b
+  | amount.ScalarExpr.IfLe a b when_le otherwise =>
+    let of_a ← row.reads_within a gathered
+    let of_b ← row.reads_within b gathered
+    let of_when ← row.reads_within when_le gathered
+    let of_otherwise ← row.reads_within otherwise gathered
+    let b1 ← row.both of_a of_b
+    let b2 ← row.both of_when of_otherwise
+    row.both b1 b2
+  | amount.ScalarExpr.Round _ _ a => row.reads_within a gathered
+partial_fixpoint
+
+/-- [exact::row::is_number]:
+    Source: 'exact/src/row.rs', lines 270:0-272:1 -/
+def row.is_number
+  (env : Slice row.Counts) (place : description.NumberAt) : Result Bool := do
+  let c ← row.group_at env place.out
+  ok (place.at < c.numbers)
+
+/-- [exact::row::number_is_placed]: loop body 0:
+    Source: 'exact/src/row.rs', lines 1138:4-1142:5 -/
+@[rust_loop_body]
+def row.number_is_placed_loop.body
+  (v : alloc.vec.Vec description.NumberAt) (env : Slice row.Counts)
+  (all : Bool) (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := alloc.vec.Vec.len v
+  if i < i1
+  then
+    let na ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        description.NumberAt) v i
+    let placed ← row.is_number env na
+    let all1 ← row.both all placed
+    let i2 ← i + 1#usize
+    ok (cont (all1, i2))
+  else ok (done all)
+
+/-- [exact::row::number_is_placed]: loop 0:
+    Source: 'exact/src/row.rs', lines 1138:4-1142:5 -/
+@[rust_loop]
+def row.number_is_placed_loop
+  (v : alloc.vec.Vec description.NumberAt) (env : Slice row.Counts)
+  (all : Bool) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (all1, i1) => row.number_is_placed_loop.body v env all1 i1)
+    (all, i)
+
+/-- [exact::row::number_is_placed]:
+    Source: 'exact/src/row.rs', lines 1135:0-1144:1 -/
+def row.number_is_placed
+  (slot : description.NumberSlot) (env : Slice row.Counts) : Result Bool := do
+  let i := alloc.vec.Vec.len slot.inputs
+  let all ← row.reads_within slot.expr i
+  row.number_is_placed_loop slot.inputs env all 0#usize
+
+/-- [exact::row::optional_number_is_placed]:
+    Source: 'exact/src/row.rs', lines 1146:0-1151:1 -/
+def row.optional_number_is_placed
+  (slot : opt.Opt description.NumberSlot) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match slot with
+  | opt.Opt.None => ok true
+  | opt.Opt.Some value => row.number_is_placed value env
+
+/-- [exact::row::keeper_entry_is_placed]:
+    Source: 'exact/src/table.rs', lines 368:8-379:9; this code is generated from a macro invocation at: 'exact/src/row.rs', lines 1404:0-1404:26 -/
+def row.keeper_entry_is_placed
+  (entry : description.KeeperTemplate) (here : row.Counted)
+  (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match entry with
+  | description.KeeperTemplate.Posting term cause asset target posted
+    resulting_balance =>
+    let placed ← row.provision_is_placed term env
+    let all ← row.both true placed
+    let placed1 ← row.code_is_placed cause env
+    let all1 ← row.both all placed1
+    let placed2 ← row.name_is_placed asset env
+    let all2 ← row.both all1 placed2
+    let placed3 ← row.target_is_placed target env
+    let all3 ← row.both all2 placed3
+    let placed4 ← row.number_is_placed posted env
+    let all4 ← row.both all3 placed4
+    let placed5 ← row.optional_number_is_placed resulting_balance env
+    row.both all4 placed5
+  | description.KeeperTemplate.Attestation projection asset valuation_basis
+    value in_unit prospective_act =>
+    let placed ← row.name_is_placed projection env
+    let all ← row.both true placed
+    let placed1 ← row.name_is_placed asset env
+    let all1 ← row.both all placed1
+    let placed2 ← row.name_is_placed valuation_basis env
+    let all2 ← row.both all1 placed2
+    let placed3 ← row.number_is_placed value env
+    let all3 ← row.both all2 placed3
+    let placed4 ← row.unit_is_placed in_unit env
+    let all4 ← row.both all3 placed4
+    let placed5 ← row.optional_code_is_placed prospective_act env
+    row.both all4 placed5
+
+/-- [exact::row::is_flag]:
+    Source: 'exact/src/row.rs', lines 994:0-996:1 -/
+def row.is_flag
+  (env : Slice row.Counts) (place : description.FlagAt) : Result Bool := do
+  let c ← row.group_at env place.out
+  ok (place.at < c.flags)
+
+/-- [exact::row::flag_is_placed]:
+    Source: 'exact/src/row.rs', lines 1227:0-1232:1 -/
+def row.flag_is_placed
+  (slot : description.FlagSlot) (env : Slice row.Counts) : Result Bool := do
+  match slot with
+  | description.FlagSlot.At flag => row.is_flag env flag
+  | description.FlagSlot.Stated _ => ok true
+
+/-- [exact::row::value_is_placed]:
+    Source: 'exact/src/row.rs', lines 1378:0-1386:1 -/
+def row.value_is_placed
+  (slot : description.ValueSlot) (env : Slice row.Counts) : Result Bool := do
+  match slot with
+  | description.ValueSlot.Number value => row.number_is_placed value env
+  | description.ValueSlot.Instant «at» => row.is_instant env «at»
+  | description.ValueSlot.Asset asset => row.name_is_placed asset env
+  | description.ValueSlot.Quantity quantity => row.name_is_placed quantity env
+  | description.ValueSlot.Flag flag => row.flag_is_placed flag env
+
+/-- [exact::row::params_are_placed]: loop body 0:
+    Source: 'exact/src/row.rs', lines 1391:4-1396:5 -/
+@[rust_loop_body]
+def row.params_are_placed_loop.body
+  (params : Slice description.ParamSlot) (env : Slice row.Counts) (all : Bool)
+  (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len params
+  if i < i1
+  then
+    let ps ← Slice.index_usize params i
+    let of_quantity ← row.name_is_placed ps.quantity env
+    let of_value ← row.value_is_placed ps.value env
+    let b ← row.both of_quantity of_value
+    let all1 ← row.both all b
+    let i2 ← i + 1#usize
+    ok (cont (all1, i2))
+  else ok (done all)
+
+/-- [exact::row::params_are_placed]: loop 0:
+    Source: 'exact/src/row.rs', lines 1391:4-1396:5 -/
+@[rust_loop]
+def row.params_are_placed_loop
+  (params : Slice description.ParamSlot) (env : Slice row.Counts) (all : Bool)
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (all1, i1) => row.params_are_placed_loop.body params env all1 i1)
+    (all, i)
+
+/-- [exact::row::params_are_placed]:
+    Source: 'exact/src/row.rs', lines 1388:0-1398:1 -/
+@[reducible]
+def row.params_are_placed
+  (params : Slice description.ParamSlot) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  row.params_are_placed_loop params env true 0#usize
+
+/-- [exact::row::optional_text_is_placed]:
+    Source: 'exact/src/row.rs', lines 1255:0-1260:1 -/
+def row.optional_text_is_placed
+  (slot : opt.Opt description.TextSlot) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match slot with
+  | opt.Opt.None => ok true
+  | opt.Opt.Some value => row.text_is_placed value env
+
+/-- [exact::row::is_basis]:
+    Source: 'exact/src/row.rs', lines 1002:0-1004:1 -/
+def row.is_basis
+  (env : Slice row.Counts) (place : description.BasisAt) : Result Bool := do
+  let c ← row.group_at env place.out
+  ok (place.at < c.bases)
+
+/-- [exact::row::basis_is_placed]:
+    Source: 'exact/src/row.rs', lines 1241:0-1246:1 -/
+def row.basis_is_placed
+  (slot : description.BasisSlot) (env : Slice row.Counts) : Result Bool := do
+  match slot with
+  | description.BasisSlot.At basis => row.is_basis env basis
+  | description.BasisSlot.Stated _ => ok true
+
+/-- [exact::row::optional_flag_is_placed]:
+    Source: 'exact/src/row.rs', lines 1234:0-1239:1 -/
+def row.optional_flag_is_placed
+  (slot : opt.Opt description.FlagSlot) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match slot with
+  | opt.Opt.None => ok true
+  | opt.Opt.Some value => row.flag_is_placed value env
+
+/-- [exact::row::exercise_is_placed]:
+    Source: 'exact/src/table.rs', lines 368:8-379:9; this code is generated from a macro invocation at: 'exact/src/row.rs', lines 1403:0-1403:28 -/
+def row.exercise_is_placed
+  (entry : description.ExerciseTemplate) (here : row.Counted)
+  (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match entry with
+  | description.ExerciseTemplate.Fix value in_unit basis preliminary revises
+    result_label =>
+    let placed ← row.number_is_placed value env
+    let all ← row.both true placed
+    let placed1 ← row.unit_is_placed in_unit env
+    let all1 ← row.both all placed1
+    let placed2 ← row.basis_is_placed basis env
+    let all2 ← row.both all1 placed2
+    let placed3 ← row.optional_flag_is_placed preliminary env
+    let all3 ← row.both all2 placed3
+    let placed4 ← row.optional_code_is_placed revises env
+    let all4 ← row.both all3 placed4
+    let placed5 ← row.optional_text_is_placed result_label env
+    row.both all4 placed5
+  | description.ExerciseTemplate.Halt halted =>
+    let placed ← row.flag_is_placed halted env
+    row.both true placed
+  | description.ExerciseTemplate.Bust trade_id reason =>
+    let placed ← row.code_is_placed trade_id env
+    let all ← row.both true placed
+    let placed1 ← row.text_is_placed reason env
+    row.both all placed1
+  | description.ExerciseTemplate.Amend updated_params =>
+    let s := alloc.vec.Vec.deref updated_params
+    let placed ← row.params_are_placed s env
+    row.both true placed
+  | description.ExerciseTemplate.Terminate effective_at =>
+    let placed ← row.is_instant env effective_at
+    row.both true placed
+
+/-- [exact::row::report_is_placed]:
+    Source: 'exact/src/table.rs', lines 368:8-379:9; this code is generated from a macro invocation at: 'exact/src/row.rs', lines 1402:0-1402:26 -/
+def row.report_is_placed
+  (entry : description.ReportTemplate) (here : row.Counted)
+  (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match entry with
+  | description.ReportTemplate.Number value in_unit revises =>
+    let placed ← row.number_is_placed value env
+    let all ← row.both true placed
+    let placed1 ← row.unit_is_placed in_unit env
+    let all1 ← row.both all placed1
+    let placed2 ← row.optional_code_is_placed revises env
+    row.both all1 placed2
+  | description.ReportTemplate.Code code revises =>
+    let placed ← row.code_is_placed code env
+    let all ← row.both true placed
+    let placed1 ← row.optional_code_is_placed revises env
+    row.both all placed1
+  | description.ReportTemplate.Instant «at» revises =>
+    let placed ← row.is_instant env «at»
+    let all ← row.both true placed
+    let placed1 ← row.optional_code_is_placed revises env
+    row.both all placed1
+
+/-- [exact::row::named_are_placed]: loop body 0:
+    Source: 'exact/src/row.rs', lines 1369:4-1374:5 -/
+@[rust_loop_body]
+def row.named_are_placed_loop.body
+  (named : Slice description.NamedSlot) (env : Slice row.Counts) (all : Bool)
+  (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len named
+  if i < i1
+  then
+    let ns ← Slice.index_usize named i
+    let of_quantity ← row.name_is_placed ns.quantity env
+    let of_value ← row.number_is_placed ns.value env
+    let b ← row.both of_quantity of_value
+    let all1 ← row.both all b
+    let i2 ← i + 1#usize
+    ok (cont (all1, i2))
+  else ok (done all)
+
+/-- [exact::row::named_are_placed]: loop 0:
+    Source: 'exact/src/row.rs', lines 1369:4-1374:5 -/
+@[rust_loop]
+def row.named_are_placed_loop
+  (named : Slice description.NamedSlot) (env : Slice row.Counts) (all : Bool)
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (all1, i1) => row.named_are_placed_loop.body named env all1 i1)
+    (all, i)
+
+/-- [exact::row::named_are_placed]:
+    Source: 'exact/src/row.rs', lines 1366:0-1376:1 -/
+@[reducible]
+def row.named_are_placed
+  (named : Slice description.NamedSlot) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  row.named_are_placed_loop named env true 0#usize
+
+/-- [exact::row::optional_name_is_placed]:
+    Source: 'exact/src/row.rs', lines 1213:0-1218:1 -/
+def row.optional_name_is_placed
+  (slot : opt.Opt description.NameSlot) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match slot with
+  | opt.Opt.None => ok true
+  | opt.Opt.Some value => row.name_is_placed value env
+
+/-- [exact::row::enclosed]: loop body 0:
+    Source: 'exact/src/row.rs', lines 237:4-240:5 -/
+@[rust_loop_body]
+def row.enclosed_loop.body
+  (around : Slice row.Counts) (env : alloc.vec.Vec row.Counts) (i : Std.Usize)
+  :
+  Result (ControlFlow ((alloc.vec.Vec row.Counts) × Std.Usize) (alloc.vec.Vec
+    row.Counts))
+  := do
+  let i1 := Slice.len around
+  if i < i1
+  then
+    let c ← Slice.index_usize around i
+    let env1 ← alloc.vec.Vec.push env c
+    let i2 ← i + 1#usize
+    ok (cont (env1, i2))
+  else ok (done env)
+
+/-- [exact::row::enclosed]: loop 0:
+    Source: 'exact/src/row.rs', lines 237:4-240:5 -/
+@[rust_loop]
+def row.enclosed_loop
+  (around : Slice row.Counts) (env : alloc.vec.Vec row.Counts) (i : Std.Usize)
+  :
+  Result (alloc.vec.Vec row.Counts)
+  := do
+  loop
+    (fun (env1, i1) => row.enclosed_loop.body around env1 i1)
+    (env, i)
+
+/-- [exact::row::enclosed]:
+    Source: 'exact/src/row.rs', lines 234:0-243:1 -/
+def row.enclosed
+  (around : Slice row.Counts) (own : row.Counts) :
+  Result (alloc.vec.Vec row.Counts)
+  := do
+  let env ← row.enclosed_loop around (alloc.vec.Vec.new row.Counts) 0#usize
+  alloc.vec.Vec.push env own
+
+/-- [exact::row::legs_are_placed]:
+    Source: 'exact/src/row.rs', lines 1194:0-1204:1 -/
+def row.legs_are_placed
+  (legs : description.Legs) (here : row.Counted) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  let i := alloc.vec.Vec.len here.lists
+  if legs.list < i
+  then
+    let c ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice row.Counted)
+        here.lists legs.list
+    let inner ← row.enclosed env c.own
+    let s := alloc.vec.Vec.deref inner
+    let instrument ← row.name_is_placed legs.each.instrument s
+    let s1 := alloc.vec.Vec.deref inner
+    let signed_qty ← row.number_is_placed legs.each.signed_qty s1
+    let s2 := alloc.vec.Vec.deref inner
+    let price ← row.optional_number_is_placed legs.each.price s2
+    let b ← row.both signed_qty price
+    row.both instrument b
+  else ok false
+
+/-- [exact::row::optional_legs_are_placed]:
+    Source: 'exact/src/row.rs', lines 1206:0-1211:1 -/
+def row.optional_legs_are_placed
+  (legs : opt.Opt description.Legs) (here : row.Counted)
+  (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match legs with
+  | opt.Opt.None => ok true
+  | opt.Opt.Some value => row.legs_are_placed value here env
+
+/-- [exact::row::is_side]:
+    Source: 'exact/src/row.rs', lines 998:0-1000:1 -/
+def row.is_side
+  (env : Slice row.Counts) (place : description.SideAt) : Result Bool := do
+  let c ← row.group_at env place.out
+  ok (place.at < c.sides)
+
+/-- [exact::row::is_direction]:
+    Source: 'exact/src/row.rs', lines 278:0-280:1 -/
+def row.is_direction
+  (env : Slice row.Counts) (place : description.DirectionAt) :
+  Result Bool
+  := do
+  let c ← row.group_at env place.out
+  ok (place.at < c.directions)
+
+/-- [exact::row::is_count]:
+    Source: 'exact/src/row.rs', lines 274:0-276:1 -/
+def row.is_count
+  (env : Slice row.Counts) (place : description.CountAt) : Result Bool := do
+  let c ← row.group_at env place.out
+  ok (place.at < c.counts)
+
+/-- [exact::row::is_a_place]:
+    Source: 'exact/src/row.rs', lines 1014:0-1027:1 -/
+def row.is_a_place
+  (env : Slice row.Counts) (place : description.Place) : Result Bool := do
+  match place with
+  | description.Place.Key «at» => row.is_key env «at»
+  | description.Place.Number «at» => row.is_number env «at»
+  | description.Place.Count «at» => row.is_count env «at»
+  | description.Place.Text «at» => row.is_text env «at»
+  | description.Place.Flag «at» => row.is_flag env «at»
+  | description.Place.Side «at» => row.is_side env «at»
+  | description.Place.Basis «at» => row.is_basis env «at»
+  | description.Place.Direction «at» => row.is_direction env «at»
+  | description.Place.Digest «at» => row.is_digest env «at»
+  | description.Place.Instant «at» => row.is_instant env «at»
+
+/-- [exact::row::condition_is_placed]:
+    Source: 'exact/src/row.rs', lines 1030:0-1052:1 -/
+def row.condition_is_placed
+  (condition : description.Condition) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match condition with
+  | description.Condition.Always => ok true
+  | description.Condition.Said place => row.is_a_place env place
+  | description.Condition.NotSaid place => row.is_a_place env place
+  | description.Condition.IsSide side _ => row.is_side env side
+  | description.Condition.IsFlag flag _ => row.is_flag env flag
+  | description.Condition.IsBasis basis _ => row.is_basis env basis
+  | description.Condition.IsDirection direction _ =>
+    row.is_direction env direction
+  | description.Condition.IsCount count _ => row.is_count env count
+  | description.Condition.IsCode key _ => row.is_key env key
+  | description.Condition.Both left right =>
+    let of_left ← row.condition_is_placed left env
+    let of_right ← row.condition_is_placed right env
+    row.both of_left of_right
+  | description.Condition.Either left right =>
+    let of_left ← row.condition_is_placed left env
+    let of_right ← row.condition_is_placed right env
+    row.both of_left of_right
+partial_fixpoint
+
+/-- [exact::row::levels_are_placed]:
+    Source: 'exact/src/row.rs', lines 1182:0-1192:1 -/
+def row.levels_are_placed
+  (levels : description.Levels) (here : row.Counted) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  let i := alloc.vec.Vec.len here.lists
+  if levels.list < i
+  then
+    let c ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice row.Counted)
+        here.lists levels.list
+    let inner ← row.enclosed env c.own
+    let s := alloc.vec.Vec.deref inner
+    let when ← row.condition_is_placed levels.when s
+    let s1 := alloc.vec.Vec.deref inner
+    let price ← row.number_is_placed levels.each.price s1
+    let s2 := alloc.vec.Vec.deref inner
+    let qty ← row.number_is_placed levels.each.qty s2
+    let b ← row.both price qty
+    row.both when b
+  else ok false
+
+/-- [exact::row::optional_instant_is_placed]:
+    Source: 'exact/src/row.rs', lines 1166:0-1171:1 -/
+def row.optional_instant_is_placed
+  («at» : opt.Opt description.InstantAt) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match «at» with
+  | opt.Opt.None => ok true
+  | opt.Opt.Some value => row.is_instant env value
+
+/-- [exact::row::count_is_placed]:
+    Source: 'exact/src/row.rs', lines 1075:0-1080:1 -/
+def row.count_is_placed
+  (slot : description.CountSlot) (env : Slice row.Counts) : Result Bool := do
+  match slot with
+  | description.CountSlot.At count => row.is_count env count
+  | description.CountSlot.Stated _ => ok true
+
+/-- [exact::row::side_is_placed]:
+    Source: 'exact/src/row.rs', lines 1068:0-1073:1 -/
+def row.side_is_placed
+  (slot : description.SideSlot) (env : Slice row.Counts) : Result Bool := do
+  match slot with
+  | description.SideSlot.At side => row.is_side env side
+  | description.SideSlot.Stated _ => ok true
+
+/-- [exact::row::venue_entry_is_placed]:
+    Source: 'exact/src/table.rs', lines 368:8-379:9; this code is generated from a macro invocation at: 'exact/src/row.rs', lines 1401:0-1401:25 -/
+def row.venue_entry_is_placed
+  (entry : description.VenueTemplate) (here : row.Counted)
+  (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match entry with
+  | description.VenueTemplate.BookSnapshot protocol bids asks =>
+    let placed ← row.name_is_placed protocol env
+    let all ← row.both true placed
+    let placed1 ← row.levels_are_placed bids here env
+    let all1 ← row.both all placed1
+    let placed2 ← row.levels_are_placed asks here env
+    row.both all1 placed2
+  | description.VenueTemplate.LevelNow protocol side price qty =>
+    let placed ← row.name_is_placed protocol env
+    let all ← row.both true placed
+    let placed1 ← row.side_is_placed side env
+    let all1 ← row.both all placed1
+    let placed2 ← row.number_is_placed price env
+    let all2 ← row.both all1 placed2
+    let placed3 ← row.number_is_placed qty env
+    row.both all2 placed3
+  | description.VenueTemplate.LevelChange protocol side price «by» =>
+    let placed ← row.name_is_placed protocol env
+    let all ← row.both true placed
+    let placed1 ← row.side_is_placed side env
+    let all1 ← row.both all placed1
+    let placed2 ← row.number_is_placed price env
+    let all2 ← row.both all1 placed2
+    let placed3 ← row.number_is_placed «by» env
+    row.both all2 placed3
+  | description.VenueTemplate.RowInserted protocol side position price qty =>
+    let placed ← row.name_is_placed protocol env
+    let all ← row.both true placed
+    let placed1 ← row.side_is_placed side env
+    let all1 ← row.both all placed1
+    let placed2 ← row.count_is_placed position env
+    let all2 ← row.both all1 placed2
+    let placed3 ← row.number_is_placed price env
+    let all3 ← row.both all2 placed3
+    let placed4 ← row.number_is_placed qty env
+    row.both all3 placed4
+  | description.VenueTemplate.RowUpdated protocol side position price qty =>
+    let placed ← row.name_is_placed protocol env
+    let all ← row.both true placed
+    let placed1 ← row.side_is_placed side env
+    let all1 ← row.both all placed1
+    let placed2 ← row.count_is_placed position env
+    let all2 ← row.both all1 placed2
+    let placed3 ← row.number_is_placed price env
+    let all3 ← row.both all2 placed3
+    let placed4 ← row.number_is_placed qty env
+    row.both all3 placed4
+  | description.VenueTemplate.RowDeleted protocol side position =>
+    let placed ← row.name_is_placed protocol env
+    let all ← row.both true placed
+    let placed1 ← row.side_is_placed side env
+    let all1 ← row.both all placed1
+    let placed2 ← row.count_is_placed position env
+    row.both all1 placed2
+  | description.VenueTemplate.Trade protocol trade_id aggressor_side price qty
+    legs =>
+    let placed ← row.name_is_placed protocol env
+    let all ← row.both true placed
+    let placed1 ← row.code_is_placed trade_id env
+    let all1 ← row.both all placed1
+    let placed2 ← row.side_is_placed aggressor_side env
+    let all2 ← row.both all1 placed2
+    let placed3 ← row.number_is_placed price env
+    let all3 ← row.both all2 placed3
+    let placed4 ← row.number_is_placed qty env
+    let all4 ← row.both all3 placed4
+    let placed5 ← row.optional_legs_are_placed legs here env
+    row.both all4 placed5
+  | description.VenueTemplate.Fill interest account liquidity_role trade_id
+    price qty delivered_legs spawned_interest =>
+    let placed ← row.name_is_placed interest env
+    let all ← row.both true placed
+    let placed1 ← row.name_is_placed account env
+    let all1 ← row.both all placed1
+    let placed2 ← row.optional_name_is_placed liquidity_role env
+    let all2 ← row.both all1 placed2
+    let placed3 ← row.code_is_placed trade_id env
+    let all3 ← row.both all2 placed3
+    let placed4 ← row.number_is_placed price env
+    let all4 ← row.both all3 placed4
+    let placed5 ← row.number_is_placed qty env
+    let all5 ← row.both all4 placed5
+    let placed6 ← row.optional_legs_are_placed delivered_legs here env
+    let all6 ← row.both all5 placed6
+    let placed7 ← row.optional_name_is_placed spawned_interest env
+    row.both all6 placed7
+  | description.VenueTemplate.InterestStep interest protocol step account
+    fields deadline causing_act spawned_interest =>
+    let placed ← row.name_is_placed interest env
+    let all ← row.both true placed
+    let placed1 ← row.name_is_placed protocol env
+    let all1 ← row.both all placed1
+    let placed2 ← row.name_is_placed step env
+    let all2 ← row.both all1 placed2
+    let placed3 ← row.optional_name_is_placed account env
+    let all3 ← row.both all2 placed3
+    let s := alloc.vec.Vec.deref fields
+    let placed4 ← row.named_are_placed s env
+    let all4 ← row.both all3 placed4
+    let placed5 ← row.optional_instant_is_placed deadline env
+    let all5 ← row.both all4 placed5
+    let placed6 ← row.optional_code_is_placed causing_act env
+    let all6 ← row.both all5 placed6
+    let placed7 ← row.optional_name_is_placed spawned_interest env
+    row.both all6 placed7
+  | description.VenueTemplate.Refusal causing_act code reason =>
+    let placed ← row.code_is_placed causing_act env
+    let all ← row.both true placed
+    let placed1 ← row.text_is_placed code env
+    let all1 ← row.both all placed1
+    let placed2 ← row.text_is_placed reason env
+    row.both all1 placed2
+  | description.VenueTemplate.ListingTerms params trading_state =>
+    let s := alloc.vec.Vec.deref params
+    let placed ← row.params_are_placed s env
+    let all ← row.both true placed
+    let placed1 ← row.optional_name_is_placed trading_state env
+    row.both all placed1
+  | description.VenueTemplate.Attestation projection value =>
+    let placed ← row.name_is_placed projection env
+    let all ← row.both true placed
+    let placed1 ← row.number_is_placed value env
+    row.both all placed1
+
+/-- [exact::row::template_is_placed]:
+    Source: 'exact/src/row.rs', lines 1408:0-1452:1 -/
+def row.template_is_placed
+  (written : description.Template) (here : row.Counted)
+  (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match written with
+  | description.Template.Publisher party quantity entry =>
+    let b ← row.name_is_placed party env
+    let b1 ← row.name_is_placed quantity env
+    let named ← row.both b b1
+    let filled ← row.report_is_placed entry here env
+    row.both named filled
+  | description.Template.Power agreement provision entry =>
+    let b ← row.name_is_placed agreement env
+    let b1 ← row.provision_is_placed provision env
+    let named ← row.both b b1
+    let filled ← row.exercise_is_placed entry here env
+    row.both named filled
+  | description.Template.Venue listing entry =>
+    let named ← row.name_is_placed listing env
+    let filled ← row.venue_entry_is_placed entry here env
+    row.both named filled
+  | description.Template.Keeper account entry =>
+    let named ← row.name_is_placed account env
+    let filled ← row.keeper_entry_is_placed entry here env
+    row.both named filled
+  | description.Template.Issuer source entry =>
+    let named ← row.name_is_placed source env
+    let filled ← row.issuer_entry_is_placed entry here env
+    row.both named filled
+  | description.Template.Parties agreement entry =>
+    let named ← row.name_is_placed agreement env
+    let filled ← row.parties_entry_is_placed entry here env
+    row.both named filled
+
+/-- [exact::row::optional_count_is_placed]:
+    Source: 'exact/src/row.rs', lines 1173:0-1178:1 -/
+def row.optional_count_is_placed
+  («at» : opt.Opt description.CountAt) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  match «at» with
+  | opt.Opt.None => ok true
+  | opt.Opt.Some value => row.is_count env value
+
+/-- [exact::row::key_is_placed]: loop body 0:
+    Source: 'exact/src/row.rs', lines 1156:4-1160:5 -/
+@[rust_loop_body]
+def row.key_is_placed_loop.body
+  (v : alloc.vec.Vec description.KeyAt) (env : Slice row.Counts) (all : Bool)
+  (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := alloc.vec.Vec.len v
+  if i < i1
+  then
+    let ka ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        description.KeyAt) v i
+    let placed ← row.is_key env ka
+    let all1 ← row.both all placed
+    let i2 ← i + 1#usize
+    ok (cont (all1, i2))
+  else ok (done all)
+
+/-- [exact::row::key_is_placed]: loop 0:
+    Source: 'exact/src/row.rs', lines 1156:4-1160:5 -/
+@[rust_loop]
+def row.key_is_placed_loop
+  (v : alloc.vec.Vec description.KeyAt) (env : Slice row.Counts) (all : Bool)
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (all1, i1) => row.key_is_placed_loop.body v env all1 i1)
+    (all, i)
+
+/-- [exact::row::key_is_placed]:
+    Source: 'exact/src/row.rs', lines 1153:0-1164:1 -/
+def row.key_is_placed
+  (key : description.Key) (env : Slice row.Counts) : Result Bool := do
+  let all ← row.is_key env key.first
+  let all1 ← row.key_is_placed_loop key.more env all 0#usize
+  let timed ← row.optional_instant_is_placed key.at env
+  let numbered ← row.optional_count_is_placed key.seq env
+  let b ← row.both timed numbered
+  row.both all1 b
+
+/-- [exact::row::output_reads_places]:
+    Source: 'exact/src/row.rs', lines 1455:0-1461:1 -/
+def row.output_reads_places
+  (output : description.Output) (here : row.Counted) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  let when ← row.condition_is_placed output.condition env
+  let keyed ← row.key_is_placed output.key env
+  let timed ← row.optional_instant_is_placed output.valid env
+  let filled ← row.template_is_placed output.written here env
+  let b ← row.both when keyed
+  let b1 ← row.both timed filled
+  row.both b b1
+
+/-- [exact::row::output_is_sound]:
+    Source: 'exact/src/row.rs', lines 1465:0-1477:1 -/
+def row.output_is_sound
+  (output : description.Output) (depth : Std.Usize) (here : row.Counted)
+  (env : alloc.vec.Vec row.Counts) :
+  Result Bool
+  := do
+  let i := alloc.vec.Vec.len output.scope
+  if depth < i
+  then
+    let list ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        output.scope depth
+    let i1 := alloc.vec.Vec.len here.lists
+    if list < i1
+    then
+      let s := alloc.vec.Vec.deref env
+      let c ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice row.Counted)
+          here.lists list
+      let inner ← row.enclosed s c.own
+      let i2 ← depth + 1#usize
+      row.output_is_sound output i2 c inner
+    else ok false
+  else let s := alloc.vec.Vec.deref env
+       row.output_reads_places output here s
+partial_fixpoint
+
+/-- [exact::row::outputs_are_sound]: loop body 0:
+    Source: 'exact/src/row.rs', lines 1482:4-1487:5 -/
+@[rust_loop_body]
+def row.outputs_are_sound_loop.body
+  (outputs : Slice description.Output) (root : row.Counted) (all : Bool)
+  (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len outputs
+  if i < i1
+  then
+    let o ← Slice.index_usize outputs i
+    let s := alloc.vec.Vec.deref (alloc.vec.Vec.new row.Counts)
+    let v ← row.enclosed s root.own
+    let sound ← row.output_is_sound o 0#usize root v
+    let all1 ← row.both all sound
+    let i2 ← i + 1#usize
+    ok (cont (all1, i2))
+  else ok (done all)
+
+/-- [exact::row::outputs_are_sound]: loop 0:
+    Source: 'exact/src/row.rs', lines 1482:4-1487:5 -/
+@[rust_loop]
+def row.outputs_are_sound_loop
+  (outputs : Slice description.Output) (root : row.Counted) (all : Bool)
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (all1, i1) => row.outputs_are_sound_loop.body outputs root all1 i1)
+    (all, i)
+
+/-- [exact::row::outputs_are_sound]:
+    Source: 'exact/src/row.rs', lines 1479:0-1489:1 -/
+@[reducible]
+def row.outputs_are_sound
+  (outputs : Slice description.Output) (root : row.Counted) : Result Bool := do
+  row.outputs_are_sound_loop outputs root true 0#usize
+
+/-- [exact::row::with_tree]:
+    Source: 'exact/src/row.rs', lines 884:0-888:1 -/
+def row.with_tree
+  (so_far : alloc.vec.Vec row.Counted) (tree : row.Counted) :
+  Result (alloc.vec.Vec row.Counted)
+  := do
+  alloc.vec.Vec.push so_far tree
+
+/-- [exact::row::measure_shape]:
+    Source: 'exact/src/row.rs', lines 737:0-748:1 -/
+def row.measure_shape
+  (measure : description.Measure) (depth : Std.Usize) :
+  Result (Option unit.Shape)
+  := do
+  match measure with
+  | description.Measure.SubjectPrice =>
+    let s ← unit.Shape.atom unit.Base.SubjectPrice
+    ok (some s)
+  | description.Measure.SubjectQuantity =>
+    let s ← unit.Shape.atom unit.Base.SubjectQuantity
+    ok (some s)
+  | description.Measure.SubjectNamed quantity =>
+    let o ← row.quantity_base quantity depth
+    row.atom_of o
+  | description.Measure.PriceOf instrument =>
+    let o ← row.price_base instrument depth
+    row.atom_of o
+  | description.Measure.Stated numerator denominator =>
+    row.stated_shape numerator denominator depth
+
+/-- [exact::row::with_number]:
+    Source: 'exact/src/row.rs', lines 751:0-788:1 -/
+def row.with_number
+  (so_far : alloc.vec.Vec (Option unit.Shape)) (kind : description.Binding)
+  (depth : Std.Usize) :
+  Result (alloc.vec.Vec (Option unit.Shape))
+  := do
+  match kind with
+  | description.Binding.Key _ _ => ok so_far
+  | description.Binding.Number _ _ _ measure =>
+    let o ← row.measure_shape measure depth
+    alloc.vec.Vec.push so_far o
+  | description.Binding.Count _ _ => ok so_far
+  | description.Binding.Text => ok so_far
+  | description.Binding.Flag => ok so_far
+  | description.Binding.Digest => ok so_far
+  | description.Binding.KeyOf _ _ => ok so_far
+  | description.Binding.CountOf _ => ok so_far
+  | description.Binding.FlagOf _ => ok so_far
+  | description.Binding.SideOf _ => ok so_far
+  | description.Binding.BasisOf _ => ok so_far
+  | description.Binding.DirectionOf _ => ok so_far
+
+/-- [exact::row::with_numbers]: loop body 0:
+    Source: 'exact/src/row.rs', lines 797:4-800:5 -/
+@[rust_loop_body]
+def row.with_numbers_loop.body
+  (kinds : Slice description.Binding) (depth : Std.Usize)
+  (held : alloc.vec.Vec (Option unit.Shape)) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec (Option unit.Shape)) × Std.Usize)
+    (alloc.vec.Vec (Option unit.Shape)))
+  := do
+  let i1 := Slice.len kinds
+  if i < i1
+  then
+    let b ← Slice.index_usize kinds i
+    let held1 ← row.with_number held b depth
+    let i2 ← i + 1#usize
+    ok (cont (held1, i2))
+  else ok (done held)
+
+/-- [exact::row::with_numbers]: loop 0:
+    Source: 'exact/src/row.rs', lines 797:4-800:5 -/
+@[rust_loop]
+def row.with_numbers_loop
+  (kinds : Slice description.Binding) (depth : Std.Usize)
+  (held : alloc.vec.Vec (Option unit.Shape)) (i : Std.Usize) :
+  Result (alloc.vec.Vec (Option unit.Shape))
+  := do
+  loop
+    (fun (held1, i1) => row.with_numbers_loop.body kinds depth held1 i1)
+    (held, i)
+
+/-- [exact::row::with_numbers]:
+    Source: 'exact/src/row.rs', lines 790:0-802:1 -/
+@[reducible]
+def row.with_numbers
+  (so_far : alloc.vec.Vec (Option unit.Shape))
+  (kinds : Slice description.Binding) (depth : Std.Usize) :
+  Result (alloc.vec.Vec (Option unit.Shape))
+  := do
+  row.with_numbers_loop kinds depth so_far 0#usize
+
+mutual
+
+/-- [exact::row::numbers_of]:
+    Source: 'exact/src/row.rs', lines 806:0-827:1 -/
+def row.numbers_of
+  (shape : description.Shape) (depth : Std.Usize)
+  (so_far : alloc.vec.Vec (Option unit.Shape)) :
+  Result (alloc.vec.Vec (Option unit.Shape))
+  := do
+  match shape with
+  | description.Shape.Object members _ =>
+    let s := alloc.vec.Vec.deref members
+    row.numbers_of_members s 0#usize depth so_far
+  | description.Shape.List _ => ok so_far
+  | description.Shape.Tuple parts =>
+    let s := alloc.vec.Vec.deref parts
+    row.numbers_of_parts s 0#usize depth so_far
+  | description.Shape.Token read also _ =>
+    let v ← row.with_number so_far read depth
+    let s := alloc.vec.Vec.deref also
+    row.with_numbers v s depth
+  | description.Shape.Map _ _ => ok so_far
+  | description.Shape.Telling => ok so_far
+  | description.Shape.NotHeld _ => ok so_far
+partial_fixpoint
+
+/-- [exact::row::numbers_of_part]:
+    Source: 'exact/src/row.rs', lines 829:0-846:1 -/
+def row.numbers_of_part
+  (part : description.Part) (depth : Std.Usize)
+  (so_far : alloc.vec.Vec (Option unit.Shape)) :
+  Result (alloc.vec.Vec (Option unit.Shape))
+  := do
+  match part with
+  | description.Part.Of _ _ shape => row.numbers_of shape depth so_far
+  | description.Part.ListOrNone _ _ _ => ok so_far
+partial_fixpoint
+
+/-- [exact::row::numbers_of_members]:
+    Source: 'exact/src/row.rs', lines 848:0-864:1 -/
+def row.numbers_of_members
+  (members : Slice description.Part) («from» : Std.Usize) (depth : Std.Usize)
+  (so_far : alloc.vec.Vec (Option unit.Shape)) :
+  Result (alloc.vec.Vec (Option unit.Shape))
+  := do
+  let i := Slice.len members
+  if «from» < i
+  then
+    let i1 ← «from» + 1#usize
+    let p ← Slice.index_usize members «from»
+    let v ← row.numbers_of_part p depth so_far
+    row.numbers_of_members members i1 depth v
+  else ok so_far
+partial_fixpoint
+
+/-- [exact::row::numbers_of_parts]:
+    Source: 'exact/src/row.rs', lines 866:0-882:1 -/
+def row.numbers_of_parts
+  (parts : Slice description.Shape) («from» : Std.Usize) (depth : Std.Usize)
+  (so_far : alloc.vec.Vec (Option unit.Shape)) :
+  Result (alloc.vec.Vec (Option unit.Shape))
+  := do
+  let i := Slice.len parts
+  if «from» < i
+  then
+    let i1 ← «from» + 1#usize
+    let s ← Slice.index_usize parts «from»
+    let v ← row.numbers_of s depth so_far
+    row.numbers_of_parts parts i1 depth v
+  else ok so_far
+partial_fixpoint
+
+end
+
+/-- [exact::row::with_list]:
+    Source: 'exact/src/row.rs', lines 161:0-166:1 -/
+def row.with_list (so_far : row.Counts) : Result row.Counts := do
+  let i ← so_far.lists + 1#usize
+  ok { so_far with lists := i }
+
+/-- [exact::row::with_binding]:
+    Source: 'exact/src/row.rs', lines 94:0-149:1 -/
+def row.with_binding
+  (so_far : row.Counts) (kind : description.Binding) : Result row.Counts := do
+  match kind with
+  | description.Binding.Key _ _ =>
+    let i ← so_far.keys + 1#usize
+    ok { so_far with keys := i }
+  | description.Binding.Number _ _ _ _ =>
+    let i ← so_far.numbers + 1#usize
+    ok { so_far with numbers := i }
+  | description.Binding.Count _ _ =>
+    let i ← so_far.counts + 1#usize
+    ok { so_far with counts := i }
+  | description.Binding.Text =>
+    let i ← so_far.texts + 1#usize
+    ok { so_far with texts := i }
+  | description.Binding.Flag =>
+    let i ← so_far.flags + 1#usize
+    ok { so_far with flags := i }
+  | description.Binding.Digest =>
+    let i ← so_far.digests + 1#usize
+    ok { so_far with digests := i }
+  | description.Binding.KeyOf _ _ =>
+    let i ← so_far.keys + 1#usize
+    ok { so_far with keys := i }
+  | description.Binding.CountOf _ =>
+    let i ← so_far.counts + 1#usize
+    ok { so_far with counts := i }
+  | description.Binding.FlagOf _ =>
+    let i ← so_far.flags + 1#usize
+    ok { so_far with flags := i }
+  | description.Binding.SideOf _ =>
+    let i ← so_far.sides + 1#usize
+    ok { so_far with sides := i }
+  | description.Binding.BasisOf _ =>
+    let i ← so_far.bases + 1#usize
+    ok { so_far with bases := i }
+  | description.Binding.DirectionOf _ =>
+    let i ← so_far.directions + 1#usize
+    ok { so_far with directions := i }
+
+/-- [exact::row::with_bindings]: loop body 0:
+    Source: 'exact/src/row.rs', lines 154:4-157:5 -/
+@[rust_loop_body]
+def row.with_bindings_loop.body
+  (kinds : Slice description.Binding) (counted : row.Counts) (i : Std.Usize) :
+  Result (ControlFlow (row.Counts × Std.Usize) row.Counts)
+  := do
+  let i1 := Slice.len kinds
+  if i < i1
+  then
+    let b ← Slice.index_usize kinds i
+    let counted1 ← row.with_binding counted b
+    let i2 ← i + 1#usize
+    ok (cont (counted1, i2))
+  else ok (done counted)
+
+/-- [exact::row::with_bindings]: loop 0:
+    Source: 'exact/src/row.rs', lines 154:4-157:5 -/
+@[rust_loop]
+def row.with_bindings_loop
+  (kinds : Slice description.Binding) (counted : row.Counts) (i : Std.Usize) :
+  Result row.Counts
+  := do
+  loop
+    (fun (counted1, i1) => row.with_bindings_loop.body kinds counted1 i1)
+    (counted, i)
+
+/-- [exact::row::with_bindings]:
+    Source: 'exact/src/row.rs', lines 151:0-159:1 -/
+@[reducible]
+def row.with_bindings
+  (so_far : row.Counts) (kinds : Slice description.Binding) :
+  Result row.Counts
+  := do
+  row.with_bindings_loop kinds so_far 0#usize
+
+mutual
+
+/-- [exact::row::counted]:
+    Source: 'exact/src/row.rs', lines 170:0-186:1 -/
+def row.counted
+  (shape : description.Shape) (so_far : row.Counts) : Result row.Counts := do
+  match shape with
+  | description.Shape.Object members _ =>
+    let s := alloc.vec.Vec.deref members
+    row.counted_members s 0#usize so_far
+  | description.Shape.List _ => row.with_list so_far
+  | description.Shape.Tuple parts =>
+    let s := alloc.vec.Vec.deref parts
+    row.counted_parts s 0#usize so_far
+  | description.Shape.Token read also _ =>
+    let c ← row.with_binding so_far read
+    let s := alloc.vec.Vec.deref also
+    row.with_bindings c s
+  | description.Shape.Map _ _ => row.with_list so_far
+  | description.Shape.Telling => ok so_far
+  | description.Shape.NotHeld _ => ok so_far
+partial_fixpoint
+
+/-- [exact::row::counted_part]:
+    Source: 'exact/src/row.rs', lines 188:0-201:1 -/
+def row.counted_part
+  (part : description.Part) (so_far : row.Counts) : Result row.Counts := do
+  match part with
+  | description.Part.Of _ _ shape => row.counted shape so_far
+  | description.Part.ListOrNone _ _ _ => row.with_list so_far
+partial_fixpoint
+
+/-- [exact::row::counted_members]:
+    Source: 'exact/src/row.rs', lines 203:0-209:1 -/
+def row.counted_members
+  (members : Slice description.Part) («from» : Std.Usize)
+  (so_far : row.Counts) :
+  Result row.Counts
+  := do
+  let i := Slice.len members
+  if «from» < i
+  then
+    let i1 ← «from» + 1#usize
+    let p ← Slice.index_usize members «from»
+    let c ← row.counted_part p so_far
+    row.counted_members members i1 c
+  else ok so_far
+partial_fixpoint
+
+/-- [exact::row::counted_parts]:
+    Source: 'exact/src/row.rs', lines 211:0-217:1 -/
+def row.counted_parts
+  (parts : Slice description.Shape) («from» : Std.Usize)
+  (so_far : row.Counts) :
+  Result row.Counts
+  := do
+  let i := Slice.len parts
+  if «from» < i
+  then
+    let i1 ← «from» + 1#usize
+    let s ← Slice.index_usize parts «from»
+    let c ← row.counted s so_far
+    row.counted_parts parts i1 c
+  else ok so_far
+partial_fixpoint
+
+end
+
+/-- [exact::row::counts_of]:
+    Source: 'exact/src/row.rs', lines 220:0-226:1 -/
+def row.counts_of (group : description.Group) : Result row.Counts := do
+  let c ← row.nothing
+  let bound ← row.counted group.shape c
+  let i := alloc.vec.Vec.len group.instants
+  ok { bound with instants := i }
+
+/-- [exact::row::counts_of_member]:
+    Source: 'exact/src/row.rs', lines 229:0-231:1 -/
+def row.counts_of_member
+  (key : description.Binding) (element : description.Group) :
+  Result row.Counts
+  := do
+  let c ← row.counts_of element
+  row.with_binding c key
+
+mutual
+
+/-- [exact::row::tree_of]:
+    Source: 'exact/src/row.rs', lines 892:0-898:1 -/
+def row.tree_of
+  (group : description.Group) (own : row.Counts)
+  (keyed : alloc.vec.Vec (Option unit.Shape)) (depth : Std.Usize) :
+  Result row.Counted
+  := do
+  let v ← row.numbers_of group.shape depth keyed
+  let i ← depth + 1#usize
+  let v1 ← row.lists_of group.shape i (alloc.vec.Vec.new row.Counted)
+  ok (row.Counted.mk own v v1)
+partial_fixpoint
+
+/-- [exact::row::lists_of]:
+    Source: 'exact/src/row.rs', lines 902:0-930:1 -/
+def row.lists_of
+  (shape : description.Shape) (depth : Std.Usize)
+  (so_far : alloc.vec.Vec row.Counted) :
+  Result (alloc.vec.Vec row.Counted)
+  := do
+  match shape with
+  | description.Shape.Object members _ =>
+    let s := alloc.vec.Vec.deref members
+    row.lists_of_members s 0#usize depth so_far
+  | description.Shape.List element =>
+    let c ← row.counts_of element
+    let c1 ←
+      row.tree_of element c (alloc.vec.Vec.new (Option unit.Shape)) depth
+    row.with_tree so_far c1
+  | description.Shape.Tuple parts =>
+    let s := alloc.vec.Vec.deref parts
+    row.lists_of_parts s 0#usize depth so_far
+  | description.Shape.Token _ _ _ => ok so_far
+  | description.Shape.Map key element =>
+    let c ← row.counts_of_member key element
+    let v ← row.with_number (alloc.vec.Vec.new (Option unit.Shape)) key depth
+    let c1 ← row.tree_of element c v depth
+    row.with_tree so_far c1
+  | description.Shape.Telling => ok so_far
+  | description.Shape.NotHeld _ => ok so_far
+partial_fixpoint
+
+/-- [exact::row::lists_of_part]:
+    Source: 'exact/src/row.rs', lines 932:0-948:1 -/
+def row.lists_of_part
+  (part : description.Part) (depth : Std.Usize)
+  (so_far : alloc.vec.Vec row.Counted) :
+  Result (alloc.vec.Vec row.Counted)
+  := do
+  match part with
+  | description.Part.Of _ _ shape => row.lists_of shape depth so_far
+  | description.Part.ListOrNone _ element _ =>
+    let c ← row.counts_of element
+    let c1 ←
+      row.tree_of element c (alloc.vec.Vec.new (Option unit.Shape)) depth
+    row.with_tree so_far c1
+partial_fixpoint
+
+/-- [exact::row::lists_of_members]:
+    Source: 'exact/src/row.rs', lines 950:0-966:1 -/
+def row.lists_of_members
+  (members : Slice description.Part) («from» : Std.Usize) (depth : Std.Usize)
+  (so_far : alloc.vec.Vec row.Counted) :
+  Result (alloc.vec.Vec row.Counted)
+  := do
+  let i := Slice.len members
+  if «from» < i
+  then
+    let i1 ← «from» + 1#usize
+    let p ← Slice.index_usize members «from»
+    let v ← row.lists_of_part p depth so_far
+    row.lists_of_members members i1 depth v
+  else ok so_far
+partial_fixpoint
+
+/-- [exact::row::lists_of_parts]:
+    Source: 'exact/src/row.rs', lines 968:0-984:1 -/
+def row.lists_of_parts
+  (parts : Slice description.Shape) («from» : Std.Usize) (depth : Std.Usize)
+  (so_far : alloc.vec.Vec row.Counted) :
+  Result (alloc.vec.Vec row.Counted)
+  := do
+  let i := Slice.len parts
+  if «from» < i
+  then
+    let i1 ← «from» + 1#usize
+    let s ← Slice.index_usize parts «from»
+    let v ← row.lists_of s depth so_far
+    row.lists_of_parts parts i1 depth v
+  else ok so_far
+partial_fixpoint
+
+end
+
+/-- [exact::row::measure_is_placed]:
+    Source: 'exact/src/row.rs', lines 1288:0-1302:1 -/
+def row.measure_is_placed
+  (measure : description.Measure) (env : Slice row.Counts) : Result Bool := do
+  match measure with
+  | description.Measure.SubjectPrice => ok true
+  | description.Measure.SubjectQuantity => ok true
+  | description.Measure.SubjectNamed quantity =>
+    row.name_is_placed quantity env
+  | description.Measure.PriceOf instrument => row.name_is_placed instrument env
+  | description.Measure.Stated numerator denominator =>
+    let over ← row.dimension_is_placed numerator env
+    let under ← row.optional_dimension_is_placed denominator env
+    row.both over under
+
+/-- [exact::row::binding_is_placed]:
+    Source: 'exact/src/row.rs', lines 1304:0-1333:1 -/
+def row.binding_is_placed
+  (kind : description.Binding) (env : Slice row.Counts) : Result Bool := do
+  match kind with
+  | description.Binding.Key _ _ => ok true
+  | description.Binding.Number _ _ _ measure =>
+    row.measure_is_placed measure env
+  | description.Binding.Count _ _ => ok true
+  | description.Binding.Text => ok true
+  | description.Binding.Flag => ok true
+  | description.Binding.Digest => ok true
+  | description.Binding.KeyOf _ _ => ok true
+  | description.Binding.CountOf _ => ok true
+  | description.Binding.FlagOf _ => ok true
+  | description.Binding.SideOf _ => ok true
+  | description.Binding.BasisOf _ => ok true
+  | description.Binding.DirectionOf _ => ok true
+
+/-- [exact::row::bindings_are_placed]: loop body 0:
+    Source: 'exact/src/row.rs', lines 1339:4-1343:5 -/
+@[rust_loop_body]
+def row.bindings_are_placed_loop.body
+  (also : Slice description.Binding) (env : Slice row.Counts) (all : Bool)
+  (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len also
+  if i < i1
+  then
+    let b ← Slice.index_usize also i
+    let placed ← row.binding_is_placed b env
+    let all1 ← row.both all placed
+    let i2 ← i + 1#usize
+    ok (cont (all1, i2))
+  else ok (done all)
+
+/-- [exact::row::bindings_are_placed]: loop 0:
+    Source: 'exact/src/row.rs', lines 1339:4-1343:5 -/
+@[rust_loop]
+def row.bindings_are_placed_loop
+  (also : Slice description.Binding) (env : Slice row.Counts) (all : Bool)
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (all1, i1) => row.bindings_are_placed_loop.body also env all1 i1)
+    (all, i)
+
+/-- [exact::row::bindings_are_placed]:
+    Source: 'exact/src/row.rs', lines 1336:0-1345:1 -/
+def row.bindings_are_placed
+  (read : description.Binding) (also : Slice description.Binding)
+  (env : Slice row.Counts) :
+  Result Bool
+  := do
+  let all ← row.binding_is_placed read env
+  row.bindings_are_placed_loop also env all 0#usize
+
+/-- [exact::row::either]:
+    Source: 'exact/src/row.rs', lines 262:0-268:1 -/
+def row.either (left : Bool) (right : Bool) : Result Bool := do
+  if left
+  then ok true
+  else ok right
+
+/-- [exact::row::keyed_before]: loop body 0:
+    Source: 'exact/src/row.rs', lines 519:4-523:5 -/
+@[rust_loop_body]
+def row.keyed_before_loop.body
+  (members : Slice description.Part) (before : Std.Usize) (key : Slice Std.U8)
+  (found : Bool) (j : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if j < before
+  then
+    let p ← Slice.index_usize members j
+    let t ← description.Part.key p
+    let same ← text.Text.is t key
+    let found1 ← row.either found same
+    let j1 ← j + 1#usize
+    ok (cont (found1, j1))
+  else ok (done found)
+
+/-- [exact::row::keyed_before]: loop 0:
+    Source: 'exact/src/row.rs', lines 519:4-523:5 -/
+@[rust_loop]
+def row.keyed_before_loop
+  (members : Slice description.Part) (before : Std.Usize) (key : Slice Std.U8)
+  (found : Bool) (j : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (found1, j1) => row.keyed_before_loop.body members before key found1
+      j1)
+    (found, j)
+
+/-- [exact::row::keyed_before]:
+    Source: 'exact/src/row.rs', lines 516:0-525:1 -/
+@[reducible]
+def row.keyed_before
+  (members : Slice description.Part) (before : Std.Usize) (key : Slice Std.U8)
+  :
+  Result Bool
+  := do
+  row.keyed_before_loop members before key false 0#usize
+
+/-- [exact::row::keys_are_distinct]: loop body 0:
+    Source: 'exact/src/row.rs', lines 531:4-535:5 -/
+@[rust_loop_body]
+def row.keys_are_distinct_loop.body
+  (members : Slice description.Part) (twice : Bool) (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len members
+  if i < i1
+  then
+    let p ← Slice.index_usize members i
+    let t ← description.Part.key p
+    let s ← text.Text.impl.bytes t
+    let again ← row.keyed_before members i s
+    let twice1 ← row.either twice again
+    let i2 ← i + 1#usize
+    ok (cont (twice1, i2))
+  else ok (done twice)
+
+/-- [exact::row::keys_are_distinct]: loop 0:
+    Source: 'exact/src/row.rs', lines 531:4-535:5 -/
+@[rust_loop]
+def row.keys_are_distinct_loop
+  (members : Slice description.Part) (twice : Bool) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (twice1, i1) => row.keys_are_distinct_loop.body members twice1 i1)
+    (twice, i)
+
+/-- [exact::row::keys_are_distinct]:
+    Source: 'exact/src/row.rs', lines 528:0-537:1 -/
+def row.keys_are_distinct
+  (members : Slice description.Part) : Result Bool := do
+  let twice ← row.keys_are_distinct_loop members false 0#usize
+  ok (¬ twice)
+
+/-- [exact::row::listed_before]: loop body 0:
+    Source: 'exact/src/row.rs', lines 472:4-476:5 -/
+@[rust_loop_body]
+def row.listed_before_loop.body
+  (tokens : Slice description.Token) (before : Std.Usize)
+  (token : description.Token) (found : Bool) (j : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if j < before
+  then
+    let t ← Slice.index_usize tokens j
+    let same ← row.same_token t token
+    let found1 ← row.either found same
+    let j1 ← j + 1#usize
+    ok (cont (found1, j1))
+  else ok (done found)
+
+/-- [exact::row::listed_before]: loop 0:
+    Source: 'exact/src/row.rs', lines 472:4-476:5 -/
+@[rust_loop]
+def row.listed_before_loop
+  (tokens : Slice description.Token) (before : Std.Usize)
+  (token : description.Token) (found : Bool) (j : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (found1, j1) => row.listed_before_loop.body tokens before token found1
+      j1)
+    (found, j)
+
+/-- [exact::row::listed_before]:
+    Source: 'exact/src/row.rs', lines 469:0-478:1 -/
+@[reducible]
+def row.listed_before
+  (tokens : Slice description.Token) (before : Std.Usize)
+  (token : description.Token) :
+  Result Bool
+  := do
+  row.listed_before_loop tokens before token false 0#usize
+
+/-- [exact::row::chosen_before]: loop body 0:
+    Source: 'exact/src/row.rs', lines 378:4-382:5 -/
+@[rust_loop_body]
+def row.chosen_before_loop.body
+  {S : Type _} (table : Slice (description.Choice S)) (before : Std.Usize)
+  (token : description.Token) (found : Bool) (j : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if j < before
+  then
+    let c ← Slice.index_usize table j
+    let same ← row.same_token c.token token
+    let found1 ← row.either found same
+    let j1 ← j + 1#usize
+    ok (cont (found1, j1))
+  else ok (done found)
+
+/-- [exact::row::chosen_before]: loop 0:
+    Source: 'exact/src/row.rs', lines 378:4-382:5 -/
+@[rust_loop]
+def row.chosen_before_loop
+  {S : Type _} (table : Slice (description.Choice S)) (before : Std.Usize)
+  (token : description.Token) (found : Bool) (j : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (found1, j1) => row.chosen_before_loop.body table before token found1
+      j1)
+    (found, j)
+
+/-- [exact::row::chosen_before]:
+    Source: 'exact/src/row.rs', lines 375:0-384:1 -/
+@[reducible]
+def row.chosen_before
+  {S : Type _} (table : Slice (description.Choice S)) (before : Std.Usize)
+  (token : description.Token) :
+  Result Bool
+  := do
+  row.chosen_before_loop table before token false 0#usize
+
+/-- [exact::row::binding_chooses]:
+    Source: 'exact/src/row.rs', lines 428:0-454:1 -/
+def row.binding_chooses
+  (kind : description.Binding) (token : description.Token) : Result Bool := do
+  match kind with
+  | description.Binding.Key _ _ => ok false
+  | description.Binding.Number _ _ _ _ => ok false
+  | description.Binding.Count _ _ => ok false
+  | description.Binding.Text => ok false
+  | description.Binding.Flag => ok false
+  | description.Binding.Digest => ok false
+  | description.Binding.KeyOf _ table =>
+    let s := alloc.vec.Vec.deref table
+    let i := alloc.vec.Vec.len table
+    row.chosen_before s i token
+  | description.Binding.CountOf table =>
+    let s := alloc.vec.Vec.deref table
+    let i := alloc.vec.Vec.len table
+    row.chosen_before s i token
+  | description.Binding.FlagOf table =>
+    let s := alloc.vec.Vec.deref table
+    let i := alloc.vec.Vec.len table
+    row.chosen_before s i token
+  | description.Binding.SideOf table =>
+    let s := alloc.vec.Vec.deref table
+    let i := alloc.vec.Vec.len table
+    row.chosen_before s i token
+  | description.Binding.BasisOf table =>
+    let s := alloc.vec.Vec.deref table
+    let i := alloc.vec.Vec.len table
+    row.chosen_before s i token
+  | description.Binding.DirectionOf table =>
+    let s := alloc.vec.Vec.deref table
+    let i := alloc.vec.Vec.len table
+    row.chosen_before s i token
+
+/-- [exact::row::bindings_choose]: loop body 0:
+    Source: 'exact/src/row.rs', lines 460:4-464:5 -/
+@[rust_loop_body]
+def row.bindings_choose_loop.body
+  (also : Slice description.Binding) (token : description.Token)
+  (chosen : Bool) (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len also
+  if i < i1
+  then
+    let b ← Slice.index_usize also i
+    let by_this ← row.binding_chooses b token
+    let chosen1 ← row.either chosen by_this
+    let i2 ← i + 1#usize
+    ok (cont (chosen1, i2))
+  else ok (done chosen)
+
+/-- [exact::row::bindings_choose]: loop 0:
+    Source: 'exact/src/row.rs', lines 460:4-464:5 -/
+@[rust_loop]
+def row.bindings_choose_loop
+  (also : Slice description.Binding) (token : description.Token)
+  (chosen : Bool) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (chosen1, i1) => row.bindings_choose_loop.body also token chosen1 i1)
+    (chosen, i)
+
+/-- [exact::row::bindings_choose]:
+    Source: 'exact/src/row.rs', lines 457:0-466:1 -/
+def row.bindings_choose
+  (read : description.Binding) (also : Slice description.Binding)
+  (token : description.Token) :
+  Result Bool
+  := do
+  let chosen ← row.binding_chooses read token
+  row.bindings_choose_loop also token chosen 0#usize
+
+/-- [exact::row::silence_has_one_reading]: loop body 0:
+    Source: 'exact/src/row.rs', lines 485:4-490:5 -/
+@[rust_loop_body]
+def row.silence_has_one_reading_loop.body
+  (read : description.Binding) (also : Slice description.Binding)
+  (tokens : Slice description.Token) (two_readings : Bool) (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len tokens
+  if i < i1
+  then
+    let t ← Slice.index_usize tokens i
+    let again ← row.listed_before tokens i t
+    let as_a_value ← row.bindings_choose read also t
+    let b ← row.either again as_a_value
+    let two_readings1 ← row.either two_readings b
+    let i2 ← i + 1#usize
+    ok (cont (two_readings1, i2))
+  else ok (done two_readings)
+
+/-- [exact::row::silence_has_one_reading]: loop 0:
+    Source: 'exact/src/row.rs', lines 485:4-490:5 -/
+@[rust_loop]
+def row.silence_has_one_reading_loop
+  (read : description.Binding) (also : Slice description.Binding)
+  (tokens : Slice description.Token) (two_readings : Bool) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (two_readings1, i1) => row.silence_has_one_reading_loop.body read also
+      tokens two_readings1 i1)
+    (two_readings, i)
+
+/-- [exact::row::silence_has_one_reading]:
+    Source: 'exact/src/row.rs', lines 482:0-492:1 -/
+def row.silence_has_one_reading
+  (read : description.Binding) (also : Slice description.Binding)
+  (tokens : Slice description.Token) :
+  Result Bool
+  := do
+  let two_readings ←
+    row.silence_has_one_reading_loop read also tokens false 0#usize
+  ok (¬ two_readings)
+
+/-- [exact::row::unsaid_has_one_reading]:
+    Source: 'exact/src/row.rs', lines 494:0-499:1 -/
+def row.unsaid_has_one_reading
+  (read : description.Binding) (also : Slice description.Binding)
+  (sentinels : opt.Opt description.Unsaid) :
+  Result Bool
+  := do
+  match sentinels with
+  | opt.Opt.None => ok true
+  | opt.Opt.Some value =>
+    let s := alloc.vec.Vec.deref value.tokens
+    row.silence_has_one_reading read also s
+
+/-- [exact::row::table_is_a_table]: loop body 0:
+    Source: 'exact/src/row.rs', lines 390:4-394:5 -/
+@[rust_loop_body]
+def row.table_is_a_table_loop.body
+  {S : Type _} (table : Slice (description.Choice S)) (twice : Bool)
+  (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len table
+  if i < i1
+  then
+    let c ← Slice.index_usize table i
+    let again ← row.chosen_before table i c.token
+    let twice1 ← row.either twice again
+    let i2 ← i + 1#usize
+    ok (cont (twice1, i2))
+  else ok (done twice)
+
+/-- [exact::row::table_is_a_table]: loop 0:
+    Source: 'exact/src/row.rs', lines 390:4-394:5 -/
+@[rust_loop]
+def row.table_is_a_table_loop
+  {S : Type _} (table : Slice (description.Choice S)) (twice : Bool)
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (twice1, i1) => row.table_is_a_table_loop.body table twice1 i1)
+    (twice, i)
+
+/-- [exact::row::table_is_a_table]:
+    Source: 'exact/src/row.rs', lines 387:0-396:1 -/
+def row.table_is_a_table
+  {S : Type _} (table : Slice (description.Choice S)) : Result Bool := do
+  let twice ← row.table_is_a_table_loop table false 0#usize
+  ok (¬ twice)
+
+/-- [exact::row::binding_has_one_reading]:
+    Source: 'exact/src/row.rs', lines 399:0-425:1 -/
+def row.binding_has_one_reading
+  (kind : description.Binding) : Result Bool := do
+  match kind with
+  | description.Binding.Key _ _ => ok true
+  | description.Binding.Number _ _ _ _ => ok true
+  | description.Binding.Count _ _ => ok true
+  | description.Binding.Text => ok true
+  | description.Binding.Flag => ok true
+  | description.Binding.Digest => ok true
+  | description.Binding.KeyOf _ table =>
+    let s := alloc.vec.Vec.deref table
+    row.table_is_a_table s
+  | description.Binding.CountOf table =>
+    let s := alloc.vec.Vec.deref table
+    row.table_is_a_table s
+  | description.Binding.FlagOf table =>
+    let s := alloc.vec.Vec.deref table
+    row.table_is_a_table s
+  | description.Binding.SideOf table =>
+    let s := alloc.vec.Vec.deref table
+    row.table_is_a_table s
+  | description.Binding.BasisOf table =>
+    let s := alloc.vec.Vec.deref table
+    row.table_is_a_table s
+  | description.Binding.DirectionOf table =>
+    let s := alloc.vec.Vec.deref table
+    row.table_is_a_table s
+
+/-- [exact::row::token_has_one_reading]: loop body 0:
+    Source: 'exact/src/row.rs', lines 506:4-510:5 -/
+@[rust_loop_body]
+def row.token_has_one_reading_loop.body
+  (also : Slice description.Binding) (tables : Bool) (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len also
+  if i < i1
+  then
+    let b ← Slice.index_usize also i
+    let this ← row.binding_has_one_reading b
+    let tables1 ← row.both tables this
+    let i2 ← i + 1#usize
+    ok (cont (tables1, i2))
+  else ok (done tables)
+
+/-- [exact::row::token_has_one_reading]: loop 0:
+    Source: 'exact/src/row.rs', lines 506:4-510:5 -/
+@[rust_loop]
+def row.token_has_one_reading_loop
+  (also : Slice description.Binding) (tables : Bool) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (tables1, i1) => row.token_has_one_reading_loop.body also tables1 i1)
+    (tables, i)
+
+/-- [exact::row::token_has_one_reading]:
+    Source: 'exact/src/row.rs', lines 503:0-513:1 -/
+def row.token_has_one_reading
+  (read : description.Binding) (also : Slice description.Binding)
+  (sentinels : opt.Opt description.Unsaid) :
+  Result Bool
+  := do
+  let tables ← row.binding_has_one_reading read
+  let tables1 ← row.token_has_one_reading_loop also tables 0#usize
+  let silence ← row.unsaid_has_one_reading read also sentinels
+  row.both tables1 silence
+
+/-- [exact::row::date_is_placed]:
+    Source: 'exact/src/row.rs', lines 297:0-302:1 -/
+def row.date_is_placed
+  (env : Slice row.Counts) (year : description.CountAt)
+  (month : description.CountAt) (day : description.CountAt) :
+  Result Bool
+  := do
+  let of_year ← row.is_count env year
+  let of_month ← row.is_count env month
+  let of_day ← row.is_count env day
+  let b ← row.both of_month of_day
+  row.both of_year b
+
+/-- [exact::row::offset_is_placed]:
+    Source: 'exact/src/row.rs', lines 282:0-295:1 -/
+def row.offset_is_placed
+  (env : Slice row.Counts) («from» : description.OffsetFrom) :
+  Result Bool
+  := do
+  match «from» with
+  | description.OffsetFrom.Stated _ => ok true
+  | description.OffsetFrom.Message direction hours minutes =>
+    let directed ← row.is_direction env direction
+    let b ← row.is_count env hours
+    let b1 ← row.is_count env minutes
+    let sized ← row.both b b1
+    row.both directed sized
+
+/-- [exact::row::made_is_placed]:
+    Source: 'exact/src/row.rs', lines 305:0-336:1 -/
+def row.made_is_placed
+  (env : Slice row.Counts) (made : description.Made) : Result Bool := do
+  match made with
+  | description.Made.Count count _ => row.is_number env count
+  | description.Made.Date year month day offset =>
+    let dated ← row.date_is_placed env year month day
+    let offset_placed ← row.offset_is_placed env offset
+    row.both dated offset_placed
+  | description.Made.DateTime year month day hour minute second offset =>
+    let dated ← row.date_is_placed env year month day
+    let b ← row.is_count env hour
+    let b1 ← row.is_count env minute
+    let b2 ← row.is_number env second
+    let b3 ← row.both b1 b2
+    let timed ← row.both b b3
+    let offset_placed ← row.offset_is_placed env offset
+    let b4 ← row.both timed offset_placed
+    row.both dated b4
+
+/-- [exact::row::instants_are_placed]: loop body 0:
+    Source: 'exact/src/row.rs', lines 341:4-345:5 -/
+@[rust_loop_body]
+def row.instants_are_placed_loop.body
+  (instants : Slice description.Instant) (env : Slice row.Counts) (all : Bool)
+  (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len instants
+  if i < i1
+  then
+    let i2 ← Slice.index_usize instants i
+    let placed ← row.made_is_placed env i2.made
+    let all1 ← row.both all placed
+    let i3 ← i + 1#usize
+    ok (cont (all1, i3))
+  else ok (done all)
+
+/-- [exact::row::instants_are_placed]: loop 0:
+    Source: 'exact/src/row.rs', lines 341:4-345:5 -/
+@[rust_loop]
+def row.instants_are_placed_loop
+  (instants : Slice description.Instant) (env : Slice row.Counts) (all : Bool)
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (all1, i1) => row.instants_are_placed_loop.body instants env all1 i1)
+    (all, i)
+
+/-- [exact::row::instants_are_placed]:
+    Source: 'exact/src/row.rs', lines 338:0-347:1 -/
+@[reducible]
+def row.instants_are_placed
+  (instants : Slice description.Instant) (env : Slice row.Counts) :
+  Result Bool
+  := do
+  row.instants_are_placed_loop instants env true 0#usize
+
+mutual
+
+/-- [exact::row::group_is_sound]:
+    Source: 'exact/src/row.rs', lines 543:0-548:1 -/
+def row.group_is_sound
+  (group : description.Group) (own : row.Counts) (around : Slice row.Counts) :
+  Result Bool
+  := do
+  let env ← row.enclosed around own
+  let s := alloc.vec.Vec.deref group.instants
+  let s1 := alloc.vec.Vec.deref env
+  let placed ← row.instants_are_placed s s1
+  let s2 := alloc.vec.Vec.deref env
+  let within ← row.shape_is_sound group.shape s2
+  row.both placed within
+partial_fixpoint
+
+/-- [exact::row::part_is_sound]:
+    Source: 'exact/src/row.rs', lines 550:0-563:1 -/
+def row.part_is_sound
+  (part : description.Part) (env : Slice row.Counts) : Result Bool := do
+  match part with
+  | description.Part.Of _ _ shape => row.shape_is_sound shape env
+  | description.Part.ListOrNone _ element _ =>
+    let c ← row.counts_of element
+    row.group_is_sound element c env
+partial_fixpoint
+
+/-- [exact::row::members_are_sound]:
+    Source: 'exact/src/row.rs', lines 565:0-573:1 -/
+def row.members_are_sound
+  (members : Slice description.Part) («from» : Std.Usize)
+  (env : Slice row.Counts) :
+  Result Bool
+  := do
+  let i := Slice.len members
+  if «from» < i
+  then
+    let p ← Slice.index_usize members «from»
+    let this ← row.part_is_sound p env
+    let i1 ← «from» + 1#usize
+    let rest ← row.members_are_sound members i1 env
+    row.both this rest
+  else ok true
+partial_fixpoint
+
+/-- [exact::row::parts_are_sound]:
+    Source: 'exact/src/row.rs', lines 575:0-583:1 -/
+def row.parts_are_sound
+  (parts : Slice description.Shape) («from» : Std.Usize)
+  (env : Slice row.Counts) :
+  Result Bool
+  := do
+  let i := Slice.len parts
+  if «from» < i
+  then
+    let s ← Slice.index_usize parts «from»
+    let this ← row.shape_is_sound s env
+    let i1 ← «from» + 1#usize
+    let rest ← row.parts_are_sound parts i1 env
+    row.both this rest
+  else ok true
+partial_fixpoint
+
+/-- [exact::row::shape_is_sound]:
+    Source: 'exact/src/row.rs', lines 587:0-619:1 -/
+def row.shape_is_sound
+  (shape : description.Shape) (env : Slice row.Counts) : Result Bool := do
+  match shape with
+  | description.Shape.Object members _ =>
+    let s := alloc.vec.Vec.deref members
+    let distinct ← row.keys_are_distinct s
+    let s1 := alloc.vec.Vec.deref members
+    let within ← row.members_are_sound s1 0#usize env
+    row.both distinct within
+  | description.Shape.List element =>
+    let c ← row.counts_of element
+    row.group_is_sound element c env
+  | description.Shape.Tuple parts =>
+    let s := alloc.vec.Vec.deref parts
+    row.parts_are_sound s 0#usize env
+  | description.Shape.Token read also sentinels =>
+    let s := alloc.vec.Vec.deref also
+    let one_reading ← row.token_has_one_reading read s sentinels
+    let s1 := alloc.vec.Vec.deref also
+    let placed ← row.bindings_are_placed read s1 env
+    row.both one_reading placed
+  | description.Shape.Map key element =>
+    let keyed ← row.binding_has_one_reading key
+    let member ← row.counts_of_member key element
+    let inner ← row.enclosed env member
+    let s := alloc.vec.Vec.deref inner
+    let key_placed ← row.binding_is_placed key s
+    let within ← row.group_is_sound element member env
+    let b ← row.both keyed key_placed
+    row.both b within
+  | description.Shape.Telling => ok true
+  | description.Shape.NotHeld _ => ok true
+partial_fixpoint
+
+end
+
+/-- [exact::row::compile]:
+    Source: 'exact/src/row.rs', lines 1757:0-1769:1
+    Visibility: public -/
+def row.compile
+  (written : description.Description) : Result (Option row.Row) := do
+  let own ← row.counts_of written.message
+  let s := alloc.vec.Vec.deref (alloc.vec.Vec.new row.Counts)
+  let shaped ← row.group_is_sound written.message own s
+  let root ←
+    row.tree_of written.message own (alloc.vec.Vec.new (Option unit.Shape))
+      0#usize
+  let s1 := alloc.vec.Vec.deref written.outputs
+  let given ← row.outputs_are_sound s1 root
+  let s2 := alloc.vec.Vec.deref written.outputs
+  let dimensioned ← row.outputs_are_measured s2 root
+  let b ← row.both given dimensioned
+  let b1 ← row.both shaped b
+  if b1
+  then ok (some { written })
+  else ok none
+
+/-- [exact::evidence::and_row]:
+    Source: 'exact/src/evidence.rs', lines 757:0-769:1 -/
+def evidence.and_row
+  (so_far : Option (alloc.vec.Vec row.Row)) (written : description.Description)
+  :
+  Result (Option (alloc.vec.Vec row.Row))
+  := do
+  match so_far with
+  | none => ok none
+  | some rows =>
+    let o ← row.compile written
+    match o with
+    | none => ok none
+    | some compiled =>
+      let rows1 ← alloc.vec.Vec.push rows compiled
+      ok (some rows1)
+
+/-- [exact::evidence::compiled]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 773:4-775:5 -/
+@[rust_loop_body]
+def evidence.compiled_loop.body
+  (iter : alloc.vec.into_iter.IntoIter description.Description)
+  (so_far : Option (alloc.vec.Vec row.Row)) :
+  Result (ControlFlow ((alloc.vec.into_iter.IntoIter description.Description)
+    × (Option (alloc.vec.Vec row.Row))) (Option (alloc.vec.Vec row.Row)))
+  := do
+  let (o, iter1) ← alloc.vec.into_iter.IteratorIntoIter.next iter
+  match o with
+  | none => ok (done so_far)
+  | some written =>
+    let so_far1 ← evidence.and_row so_far written
+    ok (cont (iter1, so_far1))
+
+/-- [exact::evidence::compiled]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 773:4-775:5 -/
+@[rust_loop]
+def evidence.compiled_loop
+  (iter : alloc.vec.into_iter.IntoIter description.Description)
+  (so_far : Option (alloc.vec.Vec row.Row)) :
+  Result (Option (alloc.vec.Vec row.Row))
+  := do
+  loop
+    (fun (iter1, so_far1) => evidence.compiled_loop.body iter1 so_far1)
+    (iter, so_far)
+
+/-- [exact::evidence::compiled]:
+    Source: 'exact/src/evidence.rs', lines 771:0-777:1 -/
+def evidence.compiled
+  (descriptions : alloc.vec.Vec description.Description) :
+  Result (Option (alloc.vec.Vec row.Row))
+  := do
+  let iter ← alloc.vec.IntoIteratorVec.into_iter descriptions
+  evidence.compiled_loop iter (some (alloc.vec.Vec.new row.Row))
+
+/-- [exact::evidence::in_force]:
+    Source: 'exact/src/evidence.rs', lines 781:0-792:1
+    Visibility: public -/
+def evidence.in_force
+  (channels : alloc.vec.Vec evidence.Channel)
+  (descriptions : alloc.vec.Vec description.Description) :
+  Result (Option evidence.Descriptions)
+  := do
+  let o ← evidence.compiled descriptions
+  match o with
+  | none => ok none
+  | some rows =>
+    let s := alloc.vec.Vec.deref channels
+    let s1 := alloc.vec.Vec.deref rows
+    let b ← evidence.channels_are_sound s s1
+    if b
+    then ok (some { rows, channels })
+    else ok none
+
+/-- [exact::evidence::is_of]:
+    Source: 'exact/src/evidence.rs', lines 795:0-797:1 -/
+def evidence.is_of
+  (channel : evidence.Channel) (flow : evidence.Flow) : Result Bool := do
+  evidence.same_flow channel.flow flow
+
+/-- [exact::evidence::channel_of]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 802:4-806:5 -/
+@[rust_loop_body]
+def evidence.channel_of_loop.body
+  (channels : Slice evidence.Channel) (flow : evidence.Flow)
+  (found : evidence.Found) (i : Std.Usize) :
+  Result (ControlFlow (evidence.Found × Std.Usize) evidence.Found)
+  := do
+  let i1 := Slice.len channels
+  if i < i1
+  then
+    let c ← Slice.index_usize channels i
+    let is_it ← evidence.is_of c flow
+    let found1 ← evidence.looked found i is_it
+    let i2 ← i + 1#usize
+    ok (cont (found1, i2))
+  else ok (done found)
+
+/-- [exact::evidence::channel_of]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 802:4-806:5 -/
+@[rust_loop]
+def evidence.channel_of_loop
+  (channels : Slice evidence.Channel) (flow : evidence.Flow)
+  (found : evidence.Found) (i : Std.Usize) :
+  Result evidence.Found
+  := do
+  loop
+    (fun (found1, i1) => evidence.channel_of_loop.body channels flow found1 i1)
+    (found, i)
+
+/-- [exact::evidence::channel_of]:
+    Source: 'exact/src/evidence.rs', lines 799:0-808:1 -/
+@[reducible]
+def evidence.channel_of
+  (channels : Slice evidence.Channel) (flow : evidence.Flow) :
+  Result evidence.Found
+  := do
+  evidence.channel_of_loop channels flow evidence.Found.NotYet 0#usize
+
+/-- [exact::evidence::nowhere]:
+    Source: 'exact/src/evidence.rs', lines 810:0-812:1 -/
+def evidence.nowhere : Result (alloc.vec.Vec tree.Segment) := do
+  ok (alloc.vec.Vec.new tree.Segment)
+
+/-- [exact::evidence::party_of]:
+    Source: 'exact/src/evidence.rs', lines 815:0-817:1 -/
+def evidence.party_of (code : description.Code) : Result name.Party := do
+  let s ← text.Text.impl.bytes code.registry
+  let s1 ← text.Text.impl.bytes code.code
+  let s2 ← name.Scoped.of s s1
+  name.Party.of s2
+
+/-- [exact::name::{impl core::clone::Clone for exact::name::Party}::clone]:
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
+    Visibility: public -/
+def name.Party.Insts.CoreCloneClone.clone
+  (self : name.Party) : Result name.Party := do
+  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
+  ok { id := s }
+
+/-- [exact::evidence::stamped]: loop body 0:
+    Source: 'exact/src/evidence.rs', lines 822:4-830:5 -/
+@[rust_loop_body]
+def evidence.stamped_loop.body
+  (position : num.Mag) (party : name.Party)
+  (iter : alloc.vec.into_iter.IntoIter establish.Given)
+  (assertions : alloc.vec.Vec evidence.Assertion) :
+  Result (ControlFlow ((alloc.vec.into_iter.IntoIter establish.Given) ×
+    (alloc.vec.Vec evidence.Assertion)) (alloc.vec.Vec evidence.Assertion))
+  := do
+  let (o, iter1) ← alloc.vec.into_iter.IteratorIntoIter.next iter
+  match o with
+  | none => ok (done assertions)
+  | some entry =>
+    let m ← num.Mag.Insts.CoreCloneClone.clone position
+    let p ← name.Party.Insts.CoreCloneClone.clone party
+    let assertions1 ←
+      alloc.vec.Vec.push assertions
+        ({
+           occurrence := entry.occurrence,
+           valid := entry.valid,
+           position := m,
+           party := p
+         } : evidence.Assertion)
+    ok (cont (iter1, assertions1))
+
+/-- [exact::evidence::stamped]: loop 0:
+    Source: 'exact/src/evidence.rs', lines 822:4-830:5 -/
+@[rust_loop]
+def evidence.stamped_loop
+  (iter : alloc.vec.into_iter.IntoIter establish.Given) (position : num.Mag)
+  (party : name.Party) (assertions : alloc.vec.Vec evidence.Assertion) :
+  Result (alloc.vec.Vec evidence.Assertion)
+  := do
+  loop
+    (fun (iter1, assertions1) => evidence.stamped_loop.body position party
+      iter1 assertions1)
+    (iter, assertions)
+
+/-- [exact::evidence::stamped]:
+    Source: 'exact/src/evidence.rs', lines 820:0-832:1 -/
+def evidence.stamped
+  (entries : alloc.vec.Vec establish.Given) (position : num.Mag)
+  (party : name.Party) :
+  Result (alloc.vec.Vec evidence.Assertion)
+  := do
+  let iter ← alloc.vec.IntoIteratorVec.into_iter entries
+  evidence.stamped_loop iter position party (alloc.vec.Vec.new
+    evidence.Assertion)
+
+/-- [exact::fit::with_instants]:
+    Source: 'exact/src/fit.rs', lines 1331:0-1335:1 -/
+def fit.with_instants
+  (values : fit.Values) (instants : alloc.vec.Vec (opt.Opt instant.UtcInstant))
+  :
+  Result fit.Values
+  := do
+  ok { values with instants }
+
+/-- [exact::instant::{exact::instant::UtcInstant}::on]:
+    Source: 'exact/src/instant.rs', lines 78:4-84:5 -/
+def instant.UtcInstant.on
+  (clock : name.Clock) (ticks_ns : num.Int) (precision : instant.Precision) :
+  Result instant.UtcInstant
+  := do
+  ok { clock, ticks_ns, precision }
+
+/-- [exact::name::{exact::name::Clock}::of]:
+    Source: 'exact/src/name.rs', lines 74:16-76:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 115:0-117:1 -/
+def name.Clock.of (id : name.Scoped) : Result name.Clock := do
+  ok { id }
+
+/-- [exact::fit::clock_of]:
+    Source: 'exact/src/fit.rs', lines 1284:0-1286:1 -/
+def fit.clock_of (code : description.Code) : Result name.Clock := do
+  let s ← text.Text.impl.bytes code.registry
+  let s1 ← text.Text.impl.bytes code.code
+  let s2 ← name.Scoped.of s s1
+  name.Clock.of s2
+
+/-- [exact::num::{exact::num::PosQ}::denom]:
+    Source: 'exact/src/num.rs', lines 791:4-793:5
+    Visibility: public -/
+def num.PosQ.impl.denom (self : num.PosQ) : Result num.PosMag := do
+  ok self.denom
+
+/-- [exact::num::{exact::num::PosQ}::numer]:
+    Source: 'exact/src/num.rs', lines 787:4-789:5
+    Visibility: public -/
+def num.PosQ.impl.numer (self : num.PosQ) : Result num.PosMag := do
+  ok self.numer
+
+/-- [exact::num::{exact::num::Mag}::is_one]:
+    Source: 'exact/src/num.rs', lines 216:4-221:5
+    Visibility: public -/
+def num.Mag.is_one (self : num.Mag) : Result Bool := do
+  match self with
+  | num.Mag.Small value => ok (value = 1#u64)
+  | num.Mag.Wide _ => ok false
+
+/-- [exact::num::{exact::num::PosMag}::is_one]:
+    Source: 'exact/src/num.rs', lines 551:4-553:5
+    Visibility: public -/
+def num.PosMag.is_one (self : num.PosMag) : Result Bool := do
+  num.Mag.is_one self.mag
+
+/-- [exact::instant::counted]:
+    Source: 'exact/src/instant.rs', lines 145:0-159:1
+    Visibility: public -/
+def instant.counted
+  (count : num.Q) (step : instant.Precision) : Result (Option num.Int) := do
+  let pm ← num.PosMag.Insts.CoreCloneClone.clone step.step_ns
+  let pq ← num.PosQ.whole pm
+  let q ← num.Q.scaled count num.Sign.Pos pq
+  match q with
+  | num.Q.Zero => ok (some num.Int.Zero)
+  | num.Q.Of sign size =>
+    let pm1 ← num.PosQ.impl.denom size
+    let b ← num.PosMag.is_one pm1
+    if b
+    then
+      let pm2 ← num.PosQ.impl.numer size
+      let pm3 ← num.PosMag.Insts.CoreCloneClone.clone pm2
+      ok (some (num.Int.Of sign pm3))
+    else ok none
+
+/-- [exact::num::{exact::num::Q}::sub]:
+    Source: 'exact/src/num.rs', lines 1005:4-1007:5
+    Visibility: public -/
+def num.Q.sub (self : num.Q) (other : num.Q) : Result num.Q := do
+  let q ← num.Q.neg other
+  num.Q.add self q
+
+/-- [exact::num::{exact::num::Q}::is_negative]:
+    Source: 'exact/src/num.rs', lines 901:4-909:5
+    Visibility: public -/
+def num.Q.is_negative (self : num.Q) : Result Bool := do
+  match self with
+  | num.Q.Zero => ok false
+  | num.Q.Of sign _ =>
+    match sign with
+    | num.Sign.Pos => ok false
+    | num.Sign.Neg => ok true
+
+/-- [exact::num::{exact::num::Q}::is_zero]:
+    Source: 'exact/src/num.rs', lines 884:4-889:5
+    Visibility: public -/
+def num.Q.is_zero (self : num.Q) : Result Bool := do
+  match self with
+  | num.Q.Zero => ok true
+  | num.Q.Of _ _ => ok false
+
+/-- [exact::num::{exact::num::Q}::zero]:
+    Source: 'exact/src/num.rs', lines 860:4-862:5
+    Visibility: public -/
+def num.Q.zero : Result num.Q := do
+  ok num.Q.Zero
+
+/-- [exact::instant::is_at_most]:
+    Source: 'exact/src/instant.rs', lines 321:0-326:1 -/
+def instant.is_at_most (n : num.Mag) (most : Std.U64) : Result Bool := do
+  match n with
+  | num.Mag.Small value => ok (value <= most)
+  | num.Mag.Wide _ => ok false
+
+/-- [exact::instant::is_word]:
+    Source: 'exact/src/instant.rs', lines 313:0-318:1 -/
+def instant.is_word (n : num.Mag) (word : Std.U64) : Result Bool := do
+  match n with
+  | num.Mag.Small value => ok (value = word)
+  | num.Mag.Wide _ => ok false
+
+/-- [exact::num::{exact::num::Q}::from_u64]:
+    Source: 'exact/src/num.rs', lines 871:4-873:5
+    Visibility: public -/
+def num.Q.from_u64 (value : Std.U64) : Result num.Q := do
+  let m ← num.Mag.from_u64 value
+  let i ← num.Int.of num.Sign.Pos m
+  num.Int.to_q i
+
+/-- [exact::instant::is_under]:
+    Source: 'exact/src/instant.rs', lines 305:0-310:1 -/
+def instant.is_under (q : num.Q) (word : Std.U64) : Result Bool := do
+  let q1 ← num.Q.from_u64 word
+  let c ← num.Q.compare q q1
+  match c with
+  | num.Cmp.Less => ok true
+  | num.Cmp.Equal => ok false
+  | num.Cmp.Greater => ok false
+
+/-- [exact::instant::of_word]:
+    Source: 'exact/src/instant.rs', lines 221:0-223:1 -/
+def instant.of_word (value : Std.U64) : Result num.Mag := do
+  num.Mag.from_u64 value
+
+/-- [exact::instant::natural]:
+    Source: 'exact/src/instant.rs', lines 216:0-218:1 -/
+def instant.natural (n : num.Mag) : Result num.Q := do
+  let m ← num.Mag.Insts.CoreCloneClone.clone n
+  let i ← num.Int.of num.Sign.Pos m
+  num.Int.to_q i
+
+/-- [exact::instant::either]:
+    Source: 'exact/src/instant.rs', lines 207:0-213:1 -/
+def instant.either (left : Bool) (right : Bool) : Result Bool := do
+  if left
+  then ok true
+  else ok right
+
+/-- [exact::instant::both]:
+    Source: 'exact/src/instant.rs', lines 199:0-205:1 -/
+def instant.both (left : Bool) (right : Bool) : Result Bool := do
+  if left
+  then ok right
+  else ok false
+
+/-- [exact::instant::clocked]:
+    Source: 'exact/src/instant.rs', lines 397:0-422:1 -/
+def instant.clocked (time : instant.Time) : Result (Option num.Q) := do
+  match time with
+  | instant.Time.StartOfDay => let q ← num.Q.zero
+                               ok (some q)
+  | instant.Time.At time1 =>
+    let hour_of_a_day ← instant.is_at_most time1.hour 23#u64
+    let hour_is_24 ← instant.is_word time1.hour 24#u64
+    let no_minute ← num.Mag.is_zero time1.minute
+    let no_second ← num.Q.is_zero time1.second
+    let b ← instant.both no_minute no_second
+    let end_of_day ← instant.both hour_is_24 b
+    let hour_in_range ← instant.either hour_of_a_day end_of_day
+    let minute_of_an_hour ← instant.is_at_most time1.minute 59#u64
+    let b1 ← num.Q.is_negative time1.second
+    let under_sixty ← instant.is_under time1.second 60#u64
+    let second_of_a_minute ← instant.both (¬ b1) under_sixty
+    let b2 ← instant.both minute_of_an_hour second_of_a_minute
+    let b3 ← instant.both hour_in_range b2
+    if b3
+    then
+      let m ← instant.of_word 3600#u64
+      let m1 ← num.Mag.mul time1.hour m
+      let q ← instant.natural m1
+      let m2 ← instant.of_word 60#u64
+      let m3 ← num.Mag.mul time1.minute m2
+      let q1 ← instant.natural m3
+      let q2 ← num.Q.add q q1
+      let q3 ← num.Q.add q2 time1.second
+      ok (some q3)
+    else ok none
+
+/-- [exact::instant::offset_seconds]:
+    Source: 'exact/src/instant.rs', lines 358:0-364:1 -/
+def instant.offset_seconds
+  (hours : num.Mag) (minutes : num.Mag) : Result (Option num.Mag) := do
+  let b ← instant.is_at_most minutes 59#u64
+  if b
+  then
+    let m ← instant.of_word 3600#u64
+    let m1 ← num.Mag.mul hours m
+    let m2 ← instant.of_word 60#u64
+    let m3 ← num.Mag.mul minutes m2
+    let m4 ← num.Mag.add m1 m3
+    ok (some m4)
+  else ok none
+
+/-- [exact::instant::shift]:
+    Source: 'exact/src/instant.rs', lines 373:0-394:1 -/
+def instant.shift
+  (offset : instant.Offset) : Result (Option instant.Shift) := do
+  match offset with
+  | instant.Offset.Universal =>
+    let m ← num.Mag.zero
+    ok (some { towards := m, away := m })
+  | instant.Offset.Ahead hours minutes =>
+    let o ← instant.offset_seconds hours minutes
+    match o with
+    | none => ok none
+    | some seconds =>
+      let m ← num.Mag.zero
+      ok (some { towards := m, away := seconds })
+  | instant.Offset.Behind hours minutes =>
+    let o ← instant.offset_seconds hours minutes
+    match o with
+    | none => ok none
+    | some seconds =>
+      let m ← num.Mag.zero
+      ok (some { towards := seconds, away := m })
+
+/-- [exact::instant::quotient]:
+    Source: 'exact/src/instant.rs', lines 231:0-233:1 -/
+def instant.quotient (n : num.Mag) (one_less : Std.U64) : Result num.Mag := do
+  let m ← instant.of_word one_less
+  let pm ← num.PosMag.after m
+  let dr ← num.Mag.div_rem n pm
+  ok dr.quot
+
+/-- [exact::instant::remainder]:
+    Source: 'exact/src/instant.rs', lines 226:0-228:1 -/
+def instant.remainder (n : num.Mag) (one_less : Std.U64) : Result num.Mag := do
+  let m ← instant.of_word one_less
+  let pm ← num.PosMag.after m
+  let dr ← num.Mag.div_rem n pm
+  ok dr.rem
+
+/-- [exact::instant::days]:
+    Source: 'exact/src/instant.rs', lines 342:0-355:1 -/
+def instant.days
+  (year : num.Mag) (of_month : instant.Month) (day : num.Mag) :
+  Result instant.Days
+  := do
+  let shift ← if of_month.in_year_before
+                then ok 399#u64
+                else ok 400#u64
+  let m ← instant.of_word shift
+  let counted_year ← num.Mag.add year m
+  let eras ← instant.quotient counted_year 399#u64
+  let year_of_era ← instant.remainder counted_year 399#u64
+  let m1 ← instant.of_word 146097#u64
+  let m2 ← num.Mag.mul eras m1
+  let m3 ← instant.of_word 365#u64
+  let m4 ← num.Mag.mul year_of_era m3
+  let m5 ← num.Mag.add m2 m4
+  let m6 ← instant.quotient year_of_era 3#u64
+  let m7 ← num.Mag.add m5 m6
+  let m8 ← instant.of_word of_month.days_before
+  let m9 ← num.Mag.add m7 m8
+  let towards ← num.Mag.add m9 day
+  let m10 ← instant.quotient year_of_era 99#u64
+  let i ← 1#u64 + 865565#u64
+  let m11 ← instant.of_word i
+  let away ← num.Mag.add m10 m11
+  ok { towards, away }
+
+/-- [exact::instant::is_one_to]:
+    Source: 'exact/src/instant.rs', lines 294:0-302:1 -/
+def instant.is_one_to (n : num.Mag) (most : Std.U64) : Result Bool := do
+  match n with
+  | num.Mag.Small value => instant.both (value >= 1#u64) (value <= most)
+  | num.Mag.Wide _ => ok false
+
+/-- [exact::instant::from_march]:
+    Source: 'exact/src/instant.rs', lines 256:0-262:1 -/
+def instant.from_march
+  (days_before : Std.U64) (days : Std.U64) : Result instant.Month := do
+  ok { days_before, days, in_year_before := false }
+
+/-- [exact::instant::month]:
+    Source: 'exact/src/instant.rs', lines 264:0-291:1 -/
+def instant.month
+  (number : num.Mag) (leap : Bool) : Result (Option instant.Month) := do
+  match number with
+  | num.Mag.Small value =>
+    match value with
+    | 1#uscalar =>
+      ok (some
+        { days_before := 306#u64, days := 31#u64, in_year_before := true })
+    | 2#uscalar =>
+      if leap
+      then
+        ok (some
+          { days_before := 337#u64, days := 29#u64, in_year_before := true })
+      else
+        ok (some
+          { days_before := 337#u64, days := 28#u64, in_year_before := true })
+    | 3#uscalar => let m ← instant.from_march 0#u64 31#u64
+                   ok (some m)
+    | 4#uscalar => let m ← instant.from_march 31#u64 30#u64
+                   ok (some m)
+    | 5#uscalar => let m ← instant.from_march 61#u64 31#u64
+                   ok (some m)
+    | 6#uscalar => let m ← instant.from_march 92#u64 30#u64
+                   ok (some m)
+    | 7#uscalar => let m ← instant.from_march 122#u64 31#u64
+                   ok (some m)
+    | 8#uscalar => let m ← instant.from_march 153#u64 31#u64
+                   ok (some m)
+    | 9#uscalar => let m ← instant.from_march 184#u64 30#u64
+                   ok (some m)
+    | 10#uscalar => let m ← instant.from_march 214#u64 31#u64
+                    ok (some m)
+    | 11#uscalar => let m ← instant.from_march 245#u64 30#u64
+                    ok (some m)
+    | 12#uscalar => let m ← instant.from_march 275#u64 31#u64
+                    ok (some m)
+    | _ => ok none
+  | num.Mag.Wide _ => ok none
+
+/-- [exact::instant::is_leap]:
+    Source: 'exact/src/instant.rs', lines 238:0-244:1 -/
+def instant.is_leap (year : num.Mag) : Result Bool := do
+  let of_400 ← instant.remainder year 399#u64
+  let m ← instant.remainder of_400 3#u64
+  let by_4 ← num.Mag.is_zero m
+  let m1 ← instant.remainder of_400 99#u64
+  let by_100 ← num.Mag.is_zero m1
+  let by_400 ← num.Mag.is_zero of_400
+  let b ← instant.both by_4 (¬ by_100)
+  instant.either b by_400
+
+/-- [exact::instant::whole_nanoseconds]:
+    Source: 'exact/src/instant.rs', lines 128:0-142:1 -/
+def instant.whole_nanoseconds (seconds : num.Q) : Result (Option num.Int) := do
+  let pm ← decimal.ten_to 9#usize
+  let pq ← num.PosQ.whole pm
+  let q ← num.Q.scaled seconds num.Sign.Pos pq
+  match q with
+  | num.Q.Zero => ok (some num.Int.Zero)
+  | num.Q.Of sign size =>
+    let pm1 ← num.PosQ.impl.denom size
+    let b ← num.PosMag.is_one pm1
+    if b
+    then
+      let pm2 ← num.PosQ.impl.numer size
+      let pm3 ← num.PosMag.Insts.CoreCloneClone.clone pm2
+      ok (some (num.Int.Of sign pm3))
+    else ok none
+
+/-- [exact::instant::civil]:
+    Source: 'exact/src/instant.rs', lines 426:0-450:1
+    Visibility: public -/
+def instant.civil
+  (date : instant.Date) (time : instant.Time) (offset : instant.Offset) :
+  Result (Option num.Int)
+  := do
+  let b ← instant.is_leap date.year
+  let o ← instant.month date.month b
+  match o with
+  | none => ok none
+  | some of_month =>
+    let b1 ← instant.is_one_to date.day of_month.days
+    if b1
+    then
+      let o1 ← instant.clocked time
+      match o1 with
+      | none => ok none
+      | some seconds =>
+        let o2 ← instant.shift offset
+        match o2 with
+        | none => ok none
+        | some shift =>
+          let days ← instant.days date.year of_month date.day
+          let day_seconds ← instant.of_word 86400#u64
+          let m ← num.Mag.mul days.towards day_seconds
+          let m1 ← num.Mag.add m shift.towards
+          let q ← instant.natural m1
+          let towards ← num.Q.add q seconds
+          let m2 ← num.Mag.mul days.away day_seconds
+          let m3 ← num.Mag.add m2 shift.away
+          let away ← instant.natural m3
+          let q1 ← num.Q.sub towards away
+          instant.whole_nanoseconds q1
+    else ok none
+
+/-- [exact::fit::stamp_of]:
+    Source: 'exact/src/fit.rs', lines 1232:0-1246:1 -/
+def fit.stamp_of
+  (date : Option instant.Date) (time : Option instant.Time)
+  (offset : Option instant.Offset) :
+  Result fit.Stamp
+  := do
+  match date with
+  | none => ok fit.Stamp.NotSaid
+  | some date1 =>
+    match time with
+    | none => ok fit.Stamp.NotSaid
+    | some time1 =>
+      match offset with
+      | none => ok fit.Stamp.NotSaid
+      | some offset1 =>
+        let o ← instant.civil date1 time1 offset1
+        match o with
+        | none => ok fit.Stamp.Not
+        | some ns => ok (fit.Stamp.At ns)
+
+/-- [exact::fit::said_count]:
+    Source: 'exact/src/fit.rs', lines 1126:0-1131:1 -/
+def fit.said_count
+  (env : Slice fit.Values) (place : description.CountAt) :
+  Result (Option num.Mag)
+  := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      num.Mag)) v.counts place.at
+  match o with
+  | opt.Opt.None => ok none
+  | opt.Opt.Some value =>
+    let m ← num.Mag.Insts.CoreCloneClone.clone value
+    ok (some m)
+
+/-- [exact::fit::size_of]:
+    Source: 'exact/src/fit.rs', lines 1189:0-1197:1 -/
+def fit.size_of
+  (env : Slice fit.Values) (hours : description.CountAt)
+  (minutes : description.CountAt) :
+  Result (Option fit.Size)
+  := do
+  let o ← fit.said_count env hours
+  match o with
+  | none => ok none
+  | some hours1 =>
+    let o1 ← fit.said_count env minutes
+    match o1 with
+    | none => ok none
+    | some minutes1 => ok (some { hours := hours1, minutes := minutes1 })
+
+/-- [exact::fit::said_direction]:
+    Source: 'exact/src/fit.rs', lines 1142:0-1147:1 -/
+def fit.said_direction
+  (env : Slice fit.Values) (place : description.DirectionAt) :
+  Result (Option description.Direction)
+  := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt
+      description.Direction)) v.directions place.at
+  match o with
+  | opt.Opt.None => ok none
+  | opt.Opt.Some value => ok (some value)
+
+/-- [exact::fit::offset_of]:
+    Source: 'exact/src/fit.rs', lines 1201:0-1229:1 -/
+def fit.offset_of
+  (env : Slice fit.Values) («from» : description.OffsetFrom) :
+  Result (Option instant.Offset)
+  := do
+  match «from» with
+  | description.OffsetFrom.Stated offset =>
+    let o ← instant.Offset.Insts.CoreCloneClone.clone offset
+    ok (some o)
+  | description.OffsetFrom.Message direction hours minutes =>
+    let o ← fit.said_direction env direction
+    match o with
+    | none => ok none
+    | some direction1 =>
+      match direction1 with
+      | description.Direction.Universal => ok (some instant.Offset.Universal)
+      | description.Direction.Ahead =>
+        let o1 ← fit.size_of env hours minutes
+        match o1 with
+        | none => ok none
+        | some size => ok (some (instant.Offset.Ahead size.hours size.minutes))
+      | description.Direction.Behind =>
+        let o1 ← fit.size_of env hours minutes
+        match o1 with
+        | none => ok none
+        | some size =>
+          ok (some (instant.Offset.Behind size.hours size.minutes))
+
+/-- [exact::fit::said_number]:
+    Source: 'exact/src/fit.rs', lines 1134:0-1139:1 -/
+def fit.said_number
+  (env : Slice fit.Values) (place : description.NumberAt) :
+  Result (Option num.Q)
+  := do
+  let v ← fit.group_at env place.out
+  let o ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice (opt.Opt num.Q))
+      v.numbers place.at
+  match o with
+  | opt.Opt.None => ok none
+  | opt.Opt.Some value =>
+    let q ← num.Q.Insts.CoreCloneClone.clone value
+    ok (some q)
+
+/-- [exact::fit::time_of]:
+    Source: 'exact/src/fit.rs', lines 1164:0-1181:1 -/
+def fit.time_of
+  (env : Slice fit.Values) (hour : description.CountAt)
+  (minute : description.CountAt) (second : description.NumberAt) :
+  Result (Option instant.Time)
+  := do
+  let o ← fit.said_count env hour
+  match o with
+  | none => ok none
+  | some hour1 =>
+    let o1 ← fit.said_count env minute
+    match o1 with
+    | none => ok none
+    | some minute1 =>
+      let o2 ← fit.said_number env second
+      match o2 with
+      | none => ok none
+      | some second1 =>
+        ok (some (instant.Time.At
+          { hour := hour1, minute := minute1, second := second1 }))
+
+/-- [exact::fit::date_of]:
+    Source: 'exact/src/fit.rs', lines 1150:0-1161:1 -/
+def fit.date_of
+  (env : Slice fit.Values) (year : description.CountAt)
+  (month : description.CountAt) (day : description.CountAt) :
+  Result (Option instant.Date)
+  := do
+  let o ← fit.said_count env year
+  match o with
+  | none => ok none
+  | some year1 =>
+    let o1 ← fit.said_count env month
+    match o1 with
+    | none => ok none
+    | some month1 =>
+      let o2 ← fit.said_count env day
+      match o2 with
+      | none => ok none
+      | some day1 => ok (some { year := year1, month := month1, day := day1 })
+
+/-- [exact::fit::stamp]:
+    Source: 'exact/src/fit.rs', lines 1248:0-1281:1 -/
+def fit.stamp
+  (made : description.Made) (env : Slice fit.Values) : Result fit.Stamp := do
+  match made with
+  | description.Made.Count count step =>
+    let o ← fit.said_number env count
+    match o with
+    | none => ok fit.Stamp.NotSaid
+    | some value =>
+      let o1 ← instant.counted value step
+      match o1 with
+      | none => ok fit.Stamp.Not
+      | some ns => ok (fit.Stamp.At ns)
+  | description.Made.Date year month day offset =>
+    let o ← fit.date_of env year month day
+    let o1 ← fit.offset_of env offset
+    fit.stamp_of o (some instant.Time.StartOfDay) o1
+  | description.Made.DateTime year month day hour minute second offset =>
+    let o ← fit.date_of env year month day
+    let o1 ← fit.time_of env hour minute second
+    let o2 ← fit.offset_of env offset
+    fit.stamp_of o o1 o2
+
+/-- [exact::fit::and_instant]:
+    Source: 'exact/src/fit.rs', lines 1296:0-1319:1 -/
+def fit.and_instant
+  (so_far : fit.Instants) (described : description.Instant)
+  (env : Slice fit.Values) :
+  Result fit.Instants
+  := do
+  match so_far with
+  | fit.Instants.So made =>
+    let s ← fit.stamp described.made env
+    match s with
+    | fit.Stamp.At ns =>
+      let c ← fit.clock_of described.clock
+      let p ←
+        instant.Precision.Insts.CoreCloneClone.clone described.precision
+      let ui ← instant.UtcInstant.on c ns p
+      let made1 ← alloc.vec.Vec.push made (opt.Opt.Some ui)
+      ok (fit.Instants.So made1)
+    | fit.Stamp.NotSaid =>
+      let made1 ← alloc.vec.Vec.push made opt.Opt.None
+      ok (fit.Instants.So made1)
+    | fit.Stamp.Not => ok fit.Instants.Not
+  | fit.Instants.Not => ok fit.Instants.Not
+
+/-- [exact::fit::instants_of]: loop body 0:
+    Source: 'exact/src/fit.rs', lines 1324:4-1327:5 -/
+@[rust_loop_body]
+def fit.instants_of_loop.body
+  (instants : Slice description.Instant) (env : Slice fit.Values)
+  (so_far : fit.Instants) (i : Std.Usize) :
+  Result (ControlFlow (fit.Instants × Std.Usize) fit.Instants)
+  := do
+  let i1 := Slice.len instants
+  if i < i1
+  then
+    let i2 ← Slice.index_usize instants i
+    let so_far1 ← fit.and_instant so_far i2 env
+    let i3 ← i + 1#usize
+    ok (cont (so_far1, i3))
+  else ok (done so_far)
+
+/-- [exact::fit::instants_of]: loop 0:
+    Source: 'exact/src/fit.rs', lines 1324:4-1327:5 -/
+@[rust_loop]
+def fit.instants_of_loop
+  (instants : Slice description.Instant) (env : Slice fit.Values)
+  (so_far : fit.Instants) (i : Std.Usize) :
+  Result fit.Instants
+  := do
+  loop
+    (fun (so_far1, i1) => fit.instants_of_loop.body instants env so_far1 i1)
+    (so_far, i)
+
+/-- [exact::fit::instants_of]:
+    Source: 'exact/src/fit.rs', lines 1321:0-1329:1 -/
+@[reducible]
+def fit.instants_of
+  (instants : Slice description.Instant) (env : Slice fit.Values) :
+  Result fit.Instants
+  := do
+  fit.instants_of_loop instants env (fit.Instants.So (alloc.vec.Vec.new
+    (opt.Opt instant.UtcInstant))) 0#usize
+
+mutual
+
+/-- [exact::fit::and_made]:
+    Source: 'exact/src/fit.rs', lines 1338:0-1355:1 -/
+def fit.and_made
+  (so_far : Option (alloc.vec.Vec fit.Scope)) (element : fit.Walking)
+  (instants : Slice description.Instant) (around : Slice fit.Values) :
+  Result (Option (alloc.vec.Vec fit.Scope))
+  := do
+  match so_far with
+  | none => ok none
+  | some scopes =>
+    let o ← fit.made element instants around
+    match o with
+    | none => ok none
+    | some scope =>
+      let scopes1 ← alloc.vec.Vec.push scopes scope
+      ok (some scopes1)
+partial_fixpoint
+
+/-- [exact::fit::elements_made]:
+    Source: 'exact/src/fit.rs', lines 1357:0-1363:1 -/
+def fit.elements_made
+  (elements : alloc.vec.Vec fit.Walking) (instants : Slice description.Instant)
+  (around : Slice fit.Values) :
+  Result (Option (alloc.vec.Vec fit.Scope))
+  := do
+  let ii ← alloc.vec.IntoIteratorVec.into_iter elements
+  fit.rest_made ii instants around (some (alloc.vec.Vec.new fit.Scope))
+partial_fixpoint
+
+/-- [exact::fit::rest_made]:
+    Source: 'exact/src/fit.rs', lines 1366:0-1382:1 -/
+def fit.rest_made
+  (elements : alloc.vec.into_iter.IntoIter fit.Walking)
+  (instants : Slice description.Instant) (around : Slice fit.Values)
+  (so_far : Option (alloc.vec.Vec fit.Scope)) :
+  Result (Option (alloc.vec.Vec fit.Scope))
+  := do
+  let (o, elements1) ← alloc.vec.into_iter.IteratorIntoIter.next elements
+  match o with
+  | none => ok so_far
+  | some element =>
+    let o1 ← fit.and_made so_far element instants around
+    fit.rest_made elements1 instants around o1
+partial_fixpoint
+
+/-- [exact::fit::and_list]:
+    Source: 'exact/src/fit.rs', lines 1385:0-1411:1 -/
+def fit.and_list
+  (so_far : Option (alloc.vec.Vec (opt.Opt (alloc.vec.Vec fit.Scope))))
+  (list : fit.WalkedList) (around : Slice fit.Values) :
+  Result (Option (alloc.vec.Vec (opt.Opt (alloc.vec.Vec fit.Scope))))
+  := do
+  match so_far with
+  | none => ok none
+  | some lists =>
+    match list.elements with
+    | opt.Opt.None =>
+      let lists1 ← alloc.vec.Vec.push lists opt.Opt.None
+      ok (some lists1)
+    | opt.Opt.Some value =>
+      let s := alloc.vec.Vec.deref list.instants
+      let o ← fit.elements_made value s around
+      match o with
+      | none => ok none
+      | some scopes =>
+        let lists1 ← alloc.vec.Vec.push lists (opt.Opt.Some scopes)
+        ok (some lists1)
+partial_fixpoint
+
+/-- [exact::fit::lists_made]:
+    Source: 'exact/src/fit.rs', lines 1413:0-1415:1 -/
+def fit.lists_made
+  (lists : alloc.vec.Vec fit.WalkedList) (around : Slice fit.Values) :
+  Result (Option (alloc.vec.Vec (opt.Opt (alloc.vec.Vec fit.Scope))))
+  := do
+  let ii ← alloc.vec.IntoIteratorVec.into_iter lists
+  fit.rest_of_lists ii around (some (alloc.vec.Vec.new (opt.Opt (alloc.vec.Vec
+    fit.Scope))))
+partial_fixpoint
+
+/-- [exact::fit::rest_of_lists]:
+    Source: 'exact/src/fit.rs', lines 1418:0-1428:1 -/
+def fit.rest_of_lists
+  (lists : alloc.vec.into_iter.IntoIter fit.WalkedList)
+  (around : Slice fit.Values)
+  (so_far : Option (alloc.vec.Vec (opt.Opt (alloc.vec.Vec fit.Scope)))) :
+  Result (Option (alloc.vec.Vec (opt.Opt (alloc.vec.Vec fit.Scope))))
+  := do
+  let (o, lists1) ← alloc.vec.into_iter.IteratorIntoIter.next lists
+  match o with
+  | none => ok so_far
+  | some list =>
+    let o1 ← fit.and_list so_far list around
+    fit.rest_of_lists lists1 around o1
+partial_fixpoint
+
+/-- [exact::fit::made]:
+    Source: 'exact/src/fit.rs', lines 1432:0-1446:1 -/
+def fit.made
+  (walking : fit.Walking) (instants : Slice description.Instant)
+  (around : Slice fit.Values) :
+  Result (Option fit.Scope)
+  := do
+  let env ← fit.within around walking.values
+  let s := alloc.vec.Vec.deref env
+  let i ← fit.instants_of instants s
+  match i with
+  | fit.Instants.So own =>
+    let values ← fit.with_instants walking.values own
+    let env1 ← fit.within around values
+    let s1 := alloc.vec.Vec.deref env1
+    let o ← fit.lists_made walking.lists s1
+    match o with
+    | none => ok none
+    | some lists => ok (some (fit.Scope.mk values lists))
+  | fit.Instants.Not => ok none
+partial_fixpoint
+
+end
+
+/-- [exact::tree::seen]:
+    Source: 'exact/src/tree.rs', lines 71:0-80:1 -/
+def tree.seen
+  (met : tree.Met) (place : Std.Usize) (under : Bool) : Result tree.Met := do
+  if under
+  then
+    match met with
+    | tree.Met.Never => ok (tree.Met.Once place)
+    | tree.Met.Once _ => ok tree.Met.Twice
+    | tree.Met.Twice => ok tree.Met.Twice
+  else ok met
+
+/-- [exact::tree::held_under]: loop body 0:
+    Source: 'exact/src/tree.rs', lines 86:4-90:5
+    Visibility: public -/
+@[rust_loop_body]
+def tree.held_under_loop.body
+  (members : Slice tree.Member) (key : Slice Std.U8) (met : tree.Met)
+  (i : Std.Usize) :
+  Result (ControlFlow (tree.Met × Std.Usize) tree.Met)
+  := do
+  let i1 := Slice.len members
+  if i < i1
+  then
+    let m ← Slice.index_usize members i
+    let under ← text.Text.is m.key key
+    let met1 ← tree.seen met i under
+    let i2 ← i + 1#usize
+    ok (cont (met1, i2))
+  else ok (done met)
+
+/-- [exact::tree::held_under]: loop 0:
+    Source: 'exact/src/tree.rs', lines 86:4-90:5
+    Visibility: public -/
+@[rust_loop]
+def tree.held_under_loop
+  (members : Slice tree.Member) (key : Slice Std.U8) (met : tree.Met)
+  (i : Std.Usize) :
+  Result tree.Met
+  := do
+  loop
+    (fun (met1, i1) => tree.held_under_loop.body members key met1 i1)
+    (met, i)
+
+/-- [exact::tree::held_under]:
+    Source: 'exact/src/tree.rs', lines 83:0-98:1
+    Visibility: public -/
+def tree.held_under
+  (members : Slice tree.Member) (key : Slice Std.U8) : Result tree.Held := do
+  let met ← tree.held_under_loop members key tree.Met.Never 0#usize
+  match met with
+  | tree.Met.Never => ok tree.Held.Never
+  | tree.Met.Once place =>
+    let m ← Slice.index_usize members place
+    ok (tree.Held.Once m.value)
+  | tree.Met.Twice => ok tree.Held.Twice
+
+/-- [exact::fit::written_bytes]:
+    Source: 'exact/src/fit.rs', lines 306:0-321:1 -/
+def fit.written_bytes
+  (written : description.Written) (node : tree.Node) :
+  Result (Option (Slice Std.U8))
+  := do
+  match node with
+  | tree.Node.Object _ => ok none
+  | tree.Node.Array _ => ok none
+  | tree.Node.Text bytes =>
+    match written with
+    | description.Written.Number => ok none
+    | description.Written.Text =>
+      let s ← text.Text.impl.bytes bytes
+      ok (some s)
+    | description.Written.Either =>
+      let s ← text.Text.impl.bytes bytes
+      ok (some s)
+  | tree.Node.Number bytes =>
+    match written with
+    | description.Written.Number =>
+      let s ← text.Text.impl.bytes bytes
+      ok (some s)
+    | description.Written.Text => ok none
+    | description.Written.Either =>
+      let s ← text.Text.impl.bytes bytes
+      ok (some s)
+  | tree.Node.Flag _ => ok none
+  | tree.Node.Null => ok none
+
+/-- [exact::fit::numeral]:
+    Source: 'exact/src/fit.rs', lines 324:0-329:1 -/
+def fit.numeral
+  (written : description.Written) (exponents : decimal.Exponents)
+  (node : tree.Node) :
+  Result (Option num.Q)
+  := do
+  let o ← fit.written_bytes written node
+  match o with
+  | none => ok none
+  | some bytes => decimal.read bytes exponents
+
+/-- [exact::fit::is_of_form]:
+    Source: 'exact/src/fit.rs', lines 1040:0-1061:1 -/
+def fit.is_of_form
+  (form : description.Form) (node : tree.Node) : Result Bool := do
+  match form with
+  | description.Form.Any => ok true
+  | description.Form.Text =>
+    match node with
+    | tree.Node.Object _ => ok false
+    | tree.Node.Array _ => ok false
+    | tree.Node.Text _ => ok true
+    | tree.Node.Number _ => ok false
+    | tree.Node.Flag _ => ok false
+    | tree.Node.Null => ok false
+  | description.Form.Numeral written exponents =>
+    let o ← fit.numeral written exponents node
+    ok (core.option.Option.is_some o)
+  | description.Form.Flag =>
+    match node with
+    | tree.Node.Object _ => ok false
+    | tree.Node.Array _ => ok false
+    | tree.Node.Text _ => ok false
+    | tree.Node.Number _ => ok false
+    | tree.Node.Flag _ => ok true
+    | tree.Node.Null => ok false
+
+/-- [exact::fit::not_here]:
+    Source: 'exact/src/fit.rs', lines 265:0-267:1 -/
+def fit.not_here : Result fit.Walked := do
+  ok (fit.Walked.Not (alloc.vec.Vec.new tree.Segment))
+
+/-- [exact::fit::fit_not_held]:
+    Source: 'exact/src/fit.rs', lines 1064:0-1070:1 -/
+def fit.fit_not_held
+  (form : description.Form) (node : tree.Node) (walking : fit.Walking) :
+  Result fit.Walked
+  := do
+  let b ← fit.is_of_form form node
+  if b
+  then ok (fit.Walked.As walking)
+  else fit.not_here
+
+/-- [exact::fit::held_once]:
+    Source: 'exact/src/fit.rs', lines 915:0-920:1 -/
+def fit.held_once
+  (members : Slice tree.Member) (member : tree.Member) : Result Bool := do
+  let s ← text.Text.impl.bytes member.key
+  let h ← tree.held_under members s
+  match h with
+  | tree.Held.Never => ok false
+  | tree.Held.Once _ => ok true
+  | tree.Held.Twice => ok false
+
+/-- [exact::fit::either]:
+    Source: 'exact/src/fit.rs', lines 796:0-802:1 -/
+def fit.either (left : Bool) (right : Bool) : Result Bool := do
+  if left
+  then ok true
+  else ok right
+
+/-- [exact::fit::has_key]: loop body 0:
+    Source: 'exact/src/fit.rs', lines 808:4-812:5 -/
+@[rust_loop_body]
+def fit.has_key_loop.body
+  (parts : Slice description.Part) (key : Slice Std.U8) (found : Bool)
+  (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len parts
+  if i < i1
+  then
+    let p ← Slice.index_usize parts i
+    let t ← description.Part.key p
+    let is_it ← text.Text.is t key
+    let found1 ← fit.either found is_it
+    let i2 ← i + 1#usize
+    ok (cont (found1, i2))
+  else ok (done found)
+
+/-- [exact::fit::has_key]: loop 0:
+    Source: 'exact/src/fit.rs', lines 808:4-812:5 -/
+@[rust_loop]
+def fit.has_key_loop
+  (parts : Slice description.Part) (key : Slice Std.U8) (found : Bool)
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (found1, i1) => fit.has_key_loop.body parts key found1 i1)
+    (found, i)
+
+/-- [exact::fit::has_key]:
+    Source: 'exact/src/fit.rs', lines 805:0-814:1 -/
+@[reducible]
+def fit.has_key
+  (parts : Slice description.Part) (key : Slice Std.U8) : Result Bool := do
+  fit.has_key_loop parts key false 0#usize
+
+/-- [exact::fit::under_key]:
+    Source: 'exact/src/fit.rs', lines 270:0-279:1 -/
+def fit.under_key
+  (walked : fit.Walked) (key : text.Text) : Result fit.Walked := do
+  match walked with
+  | fit.Walked.As _ => ok walked
+  | fit.Walked.Not place =>
+    let t ← text.Text.Insts.CoreCloneClone.clone key
+    let place1 ← alloc.vec.Vec.push place (tree.Segment.Key t)
+    ok (fit.Walked.Not place1)
+
+/-- [exact::fit::and_described]:
+    Source: 'exact/src/fit.rs', lines 817:0-828:1 -/
+def fit.and_described
+  (so_far : fit.Walked) (member : tree.Member) (parts : Slice description.Part)
+  :
+  Result fit.Walked
+  := do
+  match so_far with
+  | fit.Walked.As _ =>
+    let s ← text.Text.impl.bytes member.key
+    let b ← fit.has_key parts s
+    if b
+    then ok so_far
+    else let w ← fit.not_here
+         fit.under_key w member.key
+  | fit.Walked.Not _ => ok so_far
+
+/-- [exact::fit::and_no_other]: loop body 0:
+    Source: 'exact/src/fit.rs', lines 834:4-837:5 -/
+@[rust_loop_body]
+def fit.and_no_other_loop.body
+  (parts : Slice description.Part) (held : Slice tree.Member)
+  (so_far : fit.Walked) (j : Std.Usize) :
+  Result (ControlFlow (fit.Walked × Std.Usize) fit.Walked)
+  := do
+  let i := Slice.len held
+  if j < i
+  then
+    let m ← Slice.index_usize held j
+    let so_far1 ← fit.and_described so_far m parts
+    let j1 ← j + 1#usize
+    ok (cont (so_far1, j1))
+  else ok (done so_far)
+
+/-- [exact::fit::and_no_other]: loop 0:
+    Source: 'exact/src/fit.rs', lines 834:4-837:5 -/
+@[rust_loop]
+def fit.and_no_other_loop
+  (parts : Slice description.Part) (held : Slice tree.Member)
+  (so_far : fit.Walked) (j : Std.Usize) :
+  Result fit.Walked
+  := do
+  loop
+    (fun (so_far1, j1) => fit.and_no_other_loop.body parts held so_far1 j1)
+    (so_far, j)
+
+/-- [exact::fit::and_no_other]:
+    Source: 'exact/src/fit.rs', lines 831:0-839:1 -/
+@[reducible]
+def fit.and_no_other
+  (walked : fit.Walked) (parts : Slice description.Part)
+  (held : Slice tree.Member) :
+  Result fit.Walked
+  := do
+  fit.and_no_other_loop parts held walked 0#usize
+
+/-- [exact::fit::may_be_left_out]:
+    Source: 'exact/src/fit.rs', lines 705:0-710:1 -/
+def fit.may_be_left_out (presence : description.Presence) : Result Bool := do
+  match presence with
+  | description.Presence.Always => ok false
+  | description.Presence.MayBeLeftOut => ok true
+  | description.Presence.MayBeNull => ok false
+  | description.Presence.MayBeLeftOutOrNull => ok true
+
+/-- [exact::fit::with_digest]:
+    Source: 'exact/src/fit.rs', lines 235:0-239:1 -/
+def fit.with_digest
+  (walking : fit.Walking) (value : opt.Opt schema.Digest) :
+  Result fit.Walking
+  := do
+  let v ← alloc.vec.Vec.push walking.values.digests value
+  ok (fit.Walking.mk { walking.values with digests := v } walking.lists)
+
+/-- [exact::fit::with_direction]:
+    Source: 'exact/src/fit.rs', lines 229:0-233:1 -/
+def fit.with_direction
+  (walking : fit.Walking) (value : opt.Opt description.Direction) :
+  Result fit.Walking
+  := do
+  let v ← alloc.vec.Vec.push walking.values.directions value
+  ok (fit.Walking.mk { walking.values with directions := v } walking.lists)
+
+/-- [exact::fit::with_basis]:
+    Source: 'exact/src/fit.rs', lines 223:0-227:1 -/
+def fit.with_basis
+  (walking : fit.Walking) (value : opt.Opt history.FixBasis) :
+  Result fit.Walking
+  := do
+  let v ← alloc.vec.Vec.push walking.values.bases value
+  ok (fit.Walking.mk { walking.values with bases := v } walking.lists)
+
+/-- [exact::fit::with_side]:
+    Source: 'exact/src/fit.rs', lines 217:0-221:1 -/
+def fit.with_side
+  (walking : fit.Walking) (value : opt.Opt history.Side) :
+  Result fit.Walking
+  := do
+  let v ← alloc.vec.Vec.push walking.values.sides value
+  ok (fit.Walking.mk { walking.values with sides := v } walking.lists)
+
+/-- [exact::fit::with_flag]:
+    Source: 'exact/src/fit.rs', lines 211:0-215:1 -/
+def fit.with_flag
+  (walking : fit.Walking) (value : opt.Opt Bool) : Result fit.Walking := do
+  let v ← alloc.vec.Vec.push walking.values.flags value
+  ok (fit.Walking.mk { walking.values with flags := v } walking.lists)
+
+/-- [exact::fit::with_text]:
+    Source: 'exact/src/fit.rs', lines 205:0-209:1 -/
+def fit.with_text
+  (walking : fit.Walking) (value : opt.Opt text.Text) :
+  Result fit.Walking
+  := do
+  let v ← alloc.vec.Vec.push walking.values.texts value
+  ok (fit.Walking.mk { walking.values with texts := v } walking.lists)
+
+/-- [exact::fit::with_count]:
+    Source: 'exact/src/fit.rs', lines 199:0-203:1 -/
+def fit.with_count
+  (walking : fit.Walking) (value : opt.Opt num.Mag) : Result fit.Walking := do
+  let v ← alloc.vec.Vec.push walking.values.counts value
+  ok (fit.Walking.mk { walking.values with counts := v } walking.lists)
+
+/-- [exact::fit::with_number]:
+    Source: 'exact/src/fit.rs', lines 193:0-197:1 -/
+def fit.with_number
+  (walking : fit.Walking) (value : opt.Opt num.Q) : Result fit.Walking := do
+  let v ← alloc.vec.Vec.push walking.values.numbers value
+  ok (fit.Walking.mk { walking.values with numbers := v } walking.lists)
+
+/-- [exact::fit::with_key]:
+    Source: 'exact/src/fit.rs', lines 187:0-191:1 -/
+def fit.with_key
+  (walking : fit.Walking) (value : opt.Opt name.Scoped) :
+  Result fit.Walking
+  := do
+  let v ← alloc.vec.Vec.push walking.values.keys value
+  ok (fit.Walking.mk { walking.values with keys := v } walking.lists)
+
+/-- [exact::fit::unsaid_reading]:
+    Source: 'exact/src/fit.rs', lines 621:0-649:1 -/
+def fit.unsaid_reading
+  (kind : description.Binding) (walking : fit.Walking) :
+  Result fit.Walking
+  := do
+  match kind with
+  | description.Binding.Key _ _ => fit.with_key walking opt.Opt.None
+  | description.Binding.Number _ _ _ _ => fit.with_number walking opt.Opt.None
+  | description.Binding.Count _ _ => fit.with_count walking opt.Opt.None
+  | description.Binding.Text => fit.with_text walking opt.Opt.None
+  | description.Binding.Flag => fit.with_flag walking opt.Opt.None
+  | description.Binding.Digest => fit.with_digest walking opt.Opt.None
+  | description.Binding.KeyOf _ _ => fit.with_key walking opt.Opt.None
+  | description.Binding.CountOf _ => fit.with_count walking opt.Opt.None
+  | description.Binding.FlagOf _ => fit.with_flag walking opt.Opt.None
+  | description.Binding.SideOf _ => fit.with_side walking opt.Opt.None
+  | description.Binding.BasisOf _ => fit.with_basis walking opt.Opt.None
+  | description.Binding.DirectionOf _ =>
+    fit.with_direction walking opt.Opt.None
+
+/-- [exact::fit::unsaid_token]: loop body 0:
+    Source: 'exact/src/fit.rs', lines 597:4-600:5 -/
+@[rust_loop_body]
+def fit.unsaid_token_loop.body
+  (also : Slice description.Binding) (walking : fit.Walking) (i : Std.Usize) :
+  Result (ControlFlow (fit.Walking × Std.Usize) fit.Walking)
+  := do
+  let i1 := Slice.len also
+  if i < i1
+  then
+    let b ← Slice.index_usize also i
+    let walking1 ← fit.unsaid_reading b walking
+    let i2 ← i + 1#usize
+    ok (cont (walking1, i2))
+  else ok (done walking)
+
+/-- [exact::fit::unsaid_token]: loop 0:
+    Source: 'exact/src/fit.rs', lines 597:4-600:5 -/
+@[rust_loop]
+def fit.unsaid_token_loop
+  (also : Slice description.Binding) (walking : fit.Walking) (i : Std.Usize) :
+  Result fit.Walking
+  := do
+  loop
+    (fun (walking1, i1) => fit.unsaid_token_loop.body also walking1 i1)
+    (walking, i)
+
+/-- [exact::fit::unsaid_token]:
+    Source: 'exact/src/fit.rs', lines 594:0-602:1 -/
+def fit.unsaid_token
+  (read : description.Binding) (also : Slice description.Binding)
+  (walking : fit.Walking) :
+  Result fit.Walking
+  := do
+  let walking1 ← fit.unsaid_reading read walking
+  fit.unsaid_token_loop also walking1 0#usize
+
+/-- [exact::fit::copied_instants]: loop body 0:
+    Source: 'exact/src/fit.rs', lines 244:4-247:5 -/
+@[rust_loop_body]
+def fit.copied_instants_loop.body
+  (instants : Slice description.Instant)
+  (out : alloc.vec.Vec description.Instant) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec description.Instant) × Std.Usize)
+    (alloc.vec.Vec description.Instant))
+  := do
+  let i1 := Slice.len instants
+  if i < i1
+  then
+    let i2 ← Slice.index_usize instants i
+    let i3 ← description.Instant.Insts.CoreCloneClone.clone i2
+    let out1 ← alloc.vec.Vec.push out i3
+    let i4 ← i + 1#usize
+    ok (cont (out1, i4))
+  else ok (done out)
+
+/-- [exact::fit::copied_instants]: loop 0:
+    Source: 'exact/src/fit.rs', lines 244:4-247:5 -/
+@[rust_loop]
+def fit.copied_instants_loop
+  (instants : Slice description.Instant)
+  (out : alloc.vec.Vec description.Instant) (i : Std.Usize) :
+  Result (alloc.vec.Vec description.Instant)
+  := do
+  loop
+    (fun (out1, i1) => fit.copied_instants_loop.body instants out1 i1)
+    (out, i)
+
+/-- [exact::fit::copied_instants]:
+    Source: 'exact/src/fit.rs', lines 241:0-249:1 -/
+@[reducible]
+def fit.copied_instants
+  (instants : Slice description.Instant) :
+  Result (alloc.vec.Vec description.Instant)
+  := do
+  fit.copied_instants_loop instants (alloc.vec.Vec.new description.Instant)
+    0#usize
+
+/-- [exact::fit::with_list]:
+    Source: 'exact/src/fit.rs', lines 252:0-259:1 -/
+def fit.with_list
+  (walking : fit.Walking) (element : description.Group)
+  (elements : opt.Opt (alloc.vec.Vec fit.Walking)) :
+  Result fit.Walking
+  := do
+  let s := alloc.vec.Vec.deref element.instants
+  let v ← fit.copied_instants s
+  let v1 ← alloc.vec.Vec.push walking.lists (fit.WalkedList.mk v elements)
+  ok (fit.Walking.mk walking.values v1)
+
+mutual
+
+/-- [exact::fit::unsaid]:
+    Source: 'exact/src/fit.rs', lines 653:0-669:1 -/
+def fit.unsaid
+  (shape : description.Shape) (walking : fit.Walking) :
+  Result fit.Walking
+  := do
+  match shape with
+  | description.Shape.Object members _ =>
+    let s := alloc.vec.Vec.deref members
+    fit.unsaid_members s 0#usize walking
+  | description.Shape.List element =>
+    fit.with_list walking element opt.Opt.None
+  | description.Shape.Tuple parts =>
+    let s := alloc.vec.Vec.deref parts
+    fit.unsaid_parts s 0#usize walking
+  | description.Shape.Token read also _ =>
+    let s := alloc.vec.Vec.deref also
+    fit.unsaid_token read s walking
+  | description.Shape.Map _ element =>
+    fit.with_list walking element opt.Opt.None
+  | description.Shape.Telling => ok walking
+  | description.Shape.NotHeld _ => ok walking
+partial_fixpoint
+
+/-- [exact::fit::unsaid_members]:
+    Source: 'exact/src/fit.rs', lines 672:0-678:1 -/
+def fit.unsaid_members
+  (members : Slice description.Part) («from» : Std.Usize)
+  (walking : fit.Walking) :
+  Result fit.Walking
+  := do
+  let i := Slice.len members
+  if «from» < i
+  then
+    let i1 ← «from» + 1#usize
+    let p ← Slice.index_usize members «from»
+    let w ← fit.unsaid_part p walking
+    fit.unsaid_members members i1 w
+  else ok walking
+partial_fixpoint
+
+/-- [exact::fit::unsaid_parts]:
+    Source: 'exact/src/fit.rs', lines 681:0-687:1 -/
+def fit.unsaid_parts
+  (parts : Slice description.Shape) («from» : Std.Usize)
+  (walking : fit.Walking) :
+  Result fit.Walking
+  := do
+  let i := Slice.len parts
+  if «from» < i
+  then
+    let i1 ← «from» + 1#usize
+    let s ← Slice.index_usize parts «from»
+    let w ← fit.unsaid s walking
+    fit.unsaid_parts parts i1 w
+  else ok walking
+partial_fixpoint
+
+/-- [exact::fit::unsaid_part]:
+    Source: 'exact/src/fit.rs', lines 689:0-702:1 -/
+def fit.unsaid_part
+  (part : description.Part) (walking : fit.Walking) : Result fit.Walking := do
+  match part with
+  | description.Part.Of _ _ shape => fit.unsaid shape walking
+  | description.Part.ListOrNone _ element _ =>
+    fit.with_list walking element opt.Opt.None
+partial_fixpoint
+
+end
+
+/-- [exact::fit::bound]:
+    Source: 'exact/src/fit.rs', lines 431:0-433:1 -/
+def fit.bound (walking : fit.Walking) : Result fit.Walked := do
+  ok (fit.Walked.As walking)
+
+/-- [exact::fit::fit_left_out]:
+    Source: 'exact/src/fit.rs', lines 731:0-750:1 -/
+def fit.fit_left_out
+  (part : description.Part) (walking : fit.Walking) : Result fit.Walked := do
+  match part with
+  | description.Part.Of _ presence shape =>
+    let b ← fit.may_be_left_out presence
+    if b
+    then let w ← fit.unsaid shape walking
+         fit.bound w
+    else fit.not_here
+  | description.Part.ListOrNone _ element _ =>
+    let w ←
+      fit.with_list walking element (opt.Opt.Some (alloc.vec.Vec.new
+        fit.Walking))
+    fit.bound w
+
+/-- [exact::fit::is_null]:
+    Source: 'exact/src/fit.rs', lines 719:0-728:1 -/
+def fit.is_null (node : tree.Node) : Result Bool := do
+  match node with
+  | tree.Node.Object _ => ok false
+  | tree.Node.Array _ => ok false
+  | tree.Node.Text _ => ok false
+  | tree.Node.Number _ => ok false
+  | tree.Node.Flag _ => ok false
+  | tree.Node.Null => ok true
+
+/-- [exact::fit::may_be_null]:
+    Source: 'exact/src/fit.rs', lines 712:0-717:1 -/
+def fit.may_be_null (presence : description.Presence) : Result Bool := do
+  match presence with
+  | description.Presence.Always => ok false
+  | description.Presence.MayBeLeftOut => ok false
+  | description.Presence.MayBeNull => ok true
+  | description.Presence.MayBeLeftOutOrNull => ok true
+
+/-- [exact::fit::is_token]:
+    Source: 'exact/src/fit.rs', lines 358:0-396:1 -/
+def fit.is_token
+  (token : description.Token) (node : tree.Node) : Result Bool := do
+  match token with
+  | description.Token.Text bytes =>
+    match node with
+    | tree.Node.Object _ => ok false
+    | tree.Node.Array _ => ok false
+    | tree.Node.Text held =>
+      let s ← text.Text.impl.bytes bytes
+      text.Text.is held s
+    | tree.Node.Number _ => ok false
+    | tree.Node.Flag _ => ok false
+    | tree.Node.Null => ok false
+  | description.Token.Number value =>
+    match node with
+    | tree.Node.Object _ => ok false
+    | tree.Node.Array _ => ok false
+    | tree.Node.Text _ => ok false
+    | tree.Node.Number bytes =>
+      let s ← text.Text.impl.bytes bytes
+      let o ← decimal.read s decimal.Exponents.None
+      match o with
+      | none => ok false
+      | some held => num.Q.Insts.CoreCmpPartialEqQ.eq held value
+    | tree.Node.Flag _ => ok false
+    | tree.Node.Null => ok false
+  | description.Token.Flag value =>
+    match node with
+    | tree.Node.Object _ => ok false
+    | tree.Node.Array _ => ok false
+    | tree.Node.Text _ => ok false
+    | tree.Node.Number _ => ok false
+    | tree.Node.Flag held => ok (held = value)
+    | tree.Node.Null => ok false
+  | description.Token.Null =>
+    match node with
+    | tree.Node.Object _ => ok false
+    | tree.Node.Array _ => ok false
+    | tree.Node.Text _ => ok false
+    | tree.Node.Number _ => ok false
+    | tree.Node.Flag _ => ok false
+    | tree.Node.Null => ok true
+
+/-- [exact::fit::among]: loop body 0:
+    Source: 'exact/src/fit.rs', lines 577:4-581:5 -/
+@[rust_loop_body]
+def fit.among_loop.body
+  (tokens : Slice description.Token) (node : tree.Node) (found : Bool)
+  (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len tokens
+  if i < i1
+  then
+    let t ← Slice.index_usize tokens i
+    let is_it ← fit.is_token t node
+    let found1 ← fit.either found is_it
+    let i2 ← i + 1#usize
+    ok (cont (found1, i2))
+  else ok (done found)
+
+/-- [exact::fit::among]: loop 0:
+    Source: 'exact/src/fit.rs', lines 577:4-581:5 -/
+@[rust_loop]
+def fit.among_loop
+  (tokens : Slice description.Token) (node : tree.Node) (found : Bool)
+  (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (found1, i1) => fit.among_loop.body tokens node found1 i1)
+    (found, i)
+
+/-- [exact::fit::among]:
+    Source: 'exact/src/fit.rs', lines 574:0-583:1 -/
+@[reducible]
+def fit.among
+  (tokens : Slice description.Token) (node : tree.Node) : Result Bool := do
+  fit.among_loop tokens node false 0#usize
+
+/-- [exact::fit::is_unsaid]:
+    Source: 'exact/src/fit.rs', lines 586:0-591:1 -/
+def fit.is_unsaid
+  (sentinels : opt.Opt description.Unsaid) (node : tree.Node) :
+  Result Bool
+  := do
+  match sentinels with
+  | opt.Opt.None => ok false
+  | opt.Opt.Some value =>
+    let s := alloc.vec.Vec.deref value.tokens
+    fit.among s node
+
+/-- [exact::schema::{exact::schema::Digest}::from_bytes]:
+    Source: 'exact/src/schema.rs', lines 41:4-49:5
+    Visibility: public -/
+def schema.Digest.from_bytes
+  (bytes : Slice Std.U8) : Result (Option schema.Digest) := do
+  let i := Slice.len bytes
+  if i = 32#usize
+  then let t ← text.Text.from_bytes bytes
+       ok (some { bytes := t })
+  else ok none
+
+/-- [exact::fit::looked]:
+    Source: 'exact/src/fit.rs', lines 406:0-417:1 -/
+def fit.looked
+  (entry : fit.Entry) (place : Std.Usize) (is_it : Bool) :
+  Result fit.Entry
+  := do
+  match entry with
+  | fit.Entry.NotYet =>
+    if is_it
+    then ok (fit.Entry.At place)
+    else ok fit.Entry.NotYet
+  | fit.Entry.At _ => ok entry
+
+/-- [exact::fit::chosen]: loop body 0:
+    Source: 'exact/src/fit.rs', lines 423:4-427:5 -/
+@[rust_loop_body]
+def fit.chosen_loop.body
+  {S : Type _} (table : Slice (description.Choice S)) (node : tree.Node)
+  (entry : fit.Entry) (i : Std.Usize) :
+  Result (ControlFlow (fit.Entry × Std.Usize) fit.Entry)
+  := do
+  let i1 := Slice.len table
+  if i < i1
+  then
+    let c ← Slice.index_usize table i
+    let is_it ← fit.is_token c.token node
+    let entry1 ← fit.looked entry i is_it
+    let i2 ← i + 1#usize
+    ok (cont (entry1, i2))
+  else ok (done entry)
+
+/-- [exact::fit::chosen]: loop 0:
+    Source: 'exact/src/fit.rs', lines 423:4-427:5 -/
+@[rust_loop]
+def fit.chosen_loop
+  {S : Type _} (table : Slice (description.Choice S)) (node : tree.Node)
+  (entry : fit.Entry) (i : Std.Usize) :
+  Result fit.Entry
+  := do
+  loop
+    (fun (entry1, i1) => fit.chosen_loop.body table node entry1 i1)
+    (entry, i)
+
+/-- [exact::fit::chosen]:
+    Source: 'exact/src/fit.rs', lines 420:0-429:1 -/
+@[reducible]
+def fit.chosen
+  {S : Type _} (table : Slice (description.Choice S)) (node : tree.Node) :
+  Result fit.Entry
+  := do
+  fit.chosen_loop table node fit.Entry.NotYet 0#usize
+
+/-- [exact::fit::natural]:
+    Source: 'exact/src/fit.rs', lines 332:0-346:1 -/
+def fit.natural (value : num.Q) : Result (Option num.Mag) := do
+  match value with
+  | num.Q.Zero => let m ← num.Mag.zero
+                  ok (some m)
+  | num.Q.Of sign size =>
+    match sign with
+    | num.Sign.Pos =>
+      let pm ← num.PosQ.impl.denom size
+      let b ← num.PosMag.is_one pm
+      if b
+      then
+        let pm1 ← num.PosQ.impl.numer size
+        let m ← num.PosMag.as_mag pm1
+        let m1 ← num.Mag.Insts.CoreCloneClone.clone m
+        ok (some m1)
+      else ok none
+    | num.Sign.Neg => ok none
+
+/-- [exact::fit::count]:
+    Source: 'exact/src/fit.rs', lines 349:0-354:1 -/
+def fit.count
+  (written : description.Written) (exponents : decimal.Exponents)
+  (node : tree.Node) :
+  Result (Option num.Mag)
+  := do
+  let o ← fit.numeral written exponents node
+  match o with
+  | none => ok none
+  | some value => fit.natural value
+
+/-- [exact::fit::fit_reading]:
+    Source: 'exact/src/fit.rs', lines 436:0-552:1 -/
+def fit.fit_reading
+  (kind : description.Binding) (node : tree.Node) (walking : fit.Walking) :
+  Result fit.Walked
+  := do
+  match kind with
+  | description.Binding.Key registry written =>
+    let o ← fit.written_bytes written node
+    match o with
+    | none => fit.not_here
+    | some bytes =>
+      let s ← text.Text.impl.bytes registry
+      let s1 ← name.Scoped.of s bytes
+      let w ← fit.with_key walking (opt.Opt.Some s1)
+      fit.bound w
+  | description.Binding.Number written exponents scale _ =>
+    let o ← fit.numeral written exponents node
+    match o with
+    | none => fit.not_here
+    | some value =>
+      let q ← num.Q.scaled value num.Sign.Pos scale
+      let w ← fit.with_number walking (opt.Opt.Some q)
+      fit.bound w
+  | description.Binding.Count written exponents =>
+    let o ← fit.count written exponents node
+    match o with
+    | none => fit.not_here
+    | some value =>
+      let w ← fit.with_count walking (opt.Opt.Some value)
+      fit.bound w
+  | description.Binding.Text =>
+    match node with
+    | tree.Node.Object _ => fit.not_here
+    | tree.Node.Array _ => fit.not_here
+    | tree.Node.Text bytes =>
+      let t ← text.Text.Insts.CoreCloneClone.clone bytes
+      let w ← fit.with_text walking (opt.Opt.Some t)
+      fit.bound w
+    | tree.Node.Number _ => fit.not_here
+    | tree.Node.Flag _ => fit.not_here
+    | tree.Node.Null => fit.not_here
+  | description.Binding.Flag =>
+    match node with
+    | tree.Node.Object _ => fit.not_here
+    | tree.Node.Array _ => fit.not_here
+    | tree.Node.Text _ => fit.not_here
+    | tree.Node.Number _ => fit.not_here
+    | tree.Node.Flag value =>
+      let w ← fit.with_flag walking (opt.Opt.Some value)
+      fit.bound w
+    | tree.Node.Null => fit.not_here
+  | description.Binding.Digest =>
+    match node with
+    | tree.Node.Object _ => fit.not_here
+    | tree.Node.Array _ => fit.not_here
+    | tree.Node.Text bytes =>
+      let s ← text.Text.impl.bytes bytes
+      let o ← schema.Digest.from_bytes s
+      match o with
+      | none => fit.not_here
+      | some digest =>
+        let w ← fit.with_digest walking (opt.Opt.Some digest)
+        fit.bound w
+    | tree.Node.Number _ => fit.not_here
+    | tree.Node.Flag _ => fit.not_here
+    | tree.Node.Null => fit.not_here
+  | description.Binding.KeyOf registry table =>
+    let s := alloc.vec.Vec.deref table
+    let e ← fit.chosen s node
+    match e with
+    | fit.Entry.NotYet => fit.not_here
+    | fit.Entry.At place =>
+      let s1 ← text.Text.impl.bytes registry
+      let c ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          (description.Choice text.Text)) table place
+      let s2 ← text.Text.impl.bytes c.symbol
+      let s3 ← name.Scoped.of s1 s2
+      let w ← fit.with_key walking (opt.Opt.Some s3)
+      fit.bound w
+  | description.Binding.CountOf table =>
+    let s := alloc.vec.Vec.deref table
+    let e ← fit.chosen s node
+    match e with
+    | fit.Entry.NotYet => fit.not_here
+    | fit.Entry.At place =>
+      let c ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          (description.Choice num.Mag)) table place
+      let m ← num.Mag.Insts.CoreCloneClone.clone c.symbol
+      let w ← fit.with_count walking (opt.Opt.Some m)
+      fit.bound w
+  | description.Binding.FlagOf table =>
+    let s := alloc.vec.Vec.deref table
+    let e ← fit.chosen s node
+    match e with
+    | fit.Entry.NotYet => fit.not_here
+    | fit.Entry.At place =>
+      let c ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          (description.Choice Bool)) table place
+      let w ← fit.with_flag walking (opt.Opt.Some c.symbol)
+      fit.bound w
+  | description.Binding.SideOf table =>
+    let s := alloc.vec.Vec.deref table
+    let e ← fit.chosen s node
+    match e with
+    | fit.Entry.NotYet => fit.not_here
+    | fit.Entry.At place =>
+      let c ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          (description.Choice history.Side)) table place
+      let w ← fit.with_side walking (opt.Opt.Some c.symbol)
+      fit.bound w
+  | description.Binding.BasisOf table =>
+    let s := alloc.vec.Vec.deref table
+    let e ← fit.chosen s node
+    match e with
+    | fit.Entry.NotYet => fit.not_here
+    | fit.Entry.At place =>
+      let c ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          (description.Choice history.FixBasis)) table place
+      let w ← fit.with_basis walking (opt.Opt.Some c.symbol)
+      fit.bound w
+  | description.Binding.DirectionOf table =>
+    let s := alloc.vec.Vec.deref table
+    let e ← fit.chosen s node
+    match e with
+    | fit.Entry.NotYet => fit.not_here
+    | fit.Entry.At place =>
+      let c ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          (description.Choice description.Direction)) table place
+      let w ← fit.with_direction walking (opt.Opt.Some c.symbol)
+      fit.bound w
+
+/-- [exact::fit::and_reading]:
+    Source: 'exact/src/fit.rs', lines 555:0-560:1 -/
+def fit.and_reading
+  (so_far : fit.Walked) (kind : description.Binding) (node : tree.Node) :
+  Result fit.Walked
+  := do
+  match so_far with
+  | fit.Walked.As walking => fit.fit_reading kind node walking
+  | fit.Walked.Not _ => ok so_far
+
+/-- [exact::fit::said_token]: loop body 0:
+    Source: 'exact/src/fit.rs', lines 566:4-569:5 -/
+@[rust_loop_body]
+def fit.said_token_loop.body
+  (also : Slice description.Binding) (node : tree.Node) (so_far : fit.Walked)
+  (i : Std.Usize) :
+  Result (ControlFlow (fit.Walked × Std.Usize) fit.Walked)
+  := do
+  let i1 := Slice.len also
+  if i < i1
+  then
+    let b ← Slice.index_usize also i
+    let so_far1 ← fit.and_reading so_far b node
+    let i2 ← i + 1#usize
+    ok (cont (so_far1, i2))
+  else ok (done so_far)
+
+/-- [exact::fit::said_token]: loop 0:
+    Source: 'exact/src/fit.rs', lines 566:4-569:5 -/
+@[rust_loop]
+def fit.said_token_loop
+  (also : Slice description.Binding) (node : tree.Node) (so_far : fit.Walked)
+  (i : Std.Usize) :
+  Result fit.Walked
+  := do
+  loop
+    (fun (so_far1, i1) => fit.said_token_loop.body also node so_far1 i1)
+    (so_far, i)
+
+/-- [exact::fit::said_token]:
+    Source: 'exact/src/fit.rs', lines 563:0-571:1 -/
+def fit.said_token
+  (read : description.Binding) (also : Slice description.Binding)
+  (node : tree.Node) (walking : fit.Walking) :
+  Result fit.Walked
+  := do
+  let so_far ← fit.fit_reading read node walking
+  fit.said_token_loop also node so_far 0#usize
+
+/-- [exact::fit::fit_token]:
+    Source: 'exact/src/fit.rs', lines 606:0-618:1 -/
+def fit.fit_token
+  (read : description.Binding) (also : Slice description.Binding)
+  (sentinels : opt.Opt description.Unsaid) (node : tree.Node)
+  (walking : fit.Walking) :
+  Result fit.Walked
+  := do
+  let b ← fit.is_unsaid sentinels node
+  if b
+  then let w ← fit.unsaid_token read also walking
+       fit.bound w
+  else fit.said_token read also node walking
+
+/-- [exact::fit::at_position]:
+    Source: 'exact/src/fit.rs', lines 283:0-292:1 -/
+def fit.at_position
+  (walked : fit.Walked) (position : Std.Usize) : Result fit.Walked := do
+  match walked with
+  | fit.Walked.As _ => ok walked
+  | fit.Walked.Not place =>
+    let place1 ← alloc.vec.Vec.push place (tree.Segment.Position position)
+    ok (fit.Walked.Not place1)
+
+/-- [exact::fit::nothing_bound]:
+    Source: 'exact/src/fit.rs', lines 167:0-183:1 -/
+def fit.nothing_bound : Result fit.Walking := do
+  ok (fit.Walking.mk
+    {
+      keys := (alloc.vec.Vec.new (opt.Opt name.Scoped)),
+      numbers := (alloc.vec.Vec.new (opt.Opt num.Q)),
+      counts := (alloc.vec.Vec.new (opt.Opt num.Mag)),
+      texts := (alloc.vec.Vec.new (opt.Opt text.Text)),
+      flags := (alloc.vec.Vec.new (opt.Opt Bool)),
+      sides := (alloc.vec.Vec.new (opt.Opt history.Side)),
+      bases := (alloc.vec.Vec.new (opt.Opt history.FixBasis)),
+      directions := (alloc.vec.Vec.new (opt.Opt description.Direction)),
+      digests := (alloc.vec.Vec.new (opt.Opt schema.Digest)),
+      instants := (alloc.vec.Vec.new (opt.Opt instant.UtcInstant))
+    } (alloc.vec.Vec.new fit.WalkedList))
+
+mutual
+
+/-- [exact::fit::fit_held]:
+    Source: 'exact/src/fit.rs', lines 753:0-776:1 -/
+def fit.fit_held
+  (part : description.Part) (value : tree.Node) (walking : fit.Walking) :
+  Result fit.Walked
+  := do
+  match part with
+  | description.Part.Of _ presence shape =>
+    let b ← fit.is_null value
+    if b
+    then
+      let b1 ← fit.may_be_null presence
+      if b1
+      then let w ← fit.unsaid shape walking
+           fit.bound w
+      else fit.fit_onto shape value walking
+    else fit.fit_onto shape value walking
+  | description.Part.ListOrNone _ element _ =>
+    fit.fit_list element value walking
+partial_fixpoint
+
+/-- [exact::fit::fit_keyed]:
+    Source: 'exact/src/fit.rs', lines 780:0-786:1 -/
+def fit.fit_keyed
+  (part : description.Part) (held : Slice tree.Member) (walking : fit.Walking)
+  :
+  Result fit.Walked
+  := do
+  let t ← description.Part.key part
+  let s ← text.Text.impl.bytes t
+  let h ← tree.held_under held s
+  match h with
+  | tree.Held.Never => fit.fit_left_out part walking
+  | tree.Held.Once value => fit.fit_held part value walking
+  | tree.Held.Twice => fit.not_here
+partial_fixpoint
+
+/-- [exact::fit::and_part]:
+    Source: 'exact/src/fit.rs', lines 789:0-794:1 -/
+def fit.and_part
+  (so_far : fit.Walked) (part : description.Part) (held : Slice tree.Member) :
+  Result fit.Walked
+  := do
+  match so_far with
+  | fit.Walked.As walking =>
+    let w ← fit.fit_keyed part held walking
+    let t ← description.Part.key part
+    fit.under_key w t
+  | fit.Walked.Not _ => ok so_far
+partial_fixpoint
+
+/-- [exact::fit::fit_object]:
+    Source: 'exact/src/fit.rs', lines 841:0-852:1 -/
+def fit.fit_object
+  (parts : Slice description.Part) (additional : description.Additional)
+  (held : Slice tree.Member) (walking : fit.Walking) :
+  Result fit.Walked
+  := do
+  let so_far ← fit.fit_parts parts held 0#usize (fit.Walked.As walking)
+  match additional with
+  | description.Additional.Absent => fit.and_no_other so_far parts held
+  | description.Additional.Unread _ => ok so_far
+partial_fixpoint
+
+/-- [exact::fit::fit_parts]:
+    Source: 'exact/src/fit.rs', lines 855:0-861:1 -/
+def fit.fit_parts
+  (parts : Slice description.Part) (held : Slice tree.Member)
+  («from» : Std.Usize) (so_far : fit.Walked) :
+  Result fit.Walked
+  := do
+  let i := Slice.len parts
+  if «from» < i
+  then
+    let i1 ← «from» + 1#usize
+    let p ← Slice.index_usize parts «from»
+    let w ← fit.and_part so_far p held
+    fit.fit_parts parts held i1 w
+  else ok so_far
+partial_fixpoint
+
+/-- [exact::fit::and_element]:
+    Source: 'exact/src/fit.rs', lines 869:0-883:1 -/
+def fit.and_element
+  (so_far : fit.Elements) (element : description.Group) (item : tree.Node)
+  (position : Std.Usize) :
+  Result fit.Elements
+  := do
+  match so_far with
+  | fit.Elements.As groups =>
+    let w ← fit.nothing_bound
+    let w1 ← fit.fit_onto element.shape item w
+    let w2 ← fit.at_position w1 position
+    match w2 with
+    | fit.Walked.As walking =>
+      let groups1 ← alloc.vec.Vec.push groups walking
+      ok (fit.Elements.As groups1)
+    | fit.Walked.Not place => ok (fit.Elements.Not place)
+  | fit.Elements.Not _ => ok so_far
+partial_fixpoint
+
+/-- [exact::fit::elements_from]:
+    Source: 'exact/src/fit.rs', lines 886:0-897:1 -/
+def fit.elements_from
+  (element : description.Group) (items : Slice tree.Node)
+  («from» : Std.Usize) (so_far : fit.Elements) :
+  Result fit.Elements
+  := do
+  let i := Slice.len items
+  if «from» < i
+  then
+    let i1 ← «from» + 1#usize
+    let n ← Slice.index_usize items «from»
+    let e ← fit.and_element so_far element n «from»
+    fit.elements_from element items i1 e
+  else ok so_far
+partial_fixpoint
+
+/-- [exact::fit::fit_elements]:
+    Source: 'exact/src/fit.rs', lines 899:0-904:1 -/
+def fit.fit_elements
+  (element : description.Group) (items : Slice tree.Node)
+  (walking : fit.Walking) :
+  Result fit.Walked
+  := do
+  let e ←
+    fit.elements_from element items 0#usize (fit.Elements.As (alloc.vec.Vec.new
+      fit.Walking))
+  match e with
+  | fit.Elements.As groups =>
+    let w ← fit.with_list walking element (opt.Opt.Some groups)
+    fit.bound w
+  | fit.Elements.Not place => ok (fit.Walked.Not place)
+partial_fixpoint
+
+/-- [exact::fit::and_held]:
+    Source: 'exact/src/fit.rs', lines 907:0-912:1 -/
+def fit.and_held
+  (so_far : fit.Walked) (shape : description.Shape) (value : tree.Node) :
+  Result fit.Walked
+  := do
+  match so_far with
+  | fit.Walked.As walking => fit.fit_onto shape value walking
+  | fit.Walked.Not _ => ok so_far
+partial_fixpoint
+
+/-- [exact::fit::fit_member]:
+    Source: 'exact/src/fit.rs', lines 925:0-941:1 -/
+def fit.fit_member
+  (key : description.Binding) (element : description.Group)
+  (members : Slice tree.Member) (member : tree.Member) :
+  Result fit.Walked
+  := do
+  let b ← fit.held_once members member
+  if b
+  then
+    let t ← text.Text.Insts.CoreCloneClone.clone member.key
+    let w ← fit.nothing_bound
+    let w1 ← fit.fit_reading key (tree.Node.Text t) w
+    let w2 ← fit.and_held w1 element.shape member.value
+    fit.under_key w2 member.key
+  else let w ← fit.not_here
+       fit.under_key w member.key
+partial_fixpoint
+
+/-- [exact::fit::and_member]:
+    Source: 'exact/src/fit.rs', lines 943:0-961:1 -/
+def fit.and_member
+  (so_far : fit.Elements) (key : description.Binding)
+  (element : description.Group) (members : Slice tree.Member)
+  (member : tree.Member) :
+  Result fit.Elements
+  := do
+  match so_far with
+  | fit.Elements.As groups =>
+    let w ← fit.fit_member key element members member
+    match w with
+    | fit.Walked.As walking =>
+      let groups1 ← alloc.vec.Vec.push groups walking
+      ok (fit.Elements.As groups1)
+    | fit.Walked.Not place => ok (fit.Elements.Not place)
+  | fit.Elements.Not _ => ok so_far
+partial_fixpoint
+
+/-- [exact::fit::members_from]:
+    Source: 'exact/src/fit.rs', lines 964:0-982:1 -/
+def fit.members_from
+  (key : description.Binding) (element : description.Group)
+  (members : Slice tree.Member) («from» : Std.Usize) (so_far : fit.Elements)
+  :
+  Result fit.Elements
+  := do
+  let i := Slice.len members
+  if «from» < i
+  then
+    let i1 ← «from» + 1#usize
+    let m ← Slice.index_usize members «from»
+    let e ← fit.and_member so_far key element members m
+    fit.members_from key element members i1 e
+  else ok so_far
+partial_fixpoint
+
+/-- [exact::fit::fit_map]:
+    Source: 'exact/src/fit.rs', lines 984:0-995:1 -/
+def fit.fit_map
+  (key : description.Binding) (element : description.Group)
+  (members : Slice tree.Member) (walking : fit.Walking) :
+  Result fit.Walked
+  := do
+  let e ←
+    fit.members_from key element members 0#usize (fit.Elements.As
+      (alloc.vec.Vec.new fit.Walking))
+  match e with
+  | fit.Elements.As groups =>
+    let w ← fit.with_list walking element (opt.Opt.Some groups)
+    fit.bound w
+  | fit.Elements.Not place => ok (fit.Walked.Not place)
+partial_fixpoint
+
+/-- [exact::fit::fit_list]:
+    Source: 'exact/src/fit.rs', lines 997:0-1006:1 -/
+def fit.fit_list
+  (element : description.Group) (node : tree.Node) (walking : fit.Walking) :
+  Result fit.Walked
+  := do
+  match node with
+  | tree.Node.Object _ => fit.not_here
+  | tree.Node.Array items =>
+    let s := alloc.vec.Vec.deref items
+    fit.fit_elements element s walking
+  | tree.Node.Text _ => fit.not_here
+  | tree.Node.Number _ => fit.not_here
+  | tree.Node.Flag _ => fit.not_here
+  | tree.Node.Null => fit.not_here
+partial_fixpoint
+
+/-- [exact::fit::and_position]:
+    Source: 'exact/src/fit.rs', lines 1009:0-1014:1 -/
+def fit.and_position
+  (so_far : fit.Walked) (part : description.Shape) (item : tree.Node)
+  (position : Std.Usize) :
+  Result fit.Walked
+  := do
+  match so_far with
+  | fit.Walked.As walking =>
+    let w ← fit.fit_onto part item walking
+    fit.at_position w position
+  | fit.Walked.Not _ => ok so_far
+partial_fixpoint
+
+/-- [exact::fit::fit_tuple]:
+    Source: 'exact/src/fit.rs', lines 1016:0-1022:1 -/
+def fit.fit_tuple
+  (parts : Slice description.Shape) (items : Slice tree.Node)
+  (walking : fit.Walking) :
+  Result fit.Walked
+  := do
+  let i := Slice.len items
+  let i1 := Slice.len parts
+  if i = i1
+  then fit.positions_from parts items 0#usize (fit.Walked.As walking)
+  else fit.not_here
+partial_fixpoint
+
+/-- [exact::fit::positions_from]:
+    Source: 'exact/src/fit.rs', lines 1026:0-1037:1 -/
+def fit.positions_from
+  (parts : Slice description.Shape) (items : Slice tree.Node)
+  («from» : Std.Usize) (so_far : fit.Walked) :
+  Result fit.Walked
+  := do
+  let i := Slice.len parts
+  if «from» < i
+  then
+    let i1 ← «from» + 1#usize
+    let s ← Slice.index_usize parts «from»
+    let n ← Slice.index_usize items «from»
+    let w ← fit.and_position so_far s n «from»
+    fit.positions_from parts items i1 w
+  else ok so_far
+partial_fixpoint
+
+/-- [exact::fit::fit_onto]:
+    Source: 'exact/src/fit.rs', lines 1074:0-1112:1 -/
+def fit.fit_onto
+  (shape : description.Shape) (node : tree.Node) (walking : fit.Walking) :
+  Result fit.Walked
+  := do
+  match shape with
+  | description.Shape.Object members additional =>
+    match node with
+    | tree.Node.Object held =>
+      let s := alloc.vec.Vec.deref members
+      let s1 := alloc.vec.Vec.deref held
+      fit.fit_object s additional s1 walking
+    | tree.Node.Array _ => fit.not_here
+    | tree.Node.Text _ => fit.not_here
+    | tree.Node.Number _ => fit.not_here
+    | tree.Node.Flag _ => fit.not_here
+    | tree.Node.Null => fit.not_here
+  | description.Shape.List element => fit.fit_list element node walking
+  | description.Shape.Tuple parts =>
+    match node with
+    | tree.Node.Object _ => fit.not_here
+    | tree.Node.Array items =>
+      let s := alloc.vec.Vec.deref parts
+      let s1 := alloc.vec.Vec.deref items
+      fit.fit_tuple s s1 walking
+    | tree.Node.Text _ => fit.not_here
+    | tree.Node.Number _ => fit.not_here
+    | tree.Node.Flag _ => fit.not_here
+    | tree.Node.Null => fit.not_here
+  | description.Shape.Token read also sentinels =>
+    let s := alloc.vec.Vec.deref also
+    fit.fit_token read s sentinels node walking
+  | description.Shape.Map key element =>
+    match node with
+    | tree.Node.Object members =>
+      let s := alloc.vec.Vec.deref members
+      fit.fit_map key element s walking
+    | tree.Node.Array _ => fit.not_here
+    | tree.Node.Text _ => fit.not_here
+    | tree.Node.Number _ => fit.not_here
+    | tree.Node.Flag _ => fit.not_here
+    | tree.Node.Null => fit.not_here
+  | description.Shape.Telling => ok (fit.Walked.As walking)
+  | description.Shape.NotHeld form => fit.fit_not_held form node walking
+partial_fixpoint
+
+end
+
+/-- [exact::fit::from_the_root]: loop body 0:
+    Source: 'exact/src/fit.rs', lines 298:4-301:5 -/
+@[rust_loop_body]
+def fit.from_the_root_loop.body
+  (outward : Slice tree.Segment) (place : alloc.vec.Vec tree.Segment)
+  (left : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec tree.Segment) × Std.Usize)
+    (alloc.vec.Vec tree.Segment))
+  := do
+  if left > 0#usize
+  then
+    let left1 ← left - 1#usize
+    let s ← Slice.index_usize outward left1
+    let s1 ← tree.Segment.Insts.CoreCloneClone.clone s
+    let place1 ← alloc.vec.Vec.push place s1
+    ok (cont (place1, left1))
+  else ok (done place)
+
+/-- [exact::fit::from_the_root]: loop 0:
+    Source: 'exact/src/fit.rs', lines 298:4-301:5 -/
+@[rust_loop]
+def fit.from_the_root_loop
+  (outward : Slice tree.Segment) (place : alloc.vec.Vec tree.Segment)
+  (left : Std.Usize) :
+  Result (alloc.vec.Vec tree.Segment)
+  := do
+  loop
+    (fun (place1, left1) => fit.from_the_root_loop.body outward place1 left1)
+    (place, left)
+
+/-- [exact::fit::from_the_root]:
+    Source: 'exact/src/fit.rs', lines 295:0-303:1 -/
+def fit.from_the_root
+  (outward : Slice tree.Segment) : Result (alloc.vec.Vec tree.Segment) := do
+  let left := Slice.len outward
+  fit.from_the_root_loop outward (alloc.vec.Vec.new tree.Segment) left
+
+/-- [exact::fit::fit_group]:
+    Source: 'exact/src/fit.rs', lines 1450:0-1463:1 -/
+def fit.fit_group
+  (group : description.Group) (root : tree.Node) : Result fit.Fitted := do
+  let w ← fit.nothing_bound
+  let w1 ← fit.fit_onto group.shape root w
+  match w1 with
+  | fit.Walked.As walking =>
+    let s := alloc.vec.Vec.deref group.instants
+    let s1 := alloc.vec.Vec.deref (alloc.vec.Vec.new fit.Values)
+    let o ← fit.made walking s s1
+    match o with
+    | none => ok (fit.Fitted.Not (alloc.vec.Vec.new tree.Segment))
+    | some scope => ok (fit.Fitted.As scope)
+  | fit.Walked.Not place =>
+    let s := alloc.vec.Vec.deref place
+    let v ← fit.from_the_root s
+    ok (fit.Fitted.Not v)
+
+/-- [exact::fit::fit]:
+    Source: 'exact/src/fit.rs', lines 1468:0-1470:1
+    Visibility: public -/
+def fit.fit (described : row.Row) (root : tree.Node) : Result fit.Fitted := do
+  let d ← row.Row.impl.written described
+  fit.fit_group d.message root
+
+/-- [exact::evidence::of_row]:
+    Source: 'exact/src/evidence.rs', lines 835:0-851:1 -/
+def evidence.of_row
+  (described : row.Row) (index : Std.Usize) (position : num.Mag)
+  (party : name.Party) (root : tree.Node) :
+  Result evidence.Establishes
+  := do
+  let f ← fit.fit described root
+  match f with
+  | fit.Fitted.As scope =>
+    let e ← establish.establish described scope
+    let v ← evidence.stamped e.entries position party
+    ok (evidence.Establishes.What v)
+  | fit.Fitted.Not place =>
+    ok (evidence.Establishes.NotAsDescribed (evidence.Reading.Row index) place)
+
+/-- [exact::tree::{exact::tree::Node}::step]:
+    Source: 'exact/src/tree.rs', lines 119:4-143:5 -/
+def tree.Node.step
+  (self : tree.Node) (segment : tree.Segment) : Result (Option tree.Node) := do
+  match self with
+  | tree.Node.Object members =>
+    match segment with
+    | tree.Segment.Key «name» =>
+      let s := alloc.vec.Vec.deref members
+      let s1 ← text.Text.impl.bytes «name»
+      let h ← tree.held_under s s1
+      match h with
+      | tree.Held.Never => ok none
+      | tree.Held.Once value => ok (some value)
+      | tree.Held.Twice => ok none
+    | tree.Segment.Position _ => ok none
+  | tree.Node.Array items =>
+    match segment with
+    | tree.Segment.Key _ => ok none
+    | tree.Segment.Position position =>
+      let i := alloc.vec.Vec.len items
+      if position < i
+      then
+        let n ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice tree.Node)
+            items position
+        ok (some n)
+      else ok none
+  | tree.Node.Text _ => ok none
+  | tree.Node.Number _ => ok none
+  | tree.Node.Flag _ => ok none
+  | tree.Node.Null => ok none
+
+/-- [exact::tree::{exact::tree::Node}::follow_onward]:
+    Source: 'exact/src/tree.rs', lines 107:4-116:5 -/
+def tree.Node.follow_onward
+  (self : tree.Node) (path : Slice tree.Segment) (done1 : Std.Usize) :
+  Result (Option tree.Node)
+  := do
+  let i := Slice.len path
+  if done1 < i
+  then
+    let s ← Slice.index_usize path done1
+    let o ← tree.Node.step self s
+    match o with
+    | none => ok none
+    | some node =>
+      let i1 ← done1 + 1#usize
+      tree.Node.follow_onward node path i1
+  else ok (some self)
+partial_fixpoint
+
+/-- [exact::tree::{exact::tree::Node}::follow]:
+    Source: 'exact/src/tree.rs', lines 103:4-105:5
+    Visibility: public -/
+def tree.Node.follow
+  (self : tree.Node) (path : Slice tree.Segment) :
+  Result (Option tree.Node)
+  := do
+  tree.Node.follow_onward self path 0#usize
+
+/-- [exact::fit::keyed]:
+    Source: 'exact/src/fit.rs', lines 1514:0-1523:1 -/
+def fit.keyed
+  (so_far : fit.Keyed) (place : Std.Usize) (key : text.Text)
+  (members : Slice tree.Member) :
+  Result fit.Keyed
+  := do
+  let s ← text.Text.impl.bytes key
+  let h ← tree.held_under members s
+  match h with
+  | tree.Held.Never => ok so_far
+  | tree.Held.Once _ =>
+    match so_far with
+    | fit.Keyed.NotYet => ok (fit.Keyed.One place)
+    | fit.Keyed.One _ => ok fit.Keyed.Not
+    | fit.Keyed.Not => ok fit.Keyed.Not
+  | tree.Held.Twice => ok fit.Keyed.Not
+
+/-- [exact::fit::key_among]: loop body 0:
+    Source: 'exact/src/fit.rs', lines 1528:4-1531:5 -/
+@[rust_loop_body]
+def fit.key_among_loop.body
+  (kinds : Slice description.ToldByKey) (members : Slice tree.Member)
+  (so_far : fit.Keyed) (i : Std.Usize) :
+  Result (ControlFlow (fit.Keyed × Std.Usize) fit.Keyed)
+  := do
+  let i1 := Slice.len kinds
+  if i < i1
+  then
+    let tbk ← Slice.index_usize kinds i
+    let so_far1 ← fit.keyed so_far i tbk.key members
+    let i2 ← i + 1#usize
+    ok (cont (so_far1, i2))
+  else ok (done so_far)
+
+/-- [exact::fit::key_among]: loop 0:
+    Source: 'exact/src/fit.rs', lines 1528:4-1531:5 -/
+@[rust_loop]
+def fit.key_among_loop
+  (kinds : Slice description.ToldByKey) (members : Slice tree.Member)
+  (so_far : fit.Keyed) (i : Std.Usize) :
+  Result fit.Keyed
+  := do
+  loop
+    (fun (so_far1, i1) => fit.key_among_loop.body kinds members so_far1 i1)
+    (so_far, i)
+
+/-- [exact::fit::key_among]:
+    Source: 'exact/src/fit.rs', lines 1525:0-1533:1 -/
+@[reducible]
+def fit.key_among
+  (kinds : Slice description.ToldByKey) (members : Slice tree.Member) :
+  Result fit.Keyed
+  := do
+  fit.key_among_loop kinds members fit.Keyed.NotYet 0#usize
+
+/-- [exact::fit::untold]: loop body 0:
+    Source: 'exact/src/fit.rs', lines 1487:4-1490:5 -/
+@[rust_loop_body]
+def fit.untold_loop.body
+  (path : Slice tree.Segment) (place : alloc.vec.Vec tree.Segment)
+  (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec tree.Segment) × Std.Usize)
+    (alloc.vec.Vec tree.Segment))
+  := do
+  let i1 := Slice.len path
+  if i < i1
+  then
+    let s ← Slice.index_usize path i
+    let s1 ← tree.Segment.Insts.CoreCloneClone.clone s
+    let place1 ← alloc.vec.Vec.push place s1
+    let i2 ← i + 1#usize
+    ok (cont (place1, i2))
+  else ok (done place)
+
+/-- [exact::fit::untold]: loop 0:
+    Source: 'exact/src/fit.rs', lines 1487:4-1490:5 -/
+@[rust_loop]
+def fit.untold_loop
+  (path : Slice tree.Segment) (place : alloc.vec.Vec tree.Segment)
+  (i : Std.Usize) :
+  Result (alloc.vec.Vec tree.Segment)
+  := do
+  loop
+    (fun (place1, i1) => fit.untold_loop.body path place1 i1)
+    (place, i)
+
+/-- [exact::fit::untold]:
+    Source: 'exact/src/fit.rs', lines 1484:0-1492:1 -/
+def fit.untold (path : Slice tree.Segment) : Result fit.Kinded := do
+  let place ← fit.untold_loop path (alloc.vec.Vec.new tree.Segment) 0#usize
+  ok (fit.Kinded.Not place)
+
+/-- [exact::fit::kind_among]: loop body 0:
+    Source: 'exact/src/fit.rs', lines 1475:4-1479:5 -/
+@[rust_loop_body]
+def fit.kind_among_loop.body
+  (kinds : Slice description.Told) (node : tree.Node) (entry : fit.Entry)
+  (i : Std.Usize) :
+  Result (ControlFlow (fit.Entry × Std.Usize) fit.Entry)
+  := do
+  let i1 := Slice.len kinds
+  if i < i1
+  then
+    let t ← Slice.index_usize kinds i
+    let is_it ← fit.is_token t.token node
+    let entry1 ← fit.looked entry i is_it
+    let i2 ← i + 1#usize
+    ok (cont (entry1, i2))
+  else ok (done entry)
+
+/-- [exact::fit::kind_among]: loop 0:
+    Source: 'exact/src/fit.rs', lines 1475:4-1479:5 -/
+@[rust_loop]
+def fit.kind_among_loop
+  (kinds : Slice description.Told) (node : tree.Node) (entry : fit.Entry)
+  (i : Std.Usize) :
+  Result fit.Entry
+  := do
+  loop
+    (fun (entry1, i1) => fit.kind_among_loop.body kinds node entry1 i1)
+    (entry, i)
+
+/-- [exact::fit::kind_among]:
+    Source: 'exact/src/fit.rs', lines 1472:0-1481:1 -/
+@[reducible]
+def fit.kind_among
+  (kinds : Slice description.Told) (node : tree.Node) : Result fit.Entry := do
+  fit.kind_among_loop kinds node fit.Entry.NotYet 0#usize
+
+mutual
+
+/-- [exact::fit::kind_by]:
+    Source: 'exact/src/fit.rs', lines 1496:0-1501:1 -/
+def fit.kind_by
+  (kinds : Slice description.Told) (path : Slice tree.Segment)
+  (node : tree.Node) (root : tree.Node) :
+  Result fit.Kinded
+  := do
+  let e ← fit.kind_among kinds node
+  match e with
+  | fit.Entry.NotYet => fit.untold path
+  | fit.Entry.At place =>
+    let t ← Slice.index_usize kinds place
+    fit.kind_of t.telling root
+partial_fixpoint
+
+/-- [exact::fit::kind_by_key]:
+    Source: 'exact/src/fit.rs', lines 1536:0-1548:1 -/
+def fit.kind_by_key
+  (kinds : Slice description.ToldByKey) (path : Slice tree.Segment)
+  (node : tree.Node) (root : tree.Node) :
+  Result fit.Kinded
+  := do
+  match node with
+  | tree.Node.Object members =>
+    let s := alloc.vec.Vec.deref members
+    let k ← fit.key_among kinds s
+    match k with
+    | fit.Keyed.NotYet => fit.untold path
+    | fit.Keyed.One place =>
+      let tbk ← Slice.index_usize kinds place
+      fit.kind_of tbk.telling root
+    | fit.Keyed.Not => fit.untold path
+  | tree.Node.Array _ => fit.untold path
+  | tree.Node.Text _ => fit.untold path
+  | tree.Node.Number _ => fit.untold path
+  | tree.Node.Flag _ => fit.untold path
+  | tree.Node.Null => fit.untold path
+partial_fixpoint
+
+/-- [exact::fit::kind_of]:
+    Source: 'exact/src/fit.rs', lines 1551:0-1563:1
+    Visibility: public -/
+def fit.kind_of
+  (telling : description.Telling) (root : tree.Node) : Result fit.Kinded := do
+  match telling with
+  | description.Telling.Row row => ok (fit.Kinded.Row row)
+  | description.Telling.ByToken path kinds =>
+    let s := alloc.vec.Vec.deref path
+    let o ← tree.Node.follow root s
+    match o with
+    | none => let s1 := alloc.vec.Vec.deref path
+              fit.untold s1
+    | some node =>
+      let s1 := alloc.vec.Vec.deref kinds
+      let s2 := alloc.vec.Vec.deref path
+      fit.kind_by s1 s2 node root
+  | description.Telling.ByKey path kinds =>
+    let s := alloc.vec.Vec.deref path
+    let o ← tree.Node.follow root s
+    match o with
+    | none => let s1 := alloc.vec.Vec.deref path
+              fit.untold s1
+    | some node =>
+      let s1 := alloc.vec.Vec.deref kinds
+      let s2 := alloc.vec.Vec.deref path
+      fit.kind_by_key s1 s2 node root
+partial_fixpoint
+
+end
+
+/-- [exact::evidence::of_tree]:
+    Source: 'exact/src/evidence.rs', lines 853:0-869:1 -/
+def evidence.of_tree
+  (descriptions : evidence.Descriptions) (channel : evidence.Channel)
+  (position : num.Mag) (root : tree.Node) :
+  Result evidence.Establishes
+  := do
+  let k ← fit.kind_of channel.telling root
+  match k with
+  | fit.Kinded.Row index =>
+    let party ← evidence.party_of channel.party
+    let r ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice row.Row)
+        descriptions.rows index
+    evidence.of_row r index position party root
+  | fit.Kinded.Not place =>
+    ok (evidence.Establishes.NotAsDescribed evidence.Reading.Channel place)
+
+/-- [exact::evidence::establishes]:
+    Source: 'exact/src/evidence.rs', lines 872:0-891:1
+    Visibility: public -/
+def evidence.establishes
+  (descriptions : evidence.Descriptions) (arrived : evidence.Arrived) :
+  Result evidence.Establishes
+  := do
+  match arrived.frame with
+  | evidence.Projected.Tree root =>
+    let s := alloc.vec.Vec.deref descriptions.channels
+    let f ← evidence.channel_of s arrived.flow
+    match f with
+    | evidence.Found.NotYet =>
+      let v ← evidence.nowhere
+      ok (evidence.Establishes.NotAsDescribed evidence.Reading.Channel v)
+    | evidence.Found.At place =>
+      let c ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          evidence.Channel) descriptions.channels place
+      evidence.of_tree descriptions c arrived.position root
+  | evidence.Projected.NotOfItsGrammar =>
+    let v ← evidence.nowhere
+    ok (evidence.Establishes.NotAsDescribed evidence.Reading.Codec v)
+
+/-- Trait implementation: [exact::fit::{impl core::clone::Clone for exact::fit::Values}]
+    Source: 'exact/src/fit.rs', lines 85:9-85:14 -/
+@[reducible]
+def fit.Values.Insts.CoreCloneClone : core.clone.Clone fit.Values := {
+  clone := fit.Values.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::fit::{impl core::clone::Clone for exact::fit::Entry}::clone]:
+    Source: 'exact/src/fit.rs', lines 399:9-399:14
+    Visibility: public -/
+def fit.Entry.Insts.CoreCloneClone.clone
+  (self : fit.Entry) : Result fit.Entry := do
+  ok self
+
+/-- Trait implementation: [exact::fit::{impl core::clone::Clone for exact::fit::Entry}]
+    Source: 'exact/src/fit.rs', lines 399:9-399:14 -/
+@[reducible]
+def fit.Entry.Insts.CoreCloneClone : core.clone.Clone fit.Entry := {
+  clone := fit.Entry.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::fit::{impl core::marker::Copy for exact::fit::Entry}]
+    Source: 'exact/src/fit.rs', lines 399:16-399:20 -/
+@[reducible]
+def fit.Entry.Insts.CoreMarkerCopy : core.marker.Copy fit.Entry := {
+  cloneInst := fit.Entry.Insts.CoreCloneClone
+}
+
+/-- [exact::fit::{impl core::clone::Clone for exact::fit::Keyed}::clone]:
+    Source: 'exact/src/fit.rs', lines 1505:9-1505:14
+    Visibility: public -/
+def fit.Keyed.Insts.CoreCloneClone.clone
+  (self : fit.Keyed) : Result fit.Keyed := do
+  ok self
+
+/-- Trait implementation: [exact::fit::{impl core::clone::Clone for exact::fit::Keyed}]
+    Source: 'exact/src/fit.rs', lines 1505:9-1505:14 -/
+@[reducible]
+def fit.Keyed.Insts.CoreCloneClone : core.clone.Clone fit.Keyed := {
+  clone := fit.Keyed.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::fit::{impl core::marker::Copy for exact::fit::Keyed}]
+    Source: 'exact/src/fit.rs', lines 1505:16-1505:20 -/
+@[reducible]
+def fit.Keyed.Insts.CoreMarkerCopy : core.marker.Copy fit.Keyed := {
+  cloneInst := fit.Keyed.Insts.CoreCloneClone
+}
 
 /-- [exact::name::{impl core::clone::Clone for exact::name::Source}::clone]:
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Source.Insts.CoreCloneClone.clone
   (self : name.Source) : Result name.Source := do
@@ -4115,7 +14120,7 @@ def name.Source.Insts.CoreCloneClone.clone
   ok { id := s }
 
 /-- [exact::schema::{impl core::clone::Clone for exact::schema::ProvisionId}::clone]:
-    Source: 'exact/src/schema.rs', lines 93:9-93:14
+    Source: 'exact/src/schema.rs', lines 97:9-97:14
     Visibility: public -/
 def schema.ProvisionId.Insts.CoreCloneClone.clone
   (self : schema.ProvisionId) : Result schema.ProvisionId := do
@@ -4124,23 +14129,15 @@ def schema.ProvisionId.Insts.CoreCloneClone.clone
   ok { source := s, locator := t }
 
 /-- [exact::name::{impl core::clone::Clone for exact::name::Quantity}::clone]:
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Quantity.Insts.CoreCloneClone.clone
   (self : name.Quantity) : Result name.Quantity := do
   let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
   ok { id := s }
 
-/-- [exact::name::{impl core::clone::Clone for exact::name::Party}::clone]:
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
-    Visibility: public -/
-def name.Party.Insts.CoreCloneClone.clone
-  (self : name.Party) : Result name.Party := do
-  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
-  ok { id := s }
-
 /-- [exact::name::{impl core::clone::Clone for exact::name::Agreement}::clone]:
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Agreement.Insts.CoreCloneClone.clone
   (self : name.Agreement) : Result name.Agreement := do
@@ -4148,7 +14145,7 @@ def name.Agreement.Insts.CoreCloneClone.clone
   ok { id := s }
 
 /-- [exact::history::{impl core::clone::Clone for exact::history::Mechanism}::clone]:
-    Source: 'exact/src/history.rs', lines 42:9-42:14
+    Source: 'exact/src/history.rs', lines 62:9-62:14
     Visibility: public -/
 def history.Mechanism.Insts.CoreCloneClone.clone
   (self : history.Mechanism) : Result history.Mechanism := do
@@ -4181,7 +14178,7 @@ def history.Mechanism.Insts.CoreCloneClone.clone
   | history.Mechanism.Reader => ok history.Mechanism.Reader
 
 /-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::Mechanism}]
-    Source: 'exact/src/history.rs', lines 42:9-42:14 -/
+    Source: 'exact/src/history.rs', lines 62:9-62:14 -/
 @[reducible]
 def history.Mechanism.Insts.CoreCloneClone : core.clone.Clone history.Mechanism
   := {
@@ -4189,14 +14186,14 @@ def history.Mechanism.Insts.CoreCloneClone : core.clone.Clone history.Mechanism
 }
 
 /-- [exact::name::{impl core::cmp::PartialEq<exact::name::Source> for exact::name::Source}::eq]:
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Source.Insts.CoreCmpPartialEqSource.eq
   (self : name.Source) (other : name.Source) : Result Bool := do
   name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
 
 /-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::ProvisionId> for exact::schema::ProvisionId}::eq]:
-    Source: 'exact/src/schema.rs', lines 93:16-93:25
+    Source: 'exact/src/schema.rs', lines 97:16-97:25
     Visibility: public -/
 def schema.ProvisionId.Insts.CoreCmpPartialEqProvisionId.eq
   (self : schema.ProvisionId) (other : schema.ProvisionId) : Result Bool := do
@@ -4207,7 +14204,7 @@ def schema.ProvisionId.Insts.CoreCmpPartialEqProvisionId.eq
   else ok false
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::ProvisionId> for exact::schema::ProvisionId}]
-    Source: 'exact/src/schema.rs', lines 93:16-93:25 -/
+    Source: 'exact/src/schema.rs', lines 97:16-97:25 -/
 @[reducible]
 def schema.ProvisionId.Insts.CoreCmpPartialEqProvisionId : core.cmp.PartialEq
   schema.ProvisionId schema.ProvisionId := {
@@ -4215,7 +14212,7 @@ def schema.ProvisionId.Insts.CoreCmpPartialEqProvisionId : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Source> for exact::name::Source}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Source.Insts.CoreCmpPartialEqSource : core.cmp.PartialEq name.Source
   name.Source := {
@@ -4223,14 +14220,14 @@ def name.Source.Insts.CoreCmpPartialEqSource : core.cmp.PartialEq name.Source
 }
 
 /-- [exact::name::{impl core::cmp::PartialEq<exact::name::Quantity> for exact::name::Quantity}::eq]:
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Quantity.Insts.CoreCmpPartialEqQuantity.eq
   (self : name.Quantity) (other : name.Quantity) : Result Bool := do
   name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
 
 /-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Quantity> for exact::name::Quantity}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Quantity.Insts.CoreCmpPartialEqQuantity : core.cmp.PartialEq
   name.Quantity name.Quantity := {
@@ -4238,14 +14235,14 @@ def name.Quantity.Insts.CoreCmpPartialEqQuantity : core.cmp.PartialEq
 }
 
 /-- [exact::name::{impl core::cmp::PartialEq<exact::name::Party> for exact::name::Party}::eq]:
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Party.Insts.CoreCmpPartialEqParty.eq
   (self : name.Party) (other : name.Party) : Result Bool := do
   name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
 
 /-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Party> for exact::name::Party}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Party.Insts.CoreCmpPartialEqParty : core.cmp.PartialEq name.Party
   name.Party := {
@@ -4253,14 +14250,14 @@ def name.Party.Insts.CoreCmpPartialEqParty : core.cmp.PartialEq name.Party
 }
 
 /-- [exact::name::{impl core::cmp::PartialEq<exact::name::Agreement> for exact::name::Agreement}::eq]:
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Agreement.Insts.CoreCmpPartialEqAgreement.eq
   (self : name.Agreement) (other : name.Agreement) : Result Bool := do
   name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
 
 /-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Agreement> for exact::name::Agreement}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Agreement.Insts.CoreCmpPartialEqAgreement : core.cmp.PartialEq
   name.Agreement name.Agreement := {
@@ -4268,7 +14265,7 @@ def name.Agreement.Insts.CoreCmpPartialEqAgreement : core.cmp.PartialEq
 }
 
 /-- [exact::history::{impl core::cmp::PartialEq<exact::history::Mechanism> for exact::history::Mechanism}::eq]:
-    Source: 'exact/src/history.rs', lines 42:16-42:25
+    Source: 'exact/src/history.rs', lines 62:16-62:25
     Visibility: public -/
 def history.Mechanism.Insts.CoreCmpPartialEqMechanism.eq
   (self : history.Mechanism) (other : history.Mechanism) : Result Bool := do
@@ -4383,7 +14380,7 @@ def history.Mechanism.Insts.CoreCmpPartialEqMechanism.eq
   else ok false
 
 /-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::Mechanism> for exact::history::Mechanism}]
-    Source: 'exact/src/history.rs', lines 42:16-42:25 -/
+    Source: 'exact/src/history.rs', lines 62:16-62:25 -/
 @[reducible]
 def history.Mechanism.Insts.CoreCmpPartialEqMechanism : core.cmp.PartialEq
   history.Mechanism history.Mechanism := {
@@ -4391,21 +14388,21 @@ def history.Mechanism.Insts.CoreCmpPartialEqMechanism : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::Mechanism}]
-    Source: 'exact/src/history.rs', lines 42:16-42:25 -/
+    Source: 'exact/src/history.rs', lines 62:16-62:25 -/
 @[reducible]
 def history.Mechanism.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq history.Mechanism := {
 }
 
 /-- [exact::history::{impl core::cmp::Eq for exact::history::Mechanism}::assert_fields_are_eq]:
-    Source: 'exact/src/history.rs', lines 42:27-42:29
+    Source: 'exact/src/history.rs', lines 62:27-62:29
     Visibility: public -/
 def history.Mechanism.Insts.CoreCmpEq.assert_fields_are_eq
   (self : history.Mechanism) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::Mechanism}]
-    Source: 'exact/src/history.rs', lines 42:27-42:29 -/
+    Source: 'exact/src/history.rs', lines 62:27-62:29 -/
 @[reducible]
 def history.Mechanism.Insts.CoreCmpEq : core.cmp.Eq history.Mechanism := {
   partialEqInst := history.Mechanism.Insts.CoreCmpPartialEqMechanism
@@ -4413,73 +14410,8 @@ def history.Mechanism.Insts.CoreCmpEq : core.cmp.Eq history.Mechanism := {
     history.Mechanism.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::opt::{impl core::clone::Clone for exact::opt::Opt<T>}::clone]:
-    Source: 'exact/src/opt.rs', lines 13:9-13:14
-    Visibility: public -/
-def opt.Opt.Insts.CoreCloneClone.clone
-  {T : Type _} (corecloneCloneInst : core.clone.Clone T) (self : opt.Opt T) :
-  Result (opt.Opt T)
-  := do
-  match self with
-  | opt.Opt.None => ok opt.Opt.None
-  | opt.Opt.Some __self_0 =>
-    let t ← corecloneCloneInst.clone __self_0
-    ok (opt.Opt.Some t)
-
-/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Mag}]
-    Source: 'exact/src/num.rs', lines 120:9-120:14 -/
-@[reducible]
-def num.Mag.Insts.CoreCloneClone : core.clone.Clone num.Mag := {
-  clone := num.Mag.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::num::{impl core::clone::Clone for exact::num::Int}::clone]:
-    Source: 'exact/src/num.rs', lines 575:9-575:14
-    Visibility: public -/
-def num.Int.Insts.CoreCloneClone.clone (self : num.Int) : Result num.Int := do
-  match self with
-  | num.Int.Zero => ok num.Int.Zero
-  | num.Int.Of __self_0 __self_1 =>
-    let s ← num.Sign.Insts.CoreCloneClone.clone __self_0
-    let pm ← num.PosMag.Insts.CoreCloneClone.clone __self_1
-    ok (num.Int.Of s pm)
-
-/-- [exact::name::{impl core::clone::Clone for exact::name::Clock}::clone]:
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
-    Visibility: public -/
-def name.Clock.Insts.CoreCloneClone.clone
-  (self : name.Clock) : Result name.Clock := do
-  let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
-  ok { id := s }
-
-/-- [exact::instant::{impl core::clone::Clone for exact::instant::Precision}::clone]:
-    Source: 'exact/src/instant.rs', lines 42:9-42:14
-    Visibility: public -/
-def instant.Precision.Insts.CoreCloneClone.clone
-  (self : instant.Precision) : Result instant.Precision := do
-  let pm ← num.PosMag.Insts.CoreCloneClone.clone self.step_ns
-  ok { step_ns := pm }
-
-/-- [exact::instant::{impl core::clone::Clone for exact::instant::UtcInstant}::clone]:
-    Source: 'exact/src/instant.rs', lines 59:9-59:14
-    Visibility: public -/
-def instant.UtcInstant.Insts.CoreCloneClone.clone
-  (self : instant.UtcInstant) : Result instant.UtcInstant := do
-  let c ← name.Clock.Insts.CoreCloneClone.clone self.clock
-  let i ← num.Int.Insts.CoreCloneClone.clone self.ticks_ns
-  let p ← instant.Precision.Insts.CoreCloneClone.clone self.precision
-  ok { clock := c, ticks_ns := i, precision := p }
-
-/-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::UtcInstant}]
-    Source: 'exact/src/instant.rs', lines 59:9-59:14 -/
-@[reducible]
-def instant.UtcInstant.Insts.CoreCloneClone : core.clone.Clone
-  instant.UtcInstant := {
-  clone := instant.UtcInstant.Insts.CoreCloneClone.clone
-}
-
 /-- [exact::history::{impl core::clone::Clone for exact::history::EntryKey}::clone]:
-    Source: 'exact/src/history.rs', lines 72:9-72:14
+    Source: 'exact/src/history.rs', lines 92:9-92:14
     Visibility: public -/
 def history.EntryKey.Insts.CoreCloneClone.clone
   (self : history.EntryKey) : Result history.EntryKey := do
@@ -4492,7 +14424,7 @@ def history.EntryKey.Insts.CoreCloneClone.clone
   ok { id := s, at_utc := o, seq := o1 }
 
 /-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::EntryKey}]
-    Source: 'exact/src/history.rs', lines 72:9-72:14 -/
+    Source: 'exact/src/history.rs', lines 92:9-92:14 -/
 @[reducible]
 def history.EntryKey.Insts.CoreCloneClone : core.clone.Clone history.EntryKey
   := {
@@ -4558,21 +14490,21 @@ def num.Int.Insts.CoreCmpPartialEqInt.eq
   else ok false
 
 /-- [exact::name::{impl core::cmp::PartialEq<exact::name::Clock> for exact::name::Clock}::eq]:
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Clock.Insts.CoreCmpPartialEqClock.eq
   (self : name.Clock) (other : name.Clock) : Result Bool := do
   name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
 
 /-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::Precision> for exact::instant::Precision}::eq]:
-    Source: 'exact/src/instant.rs', lines 42:16-42:25
+    Source: 'exact/src/instant.rs', lines 46:16-46:25
     Visibility: public -/
 def instant.Precision.Insts.CoreCmpPartialEqPrecision.eq
   (self : instant.Precision) (other : instant.Precision) : Result Bool := do
   num.PosMag.Insts.CoreCmpPartialEqPosMag.eq self.step_ns other.step_ns
 
 /-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::UtcInstant> for exact::instant::UtcInstant}::eq]:
-    Source: 'exact/src/instant.rs', lines 59:16-59:25
+    Source: 'exact/src/instant.rs', lines 63:16-63:25
     Visibility: public -/
 def instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant.eq
   (self : instant.UtcInstant) (other : instant.UtcInstant) : Result Bool := do
@@ -4589,7 +14521,7 @@ def instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant.eq
   else ok false
 
 /-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::UtcInstant> for exact::instant::UtcInstant}]
-    Source: 'exact/src/instant.rs', lines 59:16-59:25 -/
+    Source: 'exact/src/instant.rs', lines 63:16-63:25 -/
 @[reducible]
 def instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant : core.cmp.PartialEq
   instant.UtcInstant instant.UtcInstant := {
@@ -4597,7 +14529,7 @@ def instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant : core.cmp.PartialEq
 }
 
 /-- [exact::history::{impl core::cmp::PartialEq<exact::history::EntryKey> for exact::history::EntryKey}::eq]:
-    Source: 'exact/src/history.rs', lines 72:16-72:25
+    Source: 'exact/src/history.rs', lines 92:16-92:25
     Visibility: public -/
 def history.EntryKey.Insts.CoreCmpPartialEqEntryKey.eq
   (self : history.EntryKey) (other : history.EntryKey) : Result Bool := do
@@ -4616,7 +14548,7 @@ def history.EntryKey.Insts.CoreCmpPartialEqEntryKey.eq
   else ok false
 
 /-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::EntryKey> for exact::history::EntryKey}]
-    Source: 'exact/src/history.rs', lines 72:16-72:25 -/
+    Source: 'exact/src/history.rs', lines 92:16-92:25 -/
 @[reducible]
 def history.EntryKey.Insts.CoreCmpPartialEqEntryKey : core.cmp.PartialEq
   history.EntryKey history.EntryKey := {
@@ -4624,59 +14556,36 @@ def history.EntryKey.Insts.CoreCmpPartialEqEntryKey : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::EntryKey}]
-    Source: 'exact/src/history.rs', lines 72:16-72:25 -/
+    Source: 'exact/src/history.rs', lines 92:16-92:25 -/
 @[reducible]
 def history.EntryKey.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq history.EntryKey := {
 }
 
 /-- [exact::history::{impl core::cmp::Eq for exact::history::EntryKey}::assert_fields_are_eq]:
-    Source: 'exact/src/history.rs', lines 72:27-72:29
+    Source: 'exact/src/history.rs', lines 92:27-92:29
     Visibility: public -/
 def history.EntryKey.Insts.CoreCmpEq.assert_fields_are_eq
   (self : history.EntryKey) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::EntryKey}]
-    Source: 'exact/src/history.rs', lines 72:27-72:29 -/
+    Source: 'exact/src/history.rs', lines 92:27-92:29 -/
 @[reducible]
 def history.EntryKey.Insts.CoreCmpEq : core.cmp.Eq history.EntryKey := {
   partialEqInst := history.EntryKey.Insts.CoreCmpPartialEqEntryKey
   assert_fields_are_eq := history.EntryKey.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::history::{impl core::clone::Clone for exact::history::Side}::clone]:
-    Source: 'exact/src/history.rs', lines 80:9-80:14
-    Visibility: public -/
-def history.Side.Insts.CoreCloneClone.clone
-  (self : history.Side) : Result history.Side := do
-  ok self
-
-/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::Side}]
-    Source: 'exact/src/history.rs', lines 80:9-80:14 -/
-@[reducible]
-def history.Side.Insts.CoreCloneClone : core.clone.Clone history.Side := {
-  clone := history.Side.Insts.CoreCloneClone.clone
-}
-
 /-- Trait implementation: [exact::history::{impl core::marker::Copy for exact::history::Side}]
-    Source: 'exact/src/history.rs', lines 80:16-80:20 -/
+    Source: 'exact/src/history.rs', lines 100:16-100:20 -/
 @[reducible]
 def history.Side.Insts.CoreMarkerCopy : core.marker.Copy history.Side := {
   cloneInst := history.Side.Insts.CoreCloneClone
 }
 
-/-- [exact::history::{impl core::cmp::PartialEq<exact::history::Side> for exact::history::Side}::eq]:
-    Source: 'exact/src/history.rs', lines 80:22-80:31
-    Visibility: public -/
-def history.Side.Insts.CoreCmpPartialEqSide.eq
-  (self : history.Side) (other : history.Side) : Result Bool := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
 /-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::Side> for exact::history::Side}]
-    Source: 'exact/src/history.rs', lines 80:22-80:31 -/
+    Source: 'exact/src/history.rs', lines 100:22-100:31 -/
 @[reducible]
 def history.Side.Insts.CoreCmpPartialEqSide : core.cmp.PartialEq history.Side
   history.Side := {
@@ -4684,14 +14593,14 @@ def history.Side.Insts.CoreCmpPartialEqSide : core.cmp.PartialEq history.Side
 }
 
 /-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::Side}]
-    Source: 'exact/src/history.rs', lines 80:22-80:31 -/
+    Source: 'exact/src/history.rs', lines 100:22-100:31 -/
 @[reducible]
 def history.Side.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq history.Side := {
 }
 
 /-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::Side}]
-    Source: 'exact/src/history.rs', lines 80:33-80:35 -/
+    Source: 'exact/src/history.rs', lines 100:33-100:35 -/
 @[reducible]
 impl_def history.Side.Insts.CoreCmpEq : core.cmp.Eq history.Side := {
   partialEqInst := history.Side.Insts.CoreCmpPartialEqSide
@@ -4700,7 +14609,7 @@ impl_def history.Side.Insts.CoreCmpEq : core.cmp.Eq history.Side := {
 }
 
 /-- [exact::history::{impl core::clone::Clone for exact::history::BookLevel}::clone]:
-    Source: 'exact/src/history.rs', lines 87:9-87:14
+    Source: 'exact/src/history.rs', lines 107:9-107:14
     Visibility: public -/
 def history.BookLevel.Insts.CoreCloneClone.clone
   (self : history.BookLevel) : Result history.BookLevel := do
@@ -4709,7 +14618,7 @@ def history.BookLevel.Insts.CoreCloneClone.clone
   ok { price := q, qty := q1 }
 
 /-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::BookLevel}]
-    Source: 'exact/src/history.rs', lines 87:9-87:14 -/
+    Source: 'exact/src/history.rs', lines 107:9-107:14 -/
 @[reducible]
 def history.BookLevel.Insts.CoreCloneClone : core.clone.Clone history.BookLevel
   := {
@@ -4717,7 +14626,7 @@ def history.BookLevel.Insts.CoreCloneClone : core.clone.Clone history.BookLevel
 }
 
 /-- [exact::history::{impl core::cmp::PartialEq<exact::history::BookLevel> for exact::history::BookLevel}::eq]:
-    Source: 'exact/src/history.rs', lines 87:16-87:25
+    Source: 'exact/src/history.rs', lines 107:16-107:25
     Visibility: public -/
 def history.BookLevel.Insts.CoreCmpPartialEqBookLevel.eq
   (self : history.BookLevel) (other : history.BookLevel) : Result Bool := do
@@ -4727,7 +14636,7 @@ def history.BookLevel.Insts.CoreCmpPartialEqBookLevel.eq
   else ok false
 
 /-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::BookLevel> for exact::history::BookLevel}]
-    Source: 'exact/src/history.rs', lines 87:16-87:25 -/
+    Source: 'exact/src/history.rs', lines 107:16-107:25 -/
 @[reducible]
 def history.BookLevel.Insts.CoreCmpPartialEqBookLevel : core.cmp.PartialEq
   history.BookLevel history.BookLevel := {
@@ -4735,21 +14644,21 @@ def history.BookLevel.Insts.CoreCmpPartialEqBookLevel : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::BookLevel}]
-    Source: 'exact/src/history.rs', lines 87:16-87:25 -/
+    Source: 'exact/src/history.rs', lines 107:16-107:25 -/
 @[reducible]
 def history.BookLevel.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq history.BookLevel := {
 }
 
 /-- [exact::history::{impl core::cmp::Eq for exact::history::BookLevel}::assert_fields_are_eq]:
-    Source: 'exact/src/history.rs', lines 87:27-87:29
+    Source: 'exact/src/history.rs', lines 107:27-107:29
     Visibility: public -/
 def history.BookLevel.Insts.CoreCmpEq.assert_fields_are_eq
   (self : history.BookLevel) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::BookLevel}]
-    Source: 'exact/src/history.rs', lines 87:27-87:29 -/
+    Source: 'exact/src/history.rs', lines 107:27-107:29 -/
 @[reducible]
 def history.BookLevel.Insts.CoreCmpEq : core.cmp.Eq history.BookLevel := {
   partialEqInst := history.BookLevel.Insts.CoreCmpPartialEqBookLevel
@@ -4757,15 +14666,8 @@ def history.BookLevel.Insts.CoreCmpEq : core.cmp.Eq history.BookLevel := {
     history.BookLevel.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Q}]
-    Source: 'exact/src/num.rs', lines 822:9-822:14 -/
-@[reducible]
-def num.Q.Insts.CoreCloneClone : core.clone.Clone num.Q := {
-  clone := num.Q.Insts.CoreCloneClone.clone
-}
-
 /-- [exact::history::{impl core::clone::Clone for exact::history::LegDelivery}::clone]:
-    Source: 'exact/src/history.rs', lines 94:9-94:14
+    Source: 'exact/src/history.rs', lines 114:9-114:14
     Visibility: public -/
 def history.LegDelivery.Insts.CoreCloneClone.clone
   (self : history.LegDelivery) : Result history.LegDelivery := do
@@ -4776,7 +14678,7 @@ def history.LegDelivery.Insts.CoreCloneClone.clone
   ok { instrument := a, signed_qty := q, price := o }
 
 /-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::LegDelivery}]
-    Source: 'exact/src/history.rs', lines 94:9-94:14 -/
+    Source: 'exact/src/history.rs', lines 114:9-114:14 -/
 @[reducible]
 def history.LegDelivery.Insts.CoreCloneClone : core.clone.Clone
   history.LegDelivery := {
@@ -4784,7 +14686,7 @@ def history.LegDelivery.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::history::{impl core::cmp::PartialEq<exact::history::LegDelivery> for exact::history::LegDelivery}::eq]:
-    Source: 'exact/src/history.rs', lines 94:16-94:25
+    Source: 'exact/src/history.rs', lines 114:16-114:25
     Visibility: public -/
 def history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery.eq
   (self : history.LegDelivery) (other : history.LegDelivery) :
@@ -4804,7 +14706,7 @@ def history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery.eq
   else ok false
 
 /-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::LegDelivery> for exact::history::LegDelivery}]
-    Source: 'exact/src/history.rs', lines 94:16-94:25 -/
+    Source: 'exact/src/history.rs', lines 114:16-114:25 -/
 @[reducible]
 def history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery : core.cmp.PartialEq
   history.LegDelivery history.LegDelivery := {
@@ -4812,21 +14714,21 @@ def history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::LegDelivery}]
-    Source: 'exact/src/history.rs', lines 94:16-94:25 -/
+    Source: 'exact/src/history.rs', lines 114:16-114:25 -/
 @[reducible]
 def history.LegDelivery.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq history.LegDelivery := {
 }
 
 /-- [exact::history::{impl core::cmp::Eq for exact::history::LegDelivery}::assert_fields_are_eq]:
-    Source: 'exact/src/history.rs', lines 94:27-94:29
+    Source: 'exact/src/history.rs', lines 114:27-114:29
     Visibility: public -/
 def history.LegDelivery.Insts.CoreCmpEq.assert_fields_are_eq
   (self : history.LegDelivery) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::LegDelivery}]
-    Source: 'exact/src/history.rs', lines 94:27-94:29 -/
+    Source: 'exact/src/history.rs', lines 114:27-114:29 -/
 @[reducible]
 def history.LegDelivery.Insts.CoreCmpEq : core.cmp.Eq history.LegDelivery := {
   partialEqInst := history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery
@@ -4835,16 +14737,16 @@ def history.LegDelivery.Insts.CoreCmpEq : core.cmp.Eq history.LegDelivery := {
 }
 
 /-- [exact::history::{impl core::clone::Clone for exact::history::NamedNumber}::clone]:
-    Source: 'exact/src/history.rs', lines 102:9-102:14
+    Source: 'exact/src/history.rs', lines 122:9-122:14
     Visibility: public -/
 def history.NamedNumber.Insts.CoreCloneClone.clone
   (self : history.NamedNumber) : Result history.NamedNumber := do
-  let q ← name.Quantity.Insts.CoreCloneClone.clone self.name
+  let q ← name.Quantity.Insts.CoreCloneClone.clone self.quantity
   let q1 ← num.Q.Insts.CoreCloneClone.clone self.value
-  ok { «name» := q, value := q1 }
+  ok { quantity := q, value := q1 }
 
 /-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::NamedNumber}]
-    Source: 'exact/src/history.rs', lines 102:9-102:14 -/
+    Source: 'exact/src/history.rs', lines 122:9-122:14 -/
 @[reducible]
 def history.NamedNumber.Insts.CoreCloneClone : core.clone.Clone
   history.NamedNumber := {
@@ -4852,20 +14754,21 @@ def history.NamedNumber.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::history::{impl core::cmp::PartialEq<exact::history::NamedNumber> for exact::history::NamedNumber}::eq]:
-    Source: 'exact/src/history.rs', lines 102:16-102:25
+    Source: 'exact/src/history.rs', lines 122:16-122:25
     Visibility: public -/
 def history.NamedNumber.Insts.CoreCmpPartialEqNamedNumber.eq
   (self : history.NamedNumber) (other : history.NamedNumber) :
   Result Bool
   := do
   let b ←
-    name.Quantity.Insts.CoreCmpPartialEqQuantity.eq self.name other.name
+    name.Quantity.Insts.CoreCmpPartialEqQuantity.eq self.quantity
+      other.quantity
   if b
   then num.Q.Insts.CoreCmpPartialEqQ.eq self.value other.value
   else ok false
 
 /-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::NamedNumber> for exact::history::NamedNumber}]
-    Source: 'exact/src/history.rs', lines 102:16-102:25 -/
+    Source: 'exact/src/history.rs', lines 122:16-122:25 -/
 @[reducible]
 def history.NamedNumber.Insts.CoreCmpPartialEqNamedNumber : core.cmp.PartialEq
   history.NamedNumber history.NamedNumber := {
@@ -4873,21 +14776,21 @@ def history.NamedNumber.Insts.CoreCmpPartialEqNamedNumber : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::NamedNumber}]
-    Source: 'exact/src/history.rs', lines 102:16-102:25 -/
+    Source: 'exact/src/history.rs', lines 122:16-122:25 -/
 @[reducible]
 def history.NamedNumber.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq history.NamedNumber := {
 }
 
 /-- [exact::history::{impl core::cmp::Eq for exact::history::NamedNumber}::assert_fields_are_eq]:
-    Source: 'exact/src/history.rs', lines 102:27-102:29
+    Source: 'exact/src/history.rs', lines 122:27-122:29
     Visibility: public -/
 def history.NamedNumber.Insts.CoreCmpEq.assert_fields_are_eq
   (self : history.NamedNumber) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::NamedNumber}]
-    Source: 'exact/src/history.rs', lines 102:27-102:29 -/
+    Source: 'exact/src/history.rs', lines 122:27-122:29 -/
 @[reducible]
 def history.NamedNumber.Insts.CoreCmpEq : core.cmp.Eq history.NamedNumber := {
   partialEqInst := history.NamedNumber.Insts.CoreCmpPartialEqNamedNumber
@@ -4896,7 +14799,7 @@ def history.NamedNumber.Insts.CoreCmpEq : core.cmp.Eq history.NamedNumber := {
 }
 
 /-- [exact::unit::{impl core::clone::Clone for exact::unit::Dimension}::clone]:
-    Source: 'exact/src/unit.rs', lines 37:9-37:14
+    Source: 'exact/src/unit.rs', lines 43:9-43:14
     Visibility: public -/
 def unit.Dimension.Insts.CoreCloneClone.clone
   (self : unit.Dimension) : Result unit.Dimension := do
@@ -4910,7 +14813,7 @@ def unit.Dimension.Insts.CoreCloneClone.clone
   | unit.Dimension.Count => ok unit.Dimension.Count
 
 /-- [exact::unit::{impl core::clone::Clone for exact::unit::Denominator}::clone]:
-    Source: 'exact/src/unit.rs', lines 47:9-47:14
+    Source: 'exact/src/unit.rs', lines 53:9-53:14
     Visibility: public -/
 def unit.Denominator.Insts.CoreCloneClone.clone
   (self : unit.Denominator) : Result unit.Denominator := do
@@ -4921,7 +14824,7 @@ def unit.Denominator.Insts.CoreCloneClone.clone
     ok (unit.Denominator.Of d)
 
 /-- [exact::unit::{impl core::clone::Clone for exact::unit::UnitSpec}::clone]:
-    Source: 'exact/src/unit.rs', lines 54:9-54:14
+    Source: 'exact/src/unit.rs', lines 60:9-60:14
     Visibility: public -/
 def unit.UnitSpec.Insts.CoreCloneClone.clone
   (self : unit.UnitSpec) : Result unit.UnitSpec := do
@@ -4930,35 +14833,33 @@ def unit.UnitSpec.Insts.CoreCloneClone.clone
   let pq ← num.PosQ.Insts.CoreCloneClone.clone self.scale
   ok { numerator := d, denominator := d1, scale := pq }
 
-/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Scoped}]
-    Source: 'exact/src/name.rs', lines 21:9-21:14 -/
-@[reducible]
-def name.Scoped.Insts.CoreCloneClone : core.clone.Clone name.Scoped := {
-  clone := name.Scoped.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::history::{impl core::clone::Clone for exact::history::ReportEntry}::clone]:
-    Source: 'exact/src/history.rs', lines 109:9-109:14
+/-- [exact::history::{impl core::clone::Clone for exact::history::Reported}::clone]:
+    Source: 'exact/src/history.rs', lines 129:9-129:14
     Visibility: public -/
-def history.ReportEntry.Insts.CoreCloneClone.clone
-  (self : history.ReportEntry) : Result history.ReportEntry := do
-  let q ← num.Q.Insts.CoreCloneClone.clone self.value
-  let us ← unit.UnitSpec.Insts.CoreCloneClone.clone self.unit
-  let o ←
-    opt.Opt.Insts.CoreCloneClone.clone name.Scoped.Insts.CoreCloneClone
-      self.revises
-  ok { value := q, unit := us, revises := o }
+def history.Reported.Insts.CoreCloneClone.clone
+  (self : history.Reported) : Result history.Reported := do
+  match self with
+  | history.Reported.Number __self_0 __self_1 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    let us ← unit.UnitSpec.Insts.CoreCloneClone.clone __self_1
+    ok (history.Reported.Number q us)
+  | history.Reported.Code __self_0 =>
+    let s ← name.Scoped.Insts.CoreCloneClone.clone __self_0
+    ok (history.Reported.Code s)
+  | history.Reported.Instant __self_0 =>
+    let ui ← instant.UtcInstant.Insts.CoreCloneClone.clone __self_0
+    ok (history.Reported.Instant ui)
 
-/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::ReportEntry}]
-    Source: 'exact/src/history.rs', lines 109:9-109:14 -/
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::Reported}]
+    Source: 'exact/src/history.rs', lines 129:9-129:14 -/
 @[reducible]
-def history.ReportEntry.Insts.CoreCloneClone : core.clone.Clone
-  history.ReportEntry := {
-  clone := history.ReportEntry.Insts.CoreCloneClone.clone
+def history.Reported.Insts.CoreCloneClone : core.clone.Clone history.Reported
+  := {
+  clone := history.Reported.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::unit::{impl core::cmp::PartialEq<exact::unit::Dimension> for exact::unit::Dimension}::eq]:
-    Source: 'exact/src/unit.rs', lines 37:16-37:25
+    Source: 'exact/src/unit.rs', lines 43:16-43:25
     Visibility: public -/
 def unit.Dimension.Insts.CoreCmpPartialEqDimension.eq
   (self : unit.Dimension) (other : unit.Dimension) : Result Bool := do
@@ -4982,7 +14883,7 @@ def unit.Dimension.Insts.CoreCmpPartialEqDimension.eq
   else ok false
 
 /-- Trait implementation: [exact::unit::{impl core::cmp::PartialEq<exact::unit::Dimension> for exact::unit::Dimension}]
-    Source: 'exact/src/unit.rs', lines 37:16-37:25 -/
+    Source: 'exact/src/unit.rs', lines 43:16-43:25 -/
 @[reducible]
 def unit.Dimension.Insts.CoreCmpPartialEqDimension : core.cmp.PartialEq
   unit.Dimension unit.Dimension := {
@@ -4990,7 +14891,7 @@ def unit.Dimension.Insts.CoreCmpPartialEqDimension : core.cmp.PartialEq
 }
 
 /-- [exact::unit::{impl core::cmp::PartialEq<exact::unit::Denominator> for exact::unit::Denominator}::eq]:
-    Source: 'exact/src/unit.rs', lines 47:16-47:25
+    Source: 'exact/src/unit.rs', lines 53:16-53:25
     Visibility: public -/
 def unit.Denominator.Insts.CoreCmpPartialEqDenominator.eq
   (self : unit.Denominator) (other : unit.Denominator) : Result Bool := do
@@ -5008,7 +14909,7 @@ def unit.Denominator.Insts.CoreCmpPartialEqDenominator.eq
   else ok false
 
 /-- [exact::unit::{impl core::cmp::PartialEq<exact::unit::UnitSpec> for exact::unit::UnitSpec}::eq]:
-    Source: 'exact/src/unit.rs', lines 54:16-54:25
+    Source: 'exact/src/unit.rs', lines 60:16-60:25
     Visibility: public -/
 def unit.UnitSpec.Insts.CoreCmpPartialEqUnitSpec.eq
   (self : unit.UnitSpec) (other : unit.UnitSpec) : Result Bool := do
@@ -5025,35 +14926,115 @@ def unit.UnitSpec.Insts.CoreCmpPartialEqUnitSpec.eq
     else ok false
   else ok false
 
-/-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Scoped> for exact::name::Scoped}]
-    Source: 'exact/src/name.rs', lines 21:16-21:25 -/
+/-- Trait implementation: [exact::unit::{impl core::cmp::PartialEq<exact::unit::UnitSpec> for exact::unit::UnitSpec}]
+    Source: 'exact/src/unit.rs', lines 60:16-60:25 -/
 @[reducible]
-def name.Scoped.Insts.CoreCmpPartialEqScoped : core.cmp.PartialEq name.Scoped
-  name.Scoped := {
-  eq := name.Scoped.Insts.CoreCmpPartialEqScoped.eq
+def unit.UnitSpec.Insts.CoreCmpPartialEqUnitSpec : core.cmp.PartialEq
+  unit.UnitSpec unit.UnitSpec := {
+  eq := unit.UnitSpec.Insts.CoreCmpPartialEqUnitSpec.eq
+}
+
+/-- [exact::history::{impl core::cmp::PartialEq<exact::history::Reported> for exact::history::Reported}::eq]:
+    Source: 'exact/src/history.rs', lines 129:16-129:25
+    Visibility: public -/
+def history.Reported.Insts.CoreCmpPartialEqReported.eq
+  (self : history.Reported) (other : history.Reported) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | history.Reported.Number __self_0 __self_1 =>
+      match other with
+      | history.Reported.Number __arg1_0 __arg1_1 =>
+        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+        if b
+        then unit.UnitSpec.Insts.CoreCmpPartialEqUnitSpec.eq __self_1 __arg1_1
+        else ok false
+      | history.Reported.Code _ => fail panic
+      | history.Reported.Instant _ => fail panic
+    | history.Reported.Code __self_0 =>
+      match other with
+      | history.Reported.Number _ _ => fail panic
+      | history.Reported.Code __arg1_0 =>
+        name.Scoped.Insts.CoreCmpPartialEqScoped.eq __self_0 __arg1_0
+      | history.Reported.Instant _ => fail panic
+    | history.Reported.Instant __self_0 =>
+      match other with
+      | history.Reported.Number _ _ => fail panic
+      | history.Reported.Code _ => fail panic
+      | history.Reported.Instant __arg1_0 =>
+        instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant.eq __self_0
+          __arg1_0
+  else ok false
+
+/-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::Reported> for exact::history::Reported}]
+    Source: 'exact/src/history.rs', lines 129:16-129:25 -/
+@[reducible]
+def history.Reported.Insts.CoreCmpPartialEqReported : core.cmp.PartialEq
+  history.Reported history.Reported := {
+  eq := history.Reported.Insts.CoreCmpPartialEqReported.eq
+}
+
+/-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::Reported}]
+    Source: 'exact/src/history.rs', lines 129:16-129:25 -/
+@[reducible]
+def history.Reported.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq history.Reported := {
+}
+
+/-- [exact::history::{impl core::cmp::Eq for exact::history::Reported}::assert_fields_are_eq]:
+    Source: 'exact/src/history.rs', lines 129:27-129:29
+    Visibility: public -/
+def history.Reported.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : history.Reported) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::Reported}]
+    Source: 'exact/src/history.rs', lines 129:27-129:29 -/
+@[reducible]
+def history.Reported.Insts.CoreCmpEq : core.cmp.Eq history.Reported := {
+  partialEqInst := history.Reported.Insts.CoreCmpPartialEqReported
+  assert_fields_are_eq := history.Reported.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [exact::history::{impl core::clone::Clone for exact::history::ReportEntry}::clone]:
+    Source: 'exact/src/history.rs', lines 140:9-140:14
+    Visibility: public -/
+def history.ReportEntry.Insts.CoreCloneClone.clone
+  (self : history.ReportEntry) : Result history.ReportEntry := do
+  let r ← history.Reported.Insts.CoreCloneClone.clone self.reported
+  let o ←
+    opt.Opt.Insts.CoreCloneClone.clone name.Scoped.Insts.CoreCloneClone
+      self.revises
+  ok { reported := r, revises := o }
+
+/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::ReportEntry}]
+    Source: 'exact/src/history.rs', lines 140:9-140:14 -/
+@[reducible]
+def history.ReportEntry.Insts.CoreCloneClone : core.clone.Clone
+  history.ReportEntry := {
+  clone := history.ReportEntry.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::history::{impl core::cmp::PartialEq<exact::history::ReportEntry> for exact::history::ReportEntry}::eq]:
-    Source: 'exact/src/history.rs', lines 109:16-109:25
+    Source: 'exact/src/history.rs', lines 140:16-140:25
     Visibility: public -/
 def history.ReportEntry.Insts.CoreCmpPartialEqReportEntry.eq
   (self : history.ReportEntry) (other : history.ReportEntry) :
   Result Bool
   := do
-  let b ← num.Q.Insts.CoreCmpPartialEqQ.eq self.value other.value
+  let b ←
+    history.Reported.Insts.CoreCmpPartialEqReported.eq self.reported
+      other.reported
   if b
   then
-    let b1 ←
-      unit.UnitSpec.Insts.CoreCmpPartialEqUnitSpec.eq self.unit other.unit
-    if b1
-    then
-      opt.Opt.Insts.CoreCmpPartialEqOpt.eq
-        name.Scoped.Insts.CoreCmpPartialEqScoped self.revises other.revises
-    else ok false
+    opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+      name.Scoped.Insts.CoreCmpPartialEqScoped self.revises other.revises
   else ok false
 
 /-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::ReportEntry> for exact::history::ReportEntry}]
-    Source: 'exact/src/history.rs', lines 109:16-109:25 -/
+    Source: 'exact/src/history.rs', lines 140:16-140:25 -/
 @[reducible]
 def history.ReportEntry.Insts.CoreCmpPartialEqReportEntry : core.cmp.PartialEq
   history.ReportEntry history.ReportEntry := {
@@ -5061,21 +15042,21 @@ def history.ReportEntry.Insts.CoreCmpPartialEqReportEntry : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::ReportEntry}]
-    Source: 'exact/src/history.rs', lines 109:16-109:25 -/
+    Source: 'exact/src/history.rs', lines 140:16-140:25 -/
 @[reducible]
 def history.ReportEntry.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq history.ReportEntry := {
 }
 
 /-- [exact::history::{impl core::cmp::Eq for exact::history::ReportEntry}::assert_fields_are_eq]:
-    Source: 'exact/src/history.rs', lines 109:27-109:29
+    Source: 'exact/src/history.rs', lines 140:27-140:29
     Visibility: public -/
 def history.ReportEntry.Insts.CoreCmpEq.assert_fields_are_eq
   (self : history.ReportEntry) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::ReportEntry}]
-    Source: 'exact/src/history.rs', lines 109:27-109:29 -/
+    Source: 'exact/src/history.rs', lines 140:27-140:29 -/
 @[reducible]
 def history.ReportEntry.Insts.CoreCmpEq : core.cmp.Eq history.ReportEntry := {
   partialEqInst := history.ReportEntry.Insts.CoreCmpPartialEqReportEntry
@@ -5083,40 +15064,16 @@ def history.ReportEntry.Insts.CoreCmpEq : core.cmp.Eq history.ReportEntry := {
     history.ReportEntry.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::history::{impl core::clone::Clone for exact::history::FixBasis}::clone]:
-    Source: 'exact/src/history.rs', lines 117:9-117:14
-    Visibility: public -/
-def history.FixBasis.Insts.CoreCloneClone.clone
-  (self : history.FixBasis) : Result history.FixBasis := do
-  ok self
-
-/-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::FixBasis}]
-    Source: 'exact/src/history.rs', lines 117:9-117:14 -/
-@[reducible]
-def history.FixBasis.Insts.CoreCloneClone : core.clone.Clone history.FixBasis
-  := {
-  clone := history.FixBasis.Insts.CoreCloneClone.clone
-}
-
 /-- Trait implementation: [exact::history::{impl core::marker::Copy for exact::history::FixBasis}]
-    Source: 'exact/src/history.rs', lines 117:16-117:20 -/
+    Source: 'exact/src/history.rs', lines 147:16-147:20 -/
 @[reducible]
 def history.FixBasis.Insts.CoreMarkerCopy : core.marker.Copy history.FixBasis
   := {
   cloneInst := history.FixBasis.Insts.CoreCloneClone
 }
 
-/-- [exact::history::{impl core::cmp::PartialEq<exact::history::FixBasis> for exact::history::FixBasis}::eq]:
-    Source: 'exact/src/history.rs', lines 117:22-117:31
-    Visibility: public -/
-def history.FixBasis.Insts.CoreCmpPartialEqFixBasis.eq
-  (self : history.FixBasis) (other : history.FixBasis) : Result Bool := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
 /-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::FixBasis> for exact::history::FixBasis}]
-    Source: 'exact/src/history.rs', lines 117:22-117:31 -/
+    Source: 'exact/src/history.rs', lines 147:22-147:31 -/
 @[reducible]
 def history.FixBasis.Insts.CoreCmpPartialEqFixBasis : core.cmp.PartialEq
   history.FixBasis history.FixBasis := {
@@ -5124,14 +15081,14 @@ def history.FixBasis.Insts.CoreCmpPartialEqFixBasis : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::FixBasis}]
-    Source: 'exact/src/history.rs', lines 117:22-117:31 -/
+    Source: 'exact/src/history.rs', lines 147:22-147:31 -/
 @[reducible]
 def history.FixBasis.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq history.FixBasis := {
 }
 
 /-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::FixBasis}]
-    Source: 'exact/src/history.rs', lines 117:33-117:35 -/
+    Source: 'exact/src/history.rs', lines 147:33-147:35 -/
 @[reducible]
 impl_def history.FixBasis.Insts.CoreCmpEq : core.cmp.Eq history.FixBasis := {
   partialEqInst := history.FixBasis.Insts.CoreCmpPartialEqFixBasis
@@ -5139,15 +15096,8 @@ impl_def history.FixBasis.Insts.CoreCmpEq : core.cmp.Eq history.FixBasis := {
     history.FixBasis.Insts.CoreCmpEq
 }
 
-/-- Trait implementation: [exact::text::{impl core::clone::Clone for exact::text::Text}]
-    Source: 'exact/src/text.rs', lines 10:9-10:14 -/
-@[reducible]
-def text.Text.Insts.CoreCloneClone : core.clone.Clone text.Text := {
-  clone := text.Text.Insts.CoreCloneClone.clone
-}
-
 /-- [exact::schema::{impl core::clone::Clone for exact::schema::Leg}::clone]:
-    Source: 'exact/src/schema.rs', lines 101:9-101:14
+    Source: 'exact/src/schema.rs', lines 105:9-105:14
     Visibility: public -/
 def schema.Leg.Insts.CoreCloneClone.clone
   (self : schema.Leg) : Result schema.Leg := do
@@ -5157,14 +15107,14 @@ def schema.Leg.Insts.CoreCloneClone.clone
   ok { instrument := a, sign := s, ratio := pq }
 
 /-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::Leg}]
-    Source: 'exact/src/schema.rs', lines 101:9-101:14 -/
+    Source: 'exact/src/schema.rs', lines 105:9-105:14 -/
 @[reducible]
 def schema.Leg.Insts.CoreCloneClone : core.clone.Clone schema.Leg := {
   clone := schema.Leg.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::schema::{impl core::clone::Clone for exact::schema::ParamValue}::clone]:
-    Source: 'exact/src/schema.rs', lines 109:9-109:14
+    Source: 'exact/src/schema.rs', lines 113:9-113:14
     Visibility: public -/
 def schema.ParamValue.Insts.CoreCloneClone.clone
   (self : schema.ParamValue) : Result schema.ParamValue := do
@@ -5181,28 +15131,31 @@ def schema.ParamValue.Insts.CoreCloneClone.clone
   | schema.ParamValue.Quantity __self_0 =>
     let q ← name.Quantity.Insts.CoreCloneClone.clone __self_0
     ok (schema.ParamValue.Quantity q)
+  | schema.ParamValue.Flag __self_0 =>
+    let b ← lift (core.clone.impls.CloneBool.clone __self_0)
+    ok (schema.ParamValue.Flag b)
   | schema.ParamValue.Legs __self_0 =>
     let v ← alloc.vec.CloneVec.clone schema.Leg.Insts.CoreCloneClone __self_0
     ok (schema.ParamValue.Legs v)
 
 /-- [exact::schema::{impl core::clone::Clone for exact::schema::Param}::clone]:
-    Source: 'exact/src/schema.rs', lines 119:9-119:14
+    Source: 'exact/src/schema.rs', lines 124:9-124:14
     Visibility: public -/
 def schema.Param.Insts.CoreCloneClone.clone
   (self : schema.Param) : Result schema.Param := do
-  let q ← name.Quantity.Insts.CoreCloneClone.clone self.name
+  let q ← name.Quantity.Insts.CoreCloneClone.clone self.quantity
   let pv ← schema.ParamValue.Insts.CoreCloneClone.clone self.value
-  ok { «name» := q, value := pv }
+  ok { quantity := q, value := pv }
 
 /-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::Param}]
-    Source: 'exact/src/schema.rs', lines 119:9-119:14 -/
+    Source: 'exact/src/schema.rs', lines 124:9-124:14 -/
 @[reducible]
 def schema.Param.Insts.CoreCloneClone : core.clone.Clone schema.Param := {
   clone := schema.Param.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::name::{impl core::clone::Clone for exact::name::MarginGroup}::clone]:
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.MarginGroup.Insts.CoreCloneClone.clone
   (self : name.MarginGroup) : Result name.MarginGroup := do
@@ -5210,7 +15163,7 @@ def name.MarginGroup.Insts.CoreCloneClone.clone
   ok { id := s }
 
 /-- [exact::history::{impl core::clone::Clone for exact::history::ExerciseEntry}::clone]:
-    Source: 'exact/src/history.rs', lines 125:9-125:14
+    Source: 'exact/src/history.rs', lines 155:9-155:14
     Visibility: public -/
 def history.ExerciseEntry.Insts.CoreCloneClone.clone
   (self : history.ExerciseEntry) : Result history.ExerciseEntry := do
@@ -5258,27 +15211,20 @@ def history.ExerciseEntry.Insts.CoreCloneClone.clone
   | history.ExerciseEntry.Amend __self_0 __self_1 =>
     let v ←
       alloc.vec.CloneVec.clone schema.Param.Insts.CoreCloneClone __self_0
-    let v1 ←
-      alloc.vec.CloneVec.clone schema.Leg.Insts.CoreCloneClone __self_1
-    ok (history.ExerciseEntry.Amend v v1)
+    let o ←
+      opt.Opt.Insts.CoreCloneClone.clone (core.clone.CloneallocvecVec
+        schema.Leg.Insts.CoreCloneClone) __self_1
+    ok (history.ExerciseEntry.Amend v o)
   | history.ExerciseEntry.Terminate __self_0 =>
     let ui ← instant.UtcInstant.Insts.CoreCloneClone.clone __self_0
     ok (history.ExerciseEntry.Terminate ui)
 
 /-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::ExerciseEntry}]
-    Source: 'exact/src/history.rs', lines 125:9-125:14 -/
+    Source: 'exact/src/history.rs', lines 155:9-155:14 -/
 @[reducible]
 def history.ExerciseEntry.Insts.CoreCloneClone : core.clone.Clone
   history.ExerciseEntry := {
   clone := history.ExerciseEntry.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [exact::unit::{impl core::cmp::PartialEq<exact::unit::UnitSpec> for exact::unit::UnitSpec}]
-    Source: 'exact/src/unit.rs', lines 54:16-54:25 -/
-@[reducible]
-def unit.UnitSpec.Insts.CoreCmpPartialEqUnitSpec : core.cmp.PartialEq
-  unit.UnitSpec unit.UnitSpec := {
-  eq := unit.UnitSpec.Insts.CoreCmpPartialEqUnitSpec.eq
 }
 
 /-- Trait implementation: [exact::text::{impl core::cmp::PartialEq<exact::text::Text> for exact::text::Text}]
@@ -5290,7 +15236,7 @@ def text.Text.Insts.CoreCmpPartialEqText : core.cmp.PartialEq text.Text
 }
 
 /-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::Leg> for exact::schema::Leg}::eq]:
-    Source: 'exact/src/schema.rs', lines 101:16-101:25
+    Source: 'exact/src/schema.rs', lines 105:16-105:25
     Visibility: public -/
 def schema.Leg.Insts.CoreCmpPartialEqLeg.eq
   (self : schema.Leg) (other : schema.Leg) : Result Bool := do
@@ -5305,7 +15251,7 @@ def schema.Leg.Insts.CoreCmpPartialEqLeg.eq
   else ok false
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::Leg> for exact::schema::Leg}]
-    Source: 'exact/src/schema.rs', lines 101:16-101:25 -/
+    Source: 'exact/src/schema.rs', lines 105:16-105:25 -/
 @[reducible]
 def schema.Leg.Insts.CoreCmpPartialEqLeg : core.cmp.PartialEq schema.Leg
   schema.Leg := {
@@ -5313,7 +15259,7 @@ def schema.Leg.Insts.CoreCmpPartialEqLeg : core.cmp.PartialEq schema.Leg
 }
 
 /-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::ParamValue> for exact::schema::ParamValue}::eq]:
-    Source: 'exact/src/schema.rs', lines 109:16-109:25
+    Source: 'exact/src/schema.rs', lines 113:16-113:25
     Visibility: public -/
 def schema.ParamValue.Insts.CoreCmpPartialEqParamValue.eq
   (self : schema.ParamValue) (other : schema.ParamValue) : Result Bool := do
@@ -5329,6 +15275,7 @@ def schema.ParamValue.Insts.CoreCmpPartialEqParamValue.eq
       | schema.ParamValue.Instant _ => fail panic
       | schema.ParamValue.Asset _ => fail panic
       | schema.ParamValue.Quantity _ => fail panic
+      | schema.ParamValue.Flag _ => fail panic
       | schema.ParamValue.Legs _ => fail panic
     | schema.ParamValue.Instant __self_0 =>
       match other with
@@ -5338,6 +15285,7 @@ def schema.ParamValue.Insts.CoreCmpPartialEqParamValue.eq
           __arg1_0
       | schema.ParamValue.Asset _ => fail panic
       | schema.ParamValue.Quantity _ => fail panic
+      | schema.ParamValue.Flag _ => fail panic
       | schema.ParamValue.Legs _ => fail panic
     | schema.ParamValue.Asset __self_0 =>
       match other with
@@ -5346,6 +15294,7 @@ def schema.ParamValue.Insts.CoreCmpPartialEqParamValue.eq
       | schema.ParamValue.Asset __arg1_0 =>
         name.Asset.Insts.CoreCmpPartialEqAsset.eq __self_0 __arg1_0
       | schema.ParamValue.Quantity _ => fail panic
+      | schema.ParamValue.Flag _ => fail panic
       | schema.ParamValue.Legs _ => fail panic
     | schema.ParamValue.Quantity __self_0 =>
       match other with
@@ -5354,6 +15303,16 @@ def schema.ParamValue.Insts.CoreCmpPartialEqParamValue.eq
       | schema.ParamValue.Asset _ => fail panic
       | schema.ParamValue.Quantity __arg1_0 =>
         name.Quantity.Insts.CoreCmpPartialEqQuantity.eq __self_0 __arg1_0
+      | schema.ParamValue.Flag _ => fail panic
+      | schema.ParamValue.Legs _ => fail panic
+    | schema.ParamValue.Flag __self_0 =>
+      match other with
+      | schema.ParamValue.Scalar _ => fail panic
+      | schema.ParamValue.Instant _ => fail panic
+      | schema.ParamValue.Asset _ => fail panic
+      | schema.ParamValue.Quantity _ => fail panic
+      | schema.ParamValue.Flag __arg1_0 =>
+        core.cmp.impls.PartialEqBool.eq __self_0 __arg1_0
       | schema.ParamValue.Legs _ => fail panic
     | schema.ParamValue.Legs __self_0 =>
       match other with
@@ -5361,18 +15320,20 @@ def schema.ParamValue.Insts.CoreCmpPartialEqParamValue.eq
       | schema.ParamValue.Instant _ => fail panic
       | schema.ParamValue.Asset _ => fail panic
       | schema.ParamValue.Quantity _ => fail panic
+      | schema.ParamValue.Flag _ => fail panic
       | schema.ParamValue.Legs __arg1_0 =>
         alloc.vec.partial_eq.PartialEqVec.eq
           schema.Leg.Insts.CoreCmpPartialEqLeg __self_0 __arg1_0
   else ok false
 
 /-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::Param> for exact::schema::Param}::eq]:
-    Source: 'exact/src/schema.rs', lines 119:16-119:25
+    Source: 'exact/src/schema.rs', lines 124:16-124:25
     Visibility: public -/
 def schema.Param.Insts.CoreCmpPartialEqParam.eq
   (self : schema.Param) (other : schema.Param) : Result Bool := do
   let b ←
-    name.Quantity.Insts.CoreCmpPartialEqQuantity.eq self.name other.name
+    name.Quantity.Insts.CoreCmpPartialEqQuantity.eq self.quantity
+      other.quantity
   if b
   then
     schema.ParamValue.Insts.CoreCmpPartialEqParamValue.eq self.value
@@ -5380,7 +15341,7 @@ def schema.Param.Insts.CoreCmpPartialEqParam.eq
   else ok false
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::Param> for exact::schema::Param}]
-    Source: 'exact/src/schema.rs', lines 119:16-119:25 -/
+    Source: 'exact/src/schema.rs', lines 124:16-124:25 -/
 @[reducible]
 def schema.Param.Insts.CoreCmpPartialEqParam : core.cmp.PartialEq schema.Param
   schema.Param := {
@@ -5396,14 +15357,14 @@ def opt.Opt.Insts.CoreCmpPartialEqOpt {T : Type _} (corecmpPartialEqInst :
 }
 
 /-- [exact::name::{impl core::cmp::PartialEq<exact::name::MarginGroup> for exact::name::MarginGroup}::eq]:
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.MarginGroup.Insts.CoreCmpPartialEqMarginGroup.eq
   (self : name.MarginGroup) (other : name.MarginGroup) : Result Bool := do
   name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
 
 /-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::MarginGroup> for exact::name::MarginGroup}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.MarginGroup.Insts.CoreCmpPartialEqMarginGroup : core.cmp.PartialEq
   name.MarginGroup name.MarginGroup := {
@@ -5411,7 +15372,7 @@ def name.MarginGroup.Insts.CoreCmpPartialEqMarginGroup : core.cmp.PartialEq
 }
 
 /-- [exact::history::{impl core::cmp::PartialEq<exact::history::ExerciseEntry> for exact::history::ExerciseEntry}::eq]:
-    Source: 'exact/src/history.rs', lines 125:16-125:25
+    Source: 'exact/src/history.rs', lines 155:16-155:25
     Visibility: public -/
 def history.ExerciseEntry.Insts.CoreCmpPartialEqExerciseEntry.eq
   (self : history.ExerciseEntry) (other : history.ExerciseEntry) :
@@ -5564,8 +15525,8 @@ def history.ExerciseEntry.Insts.CoreCmpPartialEqExerciseEntry.eq
             schema.Param.Insts.CoreCmpPartialEqParam __self_0 __arg1_0
         if b
         then
-          alloc.vec.partial_eq.PartialEqVec.eq
-            schema.Leg.Insts.CoreCmpPartialEqLeg __self_1 __arg1_1
+          opt.Opt.Insts.CoreCmpPartialEqOpt.eq (core.cmp.PartialEqVec
+            schema.Leg.Insts.CoreCmpPartialEqLeg) __self_1 __arg1_1
         else ok false
       | history.ExerciseEntry.Terminate _ => fail panic
     | history.ExerciseEntry.Terminate __self_0 =>
@@ -5582,7 +15543,7 @@ def history.ExerciseEntry.Insts.CoreCmpPartialEqExerciseEntry.eq
   else ok false
 
 /-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::ExerciseEntry> for exact::history::ExerciseEntry}]
-    Source: 'exact/src/history.rs', lines 125:16-125:25 -/
+    Source: 'exact/src/history.rs', lines 155:16-155:25 -/
 @[reducible]
 def history.ExerciseEntry.Insts.CoreCmpPartialEqExerciseEntry :
   core.cmp.PartialEq history.ExerciseEntry history.ExerciseEntry := {
@@ -5590,21 +15551,21 @@ def history.ExerciseEntry.Insts.CoreCmpPartialEqExerciseEntry :
 }
 
 /-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::ExerciseEntry}]
-    Source: 'exact/src/history.rs', lines 125:16-125:25 -/
+    Source: 'exact/src/history.rs', lines 155:16-155:25 -/
 @[reducible]
 def history.ExerciseEntry.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq history.ExerciseEntry := {
 }
 
 /-- [exact::history::{impl core::cmp::Eq for exact::history::ExerciseEntry}::assert_fields_are_eq]:
-    Source: 'exact/src/history.rs', lines 125:27-125:29
+    Source: 'exact/src/history.rs', lines 155:27-155:29
     Visibility: public -/
 def history.ExerciseEntry.Insts.CoreCmpEq.assert_fields_are_eq
   (self : history.ExerciseEntry) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::ExerciseEntry}]
-    Source: 'exact/src/history.rs', lines 125:27-125:29 -/
+    Source: 'exact/src/history.rs', lines 155:27-155:29 -/
 @[reducible]
 def history.ExerciseEntry.Insts.CoreCmpEq : core.cmp.Eq history.ExerciseEntry
   := {
@@ -5613,27 +15574,8 @@ def history.ExerciseEntry.Insts.CoreCmpEq : core.cmp.Eq history.ExerciseEntry
     history.ExerciseEntry.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Agreement}]
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
-@[reducible]
-def name.Agreement.Insts.CoreCloneClone : core.clone.Clone name.Agreement := {
-  clone := name.Agreement.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::schema::{impl core::clone::Clone for exact::schema::Route}::clone]:
-    Source: 'exact/src/schema.rs', lines 136:9-136:14
-    Visibility: public -/
-def schema.Route.Insts.CoreCloneClone.clone
-  (self : schema.Route) : Result schema.Route := do
-  let a ← name.Agreement.Insts.CoreCloneClone.clone self.account
-  let v ←
-    alloc.vec.CloneVec.clone name.Agreement.Insts.CoreCloneClone
-      self.agreements
-  let a1 ← name.Agreement.Insts.CoreCloneClone.clone self.listing
-  ok { account := a, agreements := v, listing := a1 }
-
 /-- [exact::name::{impl core::clone::Clone for exact::name::Step}::clone]:
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Step.Insts.CoreCloneClone.clone
   (self : name.Step) : Result name.Step := do
@@ -5641,7 +15583,7 @@ def name.Step.Insts.CoreCloneClone.clone
   ok { id := s }
 
 /-- [exact::name::{impl core::clone::Clone for exact::name::State}::clone]:
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.State.Insts.CoreCloneClone.clone
   (self : name.State) : Result name.State := do
@@ -5649,22 +15591,29 @@ def name.State.Insts.CoreCloneClone.clone
   ok { id := s }
 
 /-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::State}]
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.State.Insts.CoreCloneClone : core.clone.Clone name.State := {
   clone := name.State.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::name::{impl core::clone::Clone for exact::name::Role}::clone]:
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Role.Insts.CoreCloneClone.clone
   (self : name.Role) : Result name.Role := do
   let s ← name.Scoped.Insts.CoreCloneClone.clone self.id
   ok { id := s }
 
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Role}]
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
+@[reducible]
+def name.Role.Insts.CoreCloneClone : core.clone.Clone name.Role := {
+  clone := name.Role.Insts.CoreCloneClone.clone
+}
+
 /-- [exact::name::{impl core::clone::Clone for exact::name::Protocol}::clone]:
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Protocol.Insts.CoreCloneClone.clone
   (self : name.Protocol) : Result name.Protocol := do
@@ -5672,7 +15621,7 @@ def name.Protocol.Insts.CoreCloneClone.clone
   ok { id := s }
 
 /-- [exact::name::{impl core::clone::Clone for exact::name::Interest}::clone]:
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Interest.Insts.CoreCloneClone.clone
   (self : name.Interest) : Result name.Interest := do
@@ -5680,14 +15629,21 @@ def name.Interest.Insts.CoreCloneClone.clone
   ok { id := s }
 
 /-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Interest}]
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Interest.Insts.CoreCloneClone : core.clone.Clone name.Interest := {
   clone := name.Interest.Insts.CoreCloneClone.clone
 }
 
+/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Agreement}]
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
+@[reducible]
+def name.Agreement.Insts.CoreCloneClone : core.clone.Clone name.Agreement := {
+  clone := name.Agreement.Insts.CoreCloneClone.clone
+}
+
 /-- [exact::history::{impl core::clone::Clone for exact::history::VenueEntry}::clone]:
-    Source: 'exact/src/history.rs', lines 167:9-167:14
+    Source: 'exact/src/history.rs', lines 198:9-198:14
     Visibility: public -/
 def history.VenueEntry.Insts.CoreCloneClone.clone
   (self : history.VenueEntry) : Result history.VenueEntry := do
@@ -5699,12 +15655,39 @@ def history.VenueEntry.Insts.CoreCloneClone.clone
     let v1 ←
       alloc.vec.CloneVec.clone history.BookLevel.Insts.CoreCloneClone __self_2
     ok (history.VenueEntry.BookSnapshot p v v1)
-  | history.VenueEntry.BookDelta __self_0 __self_1 __self_2 __self_3 =>
+  | history.VenueEntry.LevelNow __self_0 __self_1 __self_2 __self_3 =>
     let p ← name.Protocol.Insts.CoreCloneClone.clone __self_0
     let s ← history.Side.Insts.CoreCloneClone.clone __self_1
     let q ← num.Q.Insts.CoreCloneClone.clone __self_2
     let q1 ← num.Q.Insts.CoreCloneClone.clone __self_3
-    ok (history.VenueEntry.BookDelta p s q q1)
+    ok (history.VenueEntry.LevelNow p s q q1)
+  | history.VenueEntry.LevelChange __self_0 __self_1 __self_2 __self_3 =>
+    let p ← name.Protocol.Insts.CoreCloneClone.clone __self_0
+    let s ← history.Side.Insts.CoreCloneClone.clone __self_1
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_2
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_3
+    ok (history.VenueEntry.LevelChange p s q q1)
+  | history.VenueEntry.RowInserted __self_0 __self_1 __self_2 __self_3 __self_4
+    =>
+    let p ← name.Protocol.Insts.CoreCloneClone.clone __self_0
+    let s ← history.Side.Insts.CoreCloneClone.clone __self_1
+    let m ← num.Mag.Insts.CoreCloneClone.clone __self_2
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_3
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_4
+    ok (history.VenueEntry.RowInserted p s m q q1)
+  | history.VenueEntry.RowUpdated __self_0 __self_1 __self_2 __self_3 __self_4
+    =>
+    let p ← name.Protocol.Insts.CoreCloneClone.clone __self_0
+    let s ← history.Side.Insts.CoreCloneClone.clone __self_1
+    let m ← num.Mag.Insts.CoreCloneClone.clone __self_2
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_3
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_4
+    ok (history.VenueEntry.RowUpdated p s m q q1)
+  | history.VenueEntry.RowDeleted __self_0 __self_1 __self_2 =>
+    let p ← name.Protocol.Insts.CoreCloneClone.clone __self_0
+    let s ← history.Side.Insts.CoreCloneClone.clone __self_1
+    let m ← num.Mag.Insts.CoreCloneClone.clone __self_2
+    ok (history.VenueEntry.RowDeleted p s m)
   | history.VenueEntry.Trade __self_0 __self_1 __self_2 __self_3 __self_4
     __self_5 =>
     let p ← name.Protocol.Insts.CoreCloneClone.clone __self_0
@@ -5712,26 +15695,27 @@ def history.VenueEntry.Insts.CoreCloneClone.clone
     let s1 ← history.Side.Insts.CoreCloneClone.clone __self_2
     let q ← num.Q.Insts.CoreCloneClone.clone __self_3
     let q1 ← num.Q.Insts.CoreCloneClone.clone __self_4
-    let v ←
-      alloc.vec.CloneVec.clone history.LegDelivery.Insts.CoreCloneClone
-        __self_5
-    ok (history.VenueEntry.Trade p s s1 q q1 v)
+    let o ←
+      opt.Opt.Insts.CoreCloneClone.clone (core.clone.CloneallocvecVec
+        history.LegDelivery.Insts.CoreCloneClone) __self_5
+    ok (history.VenueEntry.Trade p s s1 q q1 o)
   | history.VenueEntry.Fill __self_0 __self_1 __self_2 __self_3 __self_4
-    __self_5 __self_6 __self_7 __self_8 =>
+    __self_5 __self_6 __self_7 =>
     let i ← name.Interest.Insts.CoreCloneClone.clone __self_0
     let a ← name.Agreement.Insts.CoreCloneClone.clone __self_1
-    let r ← schema.Route.Insts.CoreCloneClone.clone __self_2
-    let r1 ← name.Role.Insts.CoreCloneClone.clone __self_3
-    let s ← name.Scoped.Insts.CoreCloneClone.clone __self_4
-    let q ← num.Q.Insts.CoreCloneClone.clone __self_5
-    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_6
-    let v ←
-      alloc.vec.CloneVec.clone history.LegDelivery.Insts.CoreCloneClone
-        __self_7
     let o ←
+      opt.Opt.Insts.CoreCloneClone.clone name.Role.Insts.CoreCloneClone
+        __self_2
+    let s ← name.Scoped.Insts.CoreCloneClone.clone __self_3
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_4
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_5
+    let o1 ←
+      opt.Opt.Insts.CoreCloneClone.clone (core.clone.CloneallocvecVec
+        history.LegDelivery.Insts.CoreCloneClone) __self_6
+    let o2 ←
       opt.Opt.Insts.CoreCloneClone.clone name.Interest.Insts.CoreCloneClone
-        __self_8
-    ok (history.VenueEntry.Fill i a r r1 s q q1 v o)
+        __self_7
+    ok (history.VenueEntry.Fill i a o s q q1 o1 o2)
   | history.VenueEntry.InterestStep __self_0 __self_1 __self_2 __self_3
     __self_4 __self_5 __self_6 __self_7 =>
     let i ← name.Interest.Insts.CoreCloneClone.clone __self_0
@@ -5761,59 +15745,35 @@ def history.VenueEntry.Insts.CoreCloneClone.clone
   | history.VenueEntry.ListingTerms __self_0 __self_1 __self_2 =>
     let v ←
       alloc.vec.CloneVec.clone schema.Param.Insts.CoreCloneClone __self_0
-    let v1 ←
-      alloc.vec.CloneVec.clone schema.Leg.Insts.CoreCloneClone __self_1
     let o ←
+      opt.Opt.Insts.CoreCloneClone.clone (core.clone.CloneallocvecVec
+        schema.Leg.Insts.CoreCloneClone) __self_1
+    let o1 ←
       opt.Opt.Insts.CoreCloneClone.clone name.State.Insts.CoreCloneClone
         __self_2
-    ok (history.VenueEntry.ListingTerms v v1 o)
+    ok (history.VenueEntry.ListingTerms v o o1)
+  | history.VenueEntry.Attestation __self_0 __self_1 =>
+    let q ← name.Quantity.Insts.CoreCloneClone.clone __self_0
+    let q1 ← num.Q.Insts.CoreCloneClone.clone __self_1
+    ok (history.VenueEntry.Attestation q q1)
 
 /-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::VenueEntry}]
-    Source: 'exact/src/history.rs', lines 167:9-167:14 -/
+    Source: 'exact/src/history.rs', lines 198:9-198:14 -/
 @[reducible]
 def history.VenueEntry.Insts.CoreCloneClone : core.clone.Clone
   history.VenueEntry := {
   clone := history.VenueEntry.Insts.CoreCloneClone.clone
 }
 
-/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::Route> for exact::schema::Route}::eq]:
-    Source: 'exact/src/schema.rs', lines 136:16-136:25
-    Visibility: public -/
-def schema.Route.Insts.CoreCmpPartialEqRoute.eq
-  (self : schema.Route) (other : schema.Route) : Result Bool := do
-  let b ←
-    name.Agreement.Insts.CoreCmpPartialEqAgreement.eq self.account
-      other.account
-  if b
-  then
-    let b1 ←
-      alloc.vec.partial_eq.PartialEqVec.eq
-        name.Agreement.Insts.CoreCmpPartialEqAgreement self.agreements
-        other.agreements
-    if b1
-    then
-      name.Agreement.Insts.CoreCmpPartialEqAgreement.eq self.listing
-        other.listing
-    else ok false
-  else ok false
-
-/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::Route> for exact::schema::Route}]
-    Source: 'exact/src/schema.rs', lines 136:16-136:25 -/
-@[reducible]
-def schema.Route.Insts.CoreCmpPartialEqRoute : core.cmp.PartialEq schema.Route
-  schema.Route := {
-  eq := schema.Route.Insts.CoreCmpPartialEqRoute.eq
-}
-
 /-- [exact::name::{impl core::cmp::PartialEq<exact::name::Step> for exact::name::Step}::eq]:
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Step.Insts.CoreCmpPartialEqStep.eq
   (self : name.Step) (other : name.Step) : Result Bool := do
   name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
 
 /-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Step> for exact::name::Step}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Step.Insts.CoreCmpPartialEqStep : core.cmp.PartialEq name.Step
   name.Step := {
@@ -5821,14 +15781,14 @@ def name.Step.Insts.CoreCmpPartialEqStep : core.cmp.PartialEq name.Step
 }
 
 /-- [exact::name::{impl core::cmp::PartialEq<exact::name::State> for exact::name::State}::eq]:
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.State.Insts.CoreCmpPartialEqState.eq
   (self : name.State) (other : name.State) : Result Bool := do
   name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
 
 /-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::State> for exact::name::State}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.State.Insts.CoreCmpPartialEqState : core.cmp.PartialEq name.State
   name.State := {
@@ -5836,14 +15796,14 @@ def name.State.Insts.CoreCmpPartialEqState : core.cmp.PartialEq name.State
 }
 
 /-- [exact::name::{impl core::cmp::PartialEq<exact::name::Role> for exact::name::Role}::eq]:
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Role.Insts.CoreCmpPartialEqRole.eq
   (self : name.Role) (other : name.Role) : Result Bool := do
   name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
 
 /-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Role> for exact::name::Role}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Role.Insts.CoreCmpPartialEqRole : core.cmp.PartialEq name.Role
   name.Role := {
@@ -5851,14 +15811,14 @@ def name.Role.Insts.CoreCmpPartialEqRole : core.cmp.PartialEq name.Role
 }
 
 /-- [exact::name::{impl core::cmp::PartialEq<exact::name::Protocol> for exact::name::Protocol}::eq]:
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Protocol.Insts.CoreCmpPartialEqProtocol.eq
   (self : name.Protocol) (other : name.Protocol) : Result Bool := do
   name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
 
 /-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Protocol> for exact::name::Protocol}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Protocol.Insts.CoreCmpPartialEqProtocol : core.cmp.PartialEq
   name.Protocol name.Protocol := {
@@ -5866,14 +15826,14 @@ def name.Protocol.Insts.CoreCmpPartialEqProtocol : core.cmp.PartialEq
 }
 
 /-- [exact::name::{impl core::cmp::PartialEq<exact::name::Interest> for exact::name::Interest}::eq]:
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Interest.Insts.CoreCmpPartialEqInterest.eq
   (self : name.Interest) (other : name.Interest) : Result Bool := do
   name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
 
 /-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Interest> for exact::name::Interest}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Interest.Insts.CoreCmpPartialEqInterest : core.cmp.PartialEq
   name.Interest name.Interest := {
@@ -5881,7 +15841,7 @@ def name.Interest.Insts.CoreCmpPartialEqInterest : core.cmp.PartialEq
 }
 
 /-- [exact::history::{impl core::cmp::PartialEq<exact::history::VenueEntry> for exact::history::VenueEntry}::eq]:
-    Source: 'exact/src/history.rs', lines 167:16-167:25
+    Source: 'exact/src/history.rs', lines 198:16-198:25
     Visibility: public -/
 def history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry.eq
   (self : history.VenueEntry) (other : history.VenueEntry) : Result Bool := do
@@ -5908,16 +15868,21 @@ def history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry.eq
               __arg1_2
           else ok false
         else ok false
-      | history.VenueEntry.BookDelta _ _ _ _ => fail panic
+      | history.VenueEntry.LevelNow _ _ _ _ => fail panic
+      | history.VenueEntry.LevelChange _ _ _ _ => fail panic
+      | history.VenueEntry.RowInserted _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowUpdated _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowDeleted _ _ _ => fail panic
       | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
-      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ => fail panic
       | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
       | history.VenueEntry.Refusal _ _ _ => fail panic
       | history.VenueEntry.ListingTerms _ _ _ => fail panic
-    | history.VenueEntry.BookDelta __self_0 __self_1 __self_2 __self_3 =>
+      | history.VenueEntry.Attestation _ _ => fail panic
+    | history.VenueEntry.LevelNow __self_0 __self_1 __self_2 __self_3 =>
       match other with
       | history.VenueEntry.BookSnapshot _ _ _ => fail panic
-      | history.VenueEntry.BookDelta __arg1_0 __arg1_1 __arg1_2 __arg1_3 =>
+      | history.VenueEntry.LevelNow __arg1_0 __arg1_1 __arg1_2 __arg1_3 =>
         let b ←
           name.Protocol.Insts.CoreCmpPartialEqProtocol.eq __self_0 __arg1_0
         if b
@@ -5932,16 +15897,145 @@ def history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry.eq
             else ok false
           else ok false
         else ok false
+      | history.VenueEntry.LevelChange _ _ _ _ => fail panic
+      | history.VenueEntry.RowInserted _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowUpdated _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowDeleted _ _ _ => fail panic
       | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
-      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ => fail panic
       | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
       | history.VenueEntry.Refusal _ _ _ => fail panic
       | history.VenueEntry.ListingTerms _ _ _ => fail panic
+      | history.VenueEntry.Attestation _ _ => fail panic
+    | history.VenueEntry.LevelChange __self_0 __self_1 __self_2 __self_3 =>
+      match other with
+      | history.VenueEntry.BookSnapshot _ _ _ => fail panic
+      | history.VenueEntry.LevelNow _ _ _ _ => fail panic
+      | history.VenueEntry.LevelChange __arg1_0 __arg1_1 __arg1_2 __arg1_3 =>
+        let b ←
+          name.Protocol.Insts.CoreCmpPartialEqProtocol.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            history.Side.Insts.CoreCmpPartialEqSide.eq __self_1 __arg1_1
+          if b1
+          then
+            let b2 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_2 __arg1_2
+            if b2
+            then num.Q.Insts.CoreCmpPartialEqQ.eq __self_3 __arg1_3
+            else ok false
+          else ok false
+        else ok false
+      | history.VenueEntry.RowInserted _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowUpdated _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowDeleted _ _ _ => fail panic
+      | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Refusal _ _ _ => fail panic
+      | history.VenueEntry.ListingTerms _ _ _ => fail panic
+      | history.VenueEntry.Attestation _ _ => fail panic
+    | history.VenueEntry.RowInserted __self_0 __self_1 __self_2 __self_3
+      __self_4 =>
+      match other with
+      | history.VenueEntry.BookSnapshot _ _ _ => fail panic
+      | history.VenueEntry.LevelNow _ _ _ _ => fail panic
+      | history.VenueEntry.LevelChange _ _ _ _ => fail panic
+      | history.VenueEntry.RowInserted __arg1_0 __arg1_1 __arg1_2 __arg1_3
+        __arg1_4 =>
+        let b ←
+          name.Protocol.Insts.CoreCmpPartialEqProtocol.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            history.Side.Insts.CoreCmpPartialEqSide.eq __self_1 __arg1_1
+          if b1
+          then
+            let b2 ← num.Mag.Insts.CoreCmpPartialEqMag.eq __self_2 __arg1_2
+            if b2
+            then
+              let b3 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_3 __arg1_3
+              if b3
+              then num.Q.Insts.CoreCmpPartialEqQ.eq __self_4 __arg1_4
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      | history.VenueEntry.RowUpdated _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowDeleted _ _ _ => fail panic
+      | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Refusal _ _ _ => fail panic
+      | history.VenueEntry.ListingTerms _ _ _ => fail panic
+      | history.VenueEntry.Attestation _ _ => fail panic
+    | history.VenueEntry.RowUpdated __self_0 __self_1 __self_2 __self_3
+      __self_4 =>
+      match other with
+      | history.VenueEntry.BookSnapshot _ _ _ => fail panic
+      | history.VenueEntry.LevelNow _ _ _ _ => fail panic
+      | history.VenueEntry.LevelChange _ _ _ _ => fail panic
+      | history.VenueEntry.RowInserted _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowUpdated __arg1_0 __arg1_1 __arg1_2 __arg1_3
+        __arg1_4 =>
+        let b ←
+          name.Protocol.Insts.CoreCmpPartialEqProtocol.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            history.Side.Insts.CoreCmpPartialEqSide.eq __self_1 __arg1_1
+          if b1
+          then
+            let b2 ← num.Mag.Insts.CoreCmpPartialEqMag.eq __self_2 __arg1_2
+            if b2
+            then
+              let b3 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_3 __arg1_3
+              if b3
+              then num.Q.Insts.CoreCmpPartialEqQ.eq __self_4 __arg1_4
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      | history.VenueEntry.RowDeleted _ _ _ => fail panic
+      | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Refusal _ _ _ => fail panic
+      | history.VenueEntry.ListingTerms _ _ _ => fail panic
+      | history.VenueEntry.Attestation _ _ => fail panic
+    | history.VenueEntry.RowDeleted __self_0 __self_1 __self_2 =>
+      match other with
+      | history.VenueEntry.BookSnapshot _ _ _ => fail panic
+      | history.VenueEntry.LevelNow _ _ _ _ => fail panic
+      | history.VenueEntry.LevelChange _ _ _ _ => fail panic
+      | history.VenueEntry.RowInserted _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowUpdated _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowDeleted __arg1_0 __arg1_1 __arg1_2 =>
+        let b ←
+          name.Protocol.Insts.CoreCmpPartialEqProtocol.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            history.Side.Insts.CoreCmpPartialEqSide.eq __self_1 __arg1_1
+          if b1
+          then num.Mag.Insts.CoreCmpPartialEqMag.eq __self_2 __arg1_2
+          else ok false
+        else ok false
+      | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Refusal _ _ _ => fail panic
+      | history.VenueEntry.ListingTerms _ _ _ => fail panic
+      | history.VenueEntry.Attestation _ _ => fail panic
     | history.VenueEntry.Trade __self_0 __self_1 __self_2 __self_3 __self_4
       __self_5 =>
       match other with
       | history.VenueEntry.BookSnapshot _ _ _ => fail panic
-      | history.VenueEntry.BookDelta _ _ _ _ => fail panic
+      | history.VenueEntry.LevelNow _ _ _ _ => fail panic
+      | history.VenueEntry.LevelChange _ _ _ _ => fail panic
+      | history.VenueEntry.RowInserted _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowUpdated _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowDeleted _ _ _ => fail panic
       | history.VenueEntry.Trade __arg1_0 __arg1_1 __arg1_2 __arg1_3 __arg1_4
         __arg1_5 =>
         let b ←
@@ -5962,26 +16056,31 @@ def history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry.eq
                 let b4 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_4 __arg1_4
                 if b4
                 then
-                  alloc.vec.partial_eq.PartialEqVec.eq
-                    history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery
+                  opt.Opt.Insts.CoreCmpPartialEqOpt.eq (core.cmp.PartialEqVec
+                    history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery)
                     __self_5 __arg1_5
                 else ok false
               else ok false
             else ok false
           else ok false
         else ok false
-      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ => fail panic
       | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
       | history.VenueEntry.Refusal _ _ _ => fail panic
       | history.VenueEntry.ListingTerms _ _ _ => fail panic
+      | history.VenueEntry.Attestation _ _ => fail panic
     | history.VenueEntry.Fill __self_0 __self_1 __self_2 __self_3 __self_4
-      __self_5 __self_6 __self_7 __self_8 =>
+      __self_5 __self_6 __self_7 =>
       match other with
       | history.VenueEntry.BookSnapshot _ _ _ => fail panic
-      | history.VenueEntry.BookDelta _ _ _ _ => fail panic
+      | history.VenueEntry.LevelNow _ _ _ _ => fail panic
+      | history.VenueEntry.LevelChange _ _ _ _ => fail panic
+      | history.VenueEntry.RowInserted _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowUpdated _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowDeleted _ _ _ => fail panic
       | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
       | history.VenueEntry.Fill __arg1_0 __arg1_1 __arg1_2 __arg1_3 __arg1_4
-        __arg1_5 __arg1_6 __arg1_7 __arg1_8 =>
+        __arg1_5 __arg1_6 __arg1_7 =>
         let b ←
           name.Interest.Insts.CoreCmpPartialEqInterest.eq __self_0 __arg1_0
         if b
@@ -5991,34 +16090,30 @@ def history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry.eq
           if b1
           then
             let b2 ←
-              schema.Route.Insts.CoreCmpPartialEqRoute.eq __self_2 __arg1_2
+              opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+                name.Role.Insts.CoreCmpPartialEqRole __self_2 __arg1_2
             if b2
             then
               let b3 ←
-                name.Role.Insts.CoreCmpPartialEqRole.eq __self_3 __arg1_3
+                name.Scoped.Insts.CoreCmpPartialEqScoped.eq __self_3 __arg1_3
               if b3
               then
-                let b4 ←
-                  name.Scoped.Insts.CoreCmpPartialEqScoped.eq __self_4 __arg1_4
+                let b4 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_4 __arg1_4
                 if b4
                 then
                   let b5 ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_5 __arg1_5
                   if b5
                   then
                     let b6 ←
-                      num.Q.Insts.CoreCmpPartialEqQ.eq __self_6 __arg1_6
+                      opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+                        (core.cmp.PartialEqVec
+                        history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery)
+                        __self_6 __arg1_6
                     if b6
                     then
-                      let b7 ←
-                        alloc.vec.partial_eq.PartialEqVec.eq
-                          history.LegDelivery.Insts.CoreCmpPartialEqLegDelivery
-                          __self_7 __arg1_7
-                      if b7
-                      then
-                        opt.Opt.Insts.CoreCmpPartialEqOpt.eq
-                          name.Interest.Insts.CoreCmpPartialEqInterest __self_8
-                          __arg1_8
-                      else ok false
+                      opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+                        name.Interest.Insts.CoreCmpPartialEqInterest __self_7
+                        __arg1_7
                     else ok false
                   else ok false
                 else ok false
@@ -6029,13 +16124,18 @@ def history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry.eq
       | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
       | history.VenueEntry.Refusal _ _ _ => fail panic
       | history.VenueEntry.ListingTerms _ _ _ => fail panic
+      | history.VenueEntry.Attestation _ _ => fail panic
     | history.VenueEntry.InterestStep __self_0 __self_1 __self_2 __self_3
       __self_4 __self_5 __self_6 __self_7 =>
       match other with
       | history.VenueEntry.BookSnapshot _ _ _ => fail panic
-      | history.VenueEntry.BookDelta _ _ _ _ => fail panic
+      | history.VenueEntry.LevelNow _ _ _ _ => fail panic
+      | history.VenueEntry.LevelChange _ _ _ _ => fail panic
+      | history.VenueEntry.RowInserted _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowUpdated _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowDeleted _ _ _ => fail panic
       | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
-      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ => fail panic
       | history.VenueEntry.InterestStep __arg1_0 __arg1_1 __arg1_2 __arg1_3
         __arg1_4 __arg1_5 __arg1_6 __arg1_7 =>
         let b ←
@@ -6086,12 +16186,17 @@ def history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry.eq
         else ok false
       | history.VenueEntry.Refusal _ _ _ => fail panic
       | history.VenueEntry.ListingTerms _ _ _ => fail panic
+      | history.VenueEntry.Attestation _ _ => fail panic
     | history.VenueEntry.Refusal __self_0 __self_1 __self_2 =>
       match other with
       | history.VenueEntry.BookSnapshot _ _ _ => fail panic
-      | history.VenueEntry.BookDelta _ _ _ _ => fail panic
+      | history.VenueEntry.LevelNow _ _ _ _ => fail panic
+      | history.VenueEntry.LevelChange _ _ _ _ => fail panic
+      | history.VenueEntry.RowInserted _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowUpdated _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowDeleted _ _ _ => fail panic
       | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
-      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ => fail panic
       | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
       | history.VenueEntry.Refusal __arg1_0 __arg1_1 __arg1_2 =>
         let b ← name.Scoped.Insts.CoreCmpPartialEqScoped.eq __self_0 __arg1_0
@@ -6103,12 +16208,17 @@ def history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry.eq
           else ok false
         else ok false
       | history.VenueEntry.ListingTerms _ _ _ => fail panic
+      | history.VenueEntry.Attestation _ _ => fail panic
     | history.VenueEntry.ListingTerms __self_0 __self_1 __self_2 =>
       match other with
       | history.VenueEntry.BookSnapshot _ _ _ => fail panic
-      | history.VenueEntry.BookDelta _ _ _ _ => fail panic
+      | history.VenueEntry.LevelNow _ _ _ _ => fail panic
+      | history.VenueEntry.LevelChange _ _ _ _ => fail panic
+      | history.VenueEntry.RowInserted _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowUpdated _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowDeleted _ _ _ => fail panic
       | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
-      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ => fail panic
       | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
       | history.VenueEntry.Refusal _ _ _ => fail panic
       | history.VenueEntry.ListingTerms __arg1_0 __arg1_1 __arg1_2 =>
@@ -6118,18 +16228,38 @@ def history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry.eq
         if b
         then
           let b1 ←
-            alloc.vec.partial_eq.PartialEqVec.eq
-              schema.Leg.Insts.CoreCmpPartialEqLeg __self_1 __arg1_1
+            opt.Opt.Insts.CoreCmpPartialEqOpt.eq (core.cmp.PartialEqVec
+              schema.Leg.Insts.CoreCmpPartialEqLeg) __self_1 __arg1_1
           if b1
           then
             opt.Opt.Insts.CoreCmpPartialEqOpt.eq
               name.State.Insts.CoreCmpPartialEqState __self_2 __arg1_2
           else ok false
         else ok false
+      | history.VenueEntry.Attestation _ _ => fail panic
+    | history.VenueEntry.Attestation __self_0 __self_1 =>
+      match other with
+      | history.VenueEntry.BookSnapshot _ _ _ => fail panic
+      | history.VenueEntry.LevelNow _ _ _ _ => fail panic
+      | history.VenueEntry.LevelChange _ _ _ _ => fail panic
+      | history.VenueEntry.RowInserted _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowUpdated _ _ _ _ _ => fail panic
+      | history.VenueEntry.RowDeleted _ _ _ => fail panic
+      | history.VenueEntry.Trade _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Fill _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.InterestStep _ _ _ _ _ _ _ _ => fail panic
+      | history.VenueEntry.Refusal _ _ _ => fail panic
+      | history.VenueEntry.ListingTerms _ _ _ => fail panic
+      | history.VenueEntry.Attestation __arg1_0 __arg1_1 =>
+        let b ←
+          name.Quantity.Insts.CoreCmpPartialEqQuantity.eq __self_0 __arg1_0
+        if b
+        then num.Q.Insts.CoreCmpPartialEqQ.eq __self_1 __arg1_1
+        else ok false
   else ok false
 
 /-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::VenueEntry> for exact::history::VenueEntry}]
-    Source: 'exact/src/history.rs', lines 167:16-167:25 -/
+    Source: 'exact/src/history.rs', lines 198:16-198:25 -/
 @[reducible]
 def history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry : core.cmp.PartialEq
   history.VenueEntry history.VenueEntry := {
@@ -6137,21 +16267,21 @@ def history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::VenueEntry}]
-    Source: 'exact/src/history.rs', lines 167:16-167:25 -/
+    Source: 'exact/src/history.rs', lines 198:16-198:25 -/
 @[reducible]
 def history.VenueEntry.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq history.VenueEntry := {
 }
 
 /-- [exact::history::{impl core::cmp::Eq for exact::history::VenueEntry}::assert_fields_are_eq]:
-    Source: 'exact/src/history.rs', lines 167:27-167:29
+    Source: 'exact/src/history.rs', lines 198:27-198:29
     Visibility: public -/
 def history.VenueEntry.Insts.CoreCmpEq.assert_fields_are_eq
   (self : history.VenueEntry) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::VenueEntry}]
-    Source: 'exact/src/history.rs', lines 167:27-167:29 -/
+    Source: 'exact/src/history.rs', lines 198:27-198:29 -/
 @[reducible]
 def history.VenueEntry.Insts.CoreCmpEq : core.cmp.Eq history.VenueEntry := {
   partialEqInst := history.VenueEntry.Insts.CoreCmpPartialEqVenueEntry
@@ -6160,7 +16290,7 @@ def history.VenueEntry.Insts.CoreCmpEq : core.cmp.Eq history.VenueEntry := {
 }
 
 /-- [exact::history::{impl core::clone::Clone for exact::history::RailEntry}::clone]:
-    Source: 'exact/src/history.rs', lines 229:9-229:14
+    Source: 'exact/src/history.rs', lines 296:9-296:14
     Visibility: public -/
 def history.RailEntry.Insts.CoreCloneClone.clone
   (self : history.RailEntry) : Result history.RailEntry := do
@@ -6168,7 +16298,7 @@ def history.RailEntry.Insts.CoreCloneClone.clone
   let a ← name.Agreement.Insts.CoreCloneClone.clone self.from_account
   let a1 ← name.Agreement.Insts.CoreCloneClone.clone self.to_account
   let a2 ← name.Asset.Insts.CoreCloneClone.clone self.asset
-  let q ← num.Q.Insts.CoreCloneClone.clone self.amount
+  let q ← num.Q.Insts.CoreCloneClone.clone self.moved
   let s1 ← name.Step.Insts.CoreCloneClone.clone self.step
   let o ←
     opt.Opt.Insts.CoreCloneClone.clone name.Scoped.Insts.CoreCloneClone
@@ -6179,13 +16309,13 @@ def history.RailEntry.Insts.CoreCloneClone.clone
       from_account := a,
       to_account := a1,
       asset := a2,
-      amount := q,
+      moved := q,
       step := s1,
       causing_act := o
     }
 
 /-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::RailEntry}]
-    Source: 'exact/src/history.rs', lines 229:9-229:14 -/
+    Source: 'exact/src/history.rs', lines 296:9-296:14 -/
 @[reducible]
 def history.RailEntry.Insts.CoreCloneClone : core.clone.Clone history.RailEntry
   := {
@@ -6193,7 +16323,7 @@ def history.RailEntry.Insts.CoreCloneClone : core.clone.Clone history.RailEntry
 }
 
 /-- [exact::history::{impl core::cmp::PartialEq<exact::history::RailEntry> for exact::history::RailEntry}::eq]:
-    Source: 'exact/src/history.rs', lines 229:16-229:25
+    Source: 'exact/src/history.rs', lines 296:16-296:25
     Visibility: public -/
 def history.RailEntry.Insts.CoreCmpPartialEqRailEntry.eq
   (self : history.RailEntry) (other : history.RailEntry) : Result Bool := do
@@ -6216,7 +16346,7 @@ def history.RailEntry.Insts.CoreCmpPartialEqRailEntry.eq
           name.Asset.Insts.CoreCmpPartialEqAsset.eq self.asset other.asset
         if b3
         then
-          let b4 ← num.Q.Insts.CoreCmpPartialEqQ.eq self.amount other.amount
+          let b4 ← num.Q.Insts.CoreCmpPartialEqQ.eq self.moved other.moved
           if b4
           then
             let b5 ←
@@ -6234,7 +16364,7 @@ def history.RailEntry.Insts.CoreCmpPartialEqRailEntry.eq
   else ok false
 
 /-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::RailEntry> for exact::history::RailEntry}]
-    Source: 'exact/src/history.rs', lines 229:16-229:25 -/
+    Source: 'exact/src/history.rs', lines 296:16-296:25 -/
 @[reducible]
 def history.RailEntry.Insts.CoreCmpPartialEqRailEntry : core.cmp.PartialEq
   history.RailEntry history.RailEntry := {
@@ -6242,21 +16372,21 @@ def history.RailEntry.Insts.CoreCmpPartialEqRailEntry : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::RailEntry}]
-    Source: 'exact/src/history.rs', lines 229:16-229:25 -/
+    Source: 'exact/src/history.rs', lines 296:16-296:25 -/
 @[reducible]
 def history.RailEntry.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq history.RailEntry := {
 }
 
 /-- [exact::history::{impl core::cmp::Eq for exact::history::RailEntry}::assert_fields_are_eq]:
-    Source: 'exact/src/history.rs', lines 229:27-229:29
+    Source: 'exact/src/history.rs', lines 296:27-296:29
     Visibility: public -/
 def history.RailEntry.Insts.CoreCmpEq.assert_fields_are_eq
   (self : history.RailEntry) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::RailEntry}]
-    Source: 'exact/src/history.rs', lines 229:27-229:29 -/
+    Source: 'exact/src/history.rs', lines 296:27-296:29 -/
 @[reducible]
 def history.RailEntry.Insts.CoreCmpEq : core.cmp.Eq history.RailEntry := {
   partialEqInst := history.RailEntry.Insts.CoreCmpPartialEqRailEntry
@@ -6265,21 +16395,21 @@ def history.RailEntry.Insts.CoreCmpEq : core.cmp.Eq history.RailEntry := {
 }
 
 /-- [exact::schema::{impl core::clone::Clone for exact::schema::NettingMode}::clone]:
-    Source: 'exact/src/schema.rs', lines 165:9-165:14
+    Source: 'exact/src/schema.rs', lines 170:9-170:14
     Visibility: public -/
 def schema.NettingMode.Insts.CoreCloneClone.clone
   (self : schema.NettingMode) : Result schema.NettingMode := do
   ok self
 
 /-- [exact::schema::{impl core::clone::Clone for exact::schema::ValuationRule}::clone]:
-    Source: 'exact/src/schema.rs', lines 158:9-158:14
+    Source: 'exact/src/schema.rs', lines 163:9-163:14
     Visibility: public -/
 def schema.ValuationRule.Insts.CoreCloneClone.clone
   (self : schema.ValuationRule) : Result schema.ValuationRule := do
   ok self
 
 /-- [exact::schema::{impl core::clone::Clone for exact::schema::PosDuration}::clone]:
-    Source: 'exact/src/schema.rs', lines 151:9-151:14
+    Source: 'exact/src/schema.rs', lines 156:9-156:14
     Visibility: public -/
 def schema.PosDuration.Insts.CoreCloneClone.clone
   (self : schema.PosDuration) : Result schema.PosDuration := do
@@ -6287,7 +16417,7 @@ def schema.PosDuration.Insts.CoreCloneClone.clone
   ok { ns := pm }
 
 /-- [exact::schema::{impl core::clone::Clone for exact::schema::AccountEntitlement}::clone]:
-    Source: 'exact/src/schema.rs', lines 173:9-173:14
+    Source: 'exact/src/schema.rs', lines 178:9-178:14
     Visibility: public -/
 def schema.AccountEntitlement.Insts.CoreCloneClone.clone
   (self : schema.AccountEntitlement) : Result schema.AccountEntitlement := do
@@ -6312,7 +16442,7 @@ def schema.AccountEntitlement.Insts.CoreCloneClone.clone
     ok (schema.AccountEntitlement.RateAllowance pd m)
 
 /-- [exact::schema::{impl core::clone::Clone for exact::schema::PostingTarget}::clone]:
-    Source: 'exact/src/schema.rs', lines 144:9-144:14
+    Source: 'exact/src/schema.rs', lines 149:9-149:14
     Visibility: public -/
 def schema.PostingTarget.Insts.CoreCloneClone.clone
   (self : schema.PostingTarget) : Result schema.PostingTarget := do
@@ -6323,7 +16453,7 @@ def schema.PostingTarget.Insts.CoreCloneClone.clone
     ok (schema.PostingTarget.Encumbrance pi)
 
 /-- [exact::history::{impl core::clone::Clone for exact::history::KeeperEntry}::clone]:
-    Source: 'exact/src/history.rs', lines 241:9-241:14
+    Source: 'exact/src/history.rs', lines 308:9-308:14
     Visibility: public -/
 def history.KeeperEntry.Insts.CoreCloneClone.clone
   (self : history.KeeperEntry) : Result history.KeeperEntry := do
@@ -6354,7 +16484,7 @@ def history.KeeperEntry.Insts.CoreCloneClone.clone
     ok (history.KeeperEntry.Entitlement ae)
 
 /-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::KeeperEntry}]
-    Source: 'exact/src/history.rs', lines 241:9-241:14 -/
+    Source: 'exact/src/history.rs', lines 308:9-308:14 -/
 @[reducible]
 def history.KeeperEntry.Insts.CoreCloneClone : core.clone.Clone
   history.KeeperEntry := {
@@ -6362,7 +16492,7 @@ def history.KeeperEntry.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::NettingMode> for exact::schema::NettingMode}::eq]:
-    Source: 'exact/src/schema.rs', lines 165:22-165:31
+    Source: 'exact/src/schema.rs', lines 170:22-170:31
     Visibility: public -/
 def schema.NettingMode.Insts.CoreCmpPartialEqNettingMode.eq
   (self : schema.NettingMode) (other : schema.NettingMode) : Result Bool := do
@@ -6371,7 +16501,7 @@ def schema.NettingMode.Insts.CoreCmpPartialEqNettingMode.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::NettingMode> for exact::schema::NettingMode}]
-    Source: 'exact/src/schema.rs', lines 165:22-165:31 -/
+    Source: 'exact/src/schema.rs', lines 170:22-170:31 -/
 @[reducible]
 def schema.NettingMode.Insts.CoreCmpPartialEqNettingMode : core.cmp.PartialEq
   schema.NettingMode schema.NettingMode := {
@@ -6379,7 +16509,7 @@ def schema.NettingMode.Insts.CoreCmpPartialEqNettingMode : core.cmp.PartialEq
 }
 
 /-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::ValuationRule> for exact::schema::ValuationRule}::eq]:
-    Source: 'exact/src/schema.rs', lines 158:22-158:31
+    Source: 'exact/src/schema.rs', lines 163:22-163:31
     Visibility: public -/
 def schema.ValuationRule.Insts.CoreCmpPartialEqValuationRule.eq
   (self : schema.ValuationRule) (other : schema.ValuationRule) :
@@ -6390,7 +16520,7 @@ def schema.ValuationRule.Insts.CoreCmpPartialEqValuationRule.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::ValuationRule> for exact::schema::ValuationRule}]
-    Source: 'exact/src/schema.rs', lines 158:22-158:31 -/
+    Source: 'exact/src/schema.rs', lines 163:22-163:31 -/
 @[reducible]
 def schema.ValuationRule.Insts.CoreCmpPartialEqValuationRule :
   core.cmp.PartialEq schema.ValuationRule schema.ValuationRule := {
@@ -6398,14 +16528,14 @@ def schema.ValuationRule.Insts.CoreCmpPartialEqValuationRule :
 }
 
 /-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::PosDuration> for exact::schema::PosDuration}::eq]:
-    Source: 'exact/src/schema.rs', lines 151:16-151:25
+    Source: 'exact/src/schema.rs', lines 156:16-156:25
     Visibility: public -/
 def schema.PosDuration.Insts.CoreCmpPartialEqPosDuration.eq
   (self : schema.PosDuration) (other : schema.PosDuration) : Result Bool := do
   num.PosMag.Insts.CoreCmpPartialEqPosMag.eq self.ns other.ns
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::PosDuration> for exact::schema::PosDuration}]
-    Source: 'exact/src/schema.rs', lines 151:16-151:25 -/
+    Source: 'exact/src/schema.rs', lines 156:16-156:25 -/
 @[reducible]
 def schema.PosDuration.Insts.CoreCmpPartialEqPosDuration : core.cmp.PartialEq
   schema.PosDuration schema.PosDuration := {
@@ -6413,7 +16543,7 @@ def schema.PosDuration.Insts.CoreCmpPartialEqPosDuration : core.cmp.PartialEq
 }
 
 /-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::AccountEntitlement> for exact::schema::AccountEntitlement}::eq]:
-    Source: 'exact/src/schema.rs', lines 173:16-173:25
+    Source: 'exact/src/schema.rs', lines 178:16-178:25
     Visibility: public -/
 def schema.AccountEntitlement.Insts.CoreCmpPartialEqAccountEntitlement.eq
   (self : schema.AccountEntitlement) (other : schema.AccountEntitlement) :
@@ -6482,7 +16612,7 @@ def schema.AccountEntitlement.Insts.CoreCmpPartialEqAccountEntitlement.eq
   else ok false
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::AccountEntitlement> for exact::schema::AccountEntitlement}]
-    Source: 'exact/src/schema.rs', lines 173:16-173:25 -/
+    Source: 'exact/src/schema.rs', lines 178:16-178:25 -/
 @[reducible]
 def schema.AccountEntitlement.Insts.CoreCmpPartialEqAccountEntitlement :
   core.cmp.PartialEq schema.AccountEntitlement schema.AccountEntitlement := {
@@ -6490,7 +16620,7 @@ def schema.AccountEntitlement.Insts.CoreCmpPartialEqAccountEntitlement :
 }
 
 /-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::PostingTarget> for exact::schema::PostingTarget}::eq]:
-    Source: 'exact/src/schema.rs', lines 144:16-144:25
+    Source: 'exact/src/schema.rs', lines 149:16-149:25
     Visibility: public -/
 def schema.PostingTarget.Insts.CoreCmpPartialEqPostingTarget.eq
   (self : schema.PostingTarget) (other : schema.PostingTarget) :
@@ -6511,7 +16641,7 @@ def schema.PostingTarget.Insts.CoreCmpPartialEqPostingTarget.eq
   else ok false
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::PostingTarget> for exact::schema::PostingTarget}]
-    Source: 'exact/src/schema.rs', lines 144:16-144:25 -/
+    Source: 'exact/src/schema.rs', lines 149:16-149:25 -/
 @[reducible]
 def schema.PostingTarget.Insts.CoreCmpPartialEqPostingTarget :
   core.cmp.PartialEq schema.PostingTarget schema.PostingTarget := {
@@ -6519,7 +16649,7 @@ def schema.PostingTarget.Insts.CoreCmpPartialEqPostingTarget :
 }
 
 /-- [exact::history::{impl core::cmp::PartialEq<exact::history::KeeperEntry> for exact::history::KeeperEntry}::eq]:
-    Source: 'exact/src/history.rs', lines 241:16-241:25
+    Source: 'exact/src/history.rs', lines 308:16-308:25
     Visibility: public -/
 def history.KeeperEntry.Insts.CoreCmpPartialEqKeeperEntry.eq
   (self : history.KeeperEntry) (other : history.KeeperEntry) :
@@ -6609,7 +16739,7 @@ def history.KeeperEntry.Insts.CoreCmpPartialEqKeeperEntry.eq
   else ok false
 
 /-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::KeeperEntry> for exact::history::KeeperEntry}]
-    Source: 'exact/src/history.rs', lines 241:16-241:25 -/
+    Source: 'exact/src/history.rs', lines 308:16-308:25 -/
 @[reducible]
 def history.KeeperEntry.Insts.CoreCmpPartialEqKeeperEntry : core.cmp.PartialEq
   history.KeeperEntry history.KeeperEntry := {
@@ -6617,21 +16747,21 @@ def history.KeeperEntry.Insts.CoreCmpPartialEqKeeperEntry : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::KeeperEntry}]
-    Source: 'exact/src/history.rs', lines 241:16-241:25 -/
+    Source: 'exact/src/history.rs', lines 308:16-308:25 -/
 @[reducible]
 def history.KeeperEntry.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq history.KeeperEntry := {
 }
 
 /-- [exact::history::{impl core::cmp::Eq for exact::history::KeeperEntry}::assert_fields_are_eq]:
-    Source: 'exact/src/history.rs', lines 241:27-241:29
+    Source: 'exact/src/history.rs', lines 308:27-308:29
     Visibility: public -/
 def history.KeeperEntry.Insts.CoreCmpEq.assert_fields_are_eq
   (self : history.KeeperEntry) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::KeeperEntry}]
-    Source: 'exact/src/history.rs', lines 241:27-241:29 -/
+    Source: 'exact/src/history.rs', lines 308:27-308:29 -/
 @[reducible]
 def history.KeeperEntry.Insts.CoreCmpEq : core.cmp.Eq history.KeeperEntry := {
   partialEqInst := history.KeeperEntry.Insts.CoreCmpPartialEqKeeperEntry
@@ -6639,16 +16769,8 @@ def history.KeeperEntry.Insts.CoreCmpEq : core.cmp.Eq history.KeeperEntry := {
     history.KeeperEntry.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::schema::{impl core::clone::Clone for exact::schema::Digest}::clone]:
-    Source: 'exact/src/schema.rs', lines 30:9-30:14
-    Visibility: public -/
-def schema.Digest.Insts.CoreCloneClone.clone
-  (self : schema.Digest) : Result schema.Digest := do
-  let t ← text.Text.Insts.CoreCloneClone.clone self.bytes
-  ok { bytes := t }
-
 /-- [exact::schema::{impl core::clone::Clone for exact::schema::SourceVersion}::clone]:
-    Source: 'exact/src/schema.rs', lines 53:9-53:14
+    Source: 'exact/src/schema.rs', lines 57:9-57:14
     Visibility: public -/
 def schema.SourceVersion.Insts.CoreCloneClone.clone
   (self : schema.SourceVersion) : Result schema.SourceVersion := do
@@ -6657,7 +16779,7 @@ def schema.SourceVersion.Insts.CoreCloneClone.clone
   ok { source := s, digest := d }
 
 /-- [exact::history::{impl core::clone::Clone for exact::history::IssuerEntry}::clone]:
-    Source: 'exact/src/history.rs', lines 267:9-267:14
+    Source: 'exact/src/history.rs', lines 334:9-334:14
     Visibility: public -/
 def history.IssuerEntry.Insts.CoreCloneClone.clone
   (self : history.IssuerEntry) : Result history.IssuerEntry := do
@@ -6672,7 +16794,7 @@ def history.IssuerEntry.Insts.CoreCloneClone.clone
     ok (history.IssuerEntry.Withdrawn sv ui)
 
 /-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::IssuerEntry}]
-    Source: 'exact/src/history.rs', lines 267:9-267:14 -/
+    Source: 'exact/src/history.rs', lines 334:9-334:14 -/
 @[reducible]
 def history.IssuerEntry.Insts.CoreCloneClone : core.clone.Clone
   history.IssuerEntry := {
@@ -6680,14 +16802,14 @@ def history.IssuerEntry.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::Digest> for exact::schema::Digest}::eq]:
-    Source: 'exact/src/schema.rs', lines 30:16-30:25
+    Source: 'exact/src/schema.rs', lines 34:16-34:25
     Visibility: public -/
 def schema.Digest.Insts.CoreCmpPartialEqDigest.eq
   (self : schema.Digest) (other : schema.Digest) : Result Bool := do
   text.Text.Insts.CoreCmpPartialEqText.eq self.bytes other.bytes
 
 /-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::SourceVersion> for exact::schema::SourceVersion}::eq]:
-    Source: 'exact/src/schema.rs', lines 53:16-53:25
+    Source: 'exact/src/schema.rs', lines 57:16-57:25
     Visibility: public -/
 def schema.SourceVersion.Insts.CoreCmpPartialEqSourceVersion.eq
   (self : schema.SourceVersion) (other : schema.SourceVersion) :
@@ -6700,7 +16822,7 @@ def schema.SourceVersion.Insts.CoreCmpPartialEqSourceVersion.eq
   else ok false
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::SourceVersion> for exact::schema::SourceVersion}]
-    Source: 'exact/src/schema.rs', lines 53:16-53:25 -/
+    Source: 'exact/src/schema.rs', lines 57:16-57:25 -/
 @[reducible]
 def schema.SourceVersion.Insts.CoreCmpPartialEqSourceVersion :
   core.cmp.PartialEq schema.SourceVersion schema.SourceVersion := {
@@ -6708,7 +16830,7 @@ def schema.SourceVersion.Insts.CoreCmpPartialEqSourceVersion :
 }
 
 /-- [exact::history::{impl core::cmp::PartialEq<exact::history::IssuerEntry> for exact::history::IssuerEntry}::eq]:
-    Source: 'exact/src/history.rs', lines 267:16-267:25
+    Source: 'exact/src/history.rs', lines 334:16-334:25
     Visibility: public -/
 def history.IssuerEntry.Insts.CoreCmpPartialEqIssuerEntry.eq
   (self : history.IssuerEntry) (other : history.IssuerEntry) :
@@ -6746,7 +16868,7 @@ def history.IssuerEntry.Insts.CoreCmpPartialEqIssuerEntry.eq
   else ok false
 
 /-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::IssuerEntry> for exact::history::IssuerEntry}]
-    Source: 'exact/src/history.rs', lines 267:16-267:25 -/
+    Source: 'exact/src/history.rs', lines 334:16-334:25 -/
 @[reducible]
 def history.IssuerEntry.Insts.CoreCmpPartialEqIssuerEntry : core.cmp.PartialEq
   history.IssuerEntry history.IssuerEntry := {
@@ -6754,21 +16876,21 @@ def history.IssuerEntry.Insts.CoreCmpPartialEqIssuerEntry : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::IssuerEntry}]
-    Source: 'exact/src/history.rs', lines 267:16-267:25 -/
+    Source: 'exact/src/history.rs', lines 334:16-334:25 -/
 @[reducible]
 def history.IssuerEntry.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq history.IssuerEntry := {
 }
 
 /-- [exact::history::{impl core::cmp::Eq for exact::history::IssuerEntry}::assert_fields_are_eq]:
-    Source: 'exact/src/history.rs', lines 267:27-267:29
+    Source: 'exact/src/history.rs', lines 334:27-334:29
     Visibility: public -/
 def history.IssuerEntry.Insts.CoreCmpEq.assert_fields_are_eq
   (self : history.IssuerEntry) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::IssuerEntry}]
-    Source: 'exact/src/history.rs', lines 267:27-267:29 -/
+    Source: 'exact/src/history.rs', lines 334:27-334:29 -/
 @[reducible]
 def history.IssuerEntry.Insts.CoreCmpEq : core.cmp.Eq history.IssuerEntry := {
   partialEqInst := history.IssuerEntry.Insts.CoreCmpPartialEqIssuerEntry
@@ -6777,7 +16899,7 @@ def history.IssuerEntry.Insts.CoreCmpEq : core.cmp.Eq history.IssuerEntry := {
 }
 
 /-- [exact::schema::{impl core::clone::Clone for exact::schema::AgreementSpec}::clone]:
-    Source: 'exact/src/schema.rs', lines 127:9-127:14
+    Source: 'exact/src/schema.rs', lines 132:9-132:14
     Visibility: public -/
 def schema.AgreementSpec.Insts.CoreCloneClone.clone
   (self : schema.AgreementSpec) : Result schema.AgreementSpec := do
@@ -6789,7 +16911,7 @@ def schema.AgreementSpec.Insts.CoreCloneClone.clone
   ok { agreement := a, constituting_source := s, params := v, legs := v1 }
 
 /-- [exact::history::{impl core::clone::Clone for exact::history::PartiesEntry}::clone]:
-    Source: 'exact/src/history.rs', lines 280:9-280:14
+    Source: 'exact/src/history.rs', lines 347:9-347:14
     Visibility: public -/
 def history.PartiesEntry.Insts.CoreCloneClone.clone
   (self : history.PartiesEntry) : Result history.PartiesEntry := do
@@ -6808,7 +16930,7 @@ def history.PartiesEntry.Insts.CoreCloneClone.clone
     ok (history.PartiesEntry.Ended ui)
 
 /-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::PartiesEntry}]
-    Source: 'exact/src/history.rs', lines 280:9-280:14 -/
+    Source: 'exact/src/history.rs', lines 347:9-347:14 -/
 @[reducible]
 def history.PartiesEntry.Insts.CoreCloneClone : core.clone.Clone
   history.PartiesEntry := {
@@ -6816,7 +16938,7 @@ def history.PartiesEntry.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::AgreementSpec> for exact::schema::AgreementSpec}::eq]:
-    Source: 'exact/src/schema.rs', lines 127:16-127:25
+    Source: 'exact/src/schema.rs', lines 132:16-132:25
     Visibility: public -/
 def schema.AgreementSpec.Insts.CoreCmpPartialEqAgreementSpec.eq
   (self : schema.AgreementSpec) (other : schema.AgreementSpec) :
@@ -6844,7 +16966,7 @@ def schema.AgreementSpec.Insts.CoreCmpPartialEqAgreementSpec.eq
   else ok false
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::AgreementSpec> for exact::schema::AgreementSpec}]
-    Source: 'exact/src/schema.rs', lines 127:16-127:25 -/
+    Source: 'exact/src/schema.rs', lines 132:16-132:25 -/
 @[reducible]
 def schema.AgreementSpec.Insts.CoreCmpPartialEqAgreementSpec :
   core.cmp.PartialEq schema.AgreementSpec schema.AgreementSpec := {
@@ -6852,7 +16974,7 @@ def schema.AgreementSpec.Insts.CoreCmpPartialEqAgreementSpec :
 }
 
 /-- [exact::history::{impl core::cmp::PartialEq<exact::history::PartiesEntry> for exact::history::PartiesEntry}::eq]:
-    Source: 'exact/src/history.rs', lines 280:16-280:25
+    Source: 'exact/src/history.rs', lines 347:16-347:25
     Visibility: public -/
 def history.PartiesEntry.Insts.CoreCmpPartialEqPartiesEntry.eq
   (self : history.PartiesEntry) (other : history.PartiesEntry) :
@@ -6902,7 +17024,7 @@ def history.PartiesEntry.Insts.CoreCmpPartialEqPartiesEntry.eq
   else ok false
 
 /-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::PartiesEntry> for exact::history::PartiesEntry}]
-    Source: 'exact/src/history.rs', lines 280:16-280:25 -/
+    Source: 'exact/src/history.rs', lines 347:16-347:25 -/
 @[reducible]
 def history.PartiesEntry.Insts.CoreCmpPartialEqPartiesEntry :
   core.cmp.PartialEq history.PartiesEntry history.PartiesEntry := {
@@ -6910,21 +17032,21 @@ def history.PartiesEntry.Insts.CoreCmpPartialEqPartiesEntry :
 }
 
 /-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::PartiesEntry}]
-    Source: 'exact/src/history.rs', lines 280:16-280:25 -/
+    Source: 'exact/src/history.rs', lines 347:16-347:25 -/
 @[reducible]
 def history.PartiesEntry.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq history.PartiesEntry := {
 }
 
 /-- [exact::history::{impl core::cmp::Eq for exact::history::PartiesEntry}::assert_fields_are_eq]:
-    Source: 'exact/src/history.rs', lines 280:27-280:29
+    Source: 'exact/src/history.rs', lines 347:27-347:29
     Visibility: public -/
 def history.PartiesEntry.Insts.CoreCmpEq.assert_fields_are_eq
   (self : history.PartiesEntry) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::PartiesEntry}]
-    Source: 'exact/src/history.rs', lines 280:27-280:29 -/
+    Source: 'exact/src/history.rs', lines 347:27-347:29 -/
 @[reducible]
 def history.PartiesEntry.Insts.CoreCmpEq : core.cmp.Eq history.PartiesEntry
   := {
@@ -6934,7 +17056,7 @@ def history.PartiesEntry.Insts.CoreCmpEq : core.cmp.Eq history.PartiesEntry
 }
 
 /-- [exact::history::{impl core::clone::Clone for exact::history::Written}::clone]:
-    Source: 'exact/src/history.rs', lines 298:9-298:14
+    Source: 'exact/src/history.rs', lines 365:9-365:14
     Visibility: public -/
 def history.Written.Insts.CoreCloneClone.clone
   (self : history.Written) : Result history.Written := do
@@ -6971,7 +17093,7 @@ def history.Written.Insts.CoreCloneClone.clone
     ok (history.Written.Parties a pe)
 
 /-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::Written}]
-    Source: 'exact/src/history.rs', lines 298:9-298:14 -/
+    Source: 'exact/src/history.rs', lines 365:9-365:14 -/
 @[reducible]
 def history.Written.Insts.CoreCloneClone : core.clone.Clone history.Written
   := {
@@ -6979,7 +17101,7 @@ def history.Written.Insts.CoreCloneClone : core.clone.Clone history.Written
 }
 
 /-- [exact::history::{impl core::cmp::PartialEq<exact::history::Written> for exact::history::Written}::eq]:
-    Source: 'exact/src/history.rs', lines 298:16-298:25
+    Source: 'exact/src/history.rs', lines 365:16-365:25
     Visibility: public -/
 def history.Written.Insts.CoreCmpPartialEqWritten.eq
   (self : history.Written) (other : history.Written) : Result Bool := do
@@ -7112,7 +17234,7 @@ def history.Written.Insts.CoreCmpPartialEqWritten.eq
   else ok false
 
 /-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::Written> for exact::history::Written}]
-    Source: 'exact/src/history.rs', lines 298:16-298:25 -/
+    Source: 'exact/src/history.rs', lines 365:16-365:25 -/
 @[reducible]
 def history.Written.Insts.CoreCmpPartialEqWritten : core.cmp.PartialEq
   history.Written history.Written := {
@@ -7120,21 +17242,21 @@ def history.Written.Insts.CoreCmpPartialEqWritten : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::Written}]
-    Source: 'exact/src/history.rs', lines 298:16-298:25 -/
+    Source: 'exact/src/history.rs', lines 365:16-365:25 -/
 @[reducible]
 def history.Written.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq history.Written := {
 }
 
 /-- [exact::history::{impl core::cmp::Eq for exact::history::Written}::assert_fields_are_eq]:
-    Source: 'exact/src/history.rs', lines 298:27-298:29
+    Source: 'exact/src/history.rs', lines 365:27-365:29
     Visibility: public -/
 def history.Written.Insts.CoreCmpEq.assert_fields_are_eq
   (self : history.Written) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::Written}]
-    Source: 'exact/src/history.rs', lines 298:27-298:29 -/
+    Source: 'exact/src/history.rs', lines 365:27-365:29 -/
 @[reducible]
 def history.Written.Insts.CoreCmpEq : core.cmp.Eq history.Written := {
   partialEqInst := history.Written.Insts.CoreCmpPartialEqWritten
@@ -7142,7 +17264,7 @@ def history.Written.Insts.CoreCmpEq : core.cmp.Eq history.Written := {
 }
 
 /-- [exact::history::{exact::history::Written}::mechanism]:
-    Source: 'exact/src/history.rs', lines 334:4-374:5
+    Source: 'exact/src/history.rs', lines 401:4-441:5
     Visibility: public -/
 def history.Written.mechanism
   (self : history.Written) : Result history.Mechanism := do
@@ -7172,7 +17294,7 @@ def history.Written.mechanism
     ok (history.Mechanism.Parties a)
 
 /-- [exact::history::{impl core::clone::Clone for exact::history::Occurrence}::clone]:
-    Source: 'exact/src/history.rs', lines 378:9-378:14
+    Source: 'exact/src/history.rs', lines 445:9-445:14
     Visibility: public -/
 def history.Occurrence.Insts.CoreCloneClone.clone
   (self : history.Occurrence) : Result history.Occurrence := do
@@ -7181,7 +17303,7 @@ def history.Occurrence.Insts.CoreCloneClone.clone
   ok { key := ek, written := w }
 
 /-- Trait implementation: [exact::history::{impl core::clone::Clone for exact::history::Occurrence}]
-    Source: 'exact/src/history.rs', lines 378:9-378:14 -/
+    Source: 'exact/src/history.rs', lines 445:9-445:14 -/
 @[reducible]
 def history.Occurrence.Insts.CoreCloneClone : core.clone.Clone
   history.Occurrence := {
@@ -7189,7 +17311,7 @@ def history.Occurrence.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- [exact::history::{impl core::cmp::PartialEq<exact::history::Occurrence> for exact::history::Occurrence}::eq]:
-    Source: 'exact/src/history.rs', lines 378:16-378:25
+    Source: 'exact/src/history.rs', lines 445:16-445:25
     Visibility: public -/
 def history.Occurrence.Insts.CoreCmpPartialEqOccurrence.eq
   (self : history.Occurrence) (other : history.Occurrence) : Result Bool := do
@@ -7201,7 +17323,7 @@ def history.Occurrence.Insts.CoreCmpPartialEqOccurrence.eq
   else ok false
 
 /-- Trait implementation: [exact::history::{impl core::cmp::PartialEq<exact::history::Occurrence> for exact::history::Occurrence}]
-    Source: 'exact/src/history.rs', lines 378:16-378:25 -/
+    Source: 'exact/src/history.rs', lines 445:16-445:25 -/
 @[reducible]
 def history.Occurrence.Insts.CoreCmpPartialEqOccurrence : core.cmp.PartialEq
   history.Occurrence history.Occurrence := {
@@ -7209,21 +17331,21 @@ def history.Occurrence.Insts.CoreCmpPartialEqOccurrence : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::history::{impl core::marker::StructuralPartialEq for exact::history::Occurrence}]
-    Source: 'exact/src/history.rs', lines 378:16-378:25 -/
+    Source: 'exact/src/history.rs', lines 445:16-445:25 -/
 @[reducible]
 def history.Occurrence.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq history.Occurrence := {
 }
 
 /-- [exact::history::{impl core::cmp::Eq for exact::history::Occurrence}::assert_fields_are_eq]:
-    Source: 'exact/src/history.rs', lines 378:27-378:29
+    Source: 'exact/src/history.rs', lines 445:27-445:29
     Visibility: public -/
 def history.Occurrence.Insts.CoreCmpEq.assert_fields_are_eq
   (self : history.Occurrence) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::history::{impl core::cmp::Eq for exact::history::Occurrence}]
-    Source: 'exact/src/history.rs', lines 378:27-378:29 -/
+    Source: 'exact/src/history.rs', lines 445:27-445:29 -/
 @[reducible]
 def history.Occurrence.Insts.CoreCmpEq : core.cmp.Eq history.Occurrence := {
   partialEqInst := history.Occurrence.Insts.CoreCmpPartialEqOccurrence
@@ -7232,7 +17354,7 @@ def history.Occurrence.Insts.CoreCmpEq : core.cmp.Eq history.Occurrence := {
 }
 
 /-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::Precision}]
-    Source: 'exact/src/instant.rs', lines 42:9-42:14 -/
+    Source: 'exact/src/instant.rs', lines 46:9-46:14 -/
 @[reducible]
 def instant.Precision.Insts.CoreCloneClone : core.clone.Clone instant.Precision
   := {
@@ -7240,7 +17362,7 @@ def instant.Precision.Insts.CoreCloneClone : core.clone.Clone instant.Precision
 }
 
 /-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::Precision> for exact::instant::Precision}]
-    Source: 'exact/src/instant.rs', lines 42:16-42:25 -/
+    Source: 'exact/src/instant.rs', lines 46:16-46:25 -/
 @[reducible]
 def instant.Precision.Insts.CoreCmpPartialEqPrecision : core.cmp.PartialEq
   instant.Precision instant.Precision := {
@@ -7248,21 +17370,21 @@ def instant.Precision.Insts.CoreCmpPartialEqPrecision : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::Precision}]
-    Source: 'exact/src/instant.rs', lines 42:16-42:25 -/
+    Source: 'exact/src/instant.rs', lines 46:16-46:25 -/
 @[reducible]
 def instant.Precision.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq instant.Precision := {
 }
 
 /-- [exact::instant::{impl core::cmp::Eq for exact::instant::Precision}::assert_fields_are_eq]:
-    Source: 'exact/src/instant.rs', lines 42:27-42:29
+    Source: 'exact/src/instant.rs', lines 46:27-46:29
     Visibility: public -/
 def instant.Precision.Insts.CoreCmpEq.assert_fields_are_eq
   (self : instant.Precision) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::Precision}]
-    Source: 'exact/src/instant.rs', lines 42:27-42:29 -/
+    Source: 'exact/src/instant.rs', lines 46:27-46:29 -/
 @[reducible]
 def instant.Precision.Insts.CoreCmpEq : core.cmp.Eq instant.Precision := {
   partialEqInst := instant.Precision.Insts.CoreCmpPartialEqPrecision
@@ -7271,35 +17393,35 @@ def instant.Precision.Insts.CoreCmpEq : core.cmp.Eq instant.Precision := {
 }
 
 /-- [exact::instant::{exact::instant::Precision}::of]:
-    Source: 'exact/src/instant.rs', lines 48:4-50:5
+    Source: 'exact/src/instant.rs', lines 52:4-54:5
     Visibility: public -/
 def instant.Precision.of
   (step_ns : num.PosMag) : Result instant.Precision := do
   ok { step_ns }
 
 /-- [exact::instant::{exact::instant::Precision}::step_ns]:
-    Source: 'exact/src/instant.rs', lines 52:4-54:5
+    Source: 'exact/src/instant.rs', lines 56:4-58:5
     Visibility: public -/
 def instant.Precision.impl.step_ns
   (self : instant.Precision) : Result num.PosMag := do
   ok self.step_ns
 
 /-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::UtcInstant}]
-    Source: 'exact/src/instant.rs', lines 59:16-59:25 -/
+    Source: 'exact/src/instant.rs', lines 63:16-63:25 -/
 @[reducible]
 def instant.UtcInstant.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq instant.UtcInstant := {
 }
 
 /-- [exact::instant::{impl core::cmp::Eq for exact::instant::UtcInstant}::assert_fields_are_eq]:
-    Source: 'exact/src/instant.rs', lines 59:27-59:29
+    Source: 'exact/src/instant.rs', lines 63:27-63:29
     Visibility: public -/
 def instant.UtcInstant.Insts.CoreCmpEq.assert_fields_are_eq
   (self : instant.UtcInstant) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::UtcInstant}]
-    Source: 'exact/src/instant.rs', lines 59:27-59:29 -/
+    Source: 'exact/src/instant.rs', lines 63:27-63:29 -/
 @[reducible]
 def instant.UtcInstant.Insts.CoreCmpEq : core.cmp.Eq instant.UtcInstant := {
   partialEqInst := instant.UtcInstant.Insts.CoreCmpPartialEqUtcInstant
@@ -7337,7 +17459,7 @@ def num.Int.compare (self : num.Int) (other : num.Int) : Result num.Cmp := do
         | num.Sign.Neg => num.PosMag.compare other_mag mag
 
 /-- [exact::instant::at_or_before]:
-    Source: 'exact/src/instant.rs', lines 66:0-71:1 -/
+    Source: 'exact/src/instant.rs', lines 70:0-75:1 -/
 def instant.at_or_before (left : num.Int) (right : num.Int) : Result Bool := do
   let c ← num.Int.compare left right
   match c with
@@ -7345,43 +17467,35 @@ def instant.at_or_before (left : num.Int) (right : num.Int) : Result Bool := do
   | num.Cmp.Equal => ok true
   | num.Cmp.Greater => ok false
 
-/-- [exact::instant::{exact::instant::UtcInstant}::on]:
-    Source: 'exact/src/instant.rs', lines 74:4-80:5 -/
-def instant.UtcInstant.on
-  (clock : name.Clock) (ticks_ns : num.Int) (precision : instant.Precision) :
-  Result instant.UtcInstant
-  := do
-  ok { clock, ticks_ns, precision }
-
 /-- [exact::instant::{exact::instant::UtcInstant}::clock]:
-    Source: 'exact/src/instant.rs', lines 82:4-84:5
+    Source: 'exact/src/instant.rs', lines 86:4-88:5
     Visibility: public -/
 def instant.UtcInstant.impl.clock
   (self : instant.UtcInstant) : Result name.Clock := do
   ok self.clock
 
 /-- [exact::instant::{exact::instant::UtcInstant}::ticks_ns]:
-    Source: 'exact/src/instant.rs', lines 86:4-88:5
+    Source: 'exact/src/instant.rs', lines 90:4-92:5
     Visibility: public -/
 def instant.UtcInstant.impl.ticks_ns
   (self : instant.UtcInstant) : Result num.Int := do
   ok self.ticks_ns
 
 /-- [exact::instant::{exact::instant::UtcInstant}::precision]:
-    Source: 'exact/src/instant.rs', lines 90:4-92:5
+    Source: 'exact/src/instant.rs', lines 94:4-96:5
     Visibility: public -/
 def instant.UtcInstant.impl.precision
   (self : instant.UtcInstant) : Result instant.Precision := do
   ok self.precision
 
 /-- [exact::instant::{exact::instant::UtcInstant}::end]:
-    Source: 'exact/src/instant.rs', lines 95:4-97:5 -/
+    Source: 'exact/src/instant.rs', lines 99:4-101:5 -/
 def instant.UtcInstant.end (self : instant.UtcInstant) : Result num.Int := do
   let m ← num.PosMag.as_mag self.precision.step_ns
   num.Int.plus self.ticks_ns m
 
 /-- [exact::instant::{exact::instant::UtcInstant}::strictly_before]:
-    Source: 'exact/src/instant.rs', lines 100:4-102:5
+    Source: 'exact/src/instant.rs', lines 104:4-106:5
     Visibility: public -/
 def instant.UtcInstant.strictly_before
   (self : instant.UtcInstant) (other : instant.UtcInstant) : Result Bool := do
@@ -7389,7 +17503,7 @@ def instant.UtcInstant.strictly_before
   instant.at_or_before i other.ticks_ns
 
 /-- [exact::instant::{exact::instant::UtcInstant}::possibly_before_or_at]:
-    Source: 'exact/src/instant.rs', lines 105:4-110:5
+    Source: 'exact/src/instant.rs', lines 109:4-114:5
     Visibility: public -/
 def instant.UtcInstant.possibly_before_or_at
   (self : instant.UtcInstant) (other : instant.UtcInstant) : Result Bool := do
@@ -7401,14 +17515,14 @@ def instant.UtcInstant.possibly_before_or_at
   | num.Cmp.Greater => ok false
 
 /-- [exact::instant::{exact::instant::UtcInstant}::starts_at_or_after]:
-    Source: 'exact/src/instant.rs', lines 113:4-115:5
+    Source: 'exact/src/instant.rs', lines 117:4-119:5
     Visibility: public -/
 def instant.UtcInstant.starts_at_or_after
   (self : instant.UtcInstant) (low : instant.UtcInstant) : Result Bool := do
   instant.at_or_before low.ticks_ns self.ticks_ns
 
 /-- [exact::instant::{exact::instant::UtcInstant}::ends_at_or_before]:
-    Source: 'exact/src/instant.rs', lines 118:4-120:5
+    Source: 'exact/src/instant.rs', lines 122:4-124:5
     Visibility: public -/
 def instant.UtcInstant.ends_at_or_before
   (self : instant.UtcInstant) (high : instant.UtcInstant) : Result Bool := do
@@ -7416,146 +17530,8 @@ def instant.UtcInstant.ends_at_or_before
   let i1 ← instant.UtcInstant.end high
   instant.at_or_before i i1
 
-/-- [exact::num::{exact::num::PosQ}::denom]:
-    Source: 'exact/src/num.rs', lines 791:4-793:5
-    Visibility: public -/
-def num.PosQ.impl.denom (self : num.PosQ) : Result num.PosMag := do
-  ok self.denom
-
-/-- [exact::num::{exact::num::PosQ}::numer]:
-    Source: 'exact/src/num.rs', lines 787:4-789:5
-    Visibility: public -/
-def num.PosQ.impl.numer (self : num.PosQ) : Result num.PosMag := do
-  ok self.numer
-
-/-- [exact::num::{exact::num::Mag}::is_one]:
-    Source: 'exact/src/num.rs', lines 216:4-221:5
-    Visibility: public -/
-def num.Mag.is_one (self : num.Mag) : Result Bool := do
-  match self with
-  | num.Mag.Small value => ok (value = 1#u64)
-  | num.Mag.Wide _ => ok false
-
-/-- [exact::num::{exact::num::PosMag}::is_one]:
-    Source: 'exact/src/num.rs', lines 551:4-553:5
-    Visibility: public -/
-def num.PosMag.is_one (self : num.PosMag) : Result Bool := do
-  num.Mag.is_one self.mag
-
-/-- [exact::instant::whole_nanoseconds]:
-    Source: 'exact/src/instant.rs', lines 124:0-138:1 -/
-def instant.whole_nanoseconds (seconds : num.Q) : Result (Option num.Int) := do
-  let pm ← decimal.ten_to 9#usize
-  let pq ← num.PosQ.whole pm
-  let q ← num.Q.scaled seconds num.Sign.Pos pq
-  match q with
-  | num.Q.Zero => ok (some num.Int.Zero)
-  | num.Q.Of sign size =>
-    let pm1 ← num.PosQ.impl.denom size
-    let b ← num.PosMag.is_one pm1
-    if b
-    then
-      let pm2 ← num.PosQ.impl.numer size
-      let pm3 ← num.PosMag.Insts.CoreCloneClone.clone pm2
-      ok (some (num.Int.Of sign pm3))
-    else ok none
-
-/-- [exact::instant::{impl core::clone::Clone for exact::instant::Counted}::clone]:
-    Source: 'exact/src/instant.rs', lines 141:9-141:14
-    Visibility: public -/
-def instant.Counted.Insts.CoreCloneClone.clone
-  (self : instant.Counted) : Result instant.Counted := do
-  match self with
-  | instant.Counted.At __self_0 =>
-    let i ← num.Int.Insts.CoreCloneClone.clone __self_0
-    ok (instant.Counted.At i)
-  | instant.Counted.NotWhole => ok instant.Counted.NotWhole
-
-/-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::Counted}]
-    Source: 'exact/src/instant.rs', lines 141:9-141:14 -/
-@[reducible]
-def instant.Counted.Insts.CoreCloneClone : core.clone.Clone instant.Counted
-  := {
-  clone := instant.Counted.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Int> for exact::num::Int}]
-    Source: 'exact/src/num.rs', lines 575:16-575:25 -/
-@[reducible]
-def num.Int.Insts.CoreCmpPartialEqInt : core.cmp.PartialEq num.Int num.Int := {
-  eq := num.Int.Insts.CoreCmpPartialEqInt.eq
-}
-
-/-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::Counted> for exact::instant::Counted}::eq]:
-    Source: 'exact/src/instant.rs', lines 141:16-141:25
-    Visibility: public -/
-def instant.Counted.Insts.CoreCmpPartialEqCounted.eq
-  (self : instant.Counted) (other : instant.Counted) : Result Bool := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | instant.Counted.At __self_0 =>
-      match other with
-      | instant.Counted.At __arg1_0 =>
-        num.Int.Insts.CoreCmpPartialEqInt.eq __self_0 __arg1_0
-      | instant.Counted.NotWhole => ok true
-    | instant.Counted.NotWhole => ok true
-  else ok false
-
-/-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::Counted> for exact::instant::Counted}]
-    Source: 'exact/src/instant.rs', lines 141:16-141:25 -/
-@[reducible]
-def instant.Counted.Insts.CoreCmpPartialEqCounted : core.cmp.PartialEq
-  instant.Counted instant.Counted := {
-  eq := instant.Counted.Insts.CoreCmpPartialEqCounted.eq
-}
-
-/-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::Counted}]
-    Source: 'exact/src/instant.rs', lines 141:16-141:25 -/
-@[reducible]
-def instant.Counted.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq instant.Counted := {
-}
-
-/-- [exact::instant::{impl core::cmp::Eq for exact::instant::Counted}::assert_fields_are_eq]:
-    Source: 'exact/src/instant.rs', lines 141:27-141:29
-    Visibility: public -/
-def instant.Counted.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : instant.Counted) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::Counted}]
-    Source: 'exact/src/instant.rs', lines 141:27-141:29 -/
-@[reducible]
-def instant.Counted.Insts.CoreCmpEq : core.cmp.Eq instant.Counted := {
-  partialEqInst := instant.Counted.Insts.CoreCmpPartialEqCounted
-  assert_fields_are_eq := instant.Counted.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::instant::counted]:
-    Source: 'exact/src/instant.rs', lines 150:0-166:1
-    Visibility: public -/
-def instant.counted
-  (count : num.Q) (step : instant.Precision) : Result instant.Counted := do
-  let pm ← num.PosMag.Insts.CoreCloneClone.clone step.step_ns
-  let pq ← num.PosQ.whole pm
-  let q ← num.Q.scaled count num.Sign.Pos pq
-  match q with
-  | num.Q.Zero => ok (instant.Counted.At num.Int.Zero)
-  | num.Q.Of sign size =>
-    let pm1 ← num.PosQ.impl.denom size
-    let b ← num.PosMag.is_one pm1
-    if b
-    then
-      let pm2 ← num.PosQ.impl.numer size
-      let pm3 ← num.PosMag.Insts.CoreCloneClone.clone pm2
-      ok (instant.Counted.At (num.Int.Of sign pm3))
-    else ok instant.Counted.NotWhole
-
 /-- [exact::instant::{impl core::clone::Clone for exact::instant::Date}::clone]:
-    Source: 'exact/src/instant.rs', lines 169:9-169:14
+    Source: 'exact/src/instant.rs', lines 162:9-162:14
     Visibility: public -/
 def instant.Date.Insts.CoreCloneClone.clone
   (self : instant.Date) : Result instant.Date := do
@@ -7565,14 +17541,14 @@ def instant.Date.Insts.CoreCloneClone.clone
   ok { year := m, month := m1, day := m2 }
 
 /-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::Date}]
-    Source: 'exact/src/instant.rs', lines 169:9-169:14 -/
+    Source: 'exact/src/instant.rs', lines 162:9-162:14 -/
 @[reducible]
 def instant.Date.Insts.CoreCloneClone : core.clone.Clone instant.Date := {
   clone := instant.Date.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::Date> for exact::instant::Date}::eq]:
-    Source: 'exact/src/instant.rs', lines 169:16-169:25
+    Source: 'exact/src/instant.rs', lines 162:16-162:25
     Visibility: public -/
 def instant.Date.Insts.CoreCmpPartialEqDate.eq
   (self : instant.Date) (other : instant.Date) : Result Bool := do
@@ -7586,7 +17562,7 @@ def instant.Date.Insts.CoreCmpPartialEqDate.eq
   else ok false
 
 /-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::Date> for exact::instant::Date}]
-    Source: 'exact/src/instant.rs', lines 169:16-169:25 -/
+    Source: 'exact/src/instant.rs', lines 162:16-162:25 -/
 @[reducible]
 def instant.Date.Insts.CoreCmpPartialEqDate : core.cmp.PartialEq instant.Date
   instant.Date := {
@@ -7594,21 +17570,21 @@ def instant.Date.Insts.CoreCmpPartialEqDate : core.cmp.PartialEq instant.Date
 }
 
 /-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::Date}]
-    Source: 'exact/src/instant.rs', lines 169:16-169:25 -/
+    Source: 'exact/src/instant.rs', lines 162:16-162:25 -/
 @[reducible]
 def instant.Date.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq instant.Date := {
 }
 
 /-- [exact::instant::{impl core::cmp::Eq for exact::instant::Date}::assert_fields_are_eq]:
-    Source: 'exact/src/instant.rs', lines 169:27-169:29
+    Source: 'exact/src/instant.rs', lines 162:27-162:29
     Visibility: public -/
 def instant.Date.Insts.CoreCmpEq.assert_fields_are_eq
   (self : instant.Date) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::Date}]
-    Source: 'exact/src/instant.rs', lines 169:27-169:29 -/
+    Source: 'exact/src/instant.rs', lines 162:27-162:29 -/
 @[reducible]
 def instant.Date.Insts.CoreCmpEq : core.cmp.Eq instant.Date := {
   partialEqInst := instant.Date.Insts.CoreCmpPartialEqDate
@@ -7616,7 +17592,7 @@ def instant.Date.Insts.CoreCmpEq : core.cmp.Eq instant.Date := {
 }
 
 /-- [exact::instant::{impl core::clone::Clone for exact::instant::TimeOfDay}::clone]:
-    Source: 'exact/src/instant.rs', lines 177:9-177:14
+    Source: 'exact/src/instant.rs', lines 170:9-170:14
     Visibility: public -/
 def instant.TimeOfDay.Insts.CoreCloneClone.clone
   (self : instant.TimeOfDay) : Result instant.TimeOfDay := do
@@ -7626,7 +17602,7 @@ def instant.TimeOfDay.Insts.CoreCloneClone.clone
   ok { hour := m, minute := m1, second := q }
 
 /-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::TimeOfDay}]
-    Source: 'exact/src/instant.rs', lines 177:9-177:14 -/
+    Source: 'exact/src/instant.rs', lines 170:9-170:14 -/
 @[reducible]
 def instant.TimeOfDay.Insts.CoreCloneClone : core.clone.Clone instant.TimeOfDay
   := {
@@ -7634,7 +17610,7 @@ def instant.TimeOfDay.Insts.CoreCloneClone : core.clone.Clone instant.TimeOfDay
 }
 
 /-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::TimeOfDay> for exact::instant::TimeOfDay}::eq]:
-    Source: 'exact/src/instant.rs', lines 177:16-177:25
+    Source: 'exact/src/instant.rs', lines 170:16-170:25
     Visibility: public -/
 def instant.TimeOfDay.Insts.CoreCmpPartialEqTimeOfDay.eq
   (self : instant.TimeOfDay) (other : instant.TimeOfDay) : Result Bool := do
@@ -7648,7 +17624,7 @@ def instant.TimeOfDay.Insts.CoreCmpPartialEqTimeOfDay.eq
   else ok false
 
 /-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::TimeOfDay> for exact::instant::TimeOfDay}]
-    Source: 'exact/src/instant.rs', lines 177:16-177:25 -/
+    Source: 'exact/src/instant.rs', lines 170:16-170:25 -/
 @[reducible]
 def instant.TimeOfDay.Insts.CoreCmpPartialEqTimeOfDay : core.cmp.PartialEq
   instant.TimeOfDay instant.TimeOfDay := {
@@ -7656,21 +17632,21 @@ def instant.TimeOfDay.Insts.CoreCmpPartialEqTimeOfDay : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::TimeOfDay}]
-    Source: 'exact/src/instant.rs', lines 177:16-177:25 -/
+    Source: 'exact/src/instant.rs', lines 170:16-170:25 -/
 @[reducible]
 def instant.TimeOfDay.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq instant.TimeOfDay := {
 }
 
 /-- [exact::instant::{impl core::cmp::Eq for exact::instant::TimeOfDay}::assert_fields_are_eq]:
-    Source: 'exact/src/instant.rs', lines 177:27-177:29
+    Source: 'exact/src/instant.rs', lines 170:27-170:29
     Visibility: public -/
 def instant.TimeOfDay.Insts.CoreCmpEq.assert_fields_are_eq
   (self : instant.TimeOfDay) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::TimeOfDay}]
-    Source: 'exact/src/instant.rs', lines 177:27-177:29 -/
+    Source: 'exact/src/instant.rs', lines 170:27-170:29 -/
 @[reducible]
 def instant.TimeOfDay.Insts.CoreCmpEq : core.cmp.Eq instant.TimeOfDay := {
   partialEqInst := instant.TimeOfDay.Insts.CoreCmpPartialEqTimeOfDay
@@ -7679,7 +17655,7 @@ def instant.TimeOfDay.Insts.CoreCmpEq : core.cmp.Eq instant.TimeOfDay := {
 }
 
 /-- [exact::instant::{impl core::clone::Clone for exact::instant::Time}::clone]:
-    Source: 'exact/src/instant.rs', lines 185:9-185:14
+    Source: 'exact/src/instant.rs', lines 178:9-178:14
     Visibility: public -/
 def instant.Time.Insts.CoreCloneClone.clone
   (self : instant.Time) : Result instant.Time := do
@@ -7690,14 +17666,14 @@ def instant.Time.Insts.CoreCloneClone.clone
     ok (instant.Time.At tod)
 
 /-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::Time}]
-    Source: 'exact/src/instant.rs', lines 185:9-185:14 -/
+    Source: 'exact/src/instant.rs', lines 178:9-178:14 -/
 @[reducible]
 def instant.Time.Insts.CoreCloneClone : core.clone.Clone instant.Time := {
   clone := instant.Time.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::Time> for exact::instant::Time}::eq]:
-    Source: 'exact/src/instant.rs', lines 185:16-185:25
+    Source: 'exact/src/instant.rs', lines 178:16-178:25
     Visibility: public -/
 def instant.Time.Insts.CoreCmpPartialEqTime.eq
   (self : instant.Time) (other : instant.Time) : Result Bool := do
@@ -7715,7 +17691,7 @@ def instant.Time.Insts.CoreCmpPartialEqTime.eq
   else ok false
 
 /-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::Time> for exact::instant::Time}]
-    Source: 'exact/src/instant.rs', lines 185:16-185:25 -/
+    Source: 'exact/src/instant.rs', lines 178:16-178:25 -/
 @[reducible]
 def instant.Time.Insts.CoreCmpPartialEqTime : core.cmp.PartialEq instant.Time
   instant.Time := {
@@ -7723,52 +17699,36 @@ def instant.Time.Insts.CoreCmpPartialEqTime : core.cmp.PartialEq instant.Time
 }
 
 /-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::Time}]
-    Source: 'exact/src/instant.rs', lines 185:16-185:25 -/
+    Source: 'exact/src/instant.rs', lines 178:16-178:25 -/
 @[reducible]
 def instant.Time.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq instant.Time := {
 }
 
 /-- [exact::instant::{impl core::cmp::Eq for exact::instant::Time}::assert_fields_are_eq]:
-    Source: 'exact/src/instant.rs', lines 185:27-185:29
+    Source: 'exact/src/instant.rs', lines 178:27-178:29
     Visibility: public -/
 def instant.Time.Insts.CoreCmpEq.assert_fields_are_eq
   (self : instant.Time) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::Time}]
-    Source: 'exact/src/instant.rs', lines 185:27-185:29 -/
+    Source: 'exact/src/instant.rs', lines 178:27-178:29 -/
 @[reducible]
 def instant.Time.Insts.CoreCmpEq : core.cmp.Eq instant.Time := {
   partialEqInst := instant.Time.Insts.CoreCmpPartialEqTime
   assert_fields_are_eq := instant.Time.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::instant::{impl core::clone::Clone for exact::instant::Offset}::clone]:
-    Source: 'exact/src/instant.rs', lines 192:9-192:14
-    Visibility: public -/
-def instant.Offset.Insts.CoreCloneClone.clone
-  (self : instant.Offset) : Result instant.Offset := do
-  match self with
-  | instant.Offset.Universal => ok instant.Offset.Universal
-  | instant.Offset.Ahead __self_0 __self_1 =>
-    let m ← num.Mag.Insts.CoreCloneClone.clone __self_0
-    let m1 ← num.Mag.Insts.CoreCloneClone.clone __self_1
-    ok (instant.Offset.Ahead m m1)
-  | instant.Offset.Behind __self_0 __self_1 =>
-    let m ← num.Mag.Insts.CoreCloneClone.clone __self_0
-    let m1 ← num.Mag.Insts.CoreCloneClone.clone __self_1
-    ok (instant.Offset.Behind m m1)
-
 /-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::Offset}]
-    Source: 'exact/src/instant.rs', lines 192:9-192:14 -/
+    Source: 'exact/src/instant.rs', lines 185:9-185:14 -/
 @[reducible]
 def instant.Offset.Insts.CoreCloneClone : core.clone.Clone instant.Offset := {
   clone := instant.Offset.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::Offset> for exact::instant::Offset}::eq]:
-    Source: 'exact/src/instant.rs', lines 192:16-192:25
+    Source: 'exact/src/instant.rs', lines 185:16-185:25
     Visibility: public -/
 def instant.Offset.Insts.CoreCmpPartialEqOffset.eq
   (self : instant.Offset) (other : instant.Offset) : Result Bool := do
@@ -7799,7 +17759,7 @@ def instant.Offset.Insts.CoreCmpPartialEqOffset.eq
   else ok false
 
 /-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::Offset> for exact::instant::Offset}]
-    Source: 'exact/src/instant.rs', lines 192:16-192:25 -/
+    Source: 'exact/src/instant.rs', lines 185:16-185:25 -/
 @[reducible]
 def instant.Offset.Insts.CoreCmpPartialEqOffset : core.cmp.PartialEq
   instant.Offset instant.Offset := {
@@ -7807,739 +17767,157 @@ def instant.Offset.Insts.CoreCmpPartialEqOffset : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::Offset}]
-    Source: 'exact/src/instant.rs', lines 192:16-192:25 -/
+    Source: 'exact/src/instant.rs', lines 185:16-185:25 -/
 @[reducible]
 def instant.Offset.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq instant.Offset := {
 }
 
 /-- [exact::instant::{impl core::cmp::Eq for exact::instant::Offset}::assert_fields_are_eq]:
-    Source: 'exact/src/instant.rs', lines 192:27-192:29
+    Source: 'exact/src/instant.rs', lines 185:27-185:29
     Visibility: public -/
 def instant.Offset.Insts.CoreCmpEq.assert_fields_are_eq
   (self : instant.Offset) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::Offset}]
-    Source: 'exact/src/instant.rs', lines 192:27-192:29 -/
+    Source: 'exact/src/instant.rs', lines 185:27-185:29 -/
 @[reducible]
 def instant.Offset.Insts.CoreCmpEq : core.cmp.Eq instant.Offset := {
   partialEqInst := instant.Offset.Insts.CoreCmpPartialEqOffset
   assert_fields_are_eq := instant.Offset.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::instant::{impl core::clone::Clone for exact::instant::Field}::clone]:
-    Source: 'exact/src/instant.rs', lines 203:9-203:14
-    Visibility: public -/
-def instant.Field.Insts.CoreCloneClone.clone
-  (self : instant.Field) : Result instant.Field := do
-  ok self
-
-/-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::Field}]
-    Source: 'exact/src/instant.rs', lines 203:9-203:14 -/
-@[reducible]
-def instant.Field.Insts.CoreCloneClone : core.clone.Clone instant.Field := {
-  clone := instant.Field.Insts.CoreCloneClone.clone
-}
-
-/-- Trait implementation: [exact::instant::{impl core::marker::Copy for exact::instant::Field}]
-    Source: 'exact/src/instant.rs', lines 203:16-203:20 -/
-@[reducible]
-def instant.Field.Insts.CoreMarkerCopy : core.marker.Copy instant.Field := {
-  cloneInst := instant.Field.Insts.CoreCloneClone
-}
-
-/-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::Field> for exact::instant::Field}::eq]:
-    Source: 'exact/src/instant.rs', lines 203:22-203:31
-    Visibility: public -/
-def instant.Field.Insts.CoreCmpPartialEqField.eq
-  (self : instant.Field) (other : instant.Field) : Result Bool := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  ok (self1 = other1)
-
-/-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::Field> for exact::instant::Field}]
-    Source: 'exact/src/instant.rs', lines 203:22-203:31 -/
-@[reducible]
-def instant.Field.Insts.CoreCmpPartialEqField : core.cmp.PartialEq
-  instant.Field instant.Field := {
-  eq := instant.Field.Insts.CoreCmpPartialEqField.eq
-}
-
-/-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::Field}]
-    Source: 'exact/src/instant.rs', lines 203:22-203:31 -/
-@[reducible]
-def instant.Field.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq instant.Field := {
-}
-
-/-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::Field}]
-    Source: 'exact/src/instant.rs', lines 203:33-203:35 -/
-@[reducible]
-impl_def instant.Field.Insts.CoreCmpEq : core.cmp.Eq instant.Field := {
-  partialEqInst := instant.Field.Insts.CoreCmpPartialEqField
-  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
-    instant.Field.Insts.CoreCmpEq
-}
-
-/-- [exact::instant::{impl core::clone::Clone for exact::instant::Civil}::clone]:
-    Source: 'exact/src/instant.rs', lines 214:9-214:14
-    Visibility: public -/
-def instant.Civil.Insts.CoreCloneClone.clone
-  (self : instant.Civil) : Result instant.Civil := do
-  match self with
-  | instant.Civil.At __self_0 =>
-    let i ← num.Int.Insts.CoreCloneClone.clone __self_0
-    ok (instant.Civil.At i)
-  | instant.Civil.OutOfRange __self_0 =>
-    let f ← instant.Field.Insts.CoreCloneClone.clone __self_0
-    ok (instant.Civil.OutOfRange f)
-  | instant.Civil.LeapSecond => ok instant.Civil.LeapSecond
-  | instant.Civil.TooFine => ok instant.Civil.TooFine
-
-/-- Trait implementation: [exact::instant::{impl core::clone::Clone for exact::instant::Civil}]
-    Source: 'exact/src/instant.rs', lines 214:9-214:14 -/
-@[reducible]
-def instant.Civil.Insts.CoreCloneClone : core.clone.Clone instant.Civil := {
-  clone := instant.Civil.Insts.CoreCloneClone.clone
-}
-
-/-- [exact::instant::{impl core::cmp::PartialEq<exact::instant::Civil> for exact::instant::Civil}::eq]:
-    Source: 'exact/src/instant.rs', lines 214:16-214:25
-    Visibility: public -/
-def instant.Civil.Insts.CoreCmpPartialEqCivil.eq
-  (self : instant.Civil) (other : instant.Civil) : Result Bool := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | instant.Civil.At __self_0 =>
-      match other with
-      | instant.Civil.At __arg1_0 =>
-        num.Int.Insts.CoreCmpPartialEqInt.eq __self_0 __arg1_0
-      | instant.Civil.OutOfRange _ => ok true
-      | instant.Civil.LeapSecond => ok true
-      | instant.Civil.TooFine => ok true
-    | instant.Civil.OutOfRange __self_0 =>
-      match other with
-      | instant.Civil.At _ => ok true
-      | instant.Civil.OutOfRange __arg1_0 =>
-        instant.Field.Insts.CoreCmpPartialEqField.eq __self_0 __arg1_0
-      | instant.Civil.LeapSecond => ok true
-      | instant.Civil.TooFine => ok true
-    | instant.Civil.LeapSecond => ok true
-    | instant.Civil.TooFine => ok true
-  else ok false
-
-/-- Trait implementation: [exact::instant::{impl core::cmp::PartialEq<exact::instant::Civil> for exact::instant::Civil}]
-    Source: 'exact/src/instant.rs', lines 214:16-214:25 -/
-@[reducible]
-def instant.Civil.Insts.CoreCmpPartialEqCivil : core.cmp.PartialEq
-  instant.Civil instant.Civil := {
-  eq := instant.Civil.Insts.CoreCmpPartialEqCivil.eq
-}
-
-/-- Trait implementation: [exact::instant::{impl core::marker::StructuralPartialEq for exact::instant::Civil}]
-    Source: 'exact/src/instant.rs', lines 214:16-214:25 -/
-@[reducible]
-def instant.Civil.Insts.CoreMarkerStructuralPartialEq :
-  core.marker.StructuralPartialEq instant.Civil := {
-}
-
-/-- [exact::instant::{impl core::cmp::Eq for exact::instant::Civil}::assert_fields_are_eq]:
-    Source: 'exact/src/instant.rs', lines 214:27-214:29
-    Visibility: public -/
-def instant.Civil.Insts.CoreCmpEq.assert_fields_are_eq
-  (self : instant.Civil) : Result Unit := do
-  ok ()
-
-/-- Trait implementation: [exact::instant::{impl core::cmp::Eq for exact::instant::Civil}]
-    Source: 'exact/src/instant.rs', lines 214:27-214:29 -/
-@[reducible]
-def instant.Civil.Insts.CoreCmpEq : core.cmp.Eq instant.Civil := {
-  partialEqInst := instant.Civil.Insts.CoreCmpPartialEqCivil
-  assert_fields_are_eq := instant.Civil.Insts.CoreCmpEq.assert_fields_are_eq
-}
-
-/-- [exact::instant::both]:
-    Source: 'exact/src/instant.rs', lines 231:0-237:1 -/
-def instant.both (left : Bool) (right : Bool) : Result Bool := do
-  if left
-  then ok right
-  else ok false
-
-/-- [exact::instant::either]:
-    Source: 'exact/src/instant.rs', lines 239:0-245:1 -/
-def instant.either (left : Bool) (right : Bool) : Result Bool := do
-  if left
-  then ok true
-  else ok right
-
-/-- [exact::instant::natural]:
-    Source: 'exact/src/instant.rs', lines 248:0-250:1 -/
-def instant.natural (n : num.Mag) : Result num.Q := do
-  let m ← num.Mag.Insts.CoreCloneClone.clone n
-  let i ← num.Int.of num.Sign.Pos m
-  num.Int.to_q i
-
-/-- [exact::instant::of_word]:
-    Source: 'exact/src/instant.rs', lines 253:0-255:1 -/
-def instant.of_word (value : Std.U64) : Result num.Mag := do
-  num.Mag.from_u64 value
-
-/-- [exact::instant::remainder]:
-    Source: 'exact/src/instant.rs', lines 258:0-260:1 -/
-def instant.remainder (n : num.Mag) (one_less : Std.U64) : Result num.Mag := do
-  let m ← instant.of_word one_less
-  let pm ← num.PosMag.after m
-  let dr ← num.Mag.div_rem n pm
-  ok dr.rem
-
-/-- [exact::instant::quotient]:
-    Source: 'exact/src/instant.rs', lines 263:0-265:1 -/
-def instant.quotient (n : num.Mag) (one_less : Std.U64) : Result num.Mag := do
-  let m ← instant.of_word one_less
-  let pm ← num.PosMag.after m
-  let dr ← num.Mag.div_rem n pm
-  ok dr.quot
-
-/-- [exact::instant::is_leap]:
-    Source: 'exact/src/instant.rs', lines 270:0-276:1 -/
-def instant.is_leap (year : num.Mag) : Result Bool := do
-  let of_400 ← instant.remainder year 399#u64
-  let m ← instant.remainder of_400 3#u64
-  let by_4 ← num.Mag.is_zero m
-  let m1 ← instant.remainder of_400 99#u64
-  let by_100 ← num.Mag.is_zero m1
-  let by_400 ← num.Mag.is_zero of_400
-  let b ← instant.both by_4 (¬ by_100)
-  instant.either b by_400
-
-/-- [exact::instant::from_march]:
-    Source: 'exact/src/instant.rs', lines 288:0-294:1 -/
-def instant.from_march
-  (days_before : Std.U64) (days : Std.U64) : Result instant.Month := do
-  ok { days_before, days, in_year_before := false }
-
-/-- [exact::instant::month]:
-    Source: 'exact/src/instant.rs', lines 296:0-323:1 -/
-def instant.month
-  (number : num.Mag) (leap : Bool) : Result (Option instant.Month) := do
-  match number with
-  | num.Mag.Small value =>
-    match value with
-    | 1#uscalar =>
-      ok (some
-        { days_before := 306#u64, days := 31#u64, in_year_before := true })
-    | 2#uscalar =>
-      if leap
-      then
-        ok (some
-          { days_before := 337#u64, days := 29#u64, in_year_before := true })
-      else
-        ok (some
-          { days_before := 337#u64, days := 28#u64, in_year_before := true })
-    | 3#uscalar => let m ← instant.from_march 0#u64 31#u64
-                   ok (some m)
-    | 4#uscalar => let m ← instant.from_march 31#u64 30#u64
-                   ok (some m)
-    | 5#uscalar => let m ← instant.from_march 61#u64 31#u64
-                   ok (some m)
-    | 6#uscalar => let m ← instant.from_march 92#u64 30#u64
-                   ok (some m)
-    | 7#uscalar => let m ← instant.from_march 122#u64 31#u64
-                   ok (some m)
-    | 8#uscalar => let m ← instant.from_march 153#u64 31#u64
-                   ok (some m)
-    | 9#uscalar => let m ← instant.from_march 184#u64 30#u64
-                   ok (some m)
-    | 10#uscalar => let m ← instant.from_march 214#u64 31#u64
-                    ok (some m)
-    | 11#uscalar => let m ← instant.from_march 245#u64 30#u64
-                    ok (some m)
-    | 12#uscalar => let m ← instant.from_march 275#u64 31#u64
-                    ok (some m)
-    | _ => ok none
-  | num.Mag.Wide _ => ok none
-
-/-- [exact::instant::is_one_to]:
-    Source: 'exact/src/instant.rs', lines 326:0-334:1 -/
-def instant.is_one_to (n : num.Mag) (most : Std.U64) : Result Bool := do
-  match n with
-  | num.Mag.Small value => instant.both (value >= 1#u64) (value <= most)
-  | num.Mag.Wide _ => ok false
-
-/-- [exact::num::{exact::num::Q}::from_u64]:
-    Source: 'exact/src/num.rs', lines 871:4-873:5
-    Visibility: public -/
-def num.Q.from_u64 (value : Std.U64) : Result num.Q := do
-  let m ← num.Mag.from_u64 value
-  let i ← num.Int.of num.Sign.Pos m
-  num.Int.to_q i
-
-/-- [exact::instant::is_under]:
-    Source: 'exact/src/instant.rs', lines 337:0-342:1 -/
-def instant.is_under (q : num.Q) (word : Std.U64) : Result Bool := do
-  let q1 ← num.Q.from_u64 word
-  let c ← num.Q.compare q q1
-  match c with
-  | num.Cmp.Less => ok true
-  | num.Cmp.Equal => ok false
-  | num.Cmp.Greater => ok false
-
-/-- [exact::instant::is_word]:
-    Source: 'exact/src/instant.rs', lines 345:0-350:1 -/
-def instant.is_word (n : num.Mag) (word : Std.U64) : Result Bool := do
-  match n with
-  | num.Mag.Small value => ok (value = word)
-  | num.Mag.Wide _ => ok false
-
-/-- [exact::instant::is_at_most]:
-    Source: 'exact/src/instant.rs', lines 353:0-358:1 -/
-def instant.is_at_most (n : num.Mag) (most : Std.U64) : Result Bool := do
-  match n with
-  | num.Mag.Small value => ok (value <= most)
-  | num.Mag.Wide _ => ok false
-
-/-- [exact::instant::days]:
-    Source: 'exact/src/instant.rs', lines 374:0-387:1 -/
-def instant.days
-  (year : num.Mag) (of_month : instant.Month) (day : num.Mag) :
-  Result instant.Days
-  := do
-  let shift ← if of_month.in_year_before
-                then ok 399#u64
-                else ok 400#u64
-  let m ← instant.of_word shift
-  let counted_year ← num.Mag.add year m
-  let eras ← instant.quotient counted_year 399#u64
-  let year_of_era ← instant.remainder counted_year 399#u64
-  let m1 ← instant.of_word 146097#u64
-  let m2 ← num.Mag.mul eras m1
-  let m3 ← instant.of_word 365#u64
-  let m4 ← num.Mag.mul year_of_era m3
-  let m5 ← num.Mag.add m2 m4
-  let m6 ← instant.quotient year_of_era 3#u64
-  let m7 ← num.Mag.add m5 m6
-  let m8 ← instant.of_word of_month.days_before
-  let m9 ← num.Mag.add m7 m8
-  let towards ← num.Mag.add m9 day
-  let m10 ← instant.quotient year_of_era 99#u64
-  let i ← 1#u64 + 865565#u64
-  let m11 ← instant.of_word i
-  let away ← num.Mag.add m10 m11
-  ok { towards, away }
-
-/-- [exact::instant::offset_seconds]:
-    Source: 'exact/src/instant.rs', lines 390:0-396:1 -/
-def instant.offset_seconds
-  (hours : num.Mag) (minutes : num.Mag) : Result (Option num.Mag) := do
-  let b ← instant.is_at_most minutes 59#u64
-  if b
-  then
-    let m ← instant.of_word 3600#u64
-    let m1 ← num.Mag.mul hours m
-    let m2 ← instant.of_word 60#u64
-    let m3 ← num.Mag.mul minutes m2
-    let m4 ← num.Mag.add m1 m3
-    ok (some m4)
-  else ok none
-
-/-- [exact::instant::shift]:
-    Source: 'exact/src/instant.rs', lines 405:0-426:1 -/
-def instant.shift
-  (offset : instant.Offset) : Result (Option instant.Shift) := do
-  match offset with
-  | instant.Offset.Universal =>
-    let m ← num.Mag.zero
-    ok (some { towards := m, away := m })
-  | instant.Offset.Ahead hours minutes =>
-    let o ← instant.offset_seconds hours minutes
-    match o with
-    | none => ok none
-    | some seconds =>
-      let m ← num.Mag.zero
-      ok (some { towards := m, away := seconds })
-  | instant.Offset.Behind hours minutes =>
-    let o ← instant.offset_seconds hours minutes
-    match o with
-    | none => ok none
-    | some seconds =>
-      let m ← num.Mag.zero
-      ok (some { towards := seconds, away := m })
-
-/-- [exact::num::{exact::num::Q}::is_negative]:
-    Source: 'exact/src/num.rs', lines 901:4-909:5
-    Visibility: public -/
-def num.Q.is_negative (self : num.Q) : Result Bool := do
-  match self with
-  | num.Q.Zero => ok false
-  | num.Q.Of sign _ =>
-    match sign with
-    | num.Sign.Pos => ok false
-    | num.Sign.Neg => ok true
-
-/-- [exact::num::{exact::num::Q}::is_zero]:
-    Source: 'exact/src/num.rs', lines 884:4-889:5
-    Visibility: public -/
-def num.Q.is_zero (self : num.Q) : Result Bool := do
-  match self with
-  | num.Q.Zero => ok true
-  | num.Q.Of _ _ => ok false
-
-/-- [exact::num::{exact::num::Q}::zero]:
-    Source: 'exact/src/num.rs', lines 860:4-862:5
-    Visibility: public -/
-def num.Q.zero : Result num.Q := do
-  ok num.Q.Zero
-
-/-- [exact::instant::clocked]:
-    Source: 'exact/src/instant.rs', lines 436:0-474:1 -/
-def instant.clocked (time : instant.Time) : Result instant.Clocked := do
-  match time with
-  | instant.Time.StartOfDay =>
-    let q ← num.Q.zero
-    ok (instant.Clocked.Seconds q false)
-  | instant.Time.At time1 =>
-    let hour_of_a_day ← instant.is_at_most time1.hour 23#u64
-    let hour_is_24 ← instant.is_word time1.hour 24#u64
-    let no_minute ← num.Mag.is_zero time1.minute
-    let no_second ← num.Q.is_zero time1.second
-    let b ← instant.both no_minute no_second
-    let end_of_day ← instant.both hour_is_24 b
-    let b1 ← instant.either hour_of_a_day end_of_day
-    if b1
-    then
-      let minute_of_an_hour ← instant.is_at_most time1.minute 59#u64
-      if minute_of_an_hour
-      then
-        let b2 ← num.Q.is_negative time1.second
-        let under_sixty_one ← instant.is_under time1.second 61#u64
-        let b3 ← instant.both (¬ b2) under_sixty_one
-        if b3
-        then
-          let b4 ← instant.is_under time1.second 60#u64
-          let m ← instant.of_word 3600#u64
-          let m1 ← num.Mag.mul time1.hour m
-          let q ← instant.natural m1
-          let m2 ← instant.of_word 60#u64
-          let m3 ← num.Mag.mul time1.minute m2
-          let q1 ← instant.natural m3
-          let q2 ← num.Q.add q q1
-          let seconds ← num.Q.add q2 time1.second
-          ok (instant.Clocked.Seconds seconds (¬ b4))
-        else ok (instant.Clocked.OutOfRange instant.Field.Second)
-      else ok (instant.Clocked.OutOfRange instant.Field.Minute)
-    else ok (instant.Clocked.OutOfRange instant.Field.Hour)
-
-/-- [exact::num::{exact::num::Q}::sub]:
-    Source: 'exact/src/num.rs', lines 1005:4-1007:5
-    Visibility: public -/
-def num.Q.sub (self : num.Q) (other : num.Q) : Result num.Q := do
-  let q ← num.Q.neg other
-  num.Q.add self q
-
-/-- [exact::instant::civil]:
-    Source: 'exact/src/instant.rs', lines 477:0-518:1
-    Visibility: public -/
-def instant.civil
-  (date : instant.Date) (time : instant.Time) (offset : instant.Offset) :
-  Result instant.Civil
-  := do
-  let b ← instant.is_leap date.year
-  let o ← instant.month date.month b
-  match o with
-  | none => ok (instant.Civil.OutOfRange instant.Field.Month)
-  | some of_month =>
-    let b1 ← instant.is_one_to date.day of_month.days
-    if b1
-    then
-      let c ← instant.clocked time
-      match c with
-      | instant.Clocked.Seconds seconds leap_second =>
-        let o1 ← instant.shift offset
-        match o1 with
-        | none => ok (instant.Civil.OutOfRange instant.Field.OffsetMinutes)
-        | some shift =>
-          if leap_second
-          then ok instant.Civil.LeapSecond
-          else
-            let days ← instant.days date.year of_month date.day
-            let day_seconds ← instant.of_word 86400#u64
-            let m ← num.Mag.mul days.towards day_seconds
-            let m1 ← num.Mag.add m shift.towards
-            let q ← instant.natural m1
-            let towards ← num.Q.add q seconds
-            let m2 ← num.Mag.mul days.away day_seconds
-            let m3 ← num.Mag.add m2 shift.away
-            let away ← instant.natural m3
-            let q1 ← num.Q.sub towards away
-            let o2 ← instant.whole_nanoseconds q1
-            match o2 with
-            | none => ok instant.Civil.TooFine
-            | some ns => ok (instant.Civil.At ns)
-      | instant.Clocked.OutOfRange field => ok (instant.Civil.OutOfRange field)
-    else ok (instant.Civil.OutOfRange instant.Field.Day)
-
 /-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Scoped}]
-    Source: 'exact/src/name.rs', lines 21:16-21:25 -/
+    Source: 'exact/src/name.rs', lines 24:16-24:25 -/
 @[reducible]
 def name.Scoped.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq name.Scoped := {
 }
 
 /-- [exact::name::{impl core::cmp::Eq for exact::name::Scoped}::assert_fields_are_eq]:
-    Source: 'exact/src/name.rs', lines 21:27-21:29
+    Source: 'exact/src/name.rs', lines 24:27-24:29
     Visibility: public -/
 def name.Scoped.Insts.CoreCmpEq.assert_fields_are_eq
   (self : name.Scoped) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Scoped}]
-    Source: 'exact/src/name.rs', lines 21:27-21:29 -/
+    Source: 'exact/src/name.rs', lines 24:27-24:29 -/
 @[reducible]
 def name.Scoped.Insts.CoreCmpEq : core.cmp.Eq name.Scoped := {
   partialEqInst := name.Scoped.Insts.CoreCmpPartialEqScoped
   assert_fields_are_eq := name.Scoped.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::text::{exact::text::Text}::from_bytes]: loop body 0:
-    Source: 'exact/src/text.rs', lines 25:8-28:9
-    Visibility: public -/
-@[rust_loop_body]
-def text.Text.from_bytes_loop.body
-  (bytes : Slice Std.U8) (held : alloc.vec.Vec Std.U8) (i : Std.Usize) :
-  Result (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
-    Std.U8))
-  := do
-  let i1 := Slice.len bytes
-  if i < i1
-  then
-    let i2 ← Slice.index_usize bytes i
-    let held1 ← alloc.vec.Vec.push held i2
-    let i3 ← i + 1#usize
-    ok (cont (held1, i3))
-  else ok (done held)
-
-/-- [exact::text::{exact::text::Text}::from_bytes]: loop 0:
-    Source: 'exact/src/text.rs', lines 25:8-28:9
-    Visibility: public -/
-@[rust_loop]
-def text.Text.from_bytes_loop
-  (bytes : Slice Std.U8) (held : alloc.vec.Vec Std.U8) (i : Std.Usize) :
-  Result (alloc.vec.Vec Std.U8)
-  := do
-  loop
-    (fun (held1, i1) => text.Text.from_bytes_loop.body bytes held1 i1)
-    (held, i)
-
-/-- [exact::text::{exact::text::Text}::from_bytes]:
-    Source: 'exact/src/text.rs', lines 22:4-30:5
-    Visibility: public -/
-def text.Text.from_bytes (bytes : Slice Std.U8) : Result text.Text := do
-  let held ←
-    text.Text.from_bytes_loop bytes (alloc.vec.Vec.new Std.U8) 0#usize
-  ok { bytes := held }
-
-/-- [exact::name::{exact::name::Scoped}::of]:
-    Source: 'exact/src/name.rs', lines 28:4-33:5 -/
-def name.Scoped.of
-  (registry : Slice Std.U8) (code : Slice Std.U8) : Result name.Scoped := do
-  let t ← text.Text.from_bytes registry
-  let t1 ← text.Text.from_bytes code
-  ok { registry := t, code := t1 }
-
-/-- [exact::text::{exact::text::Text}::bytes]:
-    Source: 'exact/src/text.rs', lines 32:4-34:5
-    Visibility: public -/
-def text.Text.impl.bytes (self : text.Text) : Result (Slice Std.U8) := do
-  ok (alloc.vec.Vec.deref self.bytes)
-
 /-- [exact::name::{exact::name::Scoped}::registry]:
-    Source: 'exact/src/name.rs', lines 36:4-38:5
+    Source: 'exact/src/name.rs', lines 39:4-41:5
     Visibility: public -/
 def name.Scoped.impl.registry
   (self : name.Scoped) : Result (Slice Std.U8) := do
   text.Text.impl.bytes self.registry
 
-/-- [exact::name::{exact::name::Scoped}::code]:
-    Source: 'exact/src/name.rs', lines 40:4-42:5
-    Visibility: public -/
-def name.Scoped.impl.code (self : name.Scoped) : Result (Slice Std.U8) := do
-  text.Text.impl.bytes self.code
-
 /-- [exact::name::{exact::name::Agreement}::id]:
-    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Agreement.impl.id (self : name.Agreement) : Result name.Scoped := do
   ok self.id
 
-/-- [exact::name::{exact::name::Agreement}::of]:
-    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
-def name.Agreement.of (id : name.Scoped) : Result name.Agreement := do
-  ok { id }
-
 /-- [exact::name::{exact::name::Asset}::id]:
-    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Asset.impl.id (self : name.Asset) : Result name.Scoped := do
   ok self.id
 
-/-- [exact::name::{exact::name::Asset}::of]:
-    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
-def name.Asset.of (id : name.Scoped) : Result name.Asset := do
-  ok { id }
-
 /-- [exact::name::{exact::name::Clock}::id]:
-    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Clock.impl.id (self : name.Clock) : Result name.Scoped := do
   ok self.id
 
-/-- [exact::name::{exact::name::Clock}::of]:
-    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
-def name.Clock.of (id : name.Scoped) : Result name.Clock := do
-  ok { id }
-
 /-- [exact::name::{exact::name::Interest}::id]:
-    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Interest.impl.id (self : name.Interest) : Result name.Scoped := do
   ok self.id
 
-/-- [exact::name::{exact::name::Interest}::of]:
-    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
-def name.Interest.of (id : name.Scoped) : Result name.Interest := do
-  ok { id }
-
 /-- [exact::name::{exact::name::MarginGroup}::id]:
-    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.MarginGroup.impl.id
   (self : name.MarginGroup) : Result name.Scoped := do
   ok self.id
 
-/-- [exact::name::{exact::name::MarginGroup}::of]:
-    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
-def name.MarginGroup.of (id : name.Scoped) : Result name.MarginGroup := do
-  ok { id }
-
 /-- [exact::name::{exact::name::Party}::id]:
-    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Party.impl.id (self : name.Party) : Result name.Scoped := do
   ok self.id
 
-/-- [exact::name::{exact::name::Party}::of]:
-    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
-def name.Party.of (id : name.Scoped) : Result name.Party := do
-  ok { id }
-
 /-- [exact::name::{exact::name::Protocol}::id]:
-    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Protocol.impl.id (self : name.Protocol) : Result name.Scoped := do
   ok self.id
 
-/-- [exact::name::{exact::name::Protocol}::of]:
-    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
-def name.Protocol.of (id : name.Scoped) : Result name.Protocol := do
-  ok { id }
-
 /-- [exact::name::{exact::name::Quantity}::id]:
-    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Quantity.impl.id (self : name.Quantity) : Result name.Scoped := do
   ok self.id
 
-/-- [exact::name::{exact::name::Quantity}::of]:
-    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
-def name.Quantity.of (id : name.Scoped) : Result name.Quantity := do
-  ok { id }
-
 /-- [exact::name::{exact::name::Registry}::id]:
-    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Registry.impl.id (self : name.Registry) : Result name.Scoped := do
   ok self.id
 
-/-- [exact::name::{exact::name::Registry}::of]:
-    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
-def name.Registry.of (id : name.Scoped) : Result name.Registry := do
-  ok { id }
-
 /-- [exact::name::{exact::name::Role}::id]:
-    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Role.impl.id (self : name.Role) : Result name.Scoped := do
   ok self.id
 
-/-- [exact::name::{exact::name::Role}::of]:
-    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
-def name.Role.of (id : name.Scoped) : Result name.Role := do
-  ok { id }
-
 /-- [exact::name::{exact::name::Source}::id]:
-    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Source.impl.id (self : name.Source) : Result name.Scoped := do
   ok self.id
 
-/-- [exact::name::{exact::name::Source}::of]:
-    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
-def name.Source.of (id : name.Scoped) : Result name.Source := do
-  ok { id }
-
 /-- [exact::name::{exact::name::State}::id]:
-    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.State.impl.id (self : name.State) : Result name.Scoped := do
   ok self.id
 
-/-- [exact::name::{exact::name::State}::of]:
-    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
-def name.State.of (id : name.Scoped) : Result name.State := do
-  ok { id }
-
 /-- [exact::name::{exact::name::Step}::id]:
-    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Step.impl.id (self : name.Step) : Result name.Scoped := do
   ok self.id
 
-/-- [exact::name::{exact::name::Step}::of]:
-    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
-def name.Step.of (id : name.Scoped) : Result name.Step := do
-  ok { id }
-
 /-- [exact::name::{exact::name::Occurrence}::id]:
-    Source: 'exact/src/name.rs', lines 62:16-64:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 61:16-63:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Occurrence.impl.id (self : name.Occurrence) : Result name.Scoped := do
   ok self.id
 
-/-- [exact::name::{exact::name::Occurrence}::of]:
-    Source: 'exact/src/name.rs', lines 57:16-59:17; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
-def name.Occurrence.of (id : name.Scoped) : Result name.Occurrence := do
-  ok { id }
-
 /-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Asset}]
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Asset.Insts.CoreCloneClone : core.clone.Clone name.Asset := {
   clone := name.Asset.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Clock}]
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Clock.Insts.CoreCloneClone : core.clone.Clone name.Clock := {
   clone := name.Clock.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::MarginGroup}]
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.MarginGroup.Insts.CoreCloneClone : core.clone.Clone name.MarginGroup
   := {
@@ -8547,28 +17925,28 @@ def name.MarginGroup.Insts.CoreCloneClone : core.clone.Clone name.MarginGroup
 }
 
 /-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Party}]
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Party.Insts.CoreCloneClone : core.clone.Clone name.Party := {
   clone := name.Party.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Protocol}]
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Protocol.Insts.CoreCloneClone : core.clone.Clone name.Protocol := {
   clone := name.Protocol.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Quantity}]
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Quantity.Insts.CoreCloneClone : core.clone.Clone name.Quantity := {
   clone := name.Quantity.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::name::{impl core::clone::Clone for exact::name::Registry}::clone]:
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Registry.Insts.CoreCloneClone.clone
   (self : name.Registry) : Result name.Registry := do
@@ -8576,42 +17954,35 @@ def name.Registry.Insts.CoreCloneClone.clone
   ok { id := s }
 
 /-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Registry}]
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Registry.Insts.CoreCloneClone : core.clone.Clone name.Registry := {
   clone := name.Registry.Insts.CoreCloneClone.clone
 }
 
-/-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Role}]
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
-@[reducible]
-def name.Role.Insts.CoreCloneClone : core.clone.Clone name.Role := {
-  clone := name.Role.Insts.CoreCloneClone.clone
-}
-
 /-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Source}]
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Source.Insts.CoreCloneClone : core.clone.Clone name.Source := {
   clone := name.Source.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Step}]
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Step.Insts.CoreCloneClone : core.clone.Clone name.Step := {
   clone := name.Step.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::name::{impl core::cmp::Eq for exact::name::Agreement}::assert_fields_are_eq]:
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Agreement.Insts.CoreCmpEq.assert_fields_are_eq
   (self : name.Agreement) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Agreement}]
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Agreement.Insts.CoreCmpEq : core.cmp.Eq name.Agreement := {
   partialEqInst := name.Agreement.Insts.CoreCmpPartialEqAgreement
@@ -8619,14 +17990,14 @@ def name.Agreement.Insts.CoreCmpEq : core.cmp.Eq name.Agreement := {
 }
 
 /-- [exact::name::{impl core::cmp::Eq for exact::name::Asset}::assert_fields_are_eq]:
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Asset.Insts.CoreCmpEq.assert_fields_are_eq
   (self : name.Asset) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Asset}]
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Asset.Insts.CoreCmpEq : core.cmp.Eq name.Asset := {
   partialEqInst := name.Asset.Insts.CoreCmpPartialEqAsset
@@ -8634,7 +18005,7 @@ def name.Asset.Insts.CoreCmpEq : core.cmp.Eq name.Asset := {
 }
 
 /-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Clock> for exact::name::Clock}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Clock.Insts.CoreCmpPartialEqClock : core.cmp.PartialEq name.Clock
   name.Clock := {
@@ -8642,14 +18013,14 @@ def name.Clock.Insts.CoreCmpPartialEqClock : core.cmp.PartialEq name.Clock
 }
 
 /-- [exact::name::{impl core::cmp::Eq for exact::name::Clock}::assert_fields_are_eq]:
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Clock.Insts.CoreCmpEq.assert_fields_are_eq
   (self : name.Clock) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Clock}]
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Clock.Insts.CoreCmpEq : core.cmp.Eq name.Clock := {
   partialEqInst := name.Clock.Insts.CoreCmpPartialEqClock
@@ -8657,14 +18028,14 @@ def name.Clock.Insts.CoreCmpEq : core.cmp.Eq name.Clock := {
 }
 
 /-- [exact::name::{impl core::cmp::Eq for exact::name::Interest}::assert_fields_are_eq]:
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Interest.Insts.CoreCmpEq.assert_fields_are_eq
   (self : name.Interest) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Interest}]
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Interest.Insts.CoreCmpEq : core.cmp.Eq name.Interest := {
   partialEqInst := name.Interest.Insts.CoreCmpPartialEqInterest
@@ -8672,14 +18043,14 @@ def name.Interest.Insts.CoreCmpEq : core.cmp.Eq name.Interest := {
 }
 
 /-- [exact::name::{impl core::cmp::Eq for exact::name::MarginGroup}::assert_fields_are_eq]:
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.MarginGroup.Insts.CoreCmpEq.assert_fields_are_eq
   (self : name.MarginGroup) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::MarginGroup}]
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.MarginGroup.Insts.CoreCmpEq : core.cmp.Eq name.MarginGroup := {
   partialEqInst := name.MarginGroup.Insts.CoreCmpPartialEqMarginGroup
@@ -8687,14 +18058,14 @@ def name.MarginGroup.Insts.CoreCmpEq : core.cmp.Eq name.MarginGroup := {
 }
 
 /-- [exact::name::{impl core::cmp::Eq for exact::name::Party}::assert_fields_are_eq]:
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Party.Insts.CoreCmpEq.assert_fields_are_eq
   (self : name.Party) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Party}]
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Party.Insts.CoreCmpEq : core.cmp.Eq name.Party := {
   partialEqInst := name.Party.Insts.CoreCmpPartialEqParty
@@ -8702,14 +18073,14 @@ def name.Party.Insts.CoreCmpEq : core.cmp.Eq name.Party := {
 }
 
 /-- [exact::name::{impl core::cmp::Eq for exact::name::Protocol}::assert_fields_are_eq]:
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Protocol.Insts.CoreCmpEq.assert_fields_are_eq
   (self : name.Protocol) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Protocol}]
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Protocol.Insts.CoreCmpEq : core.cmp.Eq name.Protocol := {
   partialEqInst := name.Protocol.Insts.CoreCmpPartialEqProtocol
@@ -8717,14 +18088,14 @@ def name.Protocol.Insts.CoreCmpEq : core.cmp.Eq name.Protocol := {
 }
 
 /-- [exact::name::{impl core::cmp::Eq for exact::name::Quantity}::assert_fields_are_eq]:
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Quantity.Insts.CoreCmpEq.assert_fields_are_eq
   (self : name.Quantity) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Quantity}]
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Quantity.Insts.CoreCmpEq : core.cmp.Eq name.Quantity := {
   partialEqInst := name.Quantity.Insts.CoreCmpPartialEqQuantity
@@ -8732,14 +18103,14 @@ def name.Quantity.Insts.CoreCmpEq : core.cmp.Eq name.Quantity := {
 }
 
 /-- [exact::name::{impl core::cmp::PartialEq<exact::name::Registry> for exact::name::Registry}::eq]:
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Registry.Insts.CoreCmpPartialEqRegistry.eq
   (self : name.Registry) (other : name.Registry) : Result Bool := do
   name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
 
 /-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Registry> for exact::name::Registry}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Registry.Insts.CoreCmpPartialEqRegistry : core.cmp.PartialEq
   name.Registry name.Registry := {
@@ -8747,14 +18118,14 @@ def name.Registry.Insts.CoreCmpPartialEqRegistry : core.cmp.PartialEq
 }
 
 /-- [exact::name::{impl core::cmp::Eq for exact::name::Registry}::assert_fields_are_eq]:
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Registry.Insts.CoreCmpEq.assert_fields_are_eq
   (self : name.Registry) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Registry}]
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Registry.Insts.CoreCmpEq : core.cmp.Eq name.Registry := {
   partialEqInst := name.Registry.Insts.CoreCmpPartialEqRegistry
@@ -8762,14 +18133,14 @@ def name.Registry.Insts.CoreCmpEq : core.cmp.Eq name.Registry := {
 }
 
 /-- [exact::name::{impl core::cmp::Eq for exact::name::Role}::assert_fields_are_eq]:
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Role.Insts.CoreCmpEq.assert_fields_are_eq
   (self : name.Role) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Role}]
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Role.Insts.CoreCmpEq : core.cmp.Eq name.Role := {
   partialEqInst := name.Role.Insts.CoreCmpPartialEqRole
@@ -8777,14 +18148,14 @@ def name.Role.Insts.CoreCmpEq : core.cmp.Eq name.Role := {
 }
 
 /-- [exact::name::{impl core::cmp::Eq for exact::name::Source}::assert_fields_are_eq]:
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Source.Insts.CoreCmpEq.assert_fields_are_eq
   (self : name.Source) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Source}]
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Source.Insts.CoreCmpEq : core.cmp.Eq name.Source := {
   partialEqInst := name.Source.Insts.CoreCmpPartialEqSource
@@ -8792,14 +18163,14 @@ def name.Source.Insts.CoreCmpEq : core.cmp.Eq name.Source := {
 }
 
 /-- [exact::name::{impl core::cmp::Eq for exact::name::State}::assert_fields_are_eq]:
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.State.Insts.CoreCmpEq.assert_fields_are_eq
   (self : name.State) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::State}]
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.State.Insts.CoreCmpEq : core.cmp.Eq name.State := {
   partialEqInst := name.State.Insts.CoreCmpPartialEqState
@@ -8807,14 +18178,14 @@ def name.State.Insts.CoreCmpEq : core.cmp.Eq name.State := {
 }
 
 /-- [exact::name::{impl core::cmp::Eq for exact::name::Step}::assert_fields_are_eq]:
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Step.Insts.CoreCmpEq.assert_fields_are_eq
   (self : name.Step) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Step}]
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Step.Insts.CoreCmpEq : core.cmp.Eq name.Step := {
   partialEqInst := name.Step.Insts.CoreCmpPartialEqStep
@@ -8822,98 +18193,98 @@ def name.Step.Insts.CoreCmpEq : core.cmp.Eq name.Step := {
 }
 
 /-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Agreement}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Agreement.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq name.Agreement := {
 }
 
 /-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Asset}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Asset.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq name.Asset := {
 }
 
 /-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Clock}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Clock.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq name.Clock := {
 }
 
 /-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Interest}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Interest.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq name.Interest := {
 }
 
 /-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::MarginGroup}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.MarginGroup.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq name.MarginGroup := {
 }
 
 /-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Party}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Party.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq name.Party := {
 }
 
 /-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Protocol}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Protocol.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq name.Protocol := {
 }
 
 /-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Quantity}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Quantity.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq name.Quantity := {
 }
 
 /-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Registry}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Registry.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq name.Registry := {
 }
 
 /-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Role}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Role.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq name.Role := {
 }
 
 /-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Source}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Source.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq name.Source := {
 }
 
 /-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::State}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.State.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq name.State := {
 }
 
 /-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Step}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Step.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq name.Step := {
 }
 
 /-- [exact::name::{impl core::clone::Clone for exact::name::Occurrence}::clone]:
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Occurrence.Insts.CoreCloneClone.clone
   (self : name.Occurrence) : Result name.Occurrence := do
@@ -8921,7 +18292,7 @@ def name.Occurrence.Insts.CoreCloneClone.clone
   ok { id := s }
 
 /-- Trait implementation: [exact::name::{impl core::clone::Clone for exact::name::Occurrence}]
-    Source: 'exact/src/name.rs', lines 51:21-51:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:21-54:26; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Occurrence.Insts.CoreCloneClone : core.clone.Clone name.Occurrence
   := {
@@ -8929,14 +18300,14 @@ def name.Occurrence.Insts.CoreCloneClone : core.clone.Clone name.Occurrence
 }
 
 /-- [exact::name::{impl core::cmp::PartialEq<exact::name::Occurrence> for exact::name::Occurrence}::eq]:
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Occurrence.Insts.CoreCmpPartialEqOccurrence.eq
   (self : name.Occurrence) (other : name.Occurrence) : Result Bool := do
   name.Scoped.Insts.CoreCmpPartialEqScoped.eq self.id other.id
 
 /-- Trait implementation: [exact::name::{impl core::cmp::PartialEq<exact::name::Occurrence> for exact::name::Occurrence}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Occurrence.Insts.CoreCmpPartialEqOccurrence : core.cmp.PartialEq
   name.Occurrence name.Occurrence := {
@@ -8944,14 +18315,14 @@ def name.Occurrence.Insts.CoreCmpPartialEqOccurrence : core.cmp.PartialEq
 }
 
 /-- [exact::name::{impl core::cmp::Eq for exact::name::Occurrence}::assert_fields_are_eq]:
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
 def name.Occurrence.Insts.CoreCmpEq.assert_fields_are_eq
   (self : name.Occurrence) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::name::{impl core::cmp::Eq for exact::name::Occurrence}]
-    Source: 'exact/src/name.rs', lines 51:39-51:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:39-54:41; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Occurrence.Insts.CoreCmpEq : core.cmp.Eq name.Occurrence := {
   partialEqInst := name.Occurrence.Insts.CoreCmpPartialEqOccurrence
@@ -8959,7 +18330,7 @@ def name.Occurrence.Insts.CoreCmpEq : core.cmp.Eq name.Occurrence := {
 }
 
 /-- Trait implementation: [exact::name::{impl core::marker::StructuralPartialEq for exact::name::Occurrence}]
-    Source: 'exact/src/name.rs', lines 51:28-51:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 70:0-99:1 -/
+    Source: 'exact/src/name.rs', lines 54:28-54:37; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1 -/
 @[reducible]
 def name.Occurrence.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq name.Occurrence := {
@@ -9259,6 +18630,13 @@ def num.Int.Insts.CoreCloneClone : core.clone.Clone num.Int := {
   clone := num.Int.Insts.CoreCloneClone.clone
 }
 
+/-- Trait implementation: [exact::num::{impl core::cmp::PartialEq<exact::num::Int> for exact::num::Int}]
+    Source: 'exact/src/num.rs', lines 575:16-575:25 -/
+@[reducible]
+def num.Int.Insts.CoreCmpPartialEqInt : core.cmp.PartialEq num.Int num.Int := {
+  eq := num.Int.Insts.CoreCmpPartialEqInt.eq
+}
+
 /-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::Int}]
     Source: 'exact/src/num.rs', lines 575:16-575:25 -/
 @[reducible]
@@ -9309,13 +18687,6 @@ def num.PosQ.Insts.CoreCmpEq : core.cmp.Eq num.PosQ := {
   partialEqInst := num.PosQ.Insts.CoreCmpPartialEqPosQ
   assert_fields_are_eq := num.PosQ.Insts.CoreCmpEq.assert_fields_are_eq
 }
-
-/-- [exact::num::{exact::num::PosQ}::one]:
-    Source: 'exact/src/num.rs', lines 775:4-777:5
-    Visibility: public -/
-def num.PosQ.one : Result num.PosQ := do
-  let pm ← num.PosMag.one
-  num.PosQ.whole pm
 
 /-- [exact::num::{exact::num::PosQ}::unit_fraction]:
     Source: 'exact/src/num.rs', lines 780:4-785:5
@@ -9499,14 +18870,6 @@ def num.Q.abs (self : num.Q) : Result num.Q := do
     let pq ← num.PosQ.Insts.CoreCloneClone.clone size
     ok (num.Q.Of num.Sign.Pos pq)
 
-/-- Trait implementation: [exact::opt::{impl core::clone::Clone for exact::opt::Opt<T>}]
-    Source: 'exact/src/opt.rs', lines 13:9-13:14 -/
-@[reducible]
-def opt.Opt.Insts.CoreCloneClone {T : Type _} (corecloneCloneInst :
-  core.clone.Clone T) : core.clone.Clone (opt.Opt T) := {
-  clone := opt.Opt.Insts.CoreCloneClone.clone corecloneCloneInst
-}
-
 /-- Trait implementation: [exact::opt::{impl core::marker::StructuralPartialEq for exact::opt::Opt<T>}]
     Source: 'exact/src/opt.rs', lines 13:16-13:25 -/
 @[reducible]
@@ -9535,15 +18898,29 @@ def opt.Opt.Insts.CoreCmpEq {T : Type _} (corecmpEqInst : core.cmp.Eq T) :
     corecmpEqInst
 }
 
-/-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::Digest}]
-    Source: 'exact/src/schema.rs', lines 30:9-30:14 -/
+/-- [exact::row::{impl core::clone::Clone for exact::row::Counts}::clone]:
+    Source: 'exact/src/row.rs', lines 62:9-62:14
+    Visibility: public -/
+def row.Counts.Insts.CoreCloneClone.clone
+  (self : row.Counts) : Result row.Counts := do
+  ok self
+
+/-- Trait implementation: [exact::row::{impl core::clone::Clone for exact::row::Counts}]
+    Source: 'exact/src/row.rs', lines 62:9-62:14 -/
 @[reducible]
-def schema.Digest.Insts.CoreCloneClone : core.clone.Clone schema.Digest := {
-  clone := schema.Digest.Insts.CoreCloneClone.clone
+def row.Counts.Insts.CoreCloneClone : core.clone.Clone row.Counts := {
+  clone := row.Counts.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::row::{impl core::marker::Copy for exact::row::Counts}]
+    Source: 'exact/src/row.rs', lines 62:16-62:20 -/
+@[reducible]
+def row.Counts.Insts.CoreMarkerCopy : core.marker.Copy row.Counts := {
+  cloneInst := row.Counts.Insts.CoreCloneClone
 }
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::Digest> for exact::schema::Digest}]
-    Source: 'exact/src/schema.rs', lines 30:16-30:25 -/
+    Source: 'exact/src/schema.rs', lines 34:16-34:25 -/
 @[reducible]
 def schema.Digest.Insts.CoreCmpPartialEqDigest : core.cmp.PartialEq
   schema.Digest schema.Digest := {
@@ -9551,47 +18928,36 @@ def schema.Digest.Insts.CoreCmpPartialEqDigest : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::Digest}]
-    Source: 'exact/src/schema.rs', lines 30:16-30:25 -/
+    Source: 'exact/src/schema.rs', lines 34:16-34:25 -/
 @[reducible]
 def schema.Digest.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq schema.Digest := {
 }
 
 /-- [exact::schema::{impl core::cmp::Eq for exact::schema::Digest}::assert_fields_are_eq]:
-    Source: 'exact/src/schema.rs', lines 30:27-30:29
+    Source: 'exact/src/schema.rs', lines 34:27-34:29
     Visibility: public -/
 def schema.Digest.Insts.CoreCmpEq.assert_fields_are_eq
   (self : schema.Digest) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::Digest}]
-    Source: 'exact/src/schema.rs', lines 30:27-30:29 -/
+    Source: 'exact/src/schema.rs', lines 34:27-34:29 -/
 @[reducible]
 def schema.Digest.Insts.CoreCmpEq : core.cmp.Eq schema.Digest := {
   partialEqInst := schema.Digest.Insts.CoreCmpPartialEqDigest
   assert_fields_are_eq := schema.Digest.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::schema::{exact::schema::Digest}::from_bytes]:
-    Source: 'exact/src/schema.rs', lines 37:4-45:5
-    Visibility: public -/
-def schema.Digest.from_bytes
-  (bytes : Slice Std.U8) : Result (Option schema.Digest) := do
-  let i := Slice.len bytes
-  if i = 32#usize
-  then let t ← text.Text.from_bytes bytes
-       ok (some { bytes := t })
-  else ok none
-
 /-- [exact::schema::{exact::schema::Digest}::bytes]:
-    Source: 'exact/src/schema.rs', lines 47:4-49:5
+    Source: 'exact/src/schema.rs', lines 51:4-53:5
     Visibility: public -/
 def schema.Digest.impl.bytes
   (self : schema.Digest) : Result (Slice Std.U8) := do
   text.Text.impl.bytes self.bytes
 
 /-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::SourceVersion}]
-    Source: 'exact/src/schema.rs', lines 53:9-53:14 -/
+    Source: 'exact/src/schema.rs', lines 57:9-57:14 -/
 @[reducible]
 def schema.SourceVersion.Insts.CoreCloneClone : core.clone.Clone
   schema.SourceVersion := {
@@ -9599,21 +18965,21 @@ def schema.SourceVersion.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::SourceVersion}]
-    Source: 'exact/src/schema.rs', lines 53:16-53:25 -/
+    Source: 'exact/src/schema.rs', lines 57:16-57:25 -/
 @[reducible]
 def schema.SourceVersion.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq schema.SourceVersion := {
 }
 
 /-- [exact::schema::{impl core::cmp::Eq for exact::schema::SourceVersion}::assert_fields_are_eq]:
-    Source: 'exact/src/schema.rs', lines 53:27-53:29
+    Source: 'exact/src/schema.rs', lines 57:27-57:29
     Visibility: public -/
 def schema.SourceVersion.Insts.CoreCmpEq.assert_fields_are_eq
   (self : schema.SourceVersion) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::SourceVersion}]
-    Source: 'exact/src/schema.rs', lines 53:27-53:29 -/
+    Source: 'exact/src/schema.rs', lines 57:27-57:29 -/
 @[reducible]
 def schema.SourceVersion.Insts.CoreCmpEq : core.cmp.Eq schema.SourceVersion
   := {
@@ -9622,17 +18988,8 @@ def schema.SourceVersion.Insts.CoreCmpEq : core.cmp.Eq schema.SourceVersion
     schema.SourceVersion.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::schema::{impl core::clone::Clone for exact::schema::ByteSpan}::clone]:
-    Source: 'exact/src/schema.rs', lines 60:9-60:14
-    Visibility: public -/
-def schema.ByteSpan.Insts.CoreCloneClone.clone
-  (self : schema.ByteSpan) : Result schema.ByteSpan := do
-  let m ← num.Mag.Insts.CoreCloneClone.clone self.start
-  let m1 ← num.Mag.Insts.CoreCloneClone.clone self.stop
-  ok { start := m, stop := m1 }
-
 /-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::ByteSpan}]
-    Source: 'exact/src/schema.rs', lines 60:9-60:14 -/
+    Source: 'exact/src/schema.rs', lines 64:9-64:14 -/
 @[reducible]
 def schema.ByteSpan.Insts.CoreCloneClone : core.clone.Clone schema.ByteSpan
   := {
@@ -9640,7 +18997,7 @@ def schema.ByteSpan.Insts.CoreCloneClone : core.clone.Clone schema.ByteSpan
 }
 
 /-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::ByteSpan> for exact::schema::ByteSpan}::eq]:
-    Source: 'exact/src/schema.rs', lines 60:16-60:25
+    Source: 'exact/src/schema.rs', lines 64:16-64:25
     Visibility: public -/
 def schema.ByteSpan.Insts.CoreCmpPartialEqByteSpan.eq
   (self : schema.ByteSpan) (other : schema.ByteSpan) : Result Bool := do
@@ -9650,7 +19007,7 @@ def schema.ByteSpan.Insts.CoreCmpPartialEqByteSpan.eq
   else ok false
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::ByteSpan> for exact::schema::ByteSpan}]
-    Source: 'exact/src/schema.rs', lines 60:16-60:25 -/
+    Source: 'exact/src/schema.rs', lines 64:16-64:25 -/
 @[reducible]
 def schema.ByteSpan.Insts.CoreCmpPartialEqByteSpan : core.cmp.PartialEq
   schema.ByteSpan schema.ByteSpan := {
@@ -9658,21 +19015,21 @@ def schema.ByteSpan.Insts.CoreCmpPartialEqByteSpan : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::ByteSpan}]
-    Source: 'exact/src/schema.rs', lines 60:16-60:25 -/
+    Source: 'exact/src/schema.rs', lines 64:16-64:25 -/
 @[reducible]
 def schema.ByteSpan.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq schema.ByteSpan := {
 }
 
 /-- [exact::schema::{impl core::cmp::Eq for exact::schema::ByteSpan}::assert_fields_are_eq]:
-    Source: 'exact/src/schema.rs', lines 60:27-60:29
+    Source: 'exact/src/schema.rs', lines 64:27-64:29
     Visibility: public -/
 def schema.ByteSpan.Insts.CoreCmpEq.assert_fields_are_eq
   (self : schema.ByteSpan) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::ByteSpan}]
-    Source: 'exact/src/schema.rs', lines 60:27-60:29 -/
+    Source: 'exact/src/schema.rs', lines 64:27-64:29 -/
 @[reducible]
 def schema.ByteSpan.Insts.CoreCmpEq : core.cmp.Eq schema.ByteSpan := {
   partialEqInst := schema.ByteSpan.Insts.CoreCmpPartialEqByteSpan
@@ -9680,7 +19037,7 @@ def schema.ByteSpan.Insts.CoreCmpEq : core.cmp.Eq schema.ByteSpan := {
 }
 
 /-- [exact::schema::{exact::schema::ByteSpan}::of]:
-    Source: 'exact/src/schema.rs', lines 68:4-73:5
+    Source: 'exact/src/schema.rs', lines 72:4-77:5
     Visibility: public -/
 def schema.ByteSpan.of
   (start : num.Mag) (stop : num.Mag) : Result (Option schema.ByteSpan) := do
@@ -9690,19 +19047,19 @@ def schema.ByteSpan.of
   | some _ => ok (some { start, stop })
 
 /-- [exact::schema::{exact::schema::ByteSpan}::start]:
-    Source: 'exact/src/schema.rs', lines 75:4-77:5
+    Source: 'exact/src/schema.rs', lines 79:4-81:5
     Visibility: public -/
 def schema.ByteSpan.impl.start (self : schema.ByteSpan) : Result num.Mag := do
   ok self.start
 
 /-- [exact::schema::{exact::schema::ByteSpan}::stop]:
-    Source: 'exact/src/schema.rs', lines 79:4-81:5
+    Source: 'exact/src/schema.rs', lines 83:4-85:5
     Visibility: public -/
 def schema.ByteSpan.impl.stop (self : schema.ByteSpan) : Result num.Mag := do
   ok self.stop
 
 /-- [exact::schema::{impl core::clone::Clone for exact::schema::Passage}::clone]:
-    Source: 'exact/src/schema.rs', lines 85:9-85:14
+    Source: 'exact/src/schema.rs', lines 89:9-89:14
     Visibility: public -/
 def schema.Passage.Insts.CoreCloneClone.clone
   (self : schema.Passage) : Result schema.Passage := do
@@ -9711,14 +19068,14 @@ def schema.Passage.Insts.CoreCloneClone.clone
   ok { version := sv, span := bs }
 
 /-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::Passage}]
-    Source: 'exact/src/schema.rs', lines 85:9-85:14 -/
+    Source: 'exact/src/schema.rs', lines 89:9-89:14 -/
 @[reducible]
 def schema.Passage.Insts.CoreCloneClone : core.clone.Clone schema.Passage := {
   clone := schema.Passage.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::Passage> for exact::schema::Passage}::eq]:
-    Source: 'exact/src/schema.rs', lines 85:16-85:25
+    Source: 'exact/src/schema.rs', lines 89:16-89:25
     Visibility: public -/
 def schema.Passage.Insts.CoreCmpPartialEqPassage.eq
   (self : schema.Passage) (other : schema.Passage) : Result Bool := do
@@ -9730,7 +19087,7 @@ def schema.Passage.Insts.CoreCmpPartialEqPassage.eq
   else ok false
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::Passage> for exact::schema::Passage}]
-    Source: 'exact/src/schema.rs', lines 85:16-85:25 -/
+    Source: 'exact/src/schema.rs', lines 89:16-89:25 -/
 @[reducible]
 def schema.Passage.Insts.CoreCmpPartialEqPassage : core.cmp.PartialEq
   schema.Passage schema.Passage := {
@@ -9738,21 +19095,21 @@ def schema.Passage.Insts.CoreCmpPartialEqPassage : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::Passage}]
-    Source: 'exact/src/schema.rs', lines 85:16-85:25 -/
+    Source: 'exact/src/schema.rs', lines 89:16-89:25 -/
 @[reducible]
 def schema.Passage.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq schema.Passage := {
 }
 
 /-- [exact::schema::{impl core::cmp::Eq for exact::schema::Passage}::assert_fields_are_eq]:
-    Source: 'exact/src/schema.rs', lines 85:27-85:29
+    Source: 'exact/src/schema.rs', lines 89:27-89:29
     Visibility: public -/
 def schema.Passage.Insts.CoreCmpEq.assert_fields_are_eq
   (self : schema.Passage) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::Passage}]
-    Source: 'exact/src/schema.rs', lines 85:27-85:29 -/
+    Source: 'exact/src/schema.rs', lines 89:27-89:29 -/
 @[reducible]
 def schema.Passage.Insts.CoreCmpEq : core.cmp.Eq schema.Passage := {
   partialEqInst := schema.Passage.Insts.CoreCmpPartialEqPassage
@@ -9760,7 +19117,7 @@ def schema.Passage.Insts.CoreCmpEq : core.cmp.Eq schema.Passage := {
 }
 
 /-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::ProvisionId}]
-    Source: 'exact/src/schema.rs', lines 93:9-93:14 -/
+    Source: 'exact/src/schema.rs', lines 97:9-97:14 -/
 @[reducible]
 def schema.ProvisionId.Insts.CoreCloneClone : core.clone.Clone
   schema.ProvisionId := {
@@ -9768,21 +19125,21 @@ def schema.ProvisionId.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::ProvisionId}]
-    Source: 'exact/src/schema.rs', lines 93:16-93:25 -/
+    Source: 'exact/src/schema.rs', lines 97:16-97:25 -/
 @[reducible]
 def schema.ProvisionId.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq schema.ProvisionId := {
 }
 
 /-- [exact::schema::{impl core::cmp::Eq for exact::schema::ProvisionId}::assert_fields_are_eq]:
-    Source: 'exact/src/schema.rs', lines 93:27-93:29
+    Source: 'exact/src/schema.rs', lines 97:27-97:29
     Visibility: public -/
 def schema.ProvisionId.Insts.CoreCmpEq.assert_fields_are_eq
   (self : schema.ProvisionId) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::ProvisionId}]
-    Source: 'exact/src/schema.rs', lines 93:27-93:29 -/
+    Source: 'exact/src/schema.rs', lines 97:27-97:29 -/
 @[reducible]
 def schema.ProvisionId.Insts.CoreCmpEq : core.cmp.Eq schema.ProvisionId := {
   partialEqInst := schema.ProvisionId.Insts.CoreCmpPartialEqProvisionId
@@ -9791,21 +19148,21 @@ def schema.ProvisionId.Insts.CoreCmpEq : core.cmp.Eq schema.ProvisionId := {
 }
 
 /-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::Leg}]
-    Source: 'exact/src/schema.rs', lines 101:16-101:25 -/
+    Source: 'exact/src/schema.rs', lines 105:16-105:25 -/
 @[reducible]
 def schema.Leg.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq schema.Leg := {
 }
 
 /-- [exact::schema::{impl core::cmp::Eq for exact::schema::Leg}::assert_fields_are_eq]:
-    Source: 'exact/src/schema.rs', lines 101:27-101:29
+    Source: 'exact/src/schema.rs', lines 105:27-105:29
     Visibility: public -/
 def schema.Leg.Insts.CoreCmpEq.assert_fields_are_eq
   (self : schema.Leg) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::Leg}]
-    Source: 'exact/src/schema.rs', lines 101:27-101:29 -/
+    Source: 'exact/src/schema.rs', lines 105:27-105:29 -/
 @[reducible]
 def schema.Leg.Insts.CoreCmpEq : core.cmp.Eq schema.Leg := {
   partialEqInst := schema.Leg.Insts.CoreCmpPartialEqLeg
@@ -9813,7 +19170,7 @@ def schema.Leg.Insts.CoreCmpEq : core.cmp.Eq schema.Leg := {
 }
 
 /-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::ParamValue}]
-    Source: 'exact/src/schema.rs', lines 109:9-109:14 -/
+    Source: 'exact/src/schema.rs', lines 113:9-113:14 -/
 @[reducible]
 def schema.ParamValue.Insts.CoreCloneClone : core.clone.Clone schema.ParamValue
   := {
@@ -9821,7 +19178,7 @@ def schema.ParamValue.Insts.CoreCloneClone : core.clone.Clone schema.ParamValue
 }
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::ParamValue> for exact::schema::ParamValue}]
-    Source: 'exact/src/schema.rs', lines 109:16-109:25 -/
+    Source: 'exact/src/schema.rs', lines 113:16-113:25 -/
 @[reducible]
 def schema.ParamValue.Insts.CoreCmpPartialEqParamValue : core.cmp.PartialEq
   schema.ParamValue schema.ParamValue := {
@@ -9829,21 +19186,21 @@ def schema.ParamValue.Insts.CoreCmpPartialEqParamValue : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::ParamValue}]
-    Source: 'exact/src/schema.rs', lines 109:16-109:25 -/
+    Source: 'exact/src/schema.rs', lines 113:16-113:25 -/
 @[reducible]
 def schema.ParamValue.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq schema.ParamValue := {
 }
 
 /-- [exact::schema::{impl core::cmp::Eq for exact::schema::ParamValue}::assert_fields_are_eq]:
-    Source: 'exact/src/schema.rs', lines 109:27-109:29
+    Source: 'exact/src/schema.rs', lines 113:27-113:29
     Visibility: public -/
 def schema.ParamValue.Insts.CoreCmpEq.assert_fields_are_eq
   (self : schema.ParamValue) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::ParamValue}]
-    Source: 'exact/src/schema.rs', lines 109:27-109:29 -/
+    Source: 'exact/src/schema.rs', lines 113:27-113:29 -/
 @[reducible]
 def schema.ParamValue.Insts.CoreCmpEq : core.cmp.Eq schema.ParamValue := {
   partialEqInst := schema.ParamValue.Insts.CoreCmpPartialEqParamValue
@@ -9852,21 +19209,21 @@ def schema.ParamValue.Insts.CoreCmpEq : core.cmp.Eq schema.ParamValue := {
 }
 
 /-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::Param}]
-    Source: 'exact/src/schema.rs', lines 119:16-119:25 -/
+    Source: 'exact/src/schema.rs', lines 124:16-124:25 -/
 @[reducible]
 def schema.Param.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq schema.Param := {
 }
 
 /-- [exact::schema::{impl core::cmp::Eq for exact::schema::Param}::assert_fields_are_eq]:
-    Source: 'exact/src/schema.rs', lines 119:27-119:29
+    Source: 'exact/src/schema.rs', lines 124:27-124:29
     Visibility: public -/
 def schema.Param.Insts.CoreCmpEq.assert_fields_are_eq
   (self : schema.Param) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::Param}]
-    Source: 'exact/src/schema.rs', lines 119:27-119:29 -/
+    Source: 'exact/src/schema.rs', lines 124:27-124:29 -/
 @[reducible]
 def schema.Param.Insts.CoreCmpEq : core.cmp.Eq schema.Param := {
   partialEqInst := schema.Param.Insts.CoreCmpPartialEqParam
@@ -9874,7 +19231,7 @@ def schema.Param.Insts.CoreCmpEq : core.cmp.Eq schema.Param := {
 }
 
 /-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::AgreementSpec}]
-    Source: 'exact/src/schema.rs', lines 127:9-127:14 -/
+    Source: 'exact/src/schema.rs', lines 132:9-132:14 -/
 @[reducible]
 def schema.AgreementSpec.Insts.CoreCloneClone : core.clone.Clone
   schema.AgreementSpec := {
@@ -9882,21 +19239,21 @@ def schema.AgreementSpec.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::AgreementSpec}]
-    Source: 'exact/src/schema.rs', lines 127:16-127:25 -/
+    Source: 'exact/src/schema.rs', lines 132:16-132:25 -/
 @[reducible]
 def schema.AgreementSpec.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq schema.AgreementSpec := {
 }
 
 /-- [exact::schema::{impl core::cmp::Eq for exact::schema::AgreementSpec}::assert_fields_are_eq]:
-    Source: 'exact/src/schema.rs', lines 127:27-127:29
+    Source: 'exact/src/schema.rs', lines 132:27-132:29
     Visibility: public -/
 def schema.AgreementSpec.Insts.CoreCmpEq.assert_fields_are_eq
   (self : schema.AgreementSpec) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::AgreementSpec}]
-    Source: 'exact/src/schema.rs', lines 127:27-127:29 -/
+    Source: 'exact/src/schema.rs', lines 132:27-132:29 -/
 @[reducible]
 def schema.AgreementSpec.Insts.CoreCmpEq : core.cmp.Eq schema.AgreementSpec
   := {
@@ -9905,29 +19262,70 @@ def schema.AgreementSpec.Insts.CoreCmpEq : core.cmp.Eq schema.AgreementSpec
     schema.AgreementSpec.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
+/-- [exact::schema::{impl core::clone::Clone for exact::schema::Route}::clone]:
+    Source: 'exact/src/schema.rs', lines 141:9-141:14
+    Visibility: public -/
+def schema.Route.Insts.CoreCloneClone.clone
+  (self : schema.Route) : Result schema.Route := do
+  let a ← name.Agreement.Insts.CoreCloneClone.clone self.account
+  let v ←
+    alloc.vec.CloneVec.clone name.Agreement.Insts.CoreCloneClone
+      self.agreements
+  let a1 ← name.Agreement.Insts.CoreCloneClone.clone self.listing
+  ok { account := a, agreements := v, listing := a1 }
+
 /-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::Route}]
-    Source: 'exact/src/schema.rs', lines 136:9-136:14 -/
+    Source: 'exact/src/schema.rs', lines 141:9-141:14 -/
 @[reducible]
 def schema.Route.Insts.CoreCloneClone : core.clone.Clone schema.Route := {
   clone := schema.Route.Insts.CoreCloneClone.clone
 }
 
+/-- [exact::schema::{impl core::cmp::PartialEq<exact::schema::Route> for exact::schema::Route}::eq]:
+    Source: 'exact/src/schema.rs', lines 141:16-141:25
+    Visibility: public -/
+def schema.Route.Insts.CoreCmpPartialEqRoute.eq
+  (self : schema.Route) (other : schema.Route) : Result Bool := do
+  let b ←
+    name.Agreement.Insts.CoreCmpPartialEqAgreement.eq self.account
+      other.account
+  if b
+  then
+    let b1 ←
+      alloc.vec.partial_eq.PartialEqVec.eq
+        name.Agreement.Insts.CoreCmpPartialEqAgreement self.agreements
+        other.agreements
+    if b1
+    then
+      name.Agreement.Insts.CoreCmpPartialEqAgreement.eq self.listing
+        other.listing
+    else ok false
+  else ok false
+
+/-- Trait implementation: [exact::schema::{impl core::cmp::PartialEq<exact::schema::Route> for exact::schema::Route}]
+    Source: 'exact/src/schema.rs', lines 141:16-141:25 -/
+@[reducible]
+def schema.Route.Insts.CoreCmpPartialEqRoute : core.cmp.PartialEq schema.Route
+  schema.Route := {
+  eq := schema.Route.Insts.CoreCmpPartialEqRoute.eq
+}
+
 /-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::Route}]
-    Source: 'exact/src/schema.rs', lines 136:16-136:25 -/
+    Source: 'exact/src/schema.rs', lines 141:16-141:25 -/
 @[reducible]
 def schema.Route.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq schema.Route := {
 }
 
 /-- [exact::schema::{impl core::cmp::Eq for exact::schema::Route}::assert_fields_are_eq]:
-    Source: 'exact/src/schema.rs', lines 136:27-136:29
+    Source: 'exact/src/schema.rs', lines 141:27-141:29
     Visibility: public -/
 def schema.Route.Insts.CoreCmpEq.assert_fields_are_eq
   (self : schema.Route) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::Route}]
-    Source: 'exact/src/schema.rs', lines 136:27-136:29 -/
+    Source: 'exact/src/schema.rs', lines 141:27-141:29 -/
 @[reducible]
 def schema.Route.Insts.CoreCmpEq : core.cmp.Eq schema.Route := {
   partialEqInst := schema.Route.Insts.CoreCmpPartialEqRoute
@@ -9935,7 +19333,7 @@ def schema.Route.Insts.CoreCmpEq : core.cmp.Eq schema.Route := {
 }
 
 /-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::PostingTarget}]
-    Source: 'exact/src/schema.rs', lines 144:9-144:14 -/
+    Source: 'exact/src/schema.rs', lines 149:9-149:14 -/
 @[reducible]
 def schema.PostingTarget.Insts.CoreCloneClone : core.clone.Clone
   schema.PostingTarget := {
@@ -9943,21 +19341,21 @@ def schema.PostingTarget.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::PostingTarget}]
-    Source: 'exact/src/schema.rs', lines 144:16-144:25 -/
+    Source: 'exact/src/schema.rs', lines 149:16-149:25 -/
 @[reducible]
 def schema.PostingTarget.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq schema.PostingTarget := {
 }
 
 /-- [exact::schema::{impl core::cmp::Eq for exact::schema::PostingTarget}::assert_fields_are_eq]:
-    Source: 'exact/src/schema.rs', lines 144:27-144:29
+    Source: 'exact/src/schema.rs', lines 149:27-149:29
     Visibility: public -/
 def schema.PostingTarget.Insts.CoreCmpEq.assert_fields_are_eq
   (self : schema.PostingTarget) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::PostingTarget}]
-    Source: 'exact/src/schema.rs', lines 144:27-144:29 -/
+    Source: 'exact/src/schema.rs', lines 149:27-149:29 -/
 @[reducible]
 def schema.PostingTarget.Insts.CoreCmpEq : core.cmp.Eq schema.PostingTarget
   := {
@@ -9967,7 +19365,7 @@ def schema.PostingTarget.Insts.CoreCmpEq : core.cmp.Eq schema.PostingTarget
 }
 
 /-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::PosDuration}]
-    Source: 'exact/src/schema.rs', lines 151:9-151:14 -/
+    Source: 'exact/src/schema.rs', lines 156:9-156:14 -/
 @[reducible]
 def schema.PosDuration.Insts.CoreCloneClone : core.clone.Clone
   schema.PosDuration := {
@@ -9975,21 +19373,21 @@ def schema.PosDuration.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::PosDuration}]
-    Source: 'exact/src/schema.rs', lines 151:16-151:25 -/
+    Source: 'exact/src/schema.rs', lines 156:16-156:25 -/
 @[reducible]
 def schema.PosDuration.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq schema.PosDuration := {
 }
 
 /-- [exact::schema::{impl core::cmp::Eq for exact::schema::PosDuration}::assert_fields_are_eq]:
-    Source: 'exact/src/schema.rs', lines 151:27-151:29
+    Source: 'exact/src/schema.rs', lines 156:27-156:29
     Visibility: public -/
 def schema.PosDuration.Insts.CoreCmpEq.assert_fields_are_eq
   (self : schema.PosDuration) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::PosDuration}]
-    Source: 'exact/src/schema.rs', lines 151:27-151:29 -/
+    Source: 'exact/src/schema.rs', lines 156:27-156:29 -/
 @[reducible]
 def schema.PosDuration.Insts.CoreCmpEq : core.cmp.Eq schema.PosDuration := {
   partialEqInst := schema.PosDuration.Insts.CoreCmpPartialEqPosDuration
@@ -9998,7 +19396,7 @@ def schema.PosDuration.Insts.CoreCmpEq : core.cmp.Eq schema.PosDuration := {
 }
 
 /-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::ValuationRule}]
-    Source: 'exact/src/schema.rs', lines 158:9-158:14 -/
+    Source: 'exact/src/schema.rs', lines 163:9-163:14 -/
 @[reducible]
 def schema.ValuationRule.Insts.CoreCloneClone : core.clone.Clone
   schema.ValuationRule := {
@@ -10006,7 +19404,7 @@ def schema.ValuationRule.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::schema::{impl core::marker::Copy for exact::schema::ValuationRule}]
-    Source: 'exact/src/schema.rs', lines 158:16-158:20 -/
+    Source: 'exact/src/schema.rs', lines 163:16-163:20 -/
 @[reducible]
 def schema.ValuationRule.Insts.CoreMarkerCopy : core.marker.Copy
   schema.ValuationRule := {
@@ -10014,14 +19412,14 @@ def schema.ValuationRule.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::ValuationRule}]
-    Source: 'exact/src/schema.rs', lines 158:22-158:31 -/
+    Source: 'exact/src/schema.rs', lines 163:22-163:31 -/
 @[reducible]
 def schema.ValuationRule.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq schema.ValuationRule := {
 }
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::ValuationRule}]
-    Source: 'exact/src/schema.rs', lines 158:33-158:35 -/
+    Source: 'exact/src/schema.rs', lines 163:33-163:35 -/
 @[reducible]
 impl_def schema.ValuationRule.Insts.CoreCmpEq : core.cmp.Eq
   schema.ValuationRule := {
@@ -10031,7 +19429,7 @@ impl_def schema.ValuationRule.Insts.CoreCmpEq : core.cmp.Eq
 }
 
 /-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::NettingMode}]
-    Source: 'exact/src/schema.rs', lines 165:9-165:14 -/
+    Source: 'exact/src/schema.rs', lines 170:9-170:14 -/
 @[reducible]
 def schema.NettingMode.Insts.CoreCloneClone : core.clone.Clone
   schema.NettingMode := {
@@ -10039,7 +19437,7 @@ def schema.NettingMode.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::schema::{impl core::marker::Copy for exact::schema::NettingMode}]
-    Source: 'exact/src/schema.rs', lines 165:16-165:20 -/
+    Source: 'exact/src/schema.rs', lines 170:16-170:20 -/
 @[reducible]
 def schema.NettingMode.Insts.CoreMarkerCopy : core.marker.Copy
   schema.NettingMode := {
@@ -10047,14 +19445,14 @@ def schema.NettingMode.Insts.CoreMarkerCopy : core.marker.Copy
 }
 
 /-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::NettingMode}]
-    Source: 'exact/src/schema.rs', lines 165:22-165:31 -/
+    Source: 'exact/src/schema.rs', lines 170:22-170:31 -/
 @[reducible]
 def schema.NettingMode.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq schema.NettingMode := {
 }
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::NettingMode}]
-    Source: 'exact/src/schema.rs', lines 165:33-165:35 -/
+    Source: 'exact/src/schema.rs', lines 170:33-170:35 -/
 @[reducible]
 impl_def schema.NettingMode.Insts.CoreCmpEq : core.cmp.Eq schema.NettingMode
   := {
@@ -10064,7 +19462,7 @@ impl_def schema.NettingMode.Insts.CoreCmpEq : core.cmp.Eq schema.NettingMode
 }
 
 /-- Trait implementation: [exact::schema::{impl core::clone::Clone for exact::schema::AccountEntitlement}]
-    Source: 'exact/src/schema.rs', lines 173:9-173:14 -/
+    Source: 'exact/src/schema.rs', lines 178:9-178:14 -/
 @[reducible]
 def schema.AccountEntitlement.Insts.CoreCloneClone : core.clone.Clone
   schema.AccountEntitlement := {
@@ -10072,21 +19470,21 @@ def schema.AccountEntitlement.Insts.CoreCloneClone : core.clone.Clone
 }
 
 /-- Trait implementation: [exact::schema::{impl core::marker::StructuralPartialEq for exact::schema::AccountEntitlement}]
-    Source: 'exact/src/schema.rs', lines 173:16-173:25 -/
+    Source: 'exact/src/schema.rs', lines 178:16-178:25 -/
 @[reducible]
 def schema.AccountEntitlement.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq schema.AccountEntitlement := {
 }
 
 /-- [exact::schema::{impl core::cmp::Eq for exact::schema::AccountEntitlement}::assert_fields_are_eq]:
-    Source: 'exact/src/schema.rs', lines 173:27-173:29
+    Source: 'exact/src/schema.rs', lines 178:27-178:29
     Visibility: public -/
 def schema.AccountEntitlement.Insts.CoreCmpEq.assert_fields_are_eq
   (self : schema.AccountEntitlement) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::schema::{impl core::cmp::Eq for exact::schema::AccountEntitlement}]
-    Source: 'exact/src/schema.rs', lines 173:27-173:29 -/
+    Source: 'exact/src/schema.rs', lines 178:27-178:29 -/
 @[reducible]
 def schema.AccountEntitlement.Insts.CoreCmpEq : core.cmp.Eq
   schema.AccountEntitlement := {
@@ -10124,205 +19522,36 @@ def text.Text.Insts.CoreCmpEq : core.cmp.Eq text.Text := {
 def text.Text.of (bytes : alloc.vec.Vec Std.U8) : Result text.Text := do
   ok { bytes }
 
-/-- [exact::text::same_bytes]: loop body 0:
-    Source: 'exact/src/text.rs', lines 48:4-55:1
-    Visibility: public -/
-@[rust_loop_body]
-def text.same_bytes_loop.body
-  (left : Slice Std.U8) (right : Slice Std.U8) (i : Std.Usize) :
-  Result (ControlFlow Std.Usize Bool)
-  := do
-  let i1 := Slice.len left
-  if i < i1
-  then
-    let i2 ← Slice.index_usize left i
-    let i3 ← Slice.index_usize right i
-    if i2 != i3
-    then ok (done false)
-    else let i4 ← i + 1#usize
-         ok (cont i4)
-  else ok (done true)
-
-/-- [exact::text::same_bytes]: loop 0:
-    Source: 'exact/src/text.rs', lines 48:4-55:1
-    Visibility: public -/
-@[rust_loop]
-def text.same_bytes_loop
-  (left : Slice Std.U8) (right : Slice Std.U8) (i : Std.Usize) :
-  Result Bool
-  := do
-  loop
-    (fun i1 => text.same_bytes_loop.body left right i1)
-    i
-
-/-- [exact::text::same_bytes]:
-    Source: 'exact/src/text.rs', lines 43:0-55:1
-    Visibility: public -/
-def text.same_bytes
-  (left : Slice Std.U8) (right : Slice Std.U8) : Result Bool := do
-  let i := Slice.len left
-  let i1 := Slice.len right
-  if i != i1
-  then ok false
-  else text.same_bytes_loop left right 0#usize
-
-/-- [exact::text::{exact::text::Text}::is]:
-    Source: 'exact/src/text.rs', lines 37:4-39:5
-    Visibility: public -/
-def text.Text.is (self : text.Text) (bytes : Slice Std.U8) : Result Bool := do
-  let s := alloc.vec.Vec.deref self.bytes
-  text.same_bytes s bytes
-
-/-- [exact::tree::seen]:
-    Source: 'exact/src/tree.rs', lines 78:0-87:1 -/
-def tree.seen
-  (held : tree.Held) (place : Std.Usize) (under : Bool) :
-  Result tree.Held
-  := do
-  if under
-  then
-    match held with
-    | tree.Held.Never => ok (tree.Held.Once place)
-    | tree.Held.Once _ => ok tree.Held.Twice
-    | tree.Held.Twice => ok tree.Held.Twice
-  else ok held
-
-/-- [exact::tree::held_under]: loop body 0:
-    Source: 'exact/src/tree.rs', lines 92:4-96:5 -/
-@[rust_loop_body]
-def tree.held_under_loop.body
-  (members : Slice tree.Member) («name» : Slice Std.U8) (held : tree.Held)
-  (i : Std.Usize) :
-  Result (ControlFlow (tree.Held × Std.Usize) tree.Held)
-  := do
-  let i1 := Slice.len members
-  if i < i1
-  then
-    let m ← Slice.index_usize members i
-    let under ← text.Text.is m.key «name»
-    let held1 ← tree.seen held i under
-    let i2 ← i + 1#usize
-    ok (cont (held1, i2))
-  else ok (done held)
-
-/-- [exact::tree::held_under]: loop 0:
-    Source: 'exact/src/tree.rs', lines 92:4-96:5 -/
-@[rust_loop]
-def tree.held_under_loop
-  (members : Slice tree.Member) («name» : Slice Std.U8) (held : tree.Held)
-  (i : Std.Usize) :
-  Result tree.Held
-  := do
-  loop
-    (fun (held1, i1) => tree.held_under_loop.body members «name» held1 i1)
-    (held, i)
-
-/-- [exact::tree::held_under]:
-    Source: 'exact/src/tree.rs', lines 89:0-98:1 -/
+/-- Trait implementation: [exact::tree::{impl core::clone::Clone for exact::tree::Segment}]
+    Source: 'exact/src/tree.rs', lines 50:9-50:14 -/
 @[reducible]
-def tree.held_under
-  (members : Slice tree.Member) («name» : Slice Std.U8) :
-  Result tree.Held
-  := do
-  tree.held_under_loop members «name» tree.Held.Never 0#usize
-
-/-- [exact::tree::{exact::tree::Node}::step]:
-    Source: 'exact/src/tree.rs', lines 130:4-160:5 -/
-def tree.Node.step
-  (self : tree.Node) (segment : tree.Segment) : Result tree.Reading := do
-  match self with
-  | tree.Node.Object members =>
-    match segment with
-    | tree.Segment.Key «name» =>
-      let s := alloc.vec.Vec.deref members
-      let s1 ← text.Text.impl.bytes «name»
-      let h ← tree.held_under s s1
-      match h with
-      | tree.Held.Never => ok tree.Reading.Absent
-      | tree.Held.Once place =>
-        let m ←
-          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
-            tree.Member) members place
-        ok (tree.Reading.Node m.value)
-      | tree.Held.Twice => ok tree.Reading.Refused
-    | tree.Segment.Position _ => ok tree.Reading.Misplaced
-  | tree.Node.Array items =>
-    match segment with
-    | tree.Segment.Key _ => ok tree.Reading.Misplaced
-    | tree.Segment.Position position =>
-      let i := alloc.vec.Vec.len items
-      if position < i
-      then
-        let n ←
-          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice tree.Node)
-            items position
-        ok (tree.Reading.Node n)
-      else ok tree.Reading.Absent
-  | tree.Node.Text _ => ok tree.Reading.Misplaced
-  | tree.Node.Number _ => ok tree.Reading.Misplaced
-  | tree.Node.Flag _ => ok tree.Reading.Misplaced
-  | tree.Node.Null => ok tree.Reading.Misplaced
-  | tree.Node.Refused _ => ok tree.Reading.Refused
-
-/-- [exact::tree::{exact::tree::Node}::read_onward]:
-    Source: 'exact/src/tree.rs', lines 107:4-126:5 -/
-def tree.Node.read_onward
-  (self : tree.Node) (path : Slice tree.Segment) (done1 : Std.Usize) :
-  Result tree.Reading
-  := do
-  let i := Slice.len path
-  if done1 < i
-  then
-    let s ← Slice.index_usize path done1
-    let r ← tree.Node.step self s
-    match r with
-    | tree.Reading.Node node =>
-      let i1 ← done1 + 1#usize
-      tree.Node.read_onward node path i1
-    | tree.Reading.Absent => ok tree.Reading.Absent
-    | tree.Reading.Refused => ok tree.Reading.Refused
-    | tree.Reading.Misplaced => ok tree.Reading.Misplaced
-  else
-    match self with
-    | tree.Node.Object _ => ok (tree.Reading.Node self)
-    | tree.Node.Array _ => ok (tree.Reading.Node self)
-    | tree.Node.Text _ => ok (tree.Reading.Node self)
-    | tree.Node.Number _ => ok (tree.Reading.Node self)
-    | tree.Node.Flag _ => ok (tree.Reading.Node self)
-    | tree.Node.Null => ok (tree.Reading.Node tree.Node.Null)
-    | tree.Node.Refused _ => ok tree.Reading.Refused
-partial_fixpoint
-
-/-- [exact::tree::{exact::tree::Node}::read]:
-    Source: 'exact/src/tree.rs', lines 102:4-104:5
-    Visibility: public -/
-def tree.Node.read
-  (self : tree.Node) (path : Slice tree.Segment) : Result tree.Reading := do
-  tree.Node.read_onward self path 0#usize
+def tree.Segment.Insts.CoreCloneClone : core.clone.Clone tree.Segment := {
+  clone := tree.Segment.Insts.CoreCloneClone.clone
+}
 
 /-- Trait implementation: [exact::unit::{impl core::clone::Clone for exact::unit::Dimension}]
-    Source: 'exact/src/unit.rs', lines 37:9-37:14 -/
+    Source: 'exact/src/unit.rs', lines 43:9-43:14 -/
 @[reducible]
 def unit.Dimension.Insts.CoreCloneClone : core.clone.Clone unit.Dimension := {
   clone := unit.Dimension.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::unit::{impl core::marker::StructuralPartialEq for exact::unit::Dimension}]
-    Source: 'exact/src/unit.rs', lines 37:16-37:25 -/
+    Source: 'exact/src/unit.rs', lines 43:16-43:25 -/
 @[reducible]
 def unit.Dimension.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq unit.Dimension := {
 }
 
 /-- [exact::unit::{impl core::cmp::Eq for exact::unit::Dimension}::assert_fields_are_eq]:
-    Source: 'exact/src/unit.rs', lines 37:27-37:29
+    Source: 'exact/src/unit.rs', lines 43:27-43:29
     Visibility: public -/
 def unit.Dimension.Insts.CoreCmpEq.assert_fields_are_eq
   (self : unit.Dimension) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::unit::{impl core::cmp::Eq for exact::unit::Dimension}]
-    Source: 'exact/src/unit.rs', lines 37:27-37:29 -/
+    Source: 'exact/src/unit.rs', lines 43:27-43:29 -/
 @[reducible]
 def unit.Dimension.Insts.CoreCmpEq : core.cmp.Eq unit.Dimension := {
   partialEqInst := unit.Dimension.Insts.CoreCmpPartialEqDimension
@@ -10330,7 +19559,7 @@ def unit.Dimension.Insts.CoreCmpEq : core.cmp.Eq unit.Dimension := {
 }
 
 /-- Trait implementation: [exact::unit::{impl core::clone::Clone for exact::unit::Denominator}]
-    Source: 'exact/src/unit.rs', lines 47:9-47:14 -/
+    Source: 'exact/src/unit.rs', lines 53:9-53:14 -/
 @[reducible]
 def unit.Denominator.Insts.CoreCloneClone : core.clone.Clone unit.Denominator
   := {
@@ -10338,7 +19567,7 @@ def unit.Denominator.Insts.CoreCloneClone : core.clone.Clone unit.Denominator
 }
 
 /-- Trait implementation: [exact::unit::{impl core::cmp::PartialEq<exact::unit::Denominator> for exact::unit::Denominator}]
-    Source: 'exact/src/unit.rs', lines 47:16-47:25 -/
+    Source: 'exact/src/unit.rs', lines 53:16-53:25 -/
 @[reducible]
 def unit.Denominator.Insts.CoreCmpPartialEqDenominator : core.cmp.PartialEq
   unit.Denominator unit.Denominator := {
@@ -10346,21 +19575,21 @@ def unit.Denominator.Insts.CoreCmpPartialEqDenominator : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::unit::{impl core::marker::StructuralPartialEq for exact::unit::Denominator}]
-    Source: 'exact/src/unit.rs', lines 47:16-47:25 -/
+    Source: 'exact/src/unit.rs', lines 53:16-53:25 -/
 @[reducible]
 def unit.Denominator.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq unit.Denominator := {
 }
 
 /-- [exact::unit::{impl core::cmp::Eq for exact::unit::Denominator}::assert_fields_are_eq]:
-    Source: 'exact/src/unit.rs', lines 47:27-47:29
+    Source: 'exact/src/unit.rs', lines 53:27-53:29
     Visibility: public -/
 def unit.Denominator.Insts.CoreCmpEq.assert_fields_are_eq
   (self : unit.Denominator) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::unit::{impl core::cmp::Eq for exact::unit::Denominator}]
-    Source: 'exact/src/unit.rs', lines 47:27-47:29 -/
+    Source: 'exact/src/unit.rs', lines 53:27-53:29 -/
 @[reducible]
 def unit.Denominator.Insts.CoreCmpEq : core.cmp.Eq unit.Denominator := {
   partialEqInst := unit.Denominator.Insts.CoreCmpPartialEqDenominator
@@ -10368,72 +19597,63 @@ def unit.Denominator.Insts.CoreCmpEq : core.cmp.Eq unit.Denominator := {
 }
 
 /-- Trait implementation: [exact::unit::{impl core::clone::Clone for exact::unit::UnitSpec}]
-    Source: 'exact/src/unit.rs', lines 54:9-54:14 -/
+    Source: 'exact/src/unit.rs', lines 60:9-60:14 -/
 @[reducible]
 def unit.UnitSpec.Insts.CoreCloneClone : core.clone.Clone unit.UnitSpec := {
   clone := unit.UnitSpec.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::unit::{impl core::marker::StructuralPartialEq for exact::unit::UnitSpec}]
-    Source: 'exact/src/unit.rs', lines 54:16-54:25 -/
+    Source: 'exact/src/unit.rs', lines 60:16-60:25 -/
 @[reducible]
 def unit.UnitSpec.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq unit.UnitSpec := {
 }
 
 /-- [exact::unit::{impl core::cmp::Eq for exact::unit::UnitSpec}::assert_fields_are_eq]:
-    Source: 'exact/src/unit.rs', lines 54:27-54:29
+    Source: 'exact/src/unit.rs', lines 60:27-60:29
     Visibility: public -/
 def unit.UnitSpec.Insts.CoreCmpEq.assert_fields_are_eq
   (self : unit.UnitSpec) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::unit::{impl core::cmp::Eq for exact::unit::UnitSpec}]
-    Source: 'exact/src/unit.rs', lines 54:27-54:29 -/
+    Source: 'exact/src/unit.rs', lines 60:27-60:29 -/
 @[reducible]
 def unit.UnitSpec.Insts.CoreCmpEq : core.cmp.Eq unit.UnitSpec := {
   partialEqInst := unit.UnitSpec.Insts.CoreCmpPartialEqUnitSpec
   assert_fields_are_eq := unit.UnitSpec.Insts.CoreCmpEq.assert_fields_are_eq
 }
 
-/-- [exact::unit::{exact::unit::UnitSpec}::of]:
-    Source: 'exact/src/unit.rs', lines 62:4-68:5 -/
-def unit.UnitSpec.of
-  (numerator : unit.Dimension) (denominator : unit.Denominator)
-  (scale : num.PosQ) :
-  Result unit.UnitSpec
-  := do
-  ok { numerator, denominator, scale }
-
 /-- [exact::unit::{exact::unit::UnitSpec}::numerator]:
-    Source: 'exact/src/unit.rs', lines 70:4-72:5
+    Source: 'exact/src/unit.rs', lines 76:4-78:5
     Visibility: public -/
 def unit.UnitSpec.impl.numerator
   (self : unit.UnitSpec) : Result unit.Dimension := do
   ok self.numerator
 
 /-- [exact::unit::{exact::unit::UnitSpec}::denominator]:
-    Source: 'exact/src/unit.rs', lines 74:4-76:5
+    Source: 'exact/src/unit.rs', lines 80:4-82:5
     Visibility: public -/
 def unit.UnitSpec.impl.denominator
   (self : unit.UnitSpec) : Result unit.Denominator := do
   ok self.denominator
 
 /-- [exact::unit::{exact::unit::UnitSpec}::scale]:
-    Source: 'exact/src/unit.rs', lines 78:4-80:5
+    Source: 'exact/src/unit.rs', lines 84:4-86:5
     Visibility: public -/
 def unit.UnitSpec.impl.scale (self : unit.UnitSpec) : Result num.PosQ := do
   ok self.scale
 
 /-- [exact::unit::{exact::unit::UnitSpec}::quantity]:
-    Source: 'exact/src/unit.rs', lines 83:4-85:5
+    Source: 'exact/src/unit.rs', lines 89:4-91:5
     Visibility: public -/
 def unit.UnitSpec.quantity
   (self : unit.UnitSpec) (wire : num.Q) : Result num.Q := do
   num.Q.scaled wire num.Sign.Pos self.scale
 
 /-- [exact::unit::sized]:
-    Source: 'exact/src/unit.rs', lines 111:0-127:1 -/
+    Source: 'exact/src/unit.rs', lines 148:0-164:1 -/
 def unit.sized (dimension : unit.Dimension) : Result unit.Sized := do
   match dimension with
   | unit.Dimension.Asset asset =>
@@ -10445,7 +19665,7 @@ def unit.sized (dimension : unit.Dimension) : Result unit.Sized := do
   | unit.Dimension.Count => ok unit.Sized.Pure
 
 /-- [exact::unit::{exact::unit::Shape}::by_dimension]:
-    Source: 'exact/src/unit.rs', lines 274:4-279:5 -/
+    Source: 'exact/src/unit.rs', lines 316:4-321:5 -/
 def unit.Shape.by_dimension
   (self : unit.Shape) (dimension : unit.Dimension) (on_top : Bool) :
   Result unit.Shape
@@ -10456,7 +19676,7 @@ def unit.Shape.by_dimension
   | unit.Sized.Pure => unit.Shape.Insts.CoreCloneClone.clone self
 
 /-- [exact::unit::{exact::unit::UnitSpec}::shape]:
-    Source: 'exact/src/unit.rs', lines 88:4-94:5
+    Source: 'exact/src/unit.rs', lines 94:4-100:5
     Visibility: public -/
 def unit.UnitSpec.shape (self : unit.UnitSpec) : Result unit.Shape := do
   let s ← unit.Shape.pure
@@ -10466,15 +19686,44 @@ def unit.UnitSpec.shape (self : unit.UnitSpec) : Result unit.Shape := do
   | unit.Denominator.Of dimension =>
     unit.Shape.by_dimension top dimension false
 
+/-- Trait implementation: [exact::unit::{impl core::clone::Clone for exact::unit::Called}]
+    Source: 'exact/src/unit.rs', lines 106:9-106:14 -/
+@[reducible]
+def unit.Called.Insts.CoreCloneClone : core.clone.Clone unit.Called := {
+  clone := unit.Called.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::unit::{impl core::marker::StructuralPartialEq for exact::unit::Called}]
+    Source: 'exact/src/unit.rs', lines 106:16-106:25 -/
+@[reducible]
+def unit.Called.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq unit.Called := {
+}
+
+/-- [exact::unit::{impl core::cmp::Eq for exact::unit::Called}::assert_fields_are_eq]:
+    Source: 'exact/src/unit.rs', lines 106:27-106:29
+    Visibility: public -/
+def unit.Called.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : unit.Called) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [exact::unit::{impl core::cmp::Eq for exact::unit::Called}]
+    Source: 'exact/src/unit.rs', lines 106:27-106:29 -/
+@[reducible]
+def unit.Called.Insts.CoreCmpEq : core.cmp.Eq unit.Called := {
+  partialEqInst := unit.Called.Insts.CoreCmpPartialEqCalled
+  assert_fields_are_eq := unit.Called.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
 /-- Trait implementation: [exact::unit::{impl core::clone::Clone for exact::unit::Base}]
-    Source: 'exact/src/unit.rs', lines 98:9-98:14 -/
+    Source: 'exact/src/unit.rs', lines 116:9-116:14 -/
 @[reducible]
 def unit.Base.Insts.CoreCloneClone : core.clone.Clone unit.Base := {
   clone := unit.Base.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [exact::unit::{impl core::cmp::PartialEq<exact::unit::Base> for exact::unit::Base}]
-    Source: 'exact/src/unit.rs', lines 98:16-98:25 -/
+    Source: 'exact/src/unit.rs', lines 116:16-116:25 -/
 @[reducible]
 def unit.Base.Insts.CoreCmpPartialEqBase : core.cmp.PartialEq unit.Base
   unit.Base := {
@@ -10482,21 +19731,21 @@ def unit.Base.Insts.CoreCmpPartialEqBase : core.cmp.PartialEq unit.Base
 }
 
 /-- Trait implementation: [exact::unit::{impl core::marker::StructuralPartialEq for exact::unit::Base}]
-    Source: 'exact/src/unit.rs', lines 98:16-98:25 -/
+    Source: 'exact/src/unit.rs', lines 116:16-116:25 -/
 @[reducible]
 def unit.Base.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq unit.Base := {
 }
 
 /-- [exact::unit::{impl core::cmp::Eq for exact::unit::Base}::assert_fields_are_eq]:
-    Source: 'exact/src/unit.rs', lines 98:27-98:29
+    Source: 'exact/src/unit.rs', lines 116:27-116:29
     Visibility: public -/
 def unit.Base.Insts.CoreCmpEq.assert_fields_are_eq
   (self : unit.Base) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::unit::{impl core::cmp::Eq for exact::unit::Base}]
-    Source: 'exact/src/unit.rs', lines 98:27-98:29 -/
+    Source: 'exact/src/unit.rs', lines 116:27-116:29 -/
 @[reducible]
 def unit.Base.Insts.CoreCmpEq : core.cmp.Eq unit.Base := {
   partialEqInst := unit.Base.Insts.CoreCmpPartialEqBase
@@ -10504,7 +19753,7 @@ def unit.Base.Insts.CoreCmpEq : core.cmp.Eq unit.Base := {
 }
 
 /-- [exact::unit::{impl core::cmp::PartialEq<exact::unit::Factor> for exact::unit::Factor}::eq]:
-    Source: 'exact/src/unit.rs', lines 130:16-130:25
+    Source: 'exact/src/unit.rs', lines 167:16-167:25
     Visibility: public -/
 def unit.Factor.Insts.CoreCmpPartialEqFactor.eq
   (self : unit.Factor) (other : unit.Factor) : Result Bool := do
@@ -10514,7 +19763,7 @@ def unit.Factor.Insts.CoreCmpPartialEqFactor.eq
   else ok false
 
 /-- Trait implementation: [exact::unit::{impl core::cmp::PartialEq<exact::unit::Factor> for exact::unit::Factor}]
-    Source: 'exact/src/unit.rs', lines 130:16-130:25 -/
+    Source: 'exact/src/unit.rs', lines 167:16-167:25 -/
 @[reducible]
 def unit.Factor.Insts.CoreCmpPartialEqFactor : core.cmp.PartialEq unit.Factor
   unit.Factor := {
@@ -10522,21 +19771,21 @@ def unit.Factor.Insts.CoreCmpPartialEqFactor : core.cmp.PartialEq unit.Factor
 }
 
 /-- Trait implementation: [exact::unit::{impl core::marker::StructuralPartialEq for exact::unit::Factor}]
-    Source: 'exact/src/unit.rs', lines 130:16-130:25 -/
+    Source: 'exact/src/unit.rs', lines 167:16-167:25 -/
 @[reducible]
 def unit.Factor.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq unit.Factor := {
 }
 
 /-- [exact::unit::{impl core::cmp::Eq for exact::unit::Factor}::assert_fields_are_eq]:
-    Source: 'exact/src/unit.rs', lines 130:27-130:29
+    Source: 'exact/src/unit.rs', lines 167:27-167:29
     Visibility: public -/
 def unit.Factor.Insts.CoreCmpEq.assert_fields_are_eq
   (self : unit.Factor) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::unit::{impl core::cmp::Eq for exact::unit::Factor}]
-    Source: 'exact/src/unit.rs', lines 130:27-130:29 -/
+    Source: 'exact/src/unit.rs', lines 167:27-167:29 -/
 @[reducible]
 def unit.Factor.Insts.CoreCmpEq : core.cmp.Eq unit.Factor := {
   partialEqInst := unit.Factor.Insts.CoreCmpPartialEqFactor
@@ -10544,10 +19793,714 @@ def unit.Factor.Insts.CoreCmpEq : core.cmp.Eq unit.Factor := {
 }
 
 /-- Trait implementation: [exact::unit::{impl core::clone::Clone for exact::unit::Shape}]
-    Source: 'exact/src/unit.rs', lines 138:9-138:14 -/
+    Source: 'exact/src/unit.rs', lines 175:9-175:14 -/
 @[reducible]
 def unit.Shape.Insts.CoreCloneClone : core.clone.Clone unit.Shape := {
   clone := unit.Shape.Insts.CoreCloneClone.clone
 }
+
+/-- [exact::view::{impl core::clone::Clone for exact::view::LogKind}::clone]:
+    Source: 'exact/src/view.rs', lines 77:9-77:14
+    Visibility: public -/
+def view.LogKind.Insts.CoreCloneClone.clone
+  (self : view.LogKind) : Result view.LogKind := do
+  ok self
+
+/-- Trait implementation: [exact::view::{impl core::clone::Clone for exact::view::LogKind}]
+    Source: 'exact/src/view.rs', lines 77:9-77:14 -/
+@[reducible]
+def view.LogKind.Insts.CoreCloneClone : core.clone.Clone view.LogKind := {
+  clone := view.LogKind.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::view::{impl core::marker::Copy for exact::view::LogKind}]
+    Source: 'exact/src/view.rs', lines 77:16-77:20 -/
+@[reducible]
+def view.LogKind.Insts.CoreMarkerCopy : core.marker.Copy view.LogKind := {
+  cloneInst := view.LogKind.Insts.CoreCloneClone
+}
+
+/-- [exact::view::{impl core::cmp::PartialEq<exact::view::LogKind> for exact::view::LogKind}::eq]:
+    Source: 'exact/src/view.rs', lines 77:22-77:31
+    Visibility: public -/
+def view.LogKind.Insts.CoreCmpPartialEqLogKind.eq
+  (self : view.LogKind) (other : view.LogKind) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [exact::view::{impl core::cmp::PartialEq<exact::view::LogKind> for exact::view::LogKind}]
+    Source: 'exact/src/view.rs', lines 77:22-77:31 -/
+@[reducible]
+def view.LogKind.Insts.CoreCmpPartialEqLogKind : core.cmp.PartialEq
+  view.LogKind view.LogKind := {
+  eq := view.LogKind.Insts.CoreCmpPartialEqLogKind.eq
+}
+
+/-- Trait implementation: [exact::view::{impl core::marker::StructuralPartialEq for exact::view::LogKind}]
+    Source: 'exact/src/view.rs', lines 77:22-77:31 -/
+@[reducible]
+def view.LogKind.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq view.LogKind := {
+}
+
+/-- Trait implementation: [exact::view::{impl core::cmp::Eq for exact::view::LogKind}]
+    Source: 'exact/src/view.rs', lines 77:33-77:35 -/
+@[reducible]
+impl_def view.LogKind.Insts.CoreCmpEq : core.cmp.Eq view.LogKind := {
+  partialEqInst := view.LogKind.Insts.CoreCmpPartialEqLogKind
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    view.LogKind.Insts.CoreCmpEq
+}
+
+/-- [exact::view::both]:
+    Source: 'exact/src/view.rs', lines 108:0-114:1 -/
+def view.both (left : Bool) (right : Bool) : Result Bool := do
+  if left
+  then ok right
+  else ok false
+
+/-- [exact::view::either]:
+    Source: 'exact/src/view.rs', lines 116:0-122:1 -/
+def view.either (left : Bool) (right : Bool) : Result Bool := do
+  if left
+  then ok true
+  else ok right
+
+/-- [exact::view::is_of]:
+    Source: 'exact/src/view.rs', lines 125:0-129:1 -/
+def view.is_of
+  (statement : view.Writes) (kind : view.LogKind) (registry : Slice Std.U8) :
+  Result Bool
+  := do
+  let of_kind ←
+    view.LogKind.Insts.CoreCmpPartialEqLogKind.eq statement.kind kind
+  let of_registry ← text.Text.is statement.registry registry
+  view.both of_kind of_registry
+
+/-- [exact::view::stated_before]: loop body 0:
+    Source: 'exact/src/view.rs', lines 134:4-138:5 -/
+@[rust_loop_body]
+def view.stated_before_loop.body
+  (stated : Slice view.Writes) (before : Std.Usize) (kind : view.LogKind)
+  (registry : Slice Std.U8) (found : Bool) (j : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  if j < before
+  then
+    let w ← Slice.index_usize stated j
+    let same ← view.is_of w kind registry
+    let found1 ← view.either found same
+    let j1 ← j + 1#usize
+    ok (cont (found1, j1))
+  else ok (done found)
+
+/-- [exact::view::stated_before]: loop 0:
+    Source: 'exact/src/view.rs', lines 134:4-138:5 -/
+@[rust_loop]
+def view.stated_before_loop
+  (stated : Slice view.Writes) (before : Std.Usize) (kind : view.LogKind)
+  (registry : Slice Std.U8) (found : Bool) (j : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (found1, j1) => view.stated_before_loop.body stated before kind
+      registry found1 j1)
+    (found, j)
+
+/-- [exact::view::stated_before]:
+    Source: 'exact/src/view.rs', lines 131:0-140:1 -/
+@[reducible]
+def view.stated_before
+  (stated : Slice view.Writes) (before : Std.Usize) (kind : view.LogKind)
+  (registry : Slice Std.U8) :
+  Result Bool
+  := do
+  view.stated_before_loop stated before kind registry false 0#usize
+
+/-- [exact::view::each_is_stated_once]: loop body 0:
+    Source: 'exact/src/view.rs', lines 146:4-150:5 -/
+@[rust_loop_body]
+def view.each_is_stated_once_loop.body
+  (stated : Slice view.Writes) (twice : Bool) (i : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i1 := Slice.len stated
+  if i < i1
+  then
+    let w ← Slice.index_usize stated i
+    let s ← text.Text.impl.bytes w.registry
+    let again ← view.stated_before stated i w.kind s
+    let twice1 ← view.either twice again
+    let i2 ← i + 1#usize
+    ok (cont (twice1, i2))
+  else ok (done twice)
+
+/-- [exact::view::each_is_stated_once]: loop 0:
+    Source: 'exact/src/view.rs', lines 146:4-150:5 -/
+@[rust_loop]
+def view.each_is_stated_once_loop
+  (stated : Slice view.Writes) (twice : Bool) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (twice1, i1) => view.each_is_stated_once_loop.body stated twice1 i1)
+    (twice, i)
+
+/-- [exact::view::each_is_stated_once]:
+    Source: 'exact/src/view.rs', lines 143:0-152:1 -/
+def view.each_is_stated_once (stated : Slice view.Writes) : Result Bool := do
+  let twice ← view.each_is_stated_once_loop stated false 0#usize
+  ok (¬ twice)
+
+/-- [exact::view::writers]:
+    Source: 'exact/src/view.rs', lines 155:0-161:1
+    Visibility: public -/
+def view.writers
+  (stated : alloc.vec.Vec view.Writes) : Result (Option view.Writers) := do
+  let s := alloc.vec.Vec.deref stated
+  let b ← view.each_is_stated_once s
+  if b
+  then ok (some { stated })
+  else ok none
+
+/-- [exact::view::party_of]:
+    Source: 'exact/src/view.rs', lines 163:0-165:1 -/
+def view.party_of (code : description.Code) : Result name.Party := do
+  let s ← text.Text.impl.bytes code.registry
+  let s1 ← text.Text.impl.bytes code.code
+  let s2 ← name.Scoped.of s s1
+  name.Party.of s2
+
+/-- [exact::view::or_stated]:
+    Source: 'exact/src/view.rs', lines 168:0-184:1 -/
+def view.or_stated
+  (so_far : Option name.Party) (statement : view.Writes) (kind : view.LogKind)
+  (registry : Slice Std.U8) :
+  Result (Option name.Party)
+  := do
+  match so_far with
+  | none =>
+    let b ← view.is_of statement kind registry
+    if b
+    then let p ← view.party_of statement.party
+         ok (some p)
+    else ok none
+  | some _ => ok so_far
+
+/-- [exact::view::stated_writer]: loop body 0:
+    Source: 'exact/src/view.rs', lines 189:4-192:5 -/
+@[rust_loop_body]
+def view.stated_writer_loop.body
+  (known : view.Writers) (kind : view.LogKind) (registry : Slice Std.U8)
+  (found : Option name.Party) (i : Std.Usize) :
+  Result (ControlFlow ((Option name.Party) × Std.Usize) (Option name.Party))
+  := do
+  let i1 := alloc.vec.Vec.len known.stated
+  if i < i1
+  then
+    let w ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice view.Writes)
+        known.stated i
+    let found1 ← view.or_stated found w kind registry
+    let i2 ← i + 1#usize
+    ok (cont (found1, i2))
+  else ok (done found)
+
+/-- [exact::view::stated_writer]: loop 0:
+    Source: 'exact/src/view.rs', lines 189:4-192:5 -/
+@[rust_loop]
+def view.stated_writer_loop
+  (known : view.Writers) (kind : view.LogKind) (registry : Slice Std.U8)
+  (found : Option name.Party) (i : Std.Usize) :
+  Result (Option name.Party)
+  := do
+  loop
+    (fun (found1, i1) => view.stated_writer_loop.body known kind registry
+      found1 i1)
+    (found, i)
+
+/-- [exact::view::stated_writer]:
+    Source: 'exact/src/view.rs', lines 186:0-194:1 -/
+@[reducible]
+def view.stated_writer
+  (known : view.Writers) (kind : view.LogKind) (registry : Slice Std.U8) :
+  Result (Option name.Party)
+  := do
+  view.stated_writer_loop known kind registry none 0#usize
+
+/-- [exact::view::writer_of]:
+    Source: 'exact/src/view.rs', lines 199:0-223:1 -/
+def view.writer_of
+  (known : view.Writers) (mechanism : history.Mechanism) :
+  Result (Option name.Party)
+  := do
+  match mechanism with
+  | history.Mechanism.Publisher party _ =>
+    let p ← name.Party.Insts.CoreCloneClone.clone party
+    ok (some p)
+  | history.Mechanism.Power agreement _ =>
+    let s ← name.Agreement.impl.id agreement
+    let s1 ← name.Scoped.impl.registry s
+    view.stated_writer known view.LogKind.Power s1
+  | history.Mechanism.Venue listing =>
+    let s ← name.Agreement.impl.id listing
+    let s1 ← name.Scoped.impl.registry s
+    view.stated_writer known view.LogKind.Venue s1
+  | history.Mechanism.Rail rail_agreement =>
+    let s ← name.Agreement.impl.id rail_agreement
+    let s1 ← name.Scoped.impl.registry s
+    view.stated_writer known view.LogKind.Rail s1
+  | history.Mechanism.Keeper account =>
+    let s ← name.Agreement.impl.id account
+    let s1 ← name.Scoped.impl.registry s
+    view.stated_writer known view.LogKind.Keeper s1
+  | history.Mechanism.Issuer source =>
+    let s ← name.Source.impl.id source
+    let s1 ← name.Scoped.impl.registry s
+    view.stated_writer known view.LogKind.Issuer s1
+  | history.Mechanism.Parties agreement =>
+    let s ← name.Agreement.impl.id agreement
+    let s1 ← name.Scoped.impl.registry s
+    view.stated_writer known view.LogKind.Parties s1
+  | history.Mechanism.Desk => ok none
+  | history.Mechanism.Arrival => ok none
+  | history.Mechanism.Reader => ok none
+
+/-- [exact::view::{impl core::clone::Clone for exact::view::Force}::clone]:
+    Source: 'exact/src/view.rs', lines 226:9-226:14
+    Visibility: public -/
+def view.Force.Insts.CoreCloneClone.clone
+  (self : view.Force) : Result view.Force := do
+  ok self
+
+/-- Trait implementation: [exact::view::{impl core::clone::Clone for exact::view::Force}]
+    Source: 'exact/src/view.rs', lines 226:9-226:14 -/
+@[reducible]
+def view.Force.Insts.CoreCloneClone : core.clone.Clone view.Force := {
+  clone := view.Force.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [exact::view::{impl core::marker::Copy for exact::view::Force}]
+    Source: 'exact/src/view.rs', lines 226:16-226:20 -/
+@[reducible]
+def view.Force.Insts.CoreMarkerCopy : core.marker.Copy view.Force := {
+  cloneInst := view.Force.Insts.CoreCloneClone
+}
+
+/-- [exact::view::{impl core::cmp::PartialEq<exact::view::Force> for exact::view::Force}::eq]:
+    Source: 'exact/src/view.rs', lines 226:22-226:31
+    Visibility: public -/
+def view.Force.Insts.CoreCmpPartialEqForce.eq
+  (self : view.Force) (other : view.Force) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [exact::view::{impl core::cmp::PartialEq<exact::view::Force> for exact::view::Force}]
+    Source: 'exact/src/view.rs', lines 226:22-226:31 -/
+@[reducible]
+def view.Force.Insts.CoreCmpPartialEqForce : core.cmp.PartialEq view.Force
+  view.Force := {
+  eq := view.Force.Insts.CoreCmpPartialEqForce.eq
+}
+
+/-- Trait implementation: [exact::view::{impl core::marker::StructuralPartialEq for exact::view::Force}]
+    Source: 'exact/src/view.rs', lines 226:22-226:31 -/
+@[reducible]
+def view.Force.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq view.Force := {
+}
+
+/-- Trait implementation: [exact::view::{impl core::cmp::Eq for exact::view::Force}]
+    Source: 'exact/src/view.rs', lines 226:33-226:35 -/
+@[reducible]
+impl_def view.Force.Insts.CoreCmpEq : core.cmp.Eq view.Force := {
+  partialEqInst := view.Force.Insts.CoreCmpPartialEqForce
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    view.Force.Insts.CoreCmpEq
+}
+
+/-- [exact::view::force_where]:
+    Source: 'exact/src/view.rs', lines 234:0-245:1 -/
+def view.force_where
+  (writer : Option name.Party) (speaker : name.Party) : Result view.Force := do
+  match writer with
+  | none => ok view.Force.Reportive
+  | some party =>
+    let b ← name.Party.Insts.CoreCmpPartialEqParty.eq party speaker
+    if b
+    then ok view.Force.Constitutive
+    else ok view.Force.Reportive
+
+/-- [exact::view::force_of]:
+    Source: 'exact/src/view.rs', lines 248:0-251:1 -/
+def view.force_of
+  (known : view.Writers) (stated : evidence.Assertion) :
+  Result view.Force
+  := do
+  let o ← evidence.Assertion.impl.occurrence stated
+  let mechanism ← history.Written.mechanism o.written
+  let o1 ← view.writer_of known mechanism
+  let p ← evidence.Assertion.impl.party stated
+  view.force_where o1 p
+
+/-- [exact::view::{exact::view::Held}::stated]:
+    Source: 'exact/src/view.rs', lines 262:4-264:5
+    Visibility: public -/
+def view.Held.impl.stated (self : view.Held) : Result evidence.Assertion := do
+  ok self.stated
+
+/-- [exact::view::{exact::view::Held}::force]:
+    Source: 'exact/src/view.rs', lines 266:4-268:5
+    Visibility: public -/
+def view.Held.impl.force (self : view.Held) : Result view.Force := do
+  ok self.force
+
+/-- [exact::view::{exact::view::Held}::usable_from]:
+    Source: 'exact/src/view.rs', lines 272:4-274:5
+    Visibility: public -/
+def view.Held.impl.usable_from
+  (self : view.Held) : Result (opt.Opt num.Mag) := do
+  ok self.usable_from
+
+/-- [exact::view::{exact::view::Owed}::position]:
+    Source: 'exact/src/view.rs', lines 287:4-289:5
+    Visibility: public -/
+def view.Owed.impl.position (self : view.Owed) : Result num.Mag := do
+  ok self.position
+
+/-- [exact::view::{exact::view::Owed}::flow]:
+    Source: 'exact/src/view.rs', lines 291:4-293:5
+    Visibility: public -/
+def view.Owed.impl.flow (self : view.Owed) : Result evidence.Flow := do
+  ok self.flow
+
+/-- [exact::view::{exact::view::Owed}::reading]:
+    Source: 'exact/src/view.rs', lines 295:4-297:5
+    Visibility: public -/
+def view.Owed.impl.reading (self : view.Owed) : Result evidence.Reading := do
+  ok self.reading
+
+/-- [exact::view::{exact::view::Owed}::place]:
+    Source: 'exact/src/view.rs', lines 299:4-301:5
+    Visibility: public -/
+def view.Owed.impl.place
+  (self : view.Owed) : Result (alloc.vec.Vec tree.Segment) := do
+  ok self.place
+
+/-- [exact::view::{impl core::clone::Clone for exact::view::Range}::clone]:
+    Source: 'exact/src/view.rs', lines 306:9-306:14
+    Visibility: public -/
+def view.Range.Insts.CoreCloneClone.clone
+  (self : view.Range) : Result view.Range := do
+  let t ← text.Text.Insts.CoreCloneClone.clone self.registry
+  let o ←
+    opt.Opt.Insts.CoreCloneClone.clone instant.UtcInstant.Insts.CoreCloneClone
+      self.through
+  ok { registry := t, through := o }
+
+/-- Trait implementation: [exact::view::{impl core::clone::Clone for exact::view::Range}]
+    Source: 'exact/src/view.rs', lines 306:9-306:14 -/
+@[reducible]
+def view.Range.Insts.CoreCloneClone : core.clone.Clone view.Range := {
+  clone := view.Range.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::view::{impl core::clone::Clone for exact::view::Read}::clone]:
+    Source: 'exact/src/view.rs', lines 313:9-313:14
+    Visibility: public -/
+def view.Read.Insts.CoreCloneClone.clone
+  (self : view.Read) : Result view.Read := do
+  match self with
+  | view.Read.Some __self_0 __self_1 =>
+    let m ← history.Mechanism.Insts.CoreCloneClone.clone __self_0
+    let ek ← history.EntryKey.Insts.CoreCloneClone.clone __self_1
+    ok (view.Read.Some m ek)
+  | view.Read.Whole __self_0 __self_1 =>
+    let m ← history.Mechanism.Insts.CoreCloneClone.clone __self_0
+    let r ← view.Range.Insts.CoreCloneClone.clone __self_1
+    ok (view.Read.Whole m r)
+
+/-- Trait implementation: [exact::view::{impl core::clone::Clone for exact::view::Read}]
+    Source: 'exact/src/view.rs', lines 313:9-313:14 -/
+@[reducible]
+def view.Read.Insts.CoreCloneClone : core.clone.Clone view.Read := {
+  clone := view.Read.Insts.CoreCloneClone.clone
+}
+
+/-- [exact::view::usable_from_of]:
+    Source: 'exact/src/view.rs', lines 378:0-385:1 -/
+def view.usable_from_of
+  (taken : evidence.Taken) (after : num.Mag) : Result (opt.Opt num.Mag) := do
+  match taken with
+  | evidence.Taken.AtReceipt =>
+    let m ← num.Mag.Insts.CoreCloneClone.clone after
+    ok (opt.Opt.Some m)
+  | evidence.Taken.Imported => ok opt.Opt.None
+
+/-- [exact::view::with_assertions]: loop body 0:
+    Source: 'exact/src/view.rs', lines 394:4-401:5 -/
+@[rust_loop_body]
+def view.with_assertions_loop.body
+  (known : view.Writers) (usable_from : opt.Opt num.Mag)
+  (iter : alloc.vec.into_iter.IntoIter evidence.Assertion)
+  (held : alloc.vec.Vec view.Held) :
+  Result (ControlFlow ((alloc.vec.into_iter.IntoIter evidence.Assertion) ×
+    (alloc.vec.Vec view.Held)) (alloc.vec.Vec view.Held))
+  := do
+  let (o, iter1) ← alloc.vec.into_iter.IteratorIntoIter.next iter
+  match o with
+  | none => ok (done held)
+  | some stated =>
+    let force ← view.force_of known stated
+    let o1 ←
+      opt.Opt.Insts.CoreCloneClone.clone num.Mag.Insts.CoreCloneClone
+        usable_from
+    let held1 ←
+      alloc.vec.Vec.push held ({ stated, force, usable_from := o1 } :
+        view.Held)
+    ok (cont (iter1, held1))
+
+/-- [exact::view::with_assertions]: loop 0:
+    Source: 'exact/src/view.rs', lines 394:4-401:5 -/
+@[rust_loop]
+def view.with_assertions_loop
+  (iter : alloc.vec.into_iter.IntoIter evidence.Assertion)
+  (known : view.Writers) (usable_from : opt.Opt num.Mag)
+  (held : alloc.vec.Vec view.Held) :
+  Result (alloc.vec.Vec view.Held)
+  := do
+  loop
+    (fun (iter1, held1) => view.with_assertions_loop.body known usable_from
+      iter1 held1)
+    (iter, held)
+
+/-- [exact::view::with_assertions]:
+    Source: 'exact/src/view.rs', lines 387:0-403:1 -/
+def view.with_assertions
+  (so_far : alloc.vec.Vec view.Held)
+  (assertions : alloc.vec.Vec evidence.Assertion) (known : view.Writers)
+  (usable_from : opt.Opt num.Mag) :
+  Result (alloc.vec.Vec view.Held)
+  := do
+  let iter ← alloc.vec.IntoIteratorVec.into_iter assertions
+  view.with_assertions_loop iter known usable_from so_far
+
+/-- [exact::view::with_owed]:
+    Source: 'exact/src/view.rs', lines 405:0-409:1 -/
+def view.with_owed
+  (so_far : alloc.vec.Vec view.Owed) (repair : view.Owed) :
+  Result (alloc.vec.Vec view.Owed)
+  := do
+  alloc.vec.Vec.push so_far repair
+
+/-- [exact::view::extended]:
+    Source: 'exact/src/view.rs', lines 412:0-452:1 -/
+def view.extended
+  (before : view.View) (arrived : evidence.Arrived) : Result view.View := do
+  let m ← evidence.Arrived.impl.position arrived
+  let m1 ← num.Mag.one
+  let after ← num.Mag.add m m1
+  let t ← evidence.Arrived.impl.taken arrived
+  let usable_from ← view.usable_from_of t after
+  let e ← evidence.establishes before.descriptions arrived
+  match e with
+  | evidence.Establishes.What assertions =>
+    let held ←
+      view.with_assertions before.held assertions before.known usable_from
+    ok { before with next := after, held }
+  | evidence.Establishes.NotAsDescribed of place =>
+    let m2 ← num.Mag.Insts.CoreCloneClone.clone m
+    let f ← evidence.Arrived.impl.flow arrived
+    let f1 ← evidence.Flow.Insts.CoreCloneClone.clone f
+    let owed ←
+      view.with_owed before.owed
+        { position := m2, flow := f1, reading := of, place }
+    ok { before with next := after, owed }
+
+/-- [exact::view::usable_at]:
+    Source: 'exact/src/view.rs', lines 455:0-463:1 -/
+def view.usable_at (held : view.Held) (next : num.Mag) : Result Bool := do
+  match held.usable_from with
+  | opt.Opt.None => ok false
+  | opt.Opt.Some value =>
+    let c ← num.Mag.compare value next
+    match c with
+    | num.Cmp.Less => ok true
+    | num.Cmp.Equal => ok true
+    | num.Cmp.Greater => ok false
+
+/-- [exact::view::states]:
+    Source: 'exact/src/view.rs', lines 467:0-474:1 -/
+def view.states
+  (held : view.Held) (next : num.Mag) (mechanism : history.Mechanism)
+  (key : history.EntryKey) :
+  Result Bool
+  := do
+  let constitutive ←
+    view.Force.Insts.CoreCmpPartialEqForce.eq held.force
+      view.Force.Constitutive
+  let usable ← view.usable_at held next
+  let occurrence ← evidence.Assertion.impl.occurrence held.stated
+  let m ← history.Written.mechanism occurrence.written
+  let of_log ←
+    history.Mechanism.Insts.CoreCmpPartialEqMechanism.eq m mechanism
+  let of_key ←
+    history.EntryKey.Insts.CoreCmpPartialEqEntryKey.eq occurrence.key key
+  let b ← view.both constitutive usable
+  let b1 ← view.both of_log of_key
+  view.both b b1
+
+/-- [exact::view::met]:
+    Source: 'exact/src/view.rs', lines 489:0-507:1 -/
+def view.met
+  (so_far : view.Under) (held : view.Held) (next : num.Mag)
+  (mechanism : history.Mechanism) (key : history.EntryKey) :
+  Result view.Under
+  := do
+  let b ← view.states held next mechanism key
+  if b
+  then
+    match so_far with
+    | view.Under.Nothing =>
+      let o ← evidence.Assertion.impl.occurrence held.stated
+      let o1 ← history.Occurrence.Insts.CoreCloneClone.clone o
+      ok (view.Under.One o1)
+    | view.Under.One entry =>
+      let o ← evidence.Assertion.impl.occurrence held.stated
+      let b1 ←
+        history.Written.Insts.CoreCmpPartialEqWritten.eq entry.written
+          o.written
+      if b1
+      then ok so_far
+      else ok view.Under.Two
+    | view.Under.Two => ok view.Under.Two
+  else ok so_far
+
+/-- [exact::view::under_key]: loop body 0:
+    Source: 'exact/src/view.rs', lines 512:4-515:5 -/
+@[rust_loop_body]
+def view.under_key_loop.body
+  (held : Slice view.Held) (next : num.Mag) (mechanism : history.Mechanism)
+  (key : history.EntryKey) (found : view.Under) (i : Std.Usize) :
+  Result (ControlFlow (view.Under × Std.Usize) view.Under)
+  := do
+  let i1 := Slice.len held
+  if i < i1
+  then
+    let h ← Slice.index_usize held i
+    let found1 ← view.met found h next mechanism key
+    let i2 ← i + 1#usize
+    ok (cont (found1, i2))
+  else ok (done found)
+
+/-- [exact::view::under_key]: loop 0:
+    Source: 'exact/src/view.rs', lines 512:4-515:5 -/
+@[rust_loop]
+def view.under_key_loop
+  (held : Slice view.Held) (next : num.Mag) (mechanism : history.Mechanism)
+  (key : history.EntryKey) (found : view.Under) (i : Std.Usize) :
+  Result view.Under
+  := do
+  loop
+    (fun (found1, i1) => view.under_key_loop.body held next mechanism key
+      found1 i1)
+    (found, i)
+
+/-- [exact::view::under_key]:
+    Source: 'exact/src/view.rs', lines 509:0-517:1 -/
+@[reducible]
+def view.under_key
+  (held : Slice view.Held) (next : num.Mag) (mechanism : history.Mechanism)
+  (key : history.EntryKey) :
+  Result view.Under
+  := do
+  view.under_key_loop held next mechanism key view.Under.Nothing 0#usize
+
+/-- [exact::view::with_entry]:
+    Source: 'exact/src/view.rs', lines 519:0-523:1 -/
+def view.with_entry
+  (so_far : alloc.vec.Vec history.Occurrence) (entry : history.Occurrence) :
+  Result (alloc.vec.Vec history.Occurrence)
+  := do
+  alloc.vec.Vec.push so_far entry
+
+/-- [exact::view::{exact::view::View}::under]:
+    Source: 'exact/src/view.rs', lines 527:4-535:5
+    Visibility: public -/
+def view.View.under
+  (descriptions : evidence.Descriptions) (known : view.Writers) :
+  Result view.View
+  := do
+  let m ← num.Mag.zero
+  ok
+    {
+      descriptions,
+      known,
+      next := m,
+      held := (alloc.vec.Vec.new view.Held),
+      owed := (alloc.vec.Vec.new view.Owed)
+    }
+
+/-- [exact::view::{exact::view::View}::next]:
+    Source: 'exact/src/view.rs', lines 538:4-540:5
+    Visibility: public -/
+def view.View.impl.next (self : view.View) : Result num.Mag := do
+  ok self.next
+
+/-- [exact::view::{exact::view::View}::held]:
+    Source: 'exact/src/view.rs', lines 543:4-545:5
+    Visibility: public -/
+def view.View.impl.held
+  (self : view.View) : Result (alloc.vec.Vec view.Held) := do
+  ok self.held
+
+/-- [exact::view::{exact::view::View}::owed]:
+    Source: 'exact/src/view.rs', lines 548:4-550:5
+    Visibility: public -/
+def view.View.impl.owed
+  (self : view.View) : Result (alloc.vec.Vec view.Owed) := do
+  ok self.owed
+
+/-- [exact::view::{exact::view::View}::apply]:
+    Source: 'exact/src/view.rs', lines 554:4-561:5
+    Visibility: public -/
+def view.View.apply
+  (self : view.View) (arrived : evidence.Arrived) : Result view.Applied := do
+  let m ← evidence.Arrived.impl.position arrived
+  let c ← num.Mag.compare m self.next
+  match c with
+  | num.Cmp.Less => ok (view.Applied.NotAfter self)
+  | num.Cmp.Equal =>
+    let v ← view.extended self arrived
+    ok (view.Applied.After v)
+  | num.Cmp.Greater =>
+    let v ← view.extended self arrived
+    ok (view.Applied.After v)
+
+/-- [exact::view::{exact::view::View}::reply]:
+    Source: 'exact/src/view.rs', lines 564:4-589:5
+    Visibility: public -/
+def view.View.reply
+  (self : view.View) (read : view.Read) : Result view.Reply := do
+  match read with
+  | view.Read.Some mechanism key =>
+    let s := alloc.vec.Vec.deref self.held
+    let u ← view.under_key s self.next mechanism key
+    match u with
+    | view.Under.Nothing =>
+      let r ← view.Read.Insts.CoreCloneClone.clone read
+      ok (view.Reply.NotFixed (view.Wanted.Coverage r))
+    | view.Under.One entry =>
+      let v ← view.with_entry (alloc.vec.Vec.new history.Occurrence) entry
+      ok (view.Reply.Fixed v)
+    | view.Under.Two =>
+      let m ← history.Mechanism.Insts.CoreCloneClone.clone mechanism
+      let ek ← history.EntryKey.Insts.CoreCloneClone.clone key
+      ok (view.Reply.NotFixed (view.Wanted.ReadBack m ek))
+  | view.Read.Whole _ _ =>
+    let r ← view.Read.Insts.CoreCloneClone.clone read
+    ok (view.Reply.NotFixed (view.Wanted.Coverage r))
 
 end exact
