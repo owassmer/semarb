@@ -1,0 +1,10 @@
+# A second workspace the crate-graph audit must refuse, for the clauses whose edges would close a
+# cycle with those of `forbidden_edge` (cargo refuses a cycle of path dependencies):
+# - its `latent`, the learned state, depends on `tape`, `codec`, `wire`, `intake`, `capture` and
+#   `proposer`, by which it would read a record outside the view, hold a socket, make a fact, or
+#   link the search;
+# - its `codec` depends on `tape` and `wire`, by which it would append or send;
+# - its `exact` depends on `codec`, and the kernel depends on nothing.
+[workspace]
+resolver = "2"
+members = ["latent", "codec", "exact", "tape", "wire", "intake", "capture", "proposer"]

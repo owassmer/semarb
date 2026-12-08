@@ -7,7 +7,6 @@ name = "capture"
 version = "0.0.0"
 dependencies = [
  "dataset",
- "exact",
  "latent",
  "proposer",
  "reading",
@@ -22,8 +21,25 @@ name = "dataset"
 version = "0.0.0"
 
 [[package]]
+name = "desk"
+version = "0.0.0"
+dependencies = [
+ "capture",
+ "wire",
+]
+
+[[package]]
 name = "exact"
 version = "0.0.0"
+
+[[package]]
+name = "intake"
+version = "0.0.0"
+dependencies = [
+ "latent",
+ "proposer",
+ "wire",
+]
 
 [[package]]
 name = "latent"
@@ -43,3 +59,7 @@ version = "0.0.0"
 dependencies = [
  "codec",
 ]
+
+[[package]]
+name = "wire"
+version = "0.0.0"

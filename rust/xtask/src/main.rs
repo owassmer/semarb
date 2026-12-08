@@ -183,28 +183,30 @@ const FORBIDDEN_STANDALONE_TOKENS: &[&str] = &[
 /// gives `latent` nothing the row forbids. A crate that is not a member today has no edge to
 /// check; its row is what it is held to on the day it is one.
 ///
-/// `capture` is the table's row for the one process that holds the keys and the sockets (the
-/// lead's ruling of 8 December): it depends on `codec`, `tape` and `wire`, and so names nothing
-/// that decides, nothing that makes a fact, and nothing of the search or the learned state. The
-/// check is of the edges a crate declares: what `capture` reaches through `codec` it reaches by
-/// `codec`'s own surface, which is `codec`'s row to keep.
+/// The desk is two processes (the lead's ruling of 8 December). `capture` is the custodian: the
+/// tape's one appender and the one sender, holding the venue keys and sockets, which folds the
+/// tape through `intake` with `exact` as its gate and sends only what that fold releases. So it
+/// depends on `codec`, `exact`, `intake`, `tape` and `wire`, and on nothing that decides or
+/// learns. `desk` is the decider: it folds the same tape read-only, runs the learned state and
+/// the search, and submits its signed statements to the custodian, so it depends on no `wire`
+/// and no `capture`, and holds no venue key or socket. The check is of the edges a crate
+/// declares: what a crate reaches through another it reaches by that crate's own surface, which
+/// is that crate's row to keep.
 const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
     ("capture", "codec"),
+    ("capture", "exact"),
+    ("capture", "intake"),
     ("capture", "tape"),
     ("capture", "wire"),
     ("codec", "exact"),
     ("dataset", "exact"),
     ("dataset", "tape"),
-    ("desk", "capture"),
-    ("desk", "codec"),
-    ("desk", "dataset"),
     ("desk", "exact"),
     ("desk", "intake"),
     ("desk", "latent"),
     ("desk", "proposer"),
     ("desk", "reading"),
     ("desk", "tape"),
-    ("desk", "wire"),
     ("intake", "codec"),
     ("intake", "exact"),
     ("intake", "tape"),
@@ -219,15 +221,53 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
     ("wire", "tape"),
 ];
 
-/// The edges the audit must refuse the control workspace for, and no others: its `tape` depends
-/// on its `codec`, and its `capture` on everything a recorder cannot link.
-const FORBIDDEN_EDGE_CONTROLS: &[(&str, &str)] = &[
-    ("tape", "codec"),
-    ("capture", "dataset"),
-    ("capture", "exact"),
-    ("capture", "latent"),
-    ("capture", "proposer"),
-    ("capture", "reading"),
+/// A control workspace for the crate graph, and what the audit must refuse it for: exactly these
+/// edges among its crates, and exactly these dependencies of its `exact`.
+struct GraphControl {
+    directory: &'static str,
+    unauthorized: &'static [(&'static str, &'static str)],
+    exact_depends_on: &'static [&'static str],
+}
+
+/// Every cannot-clause of the table, each with its control. They are in two workspaces because
+/// some of their edges would close a cycle together (capture and latent, tape and codec), which
+/// cargo refuses.
+const GRAPH_CONTROLS: &[GraphControl] = &[
+    GraphControl {
+        // Custody reads no meaning; the custodian links nothing that decides; the decider holds
+        // no socket; the door into the kernel holds no socket and decides nothing.
+        directory: "forbidden_edge",
+        unauthorized: &[
+            ("tape", "codec"),
+            ("capture", "dataset"),
+            ("capture", "latent"),
+            ("capture", "proposer"),
+            ("capture", "reading"),
+            ("desk", "capture"),
+            ("desk", "wire"),
+            ("intake", "latent"),
+            ("intake", "proposer"),
+            ("intake", "wire"),
+        ],
+        exact_depends_on: &[],
+    },
+    GraphControl {
+        // The learned state reads no record outside the view, holds no socket, makes no fact and
+        // links no search; the codec appends nothing and sends nothing; the kernel depends on
+        // nothing.
+        directory: "forbidden_edge_latent_codec_exact",
+        unauthorized: &[
+            ("latent", "capture"),
+            ("latent", "codec"),
+            ("latent", "intake"),
+            ("latent", "proposer"),
+            ("latent", "tape"),
+            ("latent", "wire"),
+            ("codec", "tape"),
+            ("codec", "wire"),
+        ],
+        exact_depends_on: &["codec"],
+    },
 ];
 
 const NO_OS_TARGET: &str = "aarch64-unknown-none";
@@ -1078,11 +1118,9 @@ fn audit_crate_graph(packages: &[Value]) -> Result<Value, GraphRefusal> {
     }))
 }
 
-/// Gate, section 6.6: the workspace's own graph is the table's, and the control's is not. The
-/// control (`controls/forbidden_edge`) is a workspace whose `tape` depends on its `codec`, by
-/// which custody would read a frame's meaning, and whose `capture` depends on `exact`,
-/// `proposer`, `latent`, `reading` and `dataset`. The audit has to refuse it for exactly those
-/// edges.
+/// Gate, section 6.6: the workspace's own graph is the table's, and each control's is not. A
+/// control (`GRAPH_CONTROLS`) is a workspace whose crates break the table's cannot-clauses, and
+/// the audit has to refuse it for exactly the edges it breaks them by.
 fn verify_workspace_crate_graph(paths: &Paths) -> Result<Value, String> {
     let packages = workspace_packages(paths, &paths.rust_dir)?;
     let has_kernel = packages
@@ -1094,34 +1132,45 @@ fn verify_workspace_crate_graph(paths: &Paths) -> Result<Value, String> {
         );
     }
     let graph = audit_crate_graph(&packages).map_err(|refusal| refusal.to_string())?;
-    let ctrl_dir = paths
-        .rust_dir
-        .join("xtask")
-        .join("controls")
-        .join("forbidden_edge");
-    let refusal = match audit_crate_graph(&workspace_packages(paths, &ctrl_dir)?) {
-        Ok(_) => {
-            return Err(
-                "control failure: `forbidden_edge` passed the crate-graph audit".to_owned(),
-            );
+    let mut refused = 0usize;
+    for control in GRAPH_CONTROLS {
+        let ctrl_dir = paths
+            .rust_dir
+            .join("xtask")
+            .join("controls")
+            .join(control.directory);
+        let refusal = match audit_crate_graph(&workspace_packages(paths, &ctrl_dir)?) {
+            Ok(_) => {
+                return Err(format!(
+                    "control failure: `{}` passed the crate-graph audit",
+                    control.directory
+                ));
+            }
+            Err(refusal) => refusal,
+        };
+        let expected = GraphRefusal {
+            unauthorized: control
+                .unauthorized
+                .iter()
+                .map(|(from, to)| ((*from).to_owned(), (*to).to_owned()))
+                .collect(),
+            exact_depends_on: control
+                .exact_depends_on
+                .iter()
+                .map(|to| (*to).to_owned())
+                .collect(),
+        };
+        if refusal != expected {
+            return Err(format!(
+                "control failure: `{}` was not refused for exactly its forbidden edges:\n{refusal}",
+                control.directory
+            ));
         }
-        Err(refusal) => refusal,
-    };
-    let expected = GraphRefusal {
-        unauthorized: FORBIDDEN_EDGE_CONTROLS
-            .iter()
-            .map(|(from, to)| ((*from).to_owned(), (*to).to_owned()))
-            .collect(),
-        exact_depends_on: BTreeSet::new(),
-    };
-    if refusal != expected {
-        return Err(format!(
-            "control failure: `forbidden_edge` was not refused for exactly its forbidden edges:\n{refusal}"
-        ));
+        refused += control.unauthorized.len() + control.exact_depends_on.len();
     }
     Ok(json!({
         "workspace": graph,
-        "forbidden_edges_refused": FORBIDDEN_EDGE_CONTROLS.len()
+        "forbidden_edges_refused": refused
     }))
 }
 
@@ -1537,9 +1586,9 @@ mod tests {
         assert!(removed.is_ok(), "{removed:?}");
     }
 
-    /// The workspace's dependency edges are the table's, and a workspace whose `tape` depends on
-    /// its `codec`, and whose `capture` depends on what decides, is refused for exactly those
-    /// edges.
+    /// The workspace's dependency edges are the table's, and each control workspace, whose
+    /// crates break the table's cannot-clauses, is refused for exactly the edges that break
+    /// them.
     #[test]
     fn the_crate_graph_is_the_table_s_and_every_forbidden_edge_is_refused() {
         let result = verify_workspace_crate_graph(&paths());

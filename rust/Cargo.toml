@@ -25,6 +25,7 @@ exclude = [
     "xtask/controls/release_cfg_probe",
     "xtask/controls/std_in_noos",
     "xtask/controls/forbidden_edge",
+    "xtask/controls/forbidden_edge_latent_codec_exact",
 ]
 
 [workspace.package]

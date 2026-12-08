@@ -1,0 +1,9 @@
+[package]
+name = "desk"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+capture = { path = "../capture" }
+wire = { path = "../wire" }

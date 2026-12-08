@@ -1,0 +1,10 @@
+[package]
+name = "intake"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+latent = { path = "../latent" }
+proposer = { path = "../proposer" }
+wire = { path = "../wire" }

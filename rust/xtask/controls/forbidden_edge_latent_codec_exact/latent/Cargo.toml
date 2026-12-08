@@ -1,0 +1,13 @@
+[package]
+name = "latent"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+capture = { path = "../capture" }
+codec = { path = "../codec" }
+intake = { path = "../intake" }
+proposer = { path = "../proposer" }
+tape = { path = "../tape" }
+wire = { path = "../wire" }

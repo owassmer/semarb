@@ -6,7 +6,6 @@ publish = false
 
 [dependencies]
 dataset = { path = "../dataset" }
-exact = { path = "../exact" }
 latent = { path = "../latent" }
 proposer = { path = "../proposer" }
 reading = { path = "../reading" }
