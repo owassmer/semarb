@@ -254,7 +254,8 @@ pub enum Reading {
     /// A row.
     Row { index: usize },
     /// The kernel's own form of a statement on one of the desk's own channels: the
-    /// principal's (`authority`), or an instruction of the desk's (`instruct`).
+    /// principal's (`authority`), an instruction of the desk's, or the custodian's tie
+    /// (`instruct`).
     Statement,
 }
 

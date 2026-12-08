@@ -106,6 +106,10 @@
 //! An instruction is its signed bytes: the same bytes again are the instruction held, and
 //! any other bytes are another act. A desk is not its own principal: the party that
 //! instructs is not the party that mandates.
+//!
+//! The custodian, the process that sends, ties each hand-off before its bytes leave, on a
+//! third channel of the desk's own (`instruct::Tie`). A hand-off a tie names is spent: it may
+//! never be sent again, whatever follows.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -119,8 +123,8 @@ use crate::evidence::{
 use crate::history::{EntryKey, Mechanism, Occurrence, VenueEntry, Written};
 use crate::instant::UtcInstant;
 use crate::instruct::{
-    admitted, desk_stated, held_already, still_authorized, Handoff, Instructed, Instruction,
-    WallClock,
+    admitted, desk_stated, held_already, still_authorized, tie_from, tied, Handoff, Instructed,
+    Instruction, Tie, WallClock,
 };
 use crate::name::{Party, Scoped};
 use crate::num::{Cmp, Int, Mag, Sign};
@@ -417,24 +421,29 @@ pub struct Principal {
 }
 
 /// A desk: the party it is, which attests its instructions; its principal; the channel its
-/// own instructions are stated on; and the host's wall clock as its operator holds it.
+/// own instructions are stated on; the channel its custodian ties what it sends on; and the
+/// host's wall clock as its operator holds it.
 pub struct Desk {
     pub party: Code,
     pub principal: Principal,
     pub instructs_on: Text,
+    pub sends_on: Text,
     pub wall: WallClock,
 }
 
-/// What is the desk's own, as the view holds it: the party it is, the channel the principal
-/// states on and the one the desk instructs on, the wall clock, what the principal has stated
-/// and what has been charged, and every instruction stated on the desk's channel.
+/// What is the desk's own, as the view holds it: the party it is, the channels the principal
+/// states on, the desk instructs on and the custodian ties on, the wall clock, what the
+/// principal has stated and what has been charged, every instruction stated on the desk's
+/// channel, and every tie.
 struct Own {
     party: Party,
     states_on: Text,
     instructs_on: Text,
+    sends_on: Text,
     wall: WallClock,
     state: AuthorityState,
     instructed: Vec<Instructed>,
+    tied: Vec<Tie>,
 }
 
 // The record of obligations: what is stated under each log and key that the laws read, in a
@@ -995,6 +1004,8 @@ pub enum Gave {
     /// An instruction on the desk's channel, taken into the desk's log, with the hand-off the
     /// fold released where it admitted it.
     Instructed { released: Opt<Handoff> },
+    /// The custodian's tie of a hand-off, which spends it.
+    Tied { tie: Tie },
     /// A frame not as described: the repair owed.
     Owed { owed: Owed },
 }
@@ -1154,9 +1165,11 @@ fn with_statement(
         party,
         states_on,
         instructs_on,
+        sends_on,
         wall,
         state,
         instructed,
+        tied,
     } = own;
     let Told { state, gave } = told(state, &arrived, &after);
     Extended {
@@ -1168,9 +1181,11 @@ fn with_statement(
                     party,
                     states_on,
                     instructs_on,
+                    sends_on,
                     wall,
                     state,
                     instructed,
+                    tied,
                 },
             },
             next: after,
@@ -1366,9 +1381,11 @@ fn with_instruction(
         party,
         states_on,
         instructs_on,
+        sends_on,
         wall,
         state,
         instructed,
+        tied,
     } = own;
     let at_utc = wall.instant_of(arrived.stamp());
     let Acted {
@@ -1385,9 +1402,100 @@ fn with_instruction(
                     party,
                     states_on,
                     instructs_on,
+                    sends_on,
                     wall,
                     state,
                     instructed,
+                    tied,
+                },
+            },
+            next: after,
+            kept,
+        },
+        gave,
+    }
+}
+
+/// What a record on the custodian's channel says: a tie, or nothing, with the description its
+/// frame was read against.
+enum HeardTie {
+    Tie { tie: Tie },
+    Nothing { of: Reading },
+}
+
+fn heard_tie(arrived: &Arrived) -> HeardTie {
+    match arrived.frame() {
+        Projected::NotOfItsGrammar => HeardTie::Nothing { of: Reading::Codec },
+        Projected::Tree { root } => match tie_from(root) {
+            Some(tie) => HeardTie::Tie { tie },
+            None => HeardTie::Nothing {
+                of: Reading::Statement,
+            },
+        },
+    }
+}
+
+fn with_tie_held(so_far: Vec<Tie>, tie: Tie) -> Vec<Tie> {
+    let mut out = so_far;
+    out.push(tie);
+    out
+}
+
+/// What a record on the custodian's channel comes to: the ties held, and what it gave.
+struct Tying {
+    tied: Vec<Tie>,
+    gave: Gave,
+}
+
+fn tying(tied: Vec<Tie>, arrived: &Arrived) -> Tying {
+    match heard_tie(arrived) {
+        HeardTie::Tie { tie } => Tying {
+            tied: with_tie_held(tied, tie.clone()),
+            gave: Gave::Tied { tie },
+        },
+        HeardTie::Nothing { of } => Tying {
+            tied,
+            gave: Gave::Owed {
+                owed: owing(arrived, of),
+            },
+        },
+    }
+}
+
+/// The view with one more record that is on the custodian's channel of ties.
+fn with_tie(
+    descriptions: Descriptions,
+    known: Writers,
+    own: Own,
+    kept: Kept,
+    arrived: Arrived,
+) -> Extended {
+    let after = arrived.position().add(&Mag::one());
+    let Own {
+        party,
+        states_on,
+        instructs_on,
+        sends_on,
+        wall,
+        state,
+        instructed,
+        tied,
+    } = own;
+    let Tying { tied, gave } = tying(tied, &arrived);
+    Extended {
+        now: View {
+            descriptions,
+            known,
+            own: Opt::Some {
+                value: Own {
+                    party,
+                    states_on,
+                    instructs_on,
+                    sends_on,
+                    wall,
+                    state,
+                    instructed,
+                    tied,
                 },
             },
             next: after,
@@ -1413,6 +1521,8 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                 with_statement(descriptions, known, value, kept, arrived)
             } else if is_stated_on(&value.instructs_on, arrived.flow()) {
                 with_instruction(descriptions, known, value, kept, arrived)
+            } else if is_stated_on(&value.sends_on, arrived.flow()) {
+                with_tie(descriptions, known, value, kept, arrived)
             } else {
                 with_frame(descriptions, known, Opt::Some { value }, kept, arrived)
             }
@@ -1440,15 +1550,16 @@ impl View {
 
     /// The view of the empty prefix of a desk: under these descriptions and writers, with
     /// this principal, who has stated nothing, and the desk's own channel of instructions,
-    /// on which nothing has been stated. None where a description is of either channel (each
-    /// has one reading, which is the kernel's own), where the two are one channel, or where
-    /// the desk is its own principal: the party that instructs is not the party that
-    /// mandates.
+    /// on which nothing has been stated. None where a description is of any of the desk's
+    /// three channels (each has one reading, which is the kernel's own), where two of them are
+    /// one channel, or where the desk is its own principal: the party that instructs is not
+    /// the party that mandates.
     pub fn of_desk(descriptions: Descriptions, known: Writers, desk: Desk) -> Option<View> {
         let Desk {
             party,
             principal,
             instructs_on,
+            sends_on,
             wall,
         } = desk;
         let Principal {
@@ -1461,10 +1572,22 @@ impl View {
         let desk_s_described = descriptions.describes(&Flow::Stated {
             channel: instructs_on.clone(),
         });
-        let one_channel = states_on.is(instructs_on.bytes());
+        let custodian_s_described = descriptions.describes(&Flow::Stated {
+            channel: sends_on.clone(),
+        });
+        let stated_and_instructed = states_on.is(instructs_on.bytes());
+        let stated_and_sent = states_on.is(sends_on.bytes());
+        let instructed_and_sent = instructs_on.is(sends_on.bytes());
+        let one_channel = either(
+            either(stated_and_instructed, stated_and_sent),
+            instructed_and_sent,
+        );
         let speaks_as = party_of(&party);
         let one_party = speaks_as == party_of(&principal_party);
-        let described = either(principal_s_described, desk_s_described);
+        let described = either(
+            either(principal_s_described, desk_s_described),
+            custodian_s_described,
+        );
         let not_two = either(one_channel, one_party);
         if either(described, not_two) {
             None
@@ -1477,9 +1600,11 @@ impl View {
                         party: speaks_as,
                         states_on,
                         instructs_on,
+                        sends_on,
                         wall,
                         state: AuthorityState::of(&principal_party),
                         instructed: Vec::new(),
+                        tied: Vec::new(),
                     },
                 },
                 next: Mag::zero(),
@@ -1509,12 +1634,14 @@ impl View {
 
     /// Whether a hand-off may still be put on the wire, at this view's cut and at the instant
     /// of a stamp of the host's clocks: the mandate it was charged to still stands for its
-    /// act. Nothing is charged again.
+    /// act, and no tie has spent it. Nothing is charged again.
     pub fn may_still_send(&self, handoff: &Handoff, stamp: &Stamp) -> bool {
         match &self.own {
             Opt::Some { value } => {
                 let at_utc = value.wall.instant_of(stamp);
-                still_authorized(&value.state, handoff, &self.next, &at_utc)
+                let standing = still_authorized(&value.state, handoff, &self.next, &at_utc);
+                let spent = tied(&value.tied, handoff.instruction());
+                both(standing, !spent)
             }
             Opt::None => false,
         }
@@ -1594,7 +1721,9 @@ mod tests {
         DeskWorkKind, EntryKey, Mechanism, Occurrence, Side, VenueEntry, Written as Entry,
     };
     use crate::instant::{Precision, UtcInstant};
-    use crate::instruct::{instruction_to, Claim, Handoff, Instruction, Intent, WallClock};
+    use crate::instruct::{
+        instruction_to, tie_to, Claim, Handoff, Instruction, Intent, Tie, WallClock,
+    };
     use crate::name::{Agreement, Asset, Clock, Protocol, Scoped, Step};
     use crate::num::{Int, Mag, PosMag, PosQ, Sign, Q};
     use crate::opt::Opt;
@@ -1867,7 +1996,7 @@ mod tests {
     fn held_of(gave: &Gave) -> &Vec<Held> {
         match gave {
             Gave::World { held } => held,
-            Gave::Stated | Gave::Instructed { .. } | Gave::Owed { .. } => {
+            Gave::Stated | Gave::Instructed { .. } | Gave::Tied { .. } | Gave::Owed { .. } => {
                 panic!("the record is a frame of the world")
             }
         }
@@ -1881,7 +2010,7 @@ mod tests {
     fn owed_by(gave: &Gave) -> &Owed {
         match gave {
             Gave::Owed { owed } => owed,
-            Gave::World { .. } | Gave::Stated | Gave::Instructed { .. } => {
+            Gave::World { .. } | Gave::Stated | Gave::Instructed { .. } | Gave::Tied { .. } => {
                 panic!("the record owes a repair")
             }
         }
@@ -1891,7 +2020,7 @@ mod tests {
     fn released_by(gave: Gave) -> Opt<Handoff> {
         match gave {
             Gave::Instructed { released } => released,
-            Gave::World { .. } | Gave::Stated | Gave::Owed { .. } => {
+            Gave::World { .. } | Gave::Stated | Gave::Tied { .. } | Gave::Owed { .. } => {
                 panic!("the record is an instruction")
             }
         }
@@ -2265,6 +2394,7 @@ mod tests {
             party: code("party", "the desk"),
             principal: principal(),
             instructs_on: held("the desk's instructions"),
+            sends_on: held("the custodian's ties"),
             wall: WallClock {
                 clock: code("clock", "the host's wall clock"),
                 within_ns: Mag::from_u64(1_000),
@@ -2406,6 +2536,7 @@ mod tests {
             party: code("party", "the desk"),
             principal: principal(),
             instructs_on: held("the principal's statements"),
+            sends_on: held("the custodian's ties"),
             wall: WallClock {
                 clock: code("clock", "the host's wall clock"),
                 within_ns: Mag::zero(),
@@ -2758,5 +2889,85 @@ mod tests {
         let (seen, gave) = applied(seen, instructed(3, Opt::None, not_of_it));
         assert!(matches!(owed_by(&gave).reading(), Reading::Codec));
         assert!(seen.instructed().expect("the view is a desk's").is_empty());
+    }
+
+    /// A record on the custodian's channel of ties.
+    fn tied_at(position: u64, frame: Projected) -> Arrived {
+        Arrived::from_delivered(
+            Mag::from_u64(position),
+            Flow::Stated {
+                channel: held("the custodian's ties"),
+            },
+            clocks(),
+            Opt::None,
+            frame,
+        )
+    }
+
+    /// The custodian's tie of the instruction of a digest, under a key of the venue's.
+    fn a_tie(instruction: u8, key: &str) -> Projected {
+        Projected::Tree {
+            root: tie_to(&Tie {
+                instruction: digest(instruction),
+                key: Scoped::of(b"client order ids", key.as_bytes()),
+            }),
+        }
+    }
+
+    /// A tie spends the hand-off it names: once the custodian has stated the key its act goes
+    /// under, the hand-off may never be sent again, whatever follows. A tie of another act
+    /// spends nothing of this one, and a frame there that is not a tie is a repair owed.
+    #[test]
+    fn a_tied_hand_off_is_never_sent_again() {
+        let fetch = stating(&a_fetch(Opt::None));
+        let (seen, gave) = applied(mandated(), instructed(1, by_desk(11), fetch));
+        let handoff = match released_by(gave) {
+            Opt::Some { value } => value,
+            Opt::None => panic!("the instruction is admitted"),
+        };
+        let now = Stamp {
+            wall_ns: Mag::from_u64(1_800),
+            monotonic_ns: Mag::zero(),
+        };
+        assert!(seen.may_still_send(&handoff, &now));
+        let (seen, gave) = applied(seen, tied_at(2, a_tie(12, "B")));
+        assert!(matches!(gave, Gave::Tied { .. }));
+        assert!(seen.may_still_send(&handoff, &now));
+        let (seen, gave) = applied(seen, tied_at(3, a_tie(11, "A")));
+        assert!(matches!(gave, Gave::Tied { tie } if tie.instruction == digest(11)));
+        assert!(!seen.may_still_send(&handoff, &now));
+        let (seen, gave) = applied(seen, tied_at(4, a_level("KXBTC", "7")));
+        assert!(matches!(owed_by(&gave).reading(), Reading::Statement));
+        assert!(!seen.may_still_send(&handoff, &now));
+    }
+
+    /// The principal's channel, the desk's and the custodian's are three channels.
+    #[test]
+    fn the_desk_s_three_channels_are_three() {
+        let on = |states: &str, instructs: &str, sends: &str| Desk {
+            principal: Principal {
+                party: code("party", "the principal"),
+                states_on: held(states),
+            },
+            instructs_on: held(instructs),
+            sends_on: held(sends),
+            ..desk()
+        };
+        let known = || the_venue_writes_its_books();
+        assert!(View::of_desk(descriptions(), known(), on("s", "i", "t")).is_some());
+        assert!(View::of_desk(descriptions(), known(), on("s", "s", "t")).is_none());
+        assert!(View::of_desk(descriptions(), known(), on("s", "i", "s")).is_none());
+        assert!(View::of_desk(descriptions(), known(), on("s", "i", "i")).is_none());
+        let with_a_row_of_the_custodian_s = in_force(
+            vec![Channel {
+                flow: Flow::Stated { channel: held("t") },
+                party: code("party", "the custodian"),
+                telling: Telling::Row { row: 0 },
+            }],
+            vec![level()],
+        )
+        .expect("the descriptions are in force");
+        let described = View::of_desk(with_a_row_of_the_custodian_s, known(), on("s", "i", "t"));
+        assert!(described.is_none());
     }
 }
