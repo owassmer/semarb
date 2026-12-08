@@ -1055,39 +1055,6 @@
       "flow": {
         "kind": "received",
         "origin": "kalshi",
-        "channel": "kalshi/trade-api/v2"
-      },
-      "party": {
-        "registry": "party",
-        "code": "kalshi"
-      },
-      "grammar": "kalshi/trade-api/v2",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "kalshi.rest.market_catalog"
-            }
-          }
-        ]
-      }
-    },
-    {
-      "flow": {
-        "kind": "received",
-        "origin": "kalshi",
         "channel": "kalshi/trade-api/v2/events"
       },
       "party": {
@@ -1514,39 +1481,6 @@
         "kind": "received",
         "origin": "polymarket-us",
         "channel": "pmus/v1/markets"
-      },
-      "party": {
-        "registry": "party",
-        "code": "polymarket-us"
-      },
-      "grammar": "polymarket-us/v1/rest",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "pmus.rest.markets_catalog"
-            }
-          }
-        ]
-      }
-    },
-    {
-      "flow": {
-        "kind": "received",
-        "origin": "polymarket-us",
-        "channel": "polymarket-us/v1/rest"
       },
       "party": {
         "registry": "party",
@@ -2677,6 +2611,72 @@
             "telling": {
               "kind": "row",
               "row": "chainlink.streams_v3.report"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "flow": {
+        "kind": "received",
+        "origin": "coinbase",
+        "channel": "coinbase/api/v3/brokerage/market/products"
+      },
+      "party": {
+        "registry": "party",
+        "code": "coinbase"
+      },
+      "grammar": "coinbase/api/v3/brokerage",
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "coinbase.rest.public_products"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "flow": {
+        "kind": "received",
+        "origin": "forecastex",
+        "channel": "forecastex/public-s3"
+      },
+      "party": {
+        "registry": "party",
+        "code": "forecastex"
+      },
+      "grammar": "aws/s3/list-objects-v2",
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "aws.s3.list_objects_v2"
             }
           }
         ]
@@ -58872,9 +58872,7 @@
           }
         }
       ],
-      "fixtures": [
-        "ibkr/forecastex_s3_daily_pair_row"
-      ],
+      "fixtures": [],
       "group": {
         "shape": {
           "kind": "object",
@@ -59395,9 +59393,7 @@
           }
         }
       ],
-      "fixtures": [
-        "ibkr/forecastex_s3_daily_price_row"
-      ],
+      "fixtures": [],
       "group": {
         "shape": {
           "kind": "object",
@@ -59772,9 +59768,7 @@
           }
         }
       ],
-      "fixtures": [
-        "ibkr/cme_ftp_event_contract_row"
-      ],
+      "fixtures": [],
       "group": {
         "shape": {
           "kind": "object",
@@ -65495,6 +65489,3371 @@
                       "kind": "notHeld",
                       "form": {
                         "kind": "text"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.rest.public_products"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/api/v3/brokerage/market/products"
+      ],
+      "schemaSource": {
+        "kind": "openapi",
+        "docKey": "coinbase_rest_list_public_products"
+      },
+      "passages": [
+        {
+          "version": {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_rest_list_public_products"
+            },
+            "digest": "718df1e3a33de1805bbcefa8bec65bd9cdf19b5c87c08d6b71c8e1b2b001cf06"
+          },
+          "span": {
+            "start": 328,
+            "stop": 41750
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "request",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "record",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "method",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "path",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        },
+                        {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        },
+                        {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        },
+                        {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        },
+                        {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "query",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "any"
+                      },
+                      "why": "HTTP query parameters carry no bindings for this row"
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "status",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "headers",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "any"
+                },
+                "why": "HTTP transport response headers"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "body",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "products",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "object",
+                          "members": [
+                            {
+                              "kind": "of",
+                              "key": "product_id",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "price",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "price_percentage_change_24h",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "volume_24h",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "volume_percentage_change_24h",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "base_increment",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "quote_increment",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "quote_min_size",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "quote_max_size",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "base_min_size",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "base_max_size",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "base_name",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "quote_name",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "watched",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "flag"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "is_disabled",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "flag"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "new",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "flag"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "status",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "cancel_only",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "flag"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "limit_only",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "flag"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "post_only",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "flag"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "trading_disabled",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "flag"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "auction_mode",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "flag"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "product_type",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "token",
+                                "read": {
+                                  "label": "product_type",
+                                  "kind": "keyOf",
+                                  "registry": "coinbase.product_type",
+                                  "table": [
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "UNKNOWN_PRODUCT_TYPE"
+                                      },
+                                      "symbol": "UNKNOWN_PRODUCT_TYPE"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "SPOT"
+                                      },
+                                      "symbol": "SPOT"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "FUTURE"
+                                      },
+                                      "symbol": "FUTURE"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "EQUITY"
+                                      },
+                                      "symbol": "EQUITY"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "OPTION_GROUP"
+                                      },
+                                      "symbol": "OPTION_GROUP"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "FUTURE_GROUP"
+                                      },
+                                      "symbol": "FUTURE_GROUP"
+                                    }
+                                  ]
+                                },
+                                "also": [],
+                                "unsaid": null
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "quote_currency_id",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "base_currency_id",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "fcm_trading_session_details",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "object",
+                                "members": [
+                                  {
+                                    "kind": "of",
+                                    "key": "is_session_open",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "flag"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "open_time",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "close_time",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "session_state",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "session_state",
+                                        "kind": "keyOf",
+                                        "registry": "coinbase.session_state",
+                                        "table": [
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "FCM_TRADING_SESSION_STATE_UNDEFINED"
+                                            },
+                                            "symbol": "FCM_TRADING_SESSION_STATE_UNDEFINED"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "FCM_TRADING_SESSION_STATE_PRE_OPEN"
+                                            },
+                                            "symbol": "FCM_TRADING_SESSION_STATE_PRE_OPEN"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "FCM_TRADING_SESSION_STATE_PRE_OPEN_NO_CANCEL"
+                                            },
+                                            "symbol": "FCM_TRADING_SESSION_STATE_PRE_OPEN_NO_CANCEL"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "FCM_TRADING_SESSION_STATE_OPEN"
+                                            },
+                                            "symbol": "FCM_TRADING_SESSION_STATE_OPEN"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "FCM_TRADING_SESSION_STATE_CLOSE"
+                                            },
+                                            "symbol": "FCM_TRADING_SESSION_STATE_CLOSE"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "FCM_TRADING_SESSION_STATE_HALTED"
+                                            },
+                                            "symbol": "FCM_TRADING_SESSION_STATE_HALTED"
+                                          }
+                                        ]
+                                      },
+                                      "also": [],
+                                      "unsaid": null
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "after_hours_order_entry_disabled",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "flag"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "closed_reason",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "closed_reason",
+                                        "kind": "keyOf",
+                                        "registry": "coinbase.closed_reason",
+                                        "table": [
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "FCM_TRADING_SESSION_CLOSED_REASON_UNDEFINED"
+                                            },
+                                            "symbol": "FCM_TRADING_SESSION_CLOSED_REASON_UNDEFINED"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "FCM_TRADING_SESSION_CLOSED_REASON_REGULAR_MARKET_CLOSE"
+                                            },
+                                            "symbol": "FCM_TRADING_SESSION_CLOSED_REASON_REGULAR_MARKET_CLOSE"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "FCM_TRADING_SESSION_CLOSED_REASON_EXCHANGE_MAINTENANCE"
+                                            },
+                                            "symbol": "FCM_TRADING_SESSION_CLOSED_REASON_EXCHANGE_MAINTENANCE"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "FCM_TRADING_SESSION_CLOSED_REASON_VENDOR_MAINTENANCE"
+                                            },
+                                            "symbol": "FCM_TRADING_SESSION_CLOSED_REASON_VENDOR_MAINTENANCE"
+                                          }
+                                        ]
+                                      },
+                                      "also": [],
+                                      "unsaid": null
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "maintenance",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "object",
+                                      "members": [
+                                        {
+                                          "kind": "of",
+                                          "key": "start_time",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "end_time",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        }
+                                      ],
+                                      "additional": {
+                                        "kind": "absent"
+                                      }
+                                    }
+                                  }
+                                ],
+                                "additional": {
+                                  "kind": "absent"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "mid_market_price",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "alias",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "alias_to",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "list",
+                                "element": {
+                                  "shape": {
+                                    "kind": "notHeld",
+                                    "form": {
+                                      "kind": "text"
+                                    }
+                                  },
+                                  "instants": []
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "base_display_symbol",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "quote_display_symbol",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "view_only",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "flag"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "price_increment",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "display_name",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "product_venue",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "token",
+                                "read": {
+                                  "label": "product_venue",
+                                  "kind": "keyOf",
+                                  "registry": "coinbase.product_venue",
+                                  "table": [
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "UNKNOWN_VENUE_TYPE"
+                                      },
+                                      "symbol": "UNKNOWN_VENUE_TYPE"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "CBE"
+                                      },
+                                      "symbol": "CBE"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "FCM"
+                                      },
+                                      "symbol": "FCM"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "INTX"
+                                      },
+                                      "symbol": "INTX"
+                                    }
+                                  ]
+                                },
+                                "also": [],
+                                "unsaid": null
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "approximate_quote_24h_volume",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "new_at",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "market_cap",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "icon_color",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "icon_url",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "display_name_overwrite",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "about_description",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "best_bid_price",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "best_ask_price",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "high_24h",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "low_24h",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "future_product_details",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "object",
+                                "members": [
+                                  {
+                                    "kind": "of",
+                                    "key": "venue",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "contract_code",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "contract_expiry",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "contract_size",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "contract_root_unit",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "group_description",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "contract_expiry_timezone",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "group_short_description",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "risk_managed_by",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "risk_managed_by",
+                                        "kind": "keyOf",
+                                        "registry": "coinbase.risk_managed_by",
+                                        "table": [
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "UNKNOWN_RISK_MANAGEMENT_TYPE"
+                                            },
+                                            "symbol": "UNKNOWN_RISK_MANAGEMENT_TYPE"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "MANAGED_BY_FCM"
+                                            },
+                                            "symbol": "MANAGED_BY_FCM"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "MANAGED_BY_VENUE"
+                                            },
+                                            "symbol": "MANAGED_BY_VENUE"
+                                          }
+                                        ]
+                                      },
+                                      "also": [],
+                                      "unsaid": null
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "contract_expiry_type",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "contract_expiry_type",
+                                        "kind": "keyOf",
+                                        "registry": "coinbase.contract_expiry_type",
+                                        "table": [
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "UNKNOWN_CONTRACT_EXPIRY_TYPE"
+                                            },
+                                            "symbol": "UNKNOWN_CONTRACT_EXPIRY_TYPE"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EXPIRING"
+                                            },
+                                            "symbol": "EXPIRING"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "PERPETUAL"
+                                            },
+                                            "symbol": "PERPETUAL"
+                                          }
+                                        ]
+                                      },
+                                      "also": [],
+                                      "unsaid": null
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "perpetual_details",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "object",
+                                      "members": [
+                                        {
+                                          "kind": "of",
+                                          "key": "open_interest",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "funding_rate",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "funding_time",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "max_leverage",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "base_asset_uuid",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "underlying_type",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        }
+                                      ],
+                                      "additional": {
+                                        "kind": "absent"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "contract_display_name",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "time_to_expiry_ms",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "non_crypto",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "flag"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "contract_expiry_name",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "twenty_four_by_seven",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "flag"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "funding_interval",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "open_interest",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "funding_rate",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "funding_time",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "display_name",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "region_enabled",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "map",
+                                      "key": {
+                                        "label": "region_enabled_key",
+                                        "kind": "text"
+                                      },
+                                      "element": {
+                                        "shape": {
+                                          "kind": "notHeld",
+                                          "form": {
+                                            "kind": "flag"
+                                          }
+                                        },
+                                        "instants": []
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "intraday_margin_rate",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "object",
+                                      "members": [
+                                        {
+                                          "kind": "of",
+                                          "key": "long_margin_rate",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "short_margin_rate",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        }
+                                      ],
+                                      "additional": {
+                                        "kind": "absent"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "overnight_margin_rate",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "object",
+                                      "members": [
+                                        {
+                                          "kind": "of",
+                                          "key": "long_margin_rate",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "short_margin_rate",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        }
+                                      ],
+                                      "additional": {
+                                        "kind": "absent"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "settlement_price",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "futures_asset_type",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "futures_asset_type",
+                                        "kind": "keyOf",
+                                        "registry": "coinbase.futures_asset_type",
+                                        "table": [
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "UNKNOWN_FUTURES_ASSET_TYPE"
+                                            },
+                                            "symbol": "UNKNOWN_FUTURES_ASSET_TYPE"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "FUTURES_ASSET_TYPE_CRYPTO"
+                                            },
+                                            "symbol": "FUTURES_ASSET_TYPE_CRYPTO"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "FUTURES_ASSET_TYPE_METALS"
+                                            },
+                                            "symbol": "FUTURES_ASSET_TYPE_METALS"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "FUTURES_ASSET_TYPE_ENERGY"
+                                            },
+                                            "symbol": "FUTURES_ASSET_TYPE_ENERGY"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "FUTURES_ASSET_TYPE_STOCKS"
+                                            },
+                                            "symbol": "FUTURES_ASSET_TYPE_STOCKS"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "FUTURES_ASSET_TYPE_COMMODITIES"
+                                            },
+                                            "symbol": "FUTURES_ASSET_TYPE_COMMODITIES"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "FUTURES_ASSET_TYPE_INDICES"
+                                            },
+                                            "symbol": "FUTURES_ASSET_TYPE_INDICES"
+                                          }
+                                        ]
+                                      },
+                                      "also": [],
+                                      "unsaid": null
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "index_price",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "contract_code_display_name",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "product_group_cbrn",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "futures_asset_types",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "list",
+                                      "element": {
+                                        "shape": {
+                                          "kind": "token",
+                                          "read": {
+                                            "label": "b",
+                                            "kind": "keyOf",
+                                            "registry": "coinbase.*",
+                                            "table": [
+                                              {
+                                                "token": {
+                                                  "kind": "text",
+                                                  "value": "UNKNOWN_FUTURES_ASSET_TYPE"
+                                                },
+                                                "symbol": "UNKNOWN_FUTURES_ASSET_TYPE"
+                                              },
+                                              {
+                                                "token": {
+                                                  "kind": "text",
+                                                  "value": "FUTURES_ASSET_TYPE_CRYPTO"
+                                                },
+                                                "symbol": "FUTURES_ASSET_TYPE_CRYPTO"
+                                              },
+                                              {
+                                                "token": {
+                                                  "kind": "text",
+                                                  "value": "FUTURES_ASSET_TYPE_METALS"
+                                                },
+                                                "symbol": "FUTURES_ASSET_TYPE_METALS"
+                                              },
+                                              {
+                                                "token": {
+                                                  "kind": "text",
+                                                  "value": "FUTURES_ASSET_TYPE_ENERGY"
+                                                },
+                                                "symbol": "FUTURES_ASSET_TYPE_ENERGY"
+                                              },
+                                              {
+                                                "token": {
+                                                  "kind": "text",
+                                                  "value": "FUTURES_ASSET_TYPE_STOCKS"
+                                                },
+                                                "symbol": "FUTURES_ASSET_TYPE_STOCKS"
+                                              },
+                                              {
+                                                "token": {
+                                                  "kind": "text",
+                                                  "value": "FUTURES_ASSET_TYPE_COMMODITIES"
+                                                },
+                                                "symbol": "FUTURES_ASSET_TYPE_COMMODITIES"
+                                              },
+                                              {
+                                                "token": {
+                                                  "kind": "text",
+                                                  "value": "FUTURES_ASSET_TYPE_INDICES"
+                                                },
+                                                "symbol": "FUTURES_ASSET_TYPE_INDICES"
+                                              }
+                                            ]
+                                          },
+                                          "also": [],
+                                          "unsaid": null
+                                        },
+                                        "instants": []
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "trading_hours_type",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "trading_hours_type",
+                                        "kind": "keyOf",
+                                        "registry": "coinbase.trading_hours_type",
+                                        "table": [
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "TRADING_HOURS_TYPE_UNSPECIFIED"
+                                            },
+                                            "symbol": "TRADING_HOURS_TYPE_UNSPECIFIED"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "TRADING_HOURS_TYPE_EQUITY_INDEX"
+                                            },
+                                            "symbol": "TRADING_HOURS_TYPE_EQUITY_INDEX"
+                                          }
+                                        ]
+                                      },
+                                      "also": [],
+                                      "unsaid": null
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "deribit_product_details",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "object",
+                                      "members": [
+                                        {
+                                          "kind": "of",
+                                          "key": "instrument_id",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "settlement_currency",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "counter_currency",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "settlement_period",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "price_index",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "instrument_type",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "maker_commission",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "taker_commission",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "block_trade_commission",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "block_trade_tick_size",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "block_trade_min_trade_amount",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "creation_time",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "max_leverage",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "max_liquidation_commission",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "tick_size_steps",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "list",
+                                            "element": {
+                                              "shape": {
+                                                "kind": "object",
+                                                "members": [
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "above_price",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "notHeld",
+                                                      "form": {
+                                                        "kind": "text"
+                                                      }
+                                                    }
+                                                  },
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "tick_size",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "notHeld",
+                                                      "form": {
+                                                        "kind": "text"
+                                                      }
+                                                    }
+                                                  }
+                                                ],
+                                                "additional": {
+                                                  "kind": "absent"
+                                                }
+                                              },
+                                              "instants": []
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "qty_tick_size",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "index_id",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "product_group",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "base_currency_uuid",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "quote_currency_uuid",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "state",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "delivery_price",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        }
+                                      ],
+                                      "additional": {
+                                        "kind": "absent"
+                                      }
+                                    }
+                                  }
+                                ],
+                                "additional": {
+                                  "kind": "absent"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "equity_product_details",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "object",
+                                "members": [
+                                  {
+                                    "kind": "of",
+                                    "key": "equity_subtype",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "equity_subtype",
+                                        "kind": "keyOf",
+                                        "registry": "coinbase.equity_subtype",
+                                        "table": [
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_PRODUCT_SUBTYPE_UNSPECIFIED"
+                                            },
+                                            "symbol": "EQUITY_PRODUCT_SUBTYPE_UNSPECIFIED"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_PRODUCT_SUBTYPE_COMMON_STOCK"
+                                            },
+                                            "symbol": "EQUITY_PRODUCT_SUBTYPE_COMMON_STOCK"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_PRODUCT_SUBTYPE_PREFERRED_STOCK"
+                                            },
+                                            "symbol": "EQUITY_PRODUCT_SUBTYPE_PREFERRED_STOCK"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_PRODUCT_SUBTYPE_PREFERRED_ADR"
+                                            },
+                                            "symbol": "EQUITY_PRODUCT_SUBTYPE_PREFERRED_ADR"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_PRODUCT_SUBTYPE_SPECIAL_STOCK"
+                                            },
+                                            "symbol": "EQUITY_PRODUCT_SUBTYPE_SPECIAL_STOCK"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_PRODUCT_SUBTYPE_INDEX"
+                                            },
+                                            "symbol": "EQUITY_PRODUCT_SUBTYPE_INDEX"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_PRODUCT_SUBTYPE_WARRANT"
+                                            },
+                                            "symbol": "EQUITY_PRODUCT_SUBTYPE_WARRANT"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_PRODUCT_SUBTYPE_ADR"
+                                            },
+                                            "symbol": "EQUITY_PRODUCT_SUBTYPE_ADR"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_PRODUCT_SUBTYPE_RIGHTS"
+                                            },
+                                            "symbol": "EQUITY_PRODUCT_SUBTYPE_RIGHTS"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_PRODUCT_SUBTYPE_SHARES_OF_BENEFICIAL_INTEREST"
+                                            },
+                                            "symbol": "EQUITY_PRODUCT_SUBTYPE_SHARES_OF_BENEFICIAL_INTEREST"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_PRODUCT_SUBTYPE_CERTIFICATES"
+                                            },
+                                            "symbol": "EQUITY_PRODUCT_SUBTYPE_CERTIFICATES"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_PRODUCT_SUBTYPE_UNITS"
+                                            },
+                                            "symbol": "EQUITY_PRODUCT_SUBTYPE_UNITS"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_PRODUCT_SUBTYPE_DEBT_ISSUE"
+                                            },
+                                            "symbol": "EQUITY_PRODUCT_SUBTYPE_DEBT_ISSUE"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_PRODUCT_SUBTYPE_OPTION"
+                                            },
+                                            "symbol": "EQUITY_PRODUCT_SUBTYPE_OPTION"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_PRODUCT_SUBTYPE_ETF"
+                                            },
+                                            "symbol": "EQUITY_PRODUCT_SUBTYPE_ETF"
+                                          }
+                                        ]
+                                      },
+                                      "also": [],
+                                      "unsaid": null
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "fractionable",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "flag"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "liquidate_only",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "flag"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "ticker",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "description",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "trading_halted",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "flag"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "trading_halted_start_time",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "trading_halted_end_time",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "fractional_notional_min_size",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "cik",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "short_name",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "company_description",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "company_website",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "trading_day_info",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "object",
+                                      "members": [
+                                        {
+                                          "kind": "of",
+                                          "key": "venue_id",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "date",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "trade_date_type",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "token",
+                                            "read": {
+                                              "label": "trade_date_type",
+                                              "kind": "keyOf",
+                                              "registry": "coinbase.trade_date_type",
+                                              "table": [
+                                                {
+                                                  "token": {
+                                                    "kind": "text",
+                                                    "value": "TRADE_DATE_TYPE_UNSPECIFIED"
+                                                  },
+                                                  "symbol": "TRADE_DATE_TYPE_UNSPECIFIED"
+                                                },
+                                                {
+                                                  "token": {
+                                                    "kind": "text",
+                                                    "value": "TRADE_DATE_TYPE_REGULAR"
+                                                  },
+                                                  "symbol": "TRADE_DATE_TYPE_REGULAR"
+                                                },
+                                                {
+                                                  "token": {
+                                                    "kind": "text",
+                                                    "value": "TRADE_DATE_TYPE_EARLY_CLOSE"
+                                                  },
+                                                  "symbol": "TRADE_DATE_TYPE_EARLY_CLOSE"
+                                                },
+                                                {
+                                                  "token": {
+                                                    "kind": "text",
+                                                    "value": "TRADE_DATE_TYPE_FULL_CLOSE"
+                                                  },
+                                                  "symbol": "TRADE_DATE_TYPE_FULL_CLOSE"
+                                                }
+                                              ]
+                                            },
+                                            "also": [],
+                                            "unsaid": null
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "holiday_name",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "version_id",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "text"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "trading_sessions",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "list",
+                                            "element": {
+                                              "shape": {
+                                                "kind": "object",
+                                                "members": [
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "session_type",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "token",
+                                                      "read": {
+                                                        "label": "session_type",
+                                                        "kind": "keyOf",
+                                                        "registry": "coinbase.session_type",
+                                                        "table": [
+                                                          {
+                                                            "token": {
+                                                              "kind": "text",
+                                                              "value": "UNKNOWN_EQUITY_TRADING_SESSION"
+                                                            },
+                                                            "symbol": "UNKNOWN_EQUITY_TRADING_SESSION"
+                                                          },
+                                                          {
+                                                            "token": {
+                                                              "kind": "text",
+                                                              "value": "EQUITY_TRADING_SESSION_NORMAL"
+                                                            },
+                                                            "symbol": "EQUITY_TRADING_SESSION_NORMAL"
+                                                          },
+                                                          {
+                                                            "token": {
+                                                              "kind": "text",
+                                                              "value": "EQUITY_TRADING_SESSION_AFTER_HOURS"
+                                                            },
+                                                            "symbol": "EQUITY_TRADING_SESSION_AFTER_HOURS"
+                                                          },
+                                                          {
+                                                            "token": {
+                                                              "kind": "text",
+                                                              "value": "EQUITY_TRADING_SESSION_MULTI_SESSION"
+                                                            },
+                                                            "symbol": "EQUITY_TRADING_SESSION_MULTI_SESSION"
+                                                          },
+                                                          {
+                                                            "token": {
+                                                              "kind": "text",
+                                                              "value": "EQUITY_TRADING_SESSION_OVERNIGHT"
+                                                            },
+                                                            "symbol": "EQUITY_TRADING_SESSION_OVERNIGHT"
+                                                          },
+                                                          {
+                                                            "token": {
+                                                              "kind": "text",
+                                                              "value": "EQUITY_TRADING_SESSION_PRE_MARKET"
+                                                            },
+                                                            "symbol": "EQUITY_TRADING_SESSION_PRE_MARKET"
+                                                          }
+                                                        ]
+                                                      },
+                                                      "also": [],
+                                                      "unsaid": null
+                                                    }
+                                                  },
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "session_start_time",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "notHeld",
+                                                      "form": {
+                                                        "kind": "text"
+                                                      }
+                                                    }
+                                                  },
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "session_end_time",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "notHeld",
+                                                      "form": {
+                                                        "kind": "text"
+                                                      }
+                                                    }
+                                                  },
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "support_fractional",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "notHeld",
+                                                      "form": {
+                                                        "kind": "flag"
+                                                      }
+                                                    }
+                                                  },
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "limit_only",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "notHeld",
+                                                      "form": {
+                                                        "kind": "flag"
+                                                      }
+                                                    }
+                                                  }
+                                                ],
+                                                "additional": {
+                                                  "kind": "absent"
+                                                }
+                                              },
+                                              "instants": []
+                                            }
+                                          }
+                                        }
+                                      ],
+                                      "additional": {
+                                        "kind": "absent"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "current_session",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "current_session",
+                                        "kind": "keyOf",
+                                        "registry": "coinbase.current_session",
+                                        "table": [
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "UNKNOWN_EQUITY_TRADING_SESSION"
+                                            },
+                                            "symbol": "UNKNOWN_EQUITY_TRADING_SESSION"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_TRADING_SESSION_NORMAL"
+                                            },
+                                            "symbol": "EQUITY_TRADING_SESSION_NORMAL"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_TRADING_SESSION_AFTER_HOURS"
+                                            },
+                                            "symbol": "EQUITY_TRADING_SESSION_AFTER_HOURS"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_TRADING_SESSION_MULTI_SESSION"
+                                            },
+                                            "symbol": "EQUITY_TRADING_SESSION_MULTI_SESSION"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_TRADING_SESSION_OVERNIGHT"
+                                            },
+                                            "symbol": "EQUITY_TRADING_SESSION_OVERNIGHT"
+                                          },
+                                          {
+                                            "token": {
+                                              "kind": "text",
+                                              "value": "EQUITY_TRADING_SESSION_PRE_MARKET"
+                                            },
+                                            "symbol": "EQUITY_TRADING_SESSION_PRE_MARKET"
+                                          }
+                                        ]
+                                      },
+                                      "also": [],
+                                      "unsaid": null
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "opol",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "recent_trading_days",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "object",
+                                      "members": [
+                                        {
+                                          "kind": "of",
+                                          "key": "trading_days",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "list",
+                                            "element": {
+                                              "shape": {
+                                                "kind": "object",
+                                                "members": [
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "venue_id",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "notHeld",
+                                                      "form": {
+                                                        "kind": "text"
+                                                      }
+                                                    }
+                                                  },
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "date",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "notHeld",
+                                                      "form": {
+                                                        "kind": "text"
+                                                      }
+                                                    }
+                                                  },
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "trade_date_type",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "token",
+                                                      "read": {
+                                                        "label": "trade_date_type",
+                                                        "kind": "keyOf",
+                                                        "registry": "coinbase.trade_date_type",
+                                                        "table": [
+                                                          {
+                                                            "token": {
+                                                              "kind": "text",
+                                                              "value": "TRADE_DATE_TYPE_UNSPECIFIED"
+                                                            },
+                                                            "symbol": "TRADE_DATE_TYPE_UNSPECIFIED"
+                                                          },
+                                                          {
+                                                            "token": {
+                                                              "kind": "text",
+                                                              "value": "TRADE_DATE_TYPE_REGULAR"
+                                                            },
+                                                            "symbol": "TRADE_DATE_TYPE_REGULAR"
+                                                          },
+                                                          {
+                                                            "token": {
+                                                              "kind": "text",
+                                                              "value": "TRADE_DATE_TYPE_EARLY_CLOSE"
+                                                            },
+                                                            "symbol": "TRADE_DATE_TYPE_EARLY_CLOSE"
+                                                          },
+                                                          {
+                                                            "token": {
+                                                              "kind": "text",
+                                                              "value": "TRADE_DATE_TYPE_FULL_CLOSE"
+                                                            },
+                                                            "symbol": "TRADE_DATE_TYPE_FULL_CLOSE"
+                                                          }
+                                                        ]
+                                                      },
+                                                      "also": [],
+                                                      "unsaid": null
+                                                    }
+                                                  },
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "holiday_name",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "notHeld",
+                                                      "form": {
+                                                        "kind": "text"
+                                                      }
+                                                    }
+                                                  },
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "version_id",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "notHeld",
+                                                      "form": {
+                                                        "kind": "text"
+                                                      }
+                                                    }
+                                                  },
+                                                  {
+                                                    "kind": "of",
+                                                    "key": "trading_sessions",
+                                                    "presence": "mayBeLeftOut",
+                                                    "shape": {
+                                                      "kind": "list",
+                                                      "element": {
+                                                        "shape": {
+                                                          "kind": "object",
+                                                          "members": [
+                                                            {
+                                                              "kind": "of",
+                                                              "key": "session_type",
+                                                              "presence": "mayBeLeftOut",
+                                                              "shape": {
+                                                                "kind": "token",
+                                                                "read": {
+                                                                  "label": "session_type",
+                                                                  "kind": "keyOf",
+                                                                  "registry": "coinbase.session_type",
+                                                                  "table": [
+                                                                    {
+                                                                      "token": {
+                                                                        "kind": "text",
+                                                                        "value": "UNKNOWN_EQUITY_TRADING_SESSION"
+                                                                      },
+                                                                      "symbol": "UNKNOWN_EQUITY_TRADING_SESSION"
+                                                                    },
+                                                                    {
+                                                                      "token": {
+                                                                        "kind": "text",
+                                                                        "value": "EQUITY_TRADING_SESSION_NORMAL"
+                                                                      },
+                                                                      "symbol": "EQUITY_TRADING_SESSION_NORMAL"
+                                                                    },
+                                                                    {
+                                                                      "token": {
+                                                                        "kind": "text",
+                                                                        "value": "EQUITY_TRADING_SESSION_AFTER_HOURS"
+                                                                      },
+                                                                      "symbol": "EQUITY_TRADING_SESSION_AFTER_HOURS"
+                                                                    },
+                                                                    {
+                                                                      "token": {
+                                                                        "kind": "text",
+                                                                        "value": "EQUITY_TRADING_SESSION_MULTI_SESSION"
+                                                                      },
+                                                                      "symbol": "EQUITY_TRADING_SESSION_MULTI_SESSION"
+                                                                    },
+                                                                    {
+                                                                      "token": {
+                                                                        "kind": "text",
+                                                                        "value": "EQUITY_TRADING_SESSION_OVERNIGHT"
+                                                                      },
+                                                                      "symbol": "EQUITY_TRADING_SESSION_OVERNIGHT"
+                                                                    },
+                                                                    {
+                                                                      "token": {
+                                                                        "kind": "text",
+                                                                        "value": "EQUITY_TRADING_SESSION_PRE_MARKET"
+                                                                      },
+                                                                      "symbol": "EQUITY_TRADING_SESSION_PRE_MARKET"
+                                                                    }
+                                                                  ]
+                                                                },
+                                                                "also": [],
+                                                                "unsaid": null
+                                                              }
+                                                            },
+                                                            {
+                                                              "kind": "of",
+                                                              "key": "session_start_time",
+                                                              "presence": "mayBeLeftOut",
+                                                              "shape": {
+                                                                "kind": "notHeld",
+                                                                "form": {
+                                                                  "kind": "text"
+                                                                }
+                                                              }
+                                                            },
+                                                            {
+                                                              "kind": "of",
+                                                              "key": "session_end_time",
+                                                              "presence": "mayBeLeftOut",
+                                                              "shape": {
+                                                                "kind": "notHeld",
+                                                                "form": {
+                                                                  "kind": "text"
+                                                                }
+                                                              }
+                                                            },
+                                                            {
+                                                              "kind": "of",
+                                                              "key": "support_fractional",
+                                                              "presence": "mayBeLeftOut",
+                                                              "shape": {
+                                                                "kind": "notHeld",
+                                                                "form": {
+                                                                  "kind": "flag"
+                                                                }
+                                                              }
+                                                            },
+                                                            {
+                                                              "kind": "of",
+                                                              "key": "limit_only",
+                                                              "presence": "mayBeLeftOut",
+                                                              "shape": {
+                                                                "kind": "notHeld",
+                                                                "form": {
+                                                                  "kind": "flag"
+                                                                }
+                                                              }
+                                                            }
+                                                          ],
+                                                          "additional": {
+                                                            "kind": "absent"
+                                                          }
+                                                        },
+                                                        "instants": []
+                                                      }
+                                                    }
+                                                  }
+                                                ],
+                                                "additional": {
+                                                  "kind": "absent"
+                                                }
+                                              },
+                                              "instants": []
+                                            }
+                                          }
+                                        }
+                                      ],
+                                      "additional": {
+                                        "kind": "absent"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "equity_trading_flags",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "object",
+                                      "members": [
+                                        {
+                                          "kind": "of",
+                                          "key": "tradable",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "flag"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "searchable",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "flag"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "buy_enabled",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "flag"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "buy_whole_shares",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "flag"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "buy_fractional_shares",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "flag"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "buy_notional",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "flag"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "sell_enabled",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "flag"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "sell_whole_shares",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "flag"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "sell_fractional_shares",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "flag"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "sell_notional",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "notHeld",
+                                            "form": {
+                                              "kind": "flag"
+                                            }
+                                          }
+                                        }
+                                      ],
+                                      "additional": {
+                                        "kind": "absent"
+                                      }
+                                    }
+                                  }
+                                ],
+                                "additional": {
+                                  "kind": "absent"
+                                }
+                              }
+                            }
+                          ],
+                          "additional": {
+                            "kind": "absent"
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "num_products",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "pagination",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "prev_cursor",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "next_cursor",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "has_next",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "flag"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "has_prev",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "flag"
+                            }
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "absent"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "aws.s3.list_objects_v2"
+      },
+      "origin": "aws",
+      "channels": [
+        "forecastex/public-s3"
+      ],
+      "schemaSource": {
+        "kind": "wire_schema",
+        "docKey": "aws_s3_api_list_objects_v2"
+      },
+      "passages": [
+        {
+          "version": {
+            "source": {
+              "registry": "source",
+              "code": "aws_s3_api_list_objects_v2"
+            },
+            "digest": "6c7b83eccf46bdafaa5d03d6d0e0bd43f34a2fcd8849a2bfe4f27250d66167a6"
+          },
+          "span": {
+            "start": 0,
+            "stop": 30582
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "request",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "record",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "method",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "path",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": []
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "query",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "any"
+                      },
+                      "why": "HTTP query parameters carry no bindings for this row"
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "status",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "headers",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "any"
+                },
+                "why": "HTTP transport response headers"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "body",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "Name",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "Prefix",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "Delimiter",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "EncodingType",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "KeyCount",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "MaxKeys",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "IsTruncated",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "ContinuationToken",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "NextContinuationToken",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "StartAfter",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "Contents",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "object",
+                          "members": [
+                            {
+                              "kind": "of",
+                              "key": "Key",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "LastModified",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "ETag",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "ChecksumAlgorithm",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "list",
+                                "element": {
+                                  "shape": {
+                                    "kind": "notHeld",
+                                    "form": {
+                                      "kind": "text"
+                                    }
+                                  },
+                                  "instants": []
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "ChecksumType",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "Size",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "StorageClass",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "Owner",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "object",
+                                "members": [
+                                  {
+                                    "kind": "of",
+                                    "key": "DisplayName",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "ID",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  }
+                                ],
+                                "additional": {
+                                  "kind": "absent"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "RestoreStatus",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "object",
+                                "members": [
+                                  {
+                                    "kind": "of",
+                                    "key": "IsRestoreInProgress",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  },
+                                  {
+                                    "kind": "of",
+                                    "key": "RestoreExpiryDate",
+                                    "presence": "mayBeLeftOut",
+                                    "shape": {
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "text"
+                                      }
+                                    }
+                                  }
+                                ],
+                                "additional": {
+                                  "kind": "absent"
+                                }
+                              }
+                            }
+                          ],
+                          "additional": {
+                            "kind": "absent"
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "CommonPrefixes",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "object",
+                          "members": [
+                            {
+                              "kind": "of",
+                              "key": "Prefix",
+                              "presence": "mayBeLeftOut",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            }
+                          ],
+                          "additional": {
+                            "kind": "absent"
+                          }
+                        },
+                        "instants": []
                       }
                     }
                   }

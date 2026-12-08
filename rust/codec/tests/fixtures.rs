@@ -1,12 +1,13 @@
 //! Exhaustive verification of every session grammar in `codec` against:
-//! 1. Every archived fixture in `rows/evidence/fixtures/` projected directly into the
-//!    canonical `exact::tree::Node` value type (zero duplicate tree type, zero builder misuse,
-//!    zero `decoded_wire_fields` fallbacks on all 26 binary fixtures!).
+//! 1. Every archived fixture in `rows/evidence/fixtures/`, read by the grammar its channel's
+//!    description states in `rows/compiled/pure.json`, found by the channel's whole name, into
+//!    the canonical `exact::tree::Node` value type.
 //! 2. Every top-level venue fixture through its typed session grammar projection.
 //! 3. Unified `Request::to_http()` / `Request::to_v228_payload()` forms (reads, previews, and
 //!    log-writing order/quote encoders carrying `NormalizedOperationKind` & `writes_log`).
-//! 4. ForecastEx S3 XML `<Key>` parser, CME FTP `NLST` selector, HTTP response trees, and explicit
-//!    failing controls (duplicate JSON keys, truncated SBE/TWS/NTP frames, unknown closed variants).
+//! 4. The S3 bucket listing, the publishers' CSV files as archived, the CME FTP `NLST` selector,
+//!    HTTP response trees, and explicit failing controls (duplicate JSON keys, truncated
+//!    SBE/TWS/NTP frames, unknown closed variants).
 
 use std::fs;
 use std::num::NonZeroU64;
@@ -51,10 +52,40 @@ use codec::tree::{
     http_response_node, node_has_duplicate_keys, parse_json_node, slice_ibkr_datetime_node,
     slice_iso_date_node, slice_rfc3339_node,
 };
+use codec::rows_description::LoadedCatalog;
 use codec::{
-    parse_query, percent_decode, project_encoding_node, project_grammar_node, project_wire_node,
-    target_with_query_updates, NormalizedOperationKind, Refusal, SourceInstant, WireEncoding,
+    aws_s3, parse_query, percent_decode, project_grammar_node, target_with_query_updates,
+    NormalizedOperationKind, Refusal, SourceInstant,
 };
+
+fn catalog() -> LoadedCatalog {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/compiled/pure.json");
+    let bytes = fs::read(&path).expect("rows/compiled/pure.json is in the tree");
+    LoadedCatalog::from_json_bytes(&bytes).expect("the compiled catalog is in force")
+}
+
+/// The bytes of a publisher's document as archived, found by its key in the sources manifest.
+fn source_document(doc_key: &str) -> Vec<u8> {
+    let sources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence/sources");
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(sources.join("manifest.json")).expect("manifest"))
+            .expect("manifest is JSON");
+    let documents = manifest["documents"].as_array().expect("documents");
+    let Some(document) = documents.iter().find(|d| d["doc_key"] == doc_key) else {
+        panic!("the manifest has no document {doc_key}");
+    };
+    fs::read(sources.join(document["file"].as_str().expect("file"))).expect("document bytes")
+}
+
+/// The token at `path` under `root`.
+fn token_at<'a>(root: &'a Node, path: &[Segment]) -> &'a [u8] {
+    match root.follow(path) {
+        Some(Node::Text { bytes } | Node::Number { bytes }) => bytes.bytes(),
+        Some(Node::Object { .. } | Node::Array { .. } | Node::Flag { .. } | Node::Null) | None => {
+            panic!("expected a token")
+        }
+    }
+}
 
 fn fixtures_root() -> PathBuf {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence/fixtures");
@@ -149,49 +180,39 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
     collect_json_files(&root, &root, &mut files);
     files.sort();
     // The count is of the tree as committed, so that a walk that finds fewer is seen.
-    assert_eq!(files.len(), 122, "expected all 122 archived fixtures");
+    assert_eq!(files.len(), 119, "expected all 119 archived fixtures");
 
     let mut binary_checked = 0usize;
     let mut json_checked = 0usize;
 
+    let catalog = catalog();
     for rel in &files {
         let w = load_fixture_json(rel);
-        let enc = w
-            .get("encoding")
-            .and_then(Value::as_str)
-            .expect("fixture has encoding");
-        let tree_res = match enc {
-            "json" => {
-                json_checked += 1;
-                project_wire_node("json", &payload_bytes(&w))
-            }
-            "sbe" => {
-                binary_checked += 1;
-                project_wire_node("sbe", &payload_b64_bytes(&w))
-            }
-            "tws_proto" | "tws_text" => {
-                binary_checked += 1;
-                project_wire_node(enc, &payload_b64_bytes(&w))
-            }
-            "binary" => {
-                binary_checked += 1;
-                let ch = w
-                    .get("channel")
-                    .and_then(Value::as_str)
-                    .expect("binary fixture has channel");
-                assert_eq!(ch, "ntp/v4", "unexpected binary channel {ch} in {rel}");
-                project_wire_node("ntp_v4", &payload_b64_bytes(&w))
-            }
-            other => panic!("unexpected fixture encoding `{other}` in {rel}"),
+        let origin = w["origin"].as_str().expect("a fixture states its origin");
+        let channel = w["channel"].as_str().expect("a fixture states its channel");
+        // The reader is the grammar the channel's description states, found by the channel's
+        // whole name. A fixture of a channel the catalog does not hold has no reader.
+        let Some(meta) = catalog.received_channel(origin, channel) else {
+            panic!("fixture {rel}: the catalog holds no channel {origin} | {channel}");
         };
-        let tree = match tree_res {
+        let bytes = if w.get("payload_b64").is_some() {
+            binary_checked += 1;
+            payload_b64_bytes(&w)
+        } else {
+            json_checked += 1;
+            payload_bytes(&w)
+        };
+        let tree = match project_grammar_node(&meta.grammar, &bytes) {
             Ok(n) => n,
-            Err(e) => panic!("fixture {rel} ({enc}) failed whole-frame codec projection: {e}"),
+            Err(e) => panic!(
+                "fixture {rel} is not of its channel's grammar {}: {e}",
+                meta.grammar
+            ),
         };
 
         assert!(
             !node_has_duplicate_keys(&tree),
-            "fixture {rel} ({enc}) contained duplicate object keys"
+            "fixture {rel} contained duplicate object keys"
         );
         assert!(
             matches!(tree, Node::Object { .. } | Node::Array { .. }),
@@ -278,8 +299,8 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
 
     assert_eq!(
         (binary_checked, json_checked),
-        (27, 95),
-        "the 122 fixtures are 27 of raw bytes and 95 of JSON"
+        (27, 92),
+        "the 119 fixtures are 27 of raw bytes and 92 of JSON"
     );
 
     // What a fixture establishes under the descriptions in force is the count's question, and
@@ -305,15 +326,29 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
         .follow(&[key_seg("timestamp"), key_seg("offsetMinutes")])
         .is_none());
 
-    let fx_pair = load_fixture_json("ibkr/forecastex_s3_daily_pair_row.json");
-    let fx_node = project_grammar_node(
+    // ForecastEx's pairs file for 6 December as published, read whole by its grammar. Its first
+    // row's `pair_time` is `2026-12-05T16:15:17.204388944-06:00`.
+    let fx_pairs = project_grammar_node(
         catalog_sources::GRAMMAR_FORECASTEX_S3,
-        &payload_bytes(&fx_pair),
+        &source_document("forecastex_s3_pairs_20261206"),
     )
-    .expect("fx_pair node");
-    assert_eq!(read_str(&fx_node, &["pair_time", "offsetDirection"]), "-");
-    assert_eq!(read_str(&fx_node, &["pair_time", "offsetHours"]), "06");
-    assert_eq!(read_str(&fx_node, &["pair_time", "offsetMinutes"]), "00");
+    .expect("the pairs file");
+    let first_pair_time = |key: &str| {
+        token_at(
+            &fx_pairs,
+            &[
+                key_seg("rows"),
+                Segment::Position { position: 0 },
+                key_seg("pair_time"),
+                key_seg(key),
+            ],
+        )
+        .to_vec()
+    };
+    assert_eq!(first_pair_time("second"), b"17.204388944");
+    assert_eq!(first_pair_time("offsetDirection"), b"-");
+    assert_eq!(first_pair_time("offsetHours"), b"06");
+    assert_eq!(first_pair_time("offsetMinutes"), b"00");
 
     let fx_csv = b"event_contract,subtype,date,expiration_date,settlement_price\nACD_1226_432.0,YES,2026-12-07,2026-12-31T17:00:00-06:00,0.45\n";
     let fx_csv_node =
@@ -336,8 +371,19 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
     }
 
     let fx_xml = b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>prices/daily_prices_20261207.csv</Key></Contents></ListBucketResult>";
-    let _fx_xml_node =
-        project_grammar_node(catalog_sources::GRAMMAR_FORECASTEX_S3, fx_xml).expect("fx xml node");
+    let fx_listing = project_grammar_node(aws_s3::GRAMMAR_LIST_OBJECTS_V2, fx_xml)
+        .expect("the bucket's listing");
+    assert_eq!(
+        token_at(
+            &fx_listing,
+            &[
+                key_seg("Contents"),
+                Segment::Position { position: 0 },
+                key_seg("Key")
+            ]
+        ),
+        b"prices/daily_prices_20261207.csv"
+    );
     let _cme_nlst = project_grammar_node(
         catalog_sources::GRAMMAR_CME_FTP,
         b"CME.EventContracts.20261207.csv\r\n",
@@ -414,8 +460,8 @@ fn every_top_level_venue_fixture_decodes_typed_grammars() {
     files.sort();
     assert_eq!(
         files.len(),
-        77,
-        "expected all 77 top-level captured fixtures"
+        74,
+        "expected all 74 top-level captured fixtures"
     );
 
     for rel in &files {
@@ -528,25 +574,6 @@ fn every_top_level_venue_fixture_decodes_typed_grammars() {
                         event_kind: Some(EventKind::Update)
                     }
                 );
-            }
-            "ibkr/cme_ftp_event_contract_row.json" => {
-                let r =
-                    catalog_sources::decode_cme_event_contract_json(&payload_bytes(&w)).expect(rel);
-                assert_eq!(r.exchange, "CBT");
-                assert_eq!(r.pf_code, "ECD10");
-                assert_eq!(r.gbx_id, "42281364");
-            }
-            "ibkr/forecastex_s3_daily_pair_row.json" => {
-                let r =
-                    catalog_sources::decode_forecastex_pair_json(&payload_bytes(&w)).expect(rel);
-                assert_eq!(r.pair_id, "E4NY0SKJPGNC");
-                assert_eq!(r.event_contract, "UHLAX_120526_65");
-            }
-            "ibkr/forecastex_s3_daily_price_row.json" => {
-                let r = catalog_sources::decode_forecastex_daily_price_json(&payload_bytes(&w))
-                    .expect(rel);
-                assert_eq!(r.event_contract, "ACD_1226_432.0");
-                assert_eq!(r.subtype, ForecastExSide::Yes);
             }
             "ibkr/tws_v187_handshake.json" => {
                 let h = ibkr_tws::decode_handshake(&payload_b64_bytes(&w)).expect(rel);
@@ -855,6 +882,42 @@ fn every_top_level_venue_fixture_decodes_typed_grammars() {
             other => panic!("unhandled fixture {other}"),
         }
     }
+}
+
+/// The publishers' CSV files as archived, read a row at a time by the typed row readers the
+/// recorder uses: ForecastEx's prices and pairs for 6 December and CME's event contracts for
+/// 4 December. The expected values are the files' first data rows as written.
+#[test]
+fn the_publishers_csv_files_read_row_by_row() {
+    let first_row = |doc_key: &str| {
+        let bytes = source_document(doc_key);
+        let text = std::str::from_utf8(&bytes).expect("a CSV file is UTF-8");
+        let mut lines = text.lines();
+        let headers =
+            catalog_sources::parse_csv_line(lines.next().expect("a header")).expect("header");
+        catalog_sources::csv_row_map(&headers, lines.next().expect("a first row"))
+            .expect("first row")
+    };
+    let price = catalog_sources::project_forecastex_daily_price(&first_row(
+        "forecastex_s3_prices_20261206",
+    ))
+    .expect("a daily price row");
+    assert_eq!(price.event_contract, "ACD_1226_432.0");
+    assert_eq!(price.subtype, ForecastExSide::Yes);
+    assert_eq!(price.settlement_price.as_deref(), Some("0.06"));
+    let pair =
+        catalog_sources::project_forecastex_pair(&first_row("forecastex_s3_pairs_20261206"))
+            .expect("a pair row");
+    assert_eq!(pair.pair_id, "E4NY0SKJPGNC");
+    assert_eq!(pair.event_contract, "UHLAX_120526_65");
+    assert_eq!(pair.quantity, "100");
+    let contract = catalog_sources::project_cme_event_contract(&first_row(
+        "cme_ftp_event_contracts_20261204",
+    ))
+    .expect("an event contract row");
+    assert_eq!(contract.exchange, "CBT");
+    assert_eq!(contract.pf_code, "ECD10");
+    assert_eq!(contract.gbx_id, "42281364");
 }
 
 #[test]
@@ -1182,14 +1245,14 @@ fn unified_request_forms_encode_and_refuse_bound_violations() {
     .expect("startApi");
     assert_eq!(&start_api[..4], &271u32.to_be_bytes());
 
-    // ForecastEx S3 XML parser & CME FTP NLST selector (zero regex).
+    // The S3 bucket listing and the CME FTP NLST selector.
     assert!(ForecastExRequest::DailyPrices {
         date_yyyymmdd: "2026-12-06".to_owned()
     }
     .to_http()
     .is_err());
     let s3_xml = br#"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok-2</NextContinuationToken><Contents><Key>daily_pairs/20261207.csv</Key></Contents><Contents><Key>product_filings/COMCO.pdf</Key></Contents></ListBucketResult>"#;
-    let s3_list = catalog_sources::parse_s3_list_bucket_xml(s3_xml).expect("valid s3 xml");
+    let s3_list = aws_s3::listing(s3_xml).expect("a listing");
     assert!(s3_list.is_truncated);
     assert_eq!(s3_list.next_continuation_token.as_deref(), Some("tok-2"));
     assert_eq!(
@@ -1251,14 +1314,11 @@ fn unified_request_forms_encode_and_refuse_bound_violations() {
     .expect("csv row node");
     assert_eq!(read_str(&csv_tree, &["pair_id"]), "P1");
 
-    // Complete MECE WireEncoding projection across Csv, S3ListXml, FtpNlst, OpaqueDocument +
-    // strict zero-regex URL query updater + unbounded iterative JSON depth (>300 levels).
-    let _csv_doc_tree =
-        project_encoding_node(WireEncoding::Csv, b"a,b\n1,2\n3,4\n").expect("csv doc");
-    let _xml_doc_tree = project_encoding_node(WireEncoding::S3ListXml, s3_xml).expect("s3 xml doc");
-    let _nlst_doc_tree = project_encoding_node(WireEncoding::FtpNlst, nlst).expect("ftp nlst doc");
-    let opaque_tree =
-        project_encoding_node(WireEncoding::OpaqueDocument, b"\xff\xfe\x00pdf").expect("opaque");
+    // Each document reader, the URL query updater, and JSON nested past 300 levels.
+    let _csv_doc_tree = catalog_sources::project_csv_node(b"a,b\n1,2\n3,4\n").expect("csv doc");
+    let _xml_doc_tree = aws_s3::project_list_objects_v2_node(s3_xml).expect("s3 listing");
+    let _nlst_doc_tree = catalog_sources::project_ftp_nlst_node(nlst).expect("ftp nlst doc");
+    let opaque_tree = primary_sources::project_opaque_bytes_node(b"\xff\xfe\x00pdf");
     assert_eq!(read_str(&opaque_tree, &["byteLength"]), "6");
 
     let updated = target_with_query_updates(
@@ -1396,7 +1456,7 @@ fn negative_controls_fail_for_their_stated_reasons() {
             ..
         })
     ));
-    assert!(project_wire_node("sbe", &[1, 2, 3]).is_err());
+    assert!(kalshi_ws_sbe_v1::project_node(&[1, 2, 3]).is_err());
 
     // 4. IBKR TWS unknown canonical ID & truncated frames MUST be refused.
     let unknown_tws = 999u32.to_be_bytes();
@@ -1408,14 +1468,14 @@ fn negative_controls_fail_for_their_stated_reasons() {
         })
     );
     assert!(matches!(
-        project_wire_node("tws_proto", &unknown_tws),
+        ibkr_tws::project_node(&unknown_tws),
         Err(Refusal::UnknownVariant {
             field: "tws.canonicalMsgId",
             ref value,
         }) if value == "799"
     ));
-    assert!(project_wire_node("tws_proto", &[0, 0]).is_err());
-    assert!(project_wire_node("ntp_v4", &[0u8; 12]).is_err());
+    assert!(ibkr_tws::project_node(&[0, 0]).is_err());
+    assert!(primary_sources::project_ntp_v4_node(&[0u8; 12]).is_err());
 
     // 5. Exact decimal-token preservation: `0.1` and `0.10000000000000001` survive verbatim into
     //    both `codec::json` and `exact::tree::Node`.

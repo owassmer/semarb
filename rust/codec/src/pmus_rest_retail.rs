@@ -118,7 +118,7 @@ pub enum Request {
         quantity: String,
         tif: TimeInForce,
         post_only: bool,
-        /// Mandatory typed `reduce_only` flag per `rows/world.json` PMUS order protocol.
+        /// The order's `reduceOnly` flag, stated on every Polymarket US order.
         reduce_only: bool,
     },
     PreviewOrder {

@@ -1,16 +1,17 @@
-//! Channel-driven session grammar adapters wiring `rust/codec` into `desk record`'s
-//! [`FrameProjector`] seam (`2026-12-07-capture.md` §3.3).
+//! Session grammar adapters wiring `rust/codec` into the recorder's [`FrameProjector`] seam.
 //!
-//! Selection is strictly by `Opened.channel` (the origin's own grammar name from `codec`).
-//! No venue count or origin list shapes the capture engine; any new source speaking an existing
-//! grammar enters through plan rows alone, and any new grammar registers one adapter here.
+//! An entry's projector is found through the compiled catalog: the catalog's description of the
+//! entry's origin and channel states the grammar its units are written in, and the projector is
+//! the one for that grammar, by its whole name. An entry whose origin and channel the catalog
+//! does not hold has no projector, so a plan with one does not load. A new source speaking a
+//! grammar the recorder has enters through a catalog channel and a plan entry alone, and a new
+//! grammar registers one adapter here.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 use codec::catalog_sources::{
-    self, csv_row_map, parse_csv_line, parse_ftp_nlst_entries, parse_s3_list_bucket_xml,
-    project_cme_event_contract, project_forecastex_daily_price, project_forecastex_pair,
+    self, csv_row_map, parse_csv_line, parse_ftp_nlst_entries, project_cme_event_contract,
     select_latest_cme_event_contracts,
 };
 use codec::coinbase_rest_v3;
@@ -22,26 +23,39 @@ use codec::kalshi_ws_v2;
 use codec::pmus_rest_retail;
 use codec::pmus_ws_retail;
 use codec::primary_sources;
-use codec::{parse_query, target_with_query_updates, PullReference, Refusal, SubjectKey};
+use codec::rows_description::LoadedCatalog;
+use codec::{aws_s3, parse_query, target_with_query_updates, PullReference, Refusal, SubjectKey};
 use tape::record::Stamp;
 
 use crate::graph::{hash_key_u64, GraphDelta, ReleasedObservation};
-use crate::plan::{AuthSpec, CapturePlan, PlanEntry, RootRule};
+use crate::plan::{AuthSpec, CapturePlan, PlanEntry, RootRule, TransportKind};
 use crate::statements::ActIntent;
 use crate::stream_runner::{
     FrameProjection, FrameProjector, OutboundPayload, SeqField, WholePassThroughProjector,
 };
 
-/// Grammar identifier for NTPv4 time-authority exchanges.
-pub const GRAMMAR_NTP_V4: &str = "ntp/v4";
+/// The [`FrameProjector`] for an entry, found through `catalog`: the grammar the catalog's
+/// description of the entry's origin and channel states. An entry whose origin and channel the
+/// catalog does not hold has no reader, and so no projector: that is refused, naming both.
+pub fn projector_in(
+    catalog: &LoadedCatalog,
+    entry: &PlanEntry,
+) -> Result<Box<dyn FrameProjector>, String> {
+    let Some(meta) = catalog.received_channel(&entry.origin, &entry.channel) else {
+        return Err(format!(
+            "entry {:?}: the catalog holds no channel {:?} of origin {:?}, so it has no reader",
+            entry.id, entry.channel, entry.origin
+        ));
+    };
+    projector_for_grammar(entry, &meta.grammar)
+}
 
-/// Explicit raw pass-through channel name for synthetic or unparsed byte capture.
-pub const GRAMMAR_RAW_PASSTHROUGH: &str = "raw/passthrough";
-
-/// Select the canonical [`FrameProjector`] for a [`PlanEntry`] strictly by `entry.channel`
-/// (`Opened.channel`). Unknown channels return an explicit error rather than silently falling
-/// back to pass-through.
-pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>, String> {
+/// The [`FrameProjector`] for the grammar `grammar`, by its whole name, set up for `entry`. A
+/// grammar this recorder has no projector for is refused, naming the entry.
+pub fn projector_for_grammar(
+    entry: &PlanEntry,
+    grammar: &str,
+) -> Result<Box<dyn FrameProjector>, String> {
     let _ = entry.validated_request_headers()?;
     let key_domain = match &entry.root_rule {
         RootRule::HashMod { key_domain, .. } => Some(key_domain.clone()),
@@ -57,9 +71,8 @@ pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>,
             entry.id, entry.channel
         )
     })?;
-    let base_channel = codec::channel_base(&entry.channel);
 
-    match base_channel {
+    match grammar {
         kalshi_ws_v2::GRAMMAR => Ok(Box::new(KalshiWsV2Projector::new(
             kalshi_ws_v2::GRAMMAR,
             &entry.channel,
@@ -82,11 +95,8 @@ pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>,
             entry.max_subjects_per_connection,
         )?)),
         kalshi_rest_v2::GRAMMAR => Ok(Box::new(KalshiRestV2Projector::for_channel(
-            kalshi_rest_v2::GRAMMAR,
+            &entry.channel,
         ))),
-        other if other.starts_with("kalshi/trade-api/v2/") => {
-            Ok(Box::new(KalshiRestV2Projector::for_channel(other)))
-        }
         pmus_ws_retail::GRAMMAR_MARKETS => Ok(Box::new(PmusWsRetailProjector::new(
             false,
             key_domain,
@@ -102,11 +112,8 @@ pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>,
             entry.max_subjects_per_connection,
         ))),
         pmus_rest_retail::GRAMMAR => Ok(Box::new(PmusRestRetailProjector::for_channel(
-            pmus_rest_retail::GRAMMAR,
+            &entry.channel,
         ))),
-        other if other.starts_with("pmus/v1/") => {
-            Ok(Box::new(PmusRestRetailProjector::for_channel(other)))
-        }
         ibkr_tws::GRAMMAR => {
             let _ = entry.grammar_param_str("version_range")?;
             Ok(Box::new(IbkrTwsProjector::new(
@@ -136,17 +143,11 @@ pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>,
             entry.grammar_param_u64("jwt_ttl_secs")?,
         )?)),
         coinbase_rest_v3::GRAMMAR => Ok(Box::new(CoinbaseRestV3Projector::for_channel(
-            coinbase_rest_v3::GRAMMAR,
+            &entry.channel,
         ))),
-        other if other.starts_with("coinbase/api/v3/") => {
-            Ok(Box::new(CoinbaseRestV3Projector::for_channel(other)))
-        }
-        catalog_sources::GRAMMAR_FORECASTEX_S3 => {
-            Ok(Box::new(ForecastExS3Projector::new(entry.endpoint.clone())))
-        }
+        aws_s3::GRAMMAR_LIST_OBJECTS_V2 => Ok(Box::new(S3ListingProjector::new())),
         catalog_sources::GRAMMAR_CME_FTP => Ok(Box::new(CmeFtpProjector::new())),
-        GRAMMAR_NTP_V4
-        | GRAMMAR_RAW_PASSTHROUGH
+        primary_sources::GRAMMAR_NTP_V4
         | primary_sources::GRAMMAR_BISON_REPLY
         | primary_sources::GRAMMAR_NWS_API
         | primary_sources::GRAMMAR_SEC_EDGAR
@@ -154,29 +155,20 @@ pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>,
         | primary_sources::GRAMMAR_PYTH_HERMES
         | primary_sources::GRAMMAR_CHAINLINK_STREAMS
         | primary_sources::GRAMMAR_HTTP_DOCUMENT => Ok(Box::new(WholePassThroughProjector)),
-        other
-            if other.starts_with("nws/api/")
-                || other.starts_with("sec/edgar/")
-                || other.starts_with("bls/api_v2/")
-                || other.starts_with("pyth/hermes/")
-                || other.starts_with("chainlink/streams/") =>
-        {
-            Ok(Box::new(WholePassThroughProjector))
-        }
         other => Err(format!(
-            "unregistered capture grammar channel {other:?} on entry {:?}",
+            "entry {:?}: the recorder has no projector for the grammar {other:?} its channel states",
             entry.id
         )),
     }
 }
 
-/// Validate cross-entry grammar invariants (such as distinct IBKR TWS `client_id` per
-/// `connect_addr`) without requiring custom test channels to be registered globally.
+/// Validate cross-entry invariants: distinct TWS `client_id` per `connect_addr`, since a TWS
+/// session is one client of the gateway.
 pub fn validate_cross_entry_grammars(plan: &CapturePlan) -> Result<(), String> {
     let mut ibkr_clients: BTreeSet<(String, i32)> = BTreeSet::new();
     for entry in &plan.entries {
         let _ = entry.validated_request_headers()?;
-        if codec::channel_base(&entry.channel) == ibkr_tws::GRAMMAR {
+        if entry.transport == TransportKind::TwsTcp {
             let explicit = entry.grammar_param_i32("client_id")?;
             let resolved = IbkrTwsProjector::resolve_client_id(&entry.id, explicit);
             if !ibkr_clients.insert((entry.connect_addr.clone(), resolved)) {
@@ -190,12 +182,12 @@ pub fn validate_cross_entry_grammars(plan: &CapturePlan) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate all grammar-owned invariants across a [`CapturePlan`] before any socket opens:
-/// - every entry's `channel` and `grammar_params` construct a valid [`FrameProjector`]
-/// - cross-entry grammar constraints (such as distinct IBKR TWS `client_id` per `connect_addr`)
-pub fn validate_plan_grammars(plan: &CapturePlan) -> Result<(), String> {
+/// Validate a plan against `catalog` before any socket opens: every entry's origin and channel
+/// are held by the catalog and its `grammar_params` set up the projector for the grammar the
+/// catalog states, and the cross-entry invariants hold.
+pub fn validate_plan_in(catalog: &LoadedCatalog, plan: &CapturePlan) -> Result<(), String> {
     for entry in &plan.entries {
-        let _ = projector_for_entry(entry)?;
+        let _ = projector_in(catalog, entry)?;
     }
     validate_cross_entry_grammars(plan)
 }
@@ -2058,27 +2050,23 @@ impl FrameProjector for CoinbaseRestV3Projector {
     }
 }
 
-// --- 9. ForecastEx public S3 (`forecastex/public-s3`) --------------------------------------------
+// --- 9. An S3 bucket's ListObjectsV2 listing (`aws/s3/list-objects-v2`) -----------------------
 
-pub struct ForecastExS3Projector {
+/// The projector for an S3 bucket's listing. A reply is the ListObjectsV2 result the API
+/// describes, read whole by `codec::aws_s3`, and the next page is the same request carrying the
+/// reply's `NextContinuationToken`. A reply that is not the listing is not read on from.
+#[derive(Default)]
+pub struct S3ListingProjector {
     deduper: DeltaDeduper,
 }
 
-impl ForecastExS3Projector {
-    pub fn new(_endpoint: String) -> Self {
-        Self {
-            deduper: DeltaDeduper::default(),
-        }
+impl S3ListingProjector {
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
-impl Default for ForecastExS3Projector {
-    fn default() -> Self {
-        Self::new(String::new())
-    }
-}
-
-impl FrameProjector for ForecastExS3Projector {
+impl FrameProjector for S3ListingProjector {
     fn project_bytes(&mut self, bytes: &[u8]) -> FrameProjection {
         self.project_response("", bytes)
     }
@@ -2087,79 +2075,30 @@ impl FrameProjector for ForecastExS3Projector {
         let mut graph_deltas = Vec::new();
         let mut next_cursor = None;
         let mut seq = SeqField::Unsequenced;
-        let trimmed = bytes.iter().position(|b| !b.is_ascii_whitespace());
-        if let Some(pos) = trimmed {
-            if bytes[pos] == b'<' {
-                match parse_s3_list_bucket_xml(bytes) {
-                    Ok(list) => {
-                        for key in &list.keys {
-                            let sk = SubjectKey::new("forecastex.s3_key", key.clone());
-                            let url =
-                                format!("https://{}/{key}", catalog_sources::FORECASTEX_S3_HOST);
-                            let pr = PullReference::new("s3_object", "forecastex.s3_url", url);
-                            self.deduper
-                                .emit_subject_and_refs(&[sk], &[pr], &mut graph_deltas);
-                        }
-                        if list.is_truncated {
-                            if let Some(tok) = list.next_continuation_token {
-                                if request_target.is_empty() {
-                                    seq = SeqField::Unreadable;
-                                } else {
-                                    match target_with_query_updates(
-                                        request_target,
-                                        &[
-                                            ("list-type", "2".to_owned()),
-                                            ("continuation-token", tok),
-                                        ],
-                                    ) {
-                                        Ok(next) => next_cursor = Some(next),
-                                        Err(_) => seq = SeqField::Unreadable,
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(_) => seq = SeqField::Unreadable,
+        match aws_s3::listing(bytes) {
+            Ok(list) => {
+                for key in &list.keys {
+                    let sk = SubjectKey::new("forecastex.s3_key", key.clone());
+                    let url = format!("https://{}/{key}", catalog_sources::FORECASTEX_S3_HOST);
+                    let pr = PullReference::new("s3_object", "forecastex.s3_url", url);
+                    self.deduper
+                        .emit_subject_and_refs(&[sk], &[pr], &mut graph_deltas);
                 }
-                return FrameProjection {
-                    subscription_id: None,
-                    seq,
-                    subject_key: None,
-                    used_field_dependencies: Vec::new(),
-                    next_cursor,
-                    graph_deltas,
-                    ack_correlation_id: None,
-                };
-            }
-        }
-        match std::str::from_utf8(bytes) {
-            Ok(text) => {
-                let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-                if let Some(header_line) = lines.next() {
-                    match parse_csv_line(header_line) {
-                        Ok(headers) => {
-                            for line in lines {
-                                if let Ok(map) = csv_row_map(&headers, line) {
-                                    if let Ok(row) = project_forecastex_daily_price(&map) {
-                                        self.deduper.emit_subject_and_refs(
-                                            &row.subject_keys,
-                                            &[],
-                                            &mut graph_deltas,
-                                        );
-                                    } else if let Ok(row) = project_forecastex_pair(&map) {
-                                        self.deduper.emit_subject_and_refs(
-                                            &row.subject_keys,
-                                            &[],
-                                            &mut graph_deltas,
-                                        );
-                                    }
-                                }
-                            }
+                if let Some(tok) = list.next_continuation_token {
+                    if request_target.is_empty() {
+                        seq = SeqField::Unreadable;
+                    } else {
+                        match target_with_query_updates(
+                            request_target,
+                            &[
+                                ("list-type", "2".to_owned()),
+                                ("continuation-token", tok),
+                            ],
+                        ) {
+                            Ok(next) => next_cursor = Some(next),
+                            Err(_) => seq = SeqField::Unreadable,
                         }
-                        Err(_) => seq = SeqField::Unreadable,
                     }
-                } else {
-                    seq = SeqField::Unreadable;
                 }
             }
             Err(_) => seq = SeqField::Unreadable,

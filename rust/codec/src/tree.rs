@@ -300,7 +300,9 @@ pub(crate) enum JsonEvent {
     OpenArray,
     Key(String),
     Text(String),
-    Number(String),
+    /// A number token as written, and whether it is an integer: the grammar's `int` with no
+    /// `frac` and no `exp` part.
+    Number { raw: String, integer: bool },
     Flag(bool),
     Null,
     Close,
@@ -321,6 +323,11 @@ impl<'a> JsonScanner<'a> {
             pos: 0,
             reject_duplicate_keys,
         }
+    }
+
+    /// Whether the next token is `token`, compared whole: the next `token.len()` bytes are it.
+    fn next_is(&self, token: &[u8]) -> bool {
+        self.bytes.get(self.pos..self.pos + token.len()) == Some(token)
     }
 
     fn syntax(&self, msg: impl Into<String>) -> Refusal {
@@ -382,7 +389,7 @@ impl<'a> JsonScanner<'a> {
                         b'u' => {
                             let code = self.parse_hex4()?;
                             if (0xD800..=0xDBFF).contains(&code) {
-                                if !self.bytes[self.pos..].starts_with(b"\\u") {
+                                if !self.next_is(b"\\u") {
                                     return Err(self.syntax("lone high UTF-16 surrogate"));
                                 }
                                 self.pos += 2;
@@ -443,8 +450,9 @@ impl<'a> JsonScanner<'a> {
         Ok(acc)
     }
 
-    fn parse_number(&mut self) -> Result<String, Refusal> {
+    fn parse_number(&mut self) -> Result<(String, bool), Refusal> {
         let start = self.pos;
+        let mut integer = true;
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
@@ -464,6 +472,7 @@ impl<'a> JsonScanner<'a> {
             Some(_) | None => return Err(self.syntax("expected digit in JSON number")),
         }
         if self.peek() == Some(b'.') {
+            integer = false;
             self.pos += 1;
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
                 return Err(self.syntax("expected fractional digit after '.'"));
@@ -473,6 +482,7 @@ impl<'a> JsonScanner<'a> {
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
+            integer = false;
             self.pos += 1;
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
@@ -484,7 +494,7 @@ impl<'a> JsonScanner<'a> {
                 self.pos += 1;
             }
         }
-        Ok(self.src[start..self.pos].to_owned())
+        Ok((self.src[start..self.pos].to_owned(), integer))
     }
 
     fn scan(mut self) -> Result<Vec<JsonEvent>, Refusal> {
@@ -599,23 +609,24 @@ impl<'a> JsonScanner<'a> {
                     events.push(JsonEvent::Text(self.parse_string()?));
                     value_done = true;
                 }
-                Some(b't') if self.bytes[self.pos..].starts_with(b"true") => {
+                Some(b't') if self.next_is(b"true") => {
                     self.pos += 4;
                     events.push(JsonEvent::Flag(true));
                     value_done = true;
                 }
-                Some(b'f') if self.bytes[self.pos..].starts_with(b"false") => {
+                Some(b'f') if self.next_is(b"false") => {
                     self.pos += 5;
                     events.push(JsonEvent::Flag(false));
                     value_done = true;
                 }
-                Some(b'n') if self.bytes[self.pos..].starts_with(b"null") => {
+                Some(b'n') if self.next_is(b"null") => {
                     self.pos += 4;
                     events.push(JsonEvent::Null);
                     value_done = true;
                 }
                 Some(b'-' | b'0'..=b'9') => {
-                    events.push(JsonEvent::Number(self.parse_number()?));
+                    let (raw, integer) = self.parse_number()?;
+                    events.push(JsonEvent::Number { raw, integer });
                     value_done = true;
                 }
                 Some(other) => {
@@ -715,11 +726,11 @@ pub fn parse_json_node(bytes: &[u8]) -> Result<Node, Refusal> {
                     bytes: Text::of(s.into_bytes()),
                 },
             ),
-            JsonEvent::Number(n) => attach_node(
+            JsonEvent::Number { raw, .. } => attach_node(
                 &mut stack,
                 &mut root,
                 Node::Number {
-                    bytes: Text::of(n.into_bytes()),
+                    bytes: Text::of(raw.into_bytes()),
                 },
             ),
             JsonEvent::Flag(value) => attach_node(&mut stack, &mut root, Node::Flag { value }),

@@ -38,6 +38,9 @@ impl fmt::Display for JsonFault {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonNumber {
     raw: String,
+    /// Whether the token is the grammar's `int` alone, with no `frac` and no `exp` part, as the
+    /// scanner read it.
+    integer: bool,
 }
 
 impl JsonNumber {
@@ -48,7 +51,7 @@ impl JsonNumber {
 
     /// Exact integer parse as `u64` (refuses fractional, negative, exponent, or out-of-range tokens).
     pub fn to_u64(&self, field: &'static str) -> Result<u64, Refusal> {
-        if self.raw.contains('.') || self.raw.contains('e') || self.raw.contains('E') {
+        if !self.integer {
             return Err(Refusal::BadFieldType {
                 field,
                 expected: "u64 integer",
@@ -62,7 +65,7 @@ impl JsonNumber {
 
     /// Exact integer parse as `i64` (refuses fractional, exponent, or out-of-range tokens).
     pub fn to_i64(&self, field: &'static str) -> Result<i64, Refusal> {
-        if self.raw.contains('.') || self.raw.contains('e') || self.raw.contains('E') {
+        if !self.integer {
             return Err(Refusal::BadFieldType {
                 field,
                 expected: "i64 integer",
@@ -382,8 +385,12 @@ pub fn parse_value(bytes: &[u8]) -> Result<JsonValue, Refusal> {
                 }
             },
             JsonEvent::Text(s) => attach_value(&mut stack, &mut root, JsonValue::String(s))?,
-            JsonEvent::Number(raw) => {
-                attach_value(&mut stack, &mut root, JsonValue::Number(JsonNumber { raw }))?;
+            JsonEvent::Number { raw, integer } => {
+                attach_value(
+                    &mut stack,
+                    &mut root,
+                    JsonValue::Number(JsonNumber { raw, integer }),
+                )?;
             }
             JsonEvent::Flag(b) => attach_value(&mut stack, &mut root, JsonValue::Bool(b))?,
             JsonEvent::Null => attach_value(&mut stack, &mut root, JsonValue::Null)?,

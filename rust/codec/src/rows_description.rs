@@ -1,4 +1,5 @@
-//! Canonical JSON reader from `rows/establishes.json` (`schemaVersion: 6`) directly into
+//! Canonical JSON reader from a compiled catalog (`schemaVersion: 6`, such as
+//! `rows/compiled/pure.json`) directly into
 //! Lean-accepted [`exact::description`] types and validated [`exact::evidence::Descriptions`].
 //!
 //! Uses [`crate::tree::parse_json_node`] (one exact tree parser, zero floats, duplicate-key
@@ -33,7 +34,7 @@ use exact::tree::{held_under, Held, Member, Node, Segment};
 
 use crate::tree::parse_json_node;
 
-/// Failure reading, resolving, or compiling a v6 `establishes.json` description.
+/// Failure reading, resolving, or compiling a description of a v6 catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescriptionError {
     pub path: String,
@@ -87,7 +88,7 @@ pub struct GroupLabels {
     pub lists: Vec<GroupLabels>,
 }
 
-/// Metadata for one channel loaded from `rows/establishes.json`.
+/// Metadata for one channel of a loaded catalog.
 #[derive(Debug, Clone)]
 pub struct ChannelMeta {
     pub flow_kind: String,
@@ -101,7 +102,7 @@ pub struct ChannelMeta {
     pub http_exchange: bool,
 }
 
-/// Metadata for one row loaded from `rows/establishes.json`.
+/// Metadata for one row of a loaded catalog.
 #[derive(Debug, Clone)]
 pub struct RowMeta {
     pub row_id: String,
@@ -120,7 +121,7 @@ pub struct LoadedCatalog {
 }
 
 impl LoadedCatalog {
-    /// Parse `rows/establishes.json` (`schemaVersion: 6`) bytes, resolve every semantic binding
+    /// Parse a compiled catalog's (`schemaVersion: 6`) bytes, resolve every semantic binding
     /// label to its typed place, verify reachability, and validate the whole catalog through
     /// [`exact::evidence::in_force`].
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, DescriptionError> {

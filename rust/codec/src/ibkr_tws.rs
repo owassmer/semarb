@@ -794,16 +794,18 @@ pub fn decode_handshake(payload: &[u8]) -> Result<HandshakeReply, Refusal> {
     })
 }
 
+/// The fields of a TWS text unit. Each field is terminated by NUL, so what follows the last
+/// terminator is empty; a unit whose last field has no terminator is not of the grammar.
 fn split_nul_fields(payload: &[u8]) -> Result<Vec<&str>, Refusal> {
     let text = std::str::from_utf8(payload).map_err(|_| Refusal::InvalidUtf8)?;
-    let trimmed = match text.strip_suffix('\0') {
-        Some(t) => t,
-        None => text,
-    };
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
+    let mut fields: Vec<&str> = text.split('\0').collect();
+    match fields.pop() {
+        Some("") => Ok(fields),
+        Some(_) | None => Err(Refusal::BadFraming {
+            part: "tws_text_fields",
+            detail: "the last field has no NUL terminator".to_owned(),
+        }),
     }
-    Ok(trimmed.split('\0').collect())
 }
 
 /// Parse source instant from IBKR `TickString` (`tickType` 45/88 = Unix sec; 48/77 = RTVolume ms).
@@ -1705,9 +1707,6 @@ fn pb_as_f64(val: PbValue<'_>, field: &'static str) -> Result<f64, Refusal> {
 }
 
 fn is_handshake_payload(payload: &[u8]) -> Option<(u32, String)> {
-    if !payload.ends_with(b"\0") {
-        return None;
-    }
     let fields = match split_nul_fields(payload) {
         Ok(f) => f,
         Err(_) => return None,
@@ -1718,7 +1717,8 @@ fn is_handshake_payload(payload: &[u8]) -> Option<(u32, String)> {
     if fields[0].is_empty() || !fields[0].bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    if fields[1].len() < 15 || !fields[1].contains(' ') {
+    // The second field is the connection time, in the gateway's date-time grammar.
+    if crate::tree::slice_ibkr_datetime_node(fields[1]).is_err() {
         return None;
     }
     let server_version = match fields[0].parse::<u32>() {
