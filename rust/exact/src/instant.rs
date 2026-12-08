@@ -25,14 +25,18 @@
 //! - A month is 1 to 12, and a day is 1 to the days of that month.
 //! - An hour is 0 to 23, or 24 with a minute and a second of zero, which is the end of that day.
 //! - A minute is 0 to 59, of the time and of the offset alike.
-//! - A second is at least 0 and less than 60. One of 60 or more and less than 61 is a leap
-//!   second, which this scale of 86,400-second days cannot hold, and is refused as that.
+//! - A second is at least 0 and less than 60.
 //! - A date with no time of day reads as the first instant of that day.
+//! - The reading is a whole number of nanoseconds.
 //!
-//! Both readings are total, and every number in them is exact and of any size: a field that is
-//! out of its range, a leap second, or a reading that is not a whole number of nanoseconds is
-//! given as that. A reading gives nanoseconds only. The clock and the precision are the row's to
-//! state, and only this crate puts the three together.
+//! Each reading has two answers: the numbers are an instant of this scale, and this is it in
+//! nanoseconds; or they are not. Every number in a reading is exact and of any size. A reading
+//! gives nanoseconds only. The clock and the precision are the row's to state, and only this
+//! crate puts the three together.
+//!
+//! A leap second (a second of 60) and a reading finer than a nanosecond are real things a source
+//! may say. They are not instants of this scale, which counts 86,400 seconds to every day in
+//! whole nanoseconds, as `Schema.lean`'s does; holding them is a change to the scale.
 
 use crate::decimal::ten_to;
 use crate::name::Clock;
@@ -137,29 +141,18 @@ fn whole_nanoseconds(seconds: &Q) -> Option<Int> {
     }
 }
 
-/// What a count from the Unix epoch is, as nanoseconds.
-#[derive(Clone, PartialEq, Eq)]
-pub enum Counted {
-    /// An instant, this many nanoseconds from the epoch.
-    At { ns: Int },
-    /// The count times the step is not a whole number of nanoseconds.
-    NotWhole,
-}
-
-/// A count of `step`s from the Unix epoch, as nanoseconds.
-pub fn counted(count: &Q, step: &Precision) -> Counted {
+/// A count of `step`s from the Unix epoch, as nanoseconds, where that is a whole number of them.
+pub fn counted(count: &Q, step: &Precision) -> Option<Int> {
     match count.scaled(Sign::Pos, &PosQ::whole(step.step_ns.clone())) {
-        Q::Zero => Counted::At { ns: Int::Zero },
+        Q::Zero => Some(Int::Zero),
         Q::Of { sign, size } => {
             if size.denom().is_one() {
-                Counted::At {
-                    ns: Int::Of {
-                        sign,
-                        mag: size.numer().clone(),
-                    },
-                }
+                Some(Int::Of {
+                    sign,
+                    mag: size.numer().clone(),
+                })
             } else {
-                Counted::NotWhole
+                None
             }
         }
     }
@@ -197,31 +190,6 @@ pub enum Offset {
     Ahead { hours: Mag, minutes: Mag },
     /// It is behind universal time by this much.
     Behind { hours: Mag, minutes: Mag },
-}
-
-/// A field of a date or a time that has a range.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Field {
-    Month,
-    Day,
-    Hour,
-    Minute,
-    Second,
-    OffsetMinutes,
-}
-
-/// What a date, a time and an offset are, as nanoseconds.
-#[derive(Clone, PartialEq, Eq)]
-pub enum Civil {
-    /// An instant, this many nanoseconds from the epoch.
-    At { ns: Int },
-    /// A field is outside its range: the first that is, of month, day, hour, minute, second and
-    /// the offset's minutes.
-    OutOfRange { field: Field },
-    /// The second is 60 or more and less than 61.
-    LeapSecond,
-    /// The instant is not a whole number of nanoseconds.
-    TooFine,
 }
 
 // A test of a field below is bound to a name before it is combined with another, and `both`
@@ -425,85 +393,52 @@ fn shift(offset: &Offset) -> Option<Shift> {
     }
 }
 
-/// A time of day as seconds from the day's start, or the field that is out of its range, or that
-/// its second is a leap second. A leap second is told apart here and refused by the caller after
-/// every range is checked.
-enum Clocked {
-    Seconds { seconds: Q, leap_second: bool },
-    OutOfRange { field: Field },
-}
-
-fn clocked(time: &Time) -> Clocked {
+/// A time of day as seconds from the day's start, where each of its numbers is in its range.
+fn clocked(time: &Time) -> Option<Q> {
     match time {
-        Time::StartOfDay => Clocked::Seconds {
-            seconds: Q::zero(),
-            leap_second: false,
-        },
+        Time::StartOfDay => Some(Q::zero()),
         Time::At { time } => {
             let hour_of_a_day = is_at_most(&time.hour, 23);
             let hour_is_24 = is_word(&time.hour, 24);
             let no_minute = time.minute.is_zero();
             let no_second = time.second.is_zero();
             let end_of_day = both(hour_is_24, both(no_minute, no_second));
-            if !either(hour_of_a_day, end_of_day) {
-                return Clocked::OutOfRange { field: Field::Hour };
-            }
+            let hour_in_range = either(hour_of_a_day, end_of_day);
             let minute_of_an_hour = is_at_most(&time.minute, 59);
-            if !minute_of_an_hour {
-                return Clocked::OutOfRange {
-                    field: Field::Minute,
-                };
-            }
             let not_negative = !time.second.is_negative();
-            let under_sixty_one = is_under(&time.second, 61);
-            if !both(not_negative, under_sixty_one) {
-                return Clocked::OutOfRange {
-                    field: Field::Second,
-                };
-            }
-            let leap_second = !is_under(&time.second, 60);
-            let seconds = natural(&time.hour.mul(&of_word(3600)))
-                .add(&natural(&time.minute.mul(&of_word(60))))
-                .add(&time.second);
-            Clocked::Seconds {
-                seconds,
-                leap_second,
+            let under_sixty = is_under(&time.second, 60);
+            let second_of_a_minute = both(not_negative, under_sixty);
+            if both(hour_in_range, both(minute_of_an_hour, second_of_a_minute)) {
+                Some(
+                    natural(&time.hour.mul(&of_word(3600)))
+                        .add(&natural(&time.minute.mul(&of_word(60))))
+                        .add(&time.second),
+                )
+            } else {
+                None
             }
         }
     }
 }
 
-/// The instant a date, a time and an offset denote, as nanoseconds from the Unix epoch.
-pub fn civil(date: &Date, time: &Time, offset: &Offset) -> Civil {
+/// The instant a date, a time and an offset denote, as nanoseconds from the Unix epoch, where
+/// they denote one.
+pub fn civil(date: &Date, time: &Time, offset: &Offset) -> Option<Int> {
     let of_month = match month(&date.month, is_leap(&date.year)) {
         Some(of_month) => of_month,
-        None => {
-            return Civil::OutOfRange {
-                field: Field::Month,
-            }
-        }
+        None => return None,
     };
     if !is_one_to(&date.day, of_month.days) {
-        return Civil::OutOfRange { field: Field::Day };
+        return None;
     }
-    let (seconds_of_day, leap_second) = match clocked(time) {
-        Clocked::Seconds {
-            seconds,
-            leap_second,
-        } => (seconds, leap_second),
-        Clocked::OutOfRange { field } => return Civil::OutOfRange { field },
+    let seconds_of_day = match clocked(time) {
+        Some(seconds) => seconds,
+        None => return None,
     };
     let shift = match shift(offset) {
         Some(shift) => shift,
-        None => {
-            return Civil::OutOfRange {
-                field: Field::OffsetMinutes,
-            }
-        }
+        None => return None,
     };
-    if leap_second {
-        return Civil::LeapSecond;
-    }
 
     // The instant is what is counted towards it less what is counted away, in seconds: the days
     // at 86,400 seconds each, the time of day, and the offset on the side it belongs to.
@@ -511,10 +446,7 @@ pub fn civil(date: &Date, time: &Time, offset: &Offset) -> Civil {
     let day_seconds = of_word(86_400);
     let towards = natural(&days.towards.mul(&day_seconds).add(&shift.towards)).add(&seconds_of_day);
     let away = natural(&days.away.mul(&day_seconds).add(&shift.away));
-    match whole_nanoseconds(&towards.sub(&away)) {
-        Some(ns) => Civil::At { ns },
-        None => Civil::TooFine,
-    }
+    whole_nanoseconds(&towards.sub(&away))
 }
 
 #[cfg(test)]

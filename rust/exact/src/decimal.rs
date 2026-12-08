@@ -24,10 +24,11 @@
 //! memory in proportion to the token; an exponent does not, so the reader holds a token to what
 //! the row says its source writes.
 //!
-//! The reading is total. Bytes that are not a numeral give `Malformed` with the
-//! position of the first byte that cannot stand there (the length, when the bytes stop too soon);
-//! where the source writes no exponents, an exponent's mark is such a byte. A number whose
-//! exponent is past the greatest the row states gives `Beyond`.
+//! The reading has two answers: the bytes are a numeral their source writes, and this is its
+//! value; or they are not. A token is not one where its bytes are no numeral (an exponent's mark
+//! is no part of one from a source that writes no exponents), and where its exponent is past
+//! the greatest its source writes. Which of these, and at which byte, is plain from the bytes
+//! to whoever repairs the row or the codec that sent them here; nothing here holds it.
 
 use crate::num::{Mag, PosMag, PosQ, Sign, Q};
 
@@ -38,17 +39,6 @@ pub enum Exponents {
     None,
     /// Any up to this, either way.
     UpTo { greatest: usize },
-}
-
-/// What the bytes of a number token are.
-#[derive(Clone, PartialEq, Eq)]
-pub enum Decimal {
-    /// A number, with the rational it denotes.
-    Value { value: Q },
-    /// Not a number: `at` is the first position at which the grammar fails.
-    Malformed { at: usize },
-    /// A number whose exponent is past the greatest its source writes.
-    Beyond,
 }
 
 /// A decimal digit, as a word for a magnitude and as a count for an exponent. Both are written
@@ -197,8 +187,9 @@ fn exponent_digits(bytes: &[u8], start: usize, greatest: usize) -> Exponent {
     }
 }
 
-/// The rational a number token's bytes denote, from a source that writes these exponents.
-pub fn read(bytes: &[u8], exponents: Exponents) -> Decimal {
+/// The rational a number token's bytes denote, where they are a numeral of a source that writes
+/// these exponents.
+pub fn read(bytes: &[u8], exponents: Exponents) -> Option<Q> {
     let mut at: usize = 0;
     let mut sign = Sign::Pos;
     if at < bytes.len() && bytes[at] == 43 {
@@ -221,9 +212,9 @@ pub fn read(bytes: &[u8], exponents: Exponents) -> Decimal {
         digits = fraction.digits;
         at = fraction.end;
     }
-    // One digit at least: where there is none, a digit was wanted here.
+    // One digit at least.
     if digit_count == 0 {
-        return Decimal::Malformed { at };
+        return None;
     }
 
     // exp: e or E, an optional sign, and one digit at least, where the source writes one.
@@ -231,7 +222,7 @@ pub fn read(bytes: &[u8], exponents: Exponents) -> Decimal {
     let mut extent = Extent::Within { value: 0 };
     if at < bytes.len() && (bytes[at] == 101 || bytes[at] == 69) {
         match exponents {
-            Exponents::None => return Decimal::Malformed { at },
+            Exponents::None => return None,
             Exponents::UpTo { greatest } => {
                 at += 1;
                 if at < bytes.len() && bytes[at] == 43 {
@@ -242,7 +233,7 @@ pub fn read(bytes: &[u8], exponents: Exponents) -> Decimal {
                 }
                 let read = exponent_digits(bytes, at, greatest);
                 if read.count == 0 {
-                    return Decimal::Malformed { at };
+                    return None;
                 }
                 extent = read.extent;
                 at = read.end;
@@ -251,24 +242,20 @@ pub fn read(bytes: &[u8], exponents: Exponents) -> Decimal {
     }
 
     if at < bytes.len() {
-        return Decimal::Malformed { at };
+        return None;
     }
 
     // The digits as one integer, over ten to the number of fraction digits, then by ten to the
     // exponent one way or the other.
     match extent {
-        Extent::Past => Decimal::Beyond,
+        Extent::Past => None,
         Extent::Within { value: exponent } => {
             let before_exponent = Q::from_ratio(sign, digits, ten_to(fraction_count));
             let by = PosQ::whole(ten_to(exponent));
             if exponent_up {
-                Decimal::Value {
-                    value: before_exponent.scaled(Sign::Pos, &by),
-                }
+                Some(before_exponent.scaled(Sign::Pos, &by))
             } else {
-                Decimal::Value {
-                    value: before_exponent.over(Sign::Pos, &by),
-                }
+                Some(before_exponent.over(Sign::Pos, &by))
             }
         }
     }

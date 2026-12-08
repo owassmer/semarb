@@ -1,7 +1,7 @@
-//! Claims about the tree of a frame: what reading a path gives.
+//! Claims about the tree of a frame: where a path leads, and how often an object holds a key.
 
 use exact::text::Text;
-use exact::tree::{Member, Node, Reading, Segment};
+use exact::tree::{held_under, Held, Member, Node, Segment};
 
 fn held(text: &str) -> Text {
     Text::from_bytes(text.as_bytes())
@@ -14,12 +14,6 @@ fn text(value: &str) -> Node {
 fn number(digits: &str) -> Node {
     Node::Number {
         bytes: held(digits),
-    }
-}
-
-fn refused(reason: &str) -> Node {
-    Node::Refused {
-        reason: held(reason),
     }
 }
 
@@ -47,27 +41,13 @@ fn p(position: usize) -> Segment {
     Segment::Position { position }
 }
 
-/// The bytes at a path, where it gives a text or number token.
+/// The bytes at a path, where it leads to a text or number token.
 fn bytes_at<'a>(tree: &'a Node, path: &[Segment]) -> &'a [u8] {
-    match tree.read(path) {
-        Reading::Node {
-            node: Node::Text { bytes } | Node::Number { bytes },
-        } => bytes.bytes(),
-        Reading::Node { .. } => panic!("the node is not a text or a number"),
-        Reading::Absent | Reading::Refused | Reading::Misplaced => panic!("the path gave no node"),
+    match tree.follow(path) {
+        Some(Node::Text { bytes } | Node::Number { bytes }) => bytes.bytes(),
+        Some(_) => panic!("the node is not a text or a number"),
+        None => panic!("the path led nowhere"),
     }
-}
-
-fn is_absent(reading: Reading<'_>) -> bool {
-    matches!(reading, Reading::Absent)
-}
-
-fn is_refused(reading: Reading<'_>) -> bool {
-    matches!(reading, Reading::Refused)
-}
-
-fn is_misplaced(reading: Reading<'_>) -> bool {
-    matches!(reading, Reading::Misplaced)
 }
 
 /// A book snapshot as Kalshi sends one, with no levels on the other side.
@@ -94,7 +74,7 @@ fn snapshot() -> Node {
 }
 
 #[test]
-fn a_path_gives_the_node_it_names() {
+fn a_path_leads_to_the_node_it_names() {
     let tree = snapshot();
     assert_eq!(bytes_at(&tree, &[k("type")]), b"orderbook_snapshot");
     assert_eq!(
@@ -105,10 +85,10 @@ fn a_path_gives_the_node_it_names() {
         bytes_at(&tree, &[k("msg"), k("yes_dollars_fp"), p(1), p(1)]),
         b"3.50"
     );
-    let Reading::Node { node } = tree.read(&[]) else {
-        panic!("the empty path gives the node itself");
-    };
-    assert!(core::ptr::eq(node, &tree));
+    let itself = tree
+        .follow(&[])
+        .expect("the empty path leads to the node itself");
+    assert!(core::ptr::eq(itself, &tree));
 }
 
 /// What was written is what is kept: `12.00` is not `12`, and a number token is not a text one.
@@ -119,82 +99,68 @@ fn a_number_is_kept_as_written() {
         bytes_at(&tree, &[k("msg"), k("yes_dollars_fp"), p(0), p(1)]),
         b"12.00"
     );
-    assert!(
-        matches!(tree.read(&[k("sid")]), Reading::Node { node: Node::Number { bytes } } if bytes.is(b"7"))
-    );
-    assert!(matches!(
-        tree.read(&[k("type")]),
-        Reading::Node {
-            node: Node::Text { .. }
-        }
-    ));
+    assert!(matches!(tree.follow(&[k("sid")]), Some(Node::Number { bytes }) if bytes.is(b"7")));
+    assert!(matches!(tree.follow(&[k("type")]), Some(Node::Text { .. })));
 }
 
+/// A path leads to a node or it does not: a key that is not held, a position past the end, and a
+/// segment of the wrong kind for the node it meets all lead nowhere.
 #[test]
-fn what_is_not_there_is_absent() {
+fn a_path_that_cannot_be_followed_leads_nowhere() {
     let tree = snapshot();
-    assert!(is_absent(tree.read(&[k("msg"), k("no_dollars_fp")])));
-    assert!(is_absent(tree.read(&[k("msg"), k("yes_dollars_fp"), p(2)])));
-    assert!(is_absent(tree.read(&[k("msg"), k("no_dollars_fp"), p(0)])));
-    assert!(is_absent(tree.read(&[k("")])));
+    assert!(tree.follow(&[k("msg"), k("no_dollars_fp")]).is_none());
+    assert!(tree
+        .follow(&[k("msg"), k("yes_dollars_fp"), p(2)])
+        .is_none());
+    assert!(tree.follow(&[k("")]).is_none());
+    assert!(tree
+        .follow(&[k("msg"), k("market_ticker"), k("x")])
+        .is_none());
+    assert!(tree.follow(&[k("sid"), p(0)]).is_none());
+    assert!(tree.follow(&[k("msg"), p(0)]).is_none());
+    assert!(tree
+        .follow(&[k("msg"), k("yes_dollars_fp"), k("a")])
+        .is_none());
+    assert!(tree.follow(&[p(0)]).is_none());
 }
 
 /// A key is not a prefix of a key, nor a key in another case.
 #[test]
 fn a_key_is_its_bytes_whole() {
     let tree = snapshot();
-    assert!(is_absent(tree.read(&[k("typ")])));
-    assert!(is_absent(tree.read(&[k("types")])));
-    assert!(is_absent(tree.read(&[k("Type")])));
+    assert!(tree.follow(&[k("typ")]).is_none());
+    assert!(tree.follow(&[k("types")]).is_none());
+    assert!(tree.follow(&[k("Type")]).is_none());
 }
 
+/// A frame may hold a key twice, and the tree keeps what was written. How often is said as it
+/// is, and a path does not lead through such a key to either value.
 #[test]
-fn a_segment_of_the_wrong_kind_is_misplaced() {
-    let tree = snapshot();
-    assert!(is_misplaced(tree.read(&[
-        k("msg"),
-        k("market_ticker"),
-        k("x")
-    ])));
-    assert!(is_misplaced(tree.read(&[k("sid"), p(0)])));
-    assert!(is_misplaced(tree.read(&[k("msg"), p(0)])));
-    assert!(is_misplaced(tree.read(&[
-        k("msg"),
-        k("yes_dollars_fp"),
-        k("a")
-    ])));
-    assert!(is_misplaced(tree.read(&[p(0)])));
-}
-
-#[test]
-fn a_refused_part_is_refused_and_the_rest_stands() {
-    let tree = object(vec![
-        ("a", refused("not UTF-8")),
-        ("b", object(vec![("c", number("1"))])),
-    ]);
-    assert!(is_refused(tree.read(&[k("a")])));
-    assert!(is_refused(tree.read(&[k("a"), k("x")])));
-    assert!(is_refused(tree.read(&[k("a"), p(0)])));
-    assert_eq!(bytes_at(&tree, &[k("b"), k("c")]), b"1");
-    assert!(is_refused(refused("the whole frame").read(&[])));
-}
-
-/// A frame that holds one key twice does not have one value under it.
-#[test]
-fn a_key_held_twice_is_refused() {
+fn how_often_an_object_holds_a_key() {
     let tree = object(vec![
         ("k", number("1")),
         ("other", number("3")),
         ("k", number("2")),
     ]);
-    assert!(is_refused(tree.read(&[k("k")])));
+    let Node::Object { members } = &tree else {
+        panic!("the tree is an object");
+    };
+    assert!(matches!(held_under(members, b"k"), Held::Twice));
+    assert!(
+        matches!(held_under(members, b"other"), Held::Once { value: Node::Number { bytes } } if bytes.is(b"3"))
+    );
+    assert!(matches!(held_under(members, b"missing"), Held::Never));
+    assert!(tree.follow(&[k("k")]).is_none());
     assert_eq!(bytes_at(&tree, &[k("other")]), b"3");
     let thrice = object(vec![
         ("k", number("1")),
         ("k", number("2")),
         ("k", number("3")),
     ]);
-    assert!(is_refused(thrice.read(&[k("k")])));
+    let Node::Object { members } = &thrice else {
+        panic!("the tree is an object");
+    };
+    assert!(matches!(held_under(members, b"k"), Held::Twice));
 }
 
 #[test]
@@ -206,30 +172,23 @@ fn null_and_flags_are_tokens_and_empty_containers_have_no_children() {
         ("object", object(vec![])),
         ("array", array(vec![])),
     ]);
+    assert!(matches!(tree.follow(&[k("nothing")]), Some(Node::Null)));
     assert!(matches!(
-        tree.read(&[k("nothing")]),
-        Reading::Node { node: Node::Null }
+        tree.follow(&[k("yes")]),
+        Some(Node::Flag { value: true })
     ));
     assert!(matches!(
-        tree.read(&[k("yes")]),
-        Reading::Node {
-            node: Node::Flag { value: true }
-        }
+        tree.follow(&[k("no")]),
+        Some(Node::Flag { value: false })
     ));
-    assert!(matches!(
-        tree.read(&[k("no")]),
-        Reading::Node {
-            node: Node::Flag { value: false }
-        }
-    ));
-    assert!(is_absent(tree.read(&[k("object"), k("x")])));
-    assert!(is_absent(tree.read(&[k("array"), p(0)])));
-    assert!(is_misplaced(tree.read(&[k("nothing"), k("x")])));
+    assert!(tree.follow(&[k("object"), k("x")]).is_none());
+    assert!(tree.follow(&[k("array"), p(0)]).is_none());
+    assert!(tree.follow(&[k("nothing"), k("x")]).is_none());
 }
 
 /// Two events in one frame, each with its own updates: nothing assumes there is one.
 #[test]
-fn nested_arrays_are_read_by_position_at_each_depth() {
+fn nested_arrays_are_followed_by_position_at_each_depth() {
     let update = |side: &str, price: &str| {
         object(vec![
             ("side", text(side)),
@@ -269,18 +228,15 @@ fn nested_arrays_are_read_by_position_at_each_depth() {
         ),
         b"3"
     );
-    assert!(is_absent(tree.read(&[
-        k("events"),
-        p(1),
-        k("updates"),
-        p(1)
-    ])));
-    assert!(is_absent(tree.read(&[k("events"), p(2)])));
+    assert!(tree
+        .follow(&[k("events"), p(1), k("updates"), p(1)])
+        .is_none());
+    assert!(tree.follow(&[k("events"), p(2)]).is_none());
 
-    // A path is read from a node inside the tree, as a group's element is.
-    let Reading::Node { node: second } = tree.read(&[k("events"), p(1)]) else {
-        panic!("the second event is there");
-    };
+    // A path is followed from a node inside the tree, as a list's element is.
+    let second = tree
+        .follow(&[k("events"), p(1)])
+        .expect("the second event is there");
     assert_eq!(bytes_at(second, &[k("updates"), p(0), k("side")]), b"bid");
 }
 
@@ -288,5 +244,5 @@ fn nested_arrays_are_read_by_position_at_each_depth() {
 fn a_token_alone_is_a_tree() {
     let tree = number("5");
     assert_eq!(bytes_at(&tree, &[]), b"5");
-    assert!(is_misplaced(tree.read(&[k("a")])));
+    assert!(tree.follow(&[k("a")]).is_none());
 }

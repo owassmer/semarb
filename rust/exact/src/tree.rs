@@ -8,29 +8,23 @@
 //! - an **object**: its members in the order written, each a key and a node;
 //! - an **array**: nodes in order;
 //! - a token: **text** (bytes), a **number** (its bytes as written; `decimal` reads their value
-//!   where it is wanted), a **flag**, or **null**;
-//! - **refused**: a part the codec could not read, with the codec's reason. The rest of the tree
-//!   stands.
+//!   where it is wanted), a **flag**, or **null**.
 //!
 //! A codec for a format that is not JSON gives the same tree: a number from a binary field
 //! written out as its exact decimal, a positional field as an element of an array, a response's
 //! status and headers as nodes like any other.
 //!
+//! **The tree is of the whole frame.** A codec gives the tree of the frame, or says the frame is
+//! not of its grammar. There is no node that stands for a part that was not read: a frame read in
+//! part is a frame the desk's description does not describe, and no value here says otherwise.
+//!
 //! The type is the definition, so every value of it is a tree and a codec builds one as a value.
 //! There is no handle into a tree other than a borrow of one of its nodes.
 //!
-//! A **path** is a list of segments, each a key or a position in an array. Reading a path from a
-//! node gives exactly one of:
-//!
-//! | Result | When |
-//! |---|---|
-//! | a node | every segment resolves, and the node it ends at is not refused |
-//! | absent | a key is not in its object, or a position is past its array's end |
-//! | refused | the walk meets or ends at a refused node, or a key that its object holds twice |
-//! | misplaced | a key meets a node that is not an object, or a position one that is not an array |
-//!
-//! An object may hold a key twice, since a frame may. A path through that key reads as refused,
-//! so neither a codec nor a row chooses which of two values is read.
+//! An object holds its members as written, so it may hold a key twice, since a frame may. This
+//! module says how often an object holds a key (`held_under`) and where a path leads (`follow`).
+//! Whether a frame is the message a row describes is `evidence`'s one question, and a key held
+//! twice is among the ways it is not.
 
 use alloc::vec::Vec;
 
@@ -44,7 +38,6 @@ pub enum Node {
     Number { bytes: Text },
     Flag { value: bool },
     Null,
-    Refused { reason: Text },
 }
 
 /// One member of an object: a key as written, and what it holds.
@@ -54,108 +47,98 @@ pub struct Member {
 }
 
 /// One step of a path.
+#[derive(Clone)]
 pub enum Segment {
     Key { name: Text },
     Position { position: usize },
 }
 
-/// What reading a path gives.
-pub enum Reading<'a> {
-    Node { node: &'a Node },
-    Absent,
-    Refused,
-    Misplaced,
+/// How often an object holds a key: never, once (and what it holds there), or more.
+pub enum Held<'a> {
+    Never,
+    Once { value: &'a Node },
+    Twice,
 }
 
-/// How often an object holds a key: never, once (at this place among its members), or more.
-enum Held {
+/// How often a key has been met among an object's members, and where the first time.
+enum Met {
     Never,
     Once { place: usize },
     Twice,
 }
 
 /// One more member seen, which is or is not under the key looked for.
-fn seen(held: Held, place: usize, under: bool) -> Held {
+fn seen(met: Met, place: usize, under: bool) -> Met {
     if under {
-        match held {
-            Held::Never => Held::Once { place },
-            Held::Once { place: _ } | Held::Twice => Held::Twice,
+        match met {
+            Met::Never => Met::Once { place },
+            Met::Once { place: _ } | Met::Twice => Met::Twice,
         }
     } else {
-        held
+        met
     }
 }
 
-fn held_under(members: &[Member], name: &[u8]) -> Held {
-    let mut held = Held::Never;
+/// How often these members hold `key`.
+pub fn held_under<'a>(members: &'a [Member], key: &[u8]) -> Held<'a> {
+    let mut met = Met::Never;
     let mut i: usize = 0;
     while i < members.len() {
-        let under = members[i].key.is(name);
-        held = seen(held, i, under);
+        let under = members[i].key.is(key);
+        met = seen(met, i, under);
         i += 1;
     }
-    held
+    match met {
+        Met::Never => Held::Never,
+        Met::Once { place } => Held::Once {
+            value: &members[place].value,
+        },
+        Met::Twice => Held::Twice,
+    }
 }
 
 impl Node {
-    /// What reading `path` from this node gives.
-    pub fn read(&self, path: &[Segment]) -> Reading<'_> {
-        self.read_onward(path, 0)
+    /// The node `path` leads to from this one, where it leads to one: each key is of an object
+    /// that holds it once, and each position is within an array.
+    pub fn follow(&self, path: &[Segment]) -> Option<&Node> {
+        self.follow_onward(path, 0)
     }
 
-    /// What reading `path` from its segment `done` on gives, from this node.
-    fn read_onward(&self, path: &[Segment], done: usize) -> Reading<'_> {
+    fn follow_onward(&self, path: &[Segment], done: usize) -> Option<&Node> {
         if done < path.len() {
             match self.step(&path[done]) {
-                Reading::Node { node } => node.read_onward(path, done + 1),
-                Reading::Absent => Reading::Absent,
-                Reading::Refused => Reading::Refused,
-                Reading::Misplaced => Reading::Misplaced,
+                Some(node) => node.follow_onward(path, done + 1),
+                None => None,
             }
         } else {
-            match self {
-                Node::Refused { reason: _ } => Reading::Refused,
-                Node::Object { members: _ }
-                | Node::Array { items: _ }
-                | Node::Text { bytes: _ }
-                | Node::Number { bytes: _ }
-                | Node::Flag { value: _ }
-                | Node::Null => Reading::Node { node: self },
-            }
+            Some(self)
         }
     }
 
-    /// What one segment names from this node. The node it gives may itself be refused; that is
-    /// read where the path goes on from it or ends at it.
-    fn step(&self, segment: &Segment) -> Reading<'_> {
+    /// The node one segment leads to from this one.
+    fn step(&self, segment: &Segment) -> Option<&Node> {
         match self {
-            Node::Refused { reason: _ } => Reading::Refused,
             Node::Object { members } => match segment {
                 Segment::Key { name } => match held_under(members, name.bytes()) {
-                    Held::Once { place } => Reading::Node {
-                        node: &members[place].value,
-                    },
-                    Held::Never => Reading::Absent,
-                    Held::Twice => Reading::Refused,
+                    Held::Once { value } => Some(value),
+                    Held::Never | Held::Twice => None,
                 },
-                Segment::Position { position: _ } => Reading::Misplaced,
+                Segment::Position { position: _ } => None,
             },
             Node::Array { items } => match segment {
                 Segment::Position { position } => {
                     if *position < items.len() {
-                        Reading::Node {
-                            node: &items[*position],
-                        }
+                        Some(&items[*position])
                     } else {
-                        Reading::Absent
+                        None
                     }
                 }
-                Segment::Key { name: _ } => Reading::Misplaced,
+                Segment::Key { name: _ } => None,
             },
             Node::Text { bytes: _ }
             | Node::Number { bytes: _ }
             | Node::Flag { value: _ }
-            | Node::Null => Reading::Misplaced,
+            | Node::Null => None,
         }
     }
 }

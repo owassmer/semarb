@@ -3,10 +3,8 @@
 //! that walks the calendar a year and a month at a time, either way from 1970, where the reader
 //! counts days in closed form.
 
-use exact::decimal::{read, Decimal, Exponents};
-use exact::instant::{
-    civil, counted, Civil, Counted, Date, Field, Offset, Precision, Time, TimeOfDay,
-};
+use exact::decimal::{read, Exponents};
+use exact::instant::{civil, counted, Date, Offset, Precision, Time, TimeOfDay};
 use exact::num::{Int, Mag, PosMag, Sign, Q};
 
 fn leap(year: i128) -> bool {
@@ -58,8 +56,8 @@ fn whole(ns: i128) -> Int {
 
 fn number(text: &str) -> Q {
     match read(text.as_bytes(), Exponents::None) {
-        Decimal::Value { value } => value,
-        Decimal::Malformed { .. } | Decimal::Beyond => panic!("{text:?} is not a number"),
+        Some(value) => value,
+        None => panic!("{text:?} is not a number"),
     }
 }
 
@@ -102,10 +100,8 @@ fn behind(hours: u64, minutes: u64) -> Offset {
 
 fn at(date: &Date, time: &Time, offset: &Offset) -> Int {
     match civil(date, time, offset) {
-        Civil::At { ns } => ns,
-        Civil::OutOfRange { .. } => panic!("a field was out of range"),
-        Civil::LeapSecond => panic!("it was read as a leap second"),
-        Civil::TooFine => panic!("it was read as too fine"),
+        Some(ns) => ns,
+        None => panic!("the fields were not read as an instant"),
     }
 }
 
@@ -117,13 +113,9 @@ fn utc(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: &str) ->
     )
 }
 
-fn out_of_range(date: &Date, time: &Time, offset: &Offset) -> Field {
-    match civil(date, time, offset) {
-        Civil::OutOfRange { field } => field,
-        Civil::At { .. } | Civil::LeapSecond | Civil::TooFine => {
-            panic!("no field was out of range")
-        }
-    }
+/// These fields are no instant of the scale.
+fn no_instant(date: &Date, time: &Time, offset: &Offset) -> bool {
+    civil(date, time, offset).is_none()
 }
 
 fn step(step_ns: u64) -> Precision {
@@ -278,41 +270,50 @@ fn the_end_of_a_day_is_the_start_of_the_next() {
     assert!(utc(2026, 12, 31, 24, 0, "0.000") == utc(2027, 1, 1, 0, 0, "0"));
     assert!(utc(2024, 2, 28, 24, 0, "0") == utc(2024, 2, 29, 0, 0, "0"));
     let day = date(2026, 12, 7);
-    assert!(out_of_range(&day, &time(24, 0, "0.5"), &Offset::Universal) == Field::Hour);
-    assert!(out_of_range(&day, &time(24, 30, "0"), &Offset::Universal) == Field::Hour);
-    assert!(out_of_range(&day, &time(25, 0, "0"), &Offset::Universal) == Field::Hour);
+    assert!(no_instant(&day, &time(24, 0, "0.5"), &Offset::Universal));
+    assert!(no_instant(&day, &time(24, 30, "0"), &Offset::Universal));
+    assert!(no_instant(&day, &time(25, 0, "0"), &Offset::Universal));
 }
 
+/// Each field has its range, and numbers with one of them outside it are no instant. Each case
+/// here has one field outside its range and every other within, beside a case that differs in
+/// that field alone and is an instant.
 #[test]
-fn a_field_out_of_its_range_is_named() {
+fn numbers_with_a_field_outside_its_range_are_no_instant() {
     let noon = time(12, 0, "0");
     let universal = Offset::Universal;
-    assert!(out_of_range(&date(2026, 0, 7), &noon, &universal) == Field::Month);
-    assert!(out_of_range(&date(2026, 13, 7), &noon, &universal) == Field::Month);
-    assert!(out_of_range(&date(2026, 12, 0), &noon, &universal) == Field::Day);
-    assert!(out_of_range(&date(2026, 12, 32), &noon, &universal) == Field::Day);
-    assert!(out_of_range(&date(2026, 4, 31), &noon, &universal) == Field::Day);
-    assert!(out_of_range(&date(2026, 2, 29), &noon, &universal) == Field::Day);
-    assert!(out_of_range(&date(2100, 2, 29), &noon, &universal) == Field::Day);
-    assert!(out_of_range(&date(2024, 2, 30), &noon, &universal) == Field::Day);
+    assert!(civil(&date(2026, 12, 7), &noon, &universal).is_some());
+    assert!(no_instant(&date(2026, 0, 7), &noon, &universal));
+    assert!(no_instant(&date(2026, 13, 7), &noon, &universal));
+    assert!(no_instant(&date(2026, 12, 0), &noon, &universal));
+    assert!(no_instant(&date(2026, 12, 32), &noon, &universal));
+    assert!(civil(&date(2026, 4, 30), &noon, &universal).is_some());
+    assert!(no_instant(&date(2026, 4, 31), &noon, &universal));
+    assert!(civil(&date(2026, 2, 28), &noon, &universal).is_some());
+    assert!(no_instant(&date(2026, 2, 29), &noon, &universal));
+    assert!(no_instant(&date(2100, 2, 29), &noon, &universal));
+    assert!(civil(&date(2024, 2, 29), &noon, &universal).is_some());
+    assert!(no_instant(&date(2024, 2, 30), &noon, &universal));
     let day = date(2026, 12, 7);
-    assert!(out_of_range(&day, &time(12, 60, "0"), &universal) == Field::Minute);
-    assert!(out_of_range(&day, &time(12, 0, "61"), &universal) == Field::Second);
-    assert!(out_of_range(&day, &time(12, 0, "61.5"), &universal) == Field::Second);
-    assert!(out_of_range(&day, &time(12, 0, "-1"), &universal) == Field::Second);
-    assert!(out_of_range(&day, &time(12, 0, "-0.000000001"), &universal) == Field::Second);
-    assert!(out_of_range(&day, &noon, &ahead(5, 60)) == Field::OffsetMinutes);
-    assert!(out_of_range(&day, &noon, &behind(0, 60)) == Field::OffsetMinutes);
+    assert!(civil(&day, &time(12, 59, "0"), &universal).is_some());
+    assert!(no_instant(&day, &time(12, 60, "0"), &universal));
+    assert!(civil(&day, &time(12, 0, "59.999999999"), &universal).is_some());
+    assert!(no_instant(&day, &time(12, 0, "61"), &universal));
+    assert!(no_instant(&day, &time(12, 0, "-1"), &universal));
+    assert!(no_instant(&day, &time(12, 0, "-0.000000001"), &universal));
+    assert!(civil(&day, &noon, &ahead(5, 59)).is_some());
+    assert!(no_instant(&day, &noon, &ahead(5, 60)));
+    assert!(no_instant(&day, &noon, &behind(0, 60)));
 
-    // A number too wide for a word is out of range like any other that is too great.
+    // A number too wide for a word is outside its range like any other that is too great.
     let wide = Mag::from_u128(1u128 << 64);
     let with = |month: Mag, day: Mag| Date {
         year: n(2026),
         month,
         day,
     };
-    assert!(out_of_range(&with(wide.clone(), n(1)), &noon, &universal) == Field::Month);
-    assert!(out_of_range(&with(n(12), wide.clone()), &noon, &universal) == Field::Day);
+    assert!(no_instant(&with(wide.clone(), n(1)), &noon, &universal));
+    assert!(no_instant(&with(n(12), wide.clone()), &noon, &universal));
     let at_hour = Time::At {
         time: TimeOfDay {
             hour: wide,
@@ -320,42 +321,21 @@ fn a_field_out_of_its_range_is_named() {
             second: Q::zero(),
         },
     };
-    assert!(out_of_range(&day, &at_hour, &universal) == Field::Hour);
+    assert!(no_instant(&day, &at_hour, &universal));
 }
 
-/// Where several fields are out of range, the first is named: month, day, hour, minute, second,
-/// the offset's minutes.
+/// A second of 60 is no instant of a scale that counts 86,400 seconds to every day: the last
+/// instant of a minute is before its sixtieth second.
 #[test]
-fn the_first_field_out_of_range_is_the_one_named() {
-    let bad_offset = ahead(0, 60);
-    assert!(out_of_range(&date(2026, 13, 40), &time(25, 60, "61"), &bad_offset) == Field::Month);
-    assert!(out_of_range(&date(2026, 12, 40), &time(25, 60, "61"), &bad_offset) == Field::Day);
-    assert!(out_of_range(&date(2026, 12, 7), &time(25, 60, "61"), &bad_offset) == Field::Hour);
-    assert!(out_of_range(&date(2026, 12, 7), &time(23, 60, "61"), &bad_offset) == Field::Minute);
-    assert!(out_of_range(&date(2026, 12, 7), &time(23, 59, "61"), &bad_offset) == Field::Second);
-    assert!(
-        out_of_range(&date(2026, 12, 7), &time(23, 59, "59"), &bad_offset) == Field::OffsetMinutes
-    );
-}
-
-/// A second of 60 up to 61 is a leap second, refused as one once every field is in its range.
-#[test]
-fn a_leap_second_is_refused_as_one() {
+fn a_second_of_sixty_is_no_instant_of_this_scale() {
     let day = date(2016, 12, 31);
-    assert!(matches!(
-        civil(&day, &time(23, 59, "60"), &Offset::Universal),
-        Civil::LeapSecond
+    assert!(no_instant(&day, &time(23, 59, "60"), &Offset::Universal));
+    assert!(no_instant(
+        &day,
+        &time(23, 59, "60.999999999"),
+        &Offset::Universal
     ));
-    assert!(matches!(
-        civil(&day, &time(23, 59, "60.999999999"), &Offset::Universal),
-        Civil::LeapSecond
-    ));
-    assert!(matches!(
-        civil(&day, &time(23, 59, "59.999999999"), &Offset::Universal),
-        Civil::At { .. }
-    ));
-    // A field out of its range is said first.
-    assert!(out_of_range(&day, &time(23, 59, "60"), &ahead(0, 60)) == Field::OffsetMinutes);
+    assert!(civil(&day, &time(23, 59, "59.999999999"), &Offset::Universal).is_some());
 }
 
 #[test]
@@ -365,26 +345,25 @@ fn a_second_is_nanoseconds_and_no_finer() {
     assert!(utc(2026, 12, 7, 16, 32, "03.000000001") == whole(whole_second + 1));
     assert!(utc(2026, 12, 7, 16, 32, "03.123456789") == whole(whole_second + 123_456_789));
     assert!(utc(2026, 12, 7, 16, 32, "03.1234567890000") == whole(whole_second + 123_456_789));
-    let too_fine = civil(
+    assert!(no_instant(
         &date(2026, 12, 7),
         &time(16, 32, "03.1234567891"),
         &Offset::Universal,
-    );
-    assert!(matches!(too_fine, Civil::TooFine));
+    ));
 }
 
 #[test]
 fn a_count_is_a_whole_number_of_nanoseconds() {
     let seconds = step(1_000_000_000);
     let milliseconds = step(1_000_000);
-    let at_ns = |ns: i128| Counted::At { ns: whole(ns) };
+    let at_ns = |ns: i128| Some(whole(ns));
     assert!(counted(&number("0"), &seconds) == at_ns(0));
     assert!(counted(&number("1796601300"), &seconds) == at_ns(1_796_601_300_000_000_000));
     assert!(counted(&number("1796601300048"), &milliseconds) == at_ns(1_796_601_300_048_000_000));
     assert!(counted(&number("1.5"), &seconds) == at_ns(1_500_000_000));
     assert!(counted(&number("1.000000001"), &seconds) == at_ns(1_000_000_001));
-    assert!(counted(&number("1.0000000001"), &seconds) == Counted::NotWhole);
-    assert!(counted(&number("0.5"), &step(1)) == Counted::NotWhole);
+    assert!(counted(&number("1.0000000001"), &seconds).is_none());
+    assert!(counted(&number("0.5"), &step(1)).is_none());
     assert!(counted(&number("-0"), &seconds) == at_ns(0));
     // A count before the epoch, and one past a word of nanoseconds, are counts.
     assert!(counted(&number("-1"), &seconds) == at_ns(-1_000_000_000));
@@ -399,19 +378,9 @@ fn a_count_and_a_date_of_one_instant_agree() {
     let milliseconds = step(1_000_000);
     let after = days_walked(2026, 12, 7) * 86_400 + 3600 + 15 * 60;
     let count = format!("{}", after * 1000 + 48);
-    assert!(
-        counted(&number(&count), &milliseconds)
-            == Counted::At {
-                ns: utc(2026, 12, 7, 1, 15, "00.048")
-            }
-    );
+    assert!(counted(&number(&count), &milliseconds) == Some(utc(2026, 12, 7, 1, 15, "00.048")));
 
     let before = days_walked(1947, 6, 1) * 86_400 + 3600 + 15 * 60;
     let count = format!("{}", before * 1000 + 48);
-    assert!(
-        counted(&number(&count), &milliseconds)
-            == Counted::At {
-                ns: utc(1947, 6, 1, 1, 15, "00.048")
-            }
-    );
+    assert!(counted(&number(&count), &milliseconds) == Some(utc(1947, 6, 1, 1, 15, "00.048")));
 }

@@ -25,8 +25,9 @@
 //!   gives for a divisor of zero needs the quotient's shape;
 //! - negation and rounding keep the shape.
 //!
-//! An expression that breaks one of these has no dimension, and the row or term that carries it is
-//! refused where it is compiled.
+//! An expression that keeps these has one dimension, and one that breaks any of them, or reads an
+//! input that has no shape, has none. A row or a term whose expression has none is not a
+//! description.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -125,17 +126,6 @@ pub trait Shapes<I> {
     fn shape(&self, input: &I) -> Option<Shape>;
 }
 
-/// The dimension of an expression, or why it has none.
-#[derive(Clone)]
-pub enum Dimensioned {
-    /// It has this shape.
-    Of { shape: Shape },
-    /// Two parts that need one shape have two.
-    Unequal,
-    /// It reads an input that has no shape.
-    Unknown,
-}
-
 /// An expression over inputs `I`, with no aggregation over legs. `Amount.lean`'s `ScalarExpr ι`.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ScalarExpr<I> {
@@ -184,64 +174,49 @@ pub enum ScalarExpr<I> {
     },
 }
 
-/// The shapes of two parts, or why one of them has none. An unknown input is reported before an
-/// inequality, since the inequality may be its consequence.
-enum Pair {
-    Both { left: Shape, right: Shape },
-    Unequal,
-    Unknown,
+/// The shapes of two parts, where each has one.
+struct Pair {
+    left: Shape,
+    right: Shape,
 }
 
-fn pair(left: Dimensioned, right: Dimensioned) -> Pair {
-    match (left, right) {
-        (Dimensioned::Of { shape: left }, Dimensioned::Of { shape: right }) => {
-            Pair::Both { left, right }
-        }
-        (Dimensioned::Unknown, Dimensioned::Of { shape: _ })
-        | (Dimensioned::Of { shape: _ }, Dimensioned::Unknown)
-        | (Dimensioned::Unknown, Dimensioned::Unknown)
-        | (Dimensioned::Unknown, Dimensioned::Unequal)
-        | (Dimensioned::Unequal, Dimensioned::Unknown) => Pair::Unknown,
-        (Dimensioned::Unequal, Dimensioned::Of { shape: _ })
-        | (Dimensioned::Of { shape: _ }, Dimensioned::Unequal)
-        | (Dimensioned::Unequal, Dimensioned::Unequal) => Pair::Unequal,
+fn pair(left: Option<Shape>, right: Option<Shape>) -> Option<Pair> {
+    match left {
+        None => None,
+        Some(left) => match right {
+            None => None,
+            Some(right) => Some(Pair { left, right }),
+        },
     }
 }
 
 /// The one shape two parts have, where they have one.
-fn one_shape(left: Dimensioned, right: Dimensioned) -> Dimensioned {
+fn one_shape(left: Option<Shape>, right: Option<Shape>) -> Option<Shape> {
     match pair(left, right) {
-        Pair::Both { left, right } => {
-            if left.same(&right) {
-                Dimensioned::Of { shape: left }
+        None => None,
+        Some(both) => {
+            if both.left.same(&both.right) {
+                Some(both.left)
             } else {
-                Dimensioned::Unequal
+                None
             }
         }
-        Pair::Unequal => Dimensioned::Unequal,
-        Pair::Unknown => Dimensioned::Unknown,
     }
 }
 
 /// The shape of a product of two parts.
-fn product_shape(left: Dimensioned, right: Dimensioned) -> Dimensioned {
+fn product_shape(left: Option<Shape>, right: Option<Shape>) -> Option<Shape> {
     match pair(left, right) {
-        Pair::Both { left, right } => Dimensioned::Of {
-            shape: left.times(&right),
-        },
-        Pair::Unequal => Dimensioned::Unequal,
-        Pair::Unknown => Dimensioned::Unknown,
+        None => None,
+        Some(both) => Some(both.left.times(&both.right)),
     }
 }
 
 /// The shape of a quotient of two parts.
-fn quotient_shape(left: Dimensioned, right: Dimensioned) -> Dimensioned {
+fn quotient_shape(left: Option<Shape>, right: Option<Shape>) -> Option<Shape> {
     match pair(left, right) {
-        Pair::Both { left, right } => Dimensioned::Of {
-            shape: left.per(&right),
-        },
-        Pair::Unequal => Dimensioned::Unequal,
-        Pair::Unknown => Dimensioned::Unknown,
+        None => None,
+        Some(both) => Some(both.left.per(&both.right)),
     }
 }
 
@@ -273,16 +248,11 @@ impl<I> ScalarExpr<I> {
         }
     }
 
-    /// The expression's dimension, by the rules at the head of this module.
-    pub fn shape<S: Shapes<I>>(&self, shapes: &S) -> Dimensioned {
+    /// The expression's dimension, where it has one by the rules at the head of this module.
+    pub fn shape<S: Shapes<I>>(&self, shapes: &S) -> Option<Shape> {
         match self {
-            ScalarExpr::Const { value: _ } => Dimensioned::Of {
-                shape: Shape::pure(),
-            },
-            ScalarExpr::Input { name } => match shapes.shape(name) {
-                Some(shape) => Dimensioned::Of { shape },
-                None => Dimensioned::Unknown,
-            },
+            ScalarExpr::Const { value: _ } => Some(Shape::pure()),
+            ScalarExpr::Input { name } => shapes.shape(name),
             ScalarExpr::Add { a, b } => one_shape(a.shape(shapes), b.shape(shapes)),
             ScalarExpr::Least { a, b } => one_shape(a.shape(shapes), b.shape(shapes)),
             ScalarExpr::Greatest { a, b } => one_shape(a.shape(shapes), b.shape(shapes)),
@@ -298,11 +268,8 @@ impl<I> ScalarExpr<I> {
                 when_le,
                 otherwise,
             } => match one_shape(a.shape(shapes), b.shape(shapes)) {
-                Dimensioned::Of { shape: _ } => {
-                    one_shape(when_le.shape(shapes), otherwise.shape(shapes))
-                }
-                Dimensioned::Unequal => Dimensioned::Unequal,
-                Dimensioned::Unknown => Dimensioned::Unknown,
+                Some(_) => one_shape(when_le.shape(shapes), otherwise.shape(shapes)),
+                None => None,
             },
             ScalarExpr::Round {
                 mode: _,
@@ -440,7 +407,7 @@ impl<I, K> Expr<I, K> {
 mod tests {
     //! Claims about an expression's dimension, on units only this crate can make.
 
-    use super::{Dimensioned, Inputs, Rounding, ScalarExpr, Shapes};
+    use super::{Inputs, Rounding, ScalarExpr, Shapes};
     use crate::name::{Asset, Scoped};
     use crate::num::{PosMag, PosQ, Sign, Q};
     use crate::unit::{Denominator, Dimension, Shape, UnitSpec};
@@ -538,8 +505,8 @@ mod tests {
     /// The expression has this shape.
     fn has_shape(expr: &ScalarExpr<usize>, fields: &Fields, expected: &Shape) -> bool {
         match expr.shape(fields) {
-            Dimensioned::Of { shape } => shape.same(expected),
-            Dimensioned::Unequal | Dimensioned::Unknown => false,
+            Some(shape) => shape.same(expected),
+            None => false,
         }
     }
 
@@ -575,21 +542,20 @@ mod tests {
     fn one_less_a_price_has_no_dimension() {
         let fields = fields();
         let naive = less(constant(Q::one()), field(PRICE));
-        assert!(matches!(naive.shape(&fields), Dimensioned::Unequal));
+        assert!(naive.shape(&fields).is_none());
         let whole = times(times(constant(ratio(7, 200)), field(QUANTITY)), naive);
-        assert!(matches!(whole.shape(&fields), Dimensioned::Unequal));
+        assert!(whole.shape(&fields).is_none());
     }
 
     #[test]
-    fn an_input_with_no_unit_gives_no_dimension_and_is_reported_first() {
+    fn an_expression_that_reads_an_input_with_no_unit_has_no_dimension() {
         let fields = fields();
         let reads_it = times(field(QUANTITY), field(UNSTATED));
-        assert!(matches!(reads_it.shape(&fields), Dimensioned::Unknown));
-        let and_unequal = Box::new(ScalarExpr::Add {
-            a: less(constant(Q::one()), field(PRICE)),
-            b: field(UNSTATED),
-        });
-        assert!(matches!(and_unequal.shape(&fields), Dimensioned::Unknown));
+        assert!(reads_it.shape(&fields).is_none());
+        // The same product over inputs that each have a unit has one.
+        assert!(times(field(QUANTITY), field(PRICE))
+            .shape(&fields)
+            .is_some());
     }
 
     #[test]
@@ -606,14 +572,12 @@ mod tests {
             &fields,
             &per_contract().shape()
         ));
-        assert!(matches!(
-            chosen(PRICE, QUANTITY, PRICE, PAYOUT).shape(&fields),
-            Dimensioned::Unequal
-        ));
-        assert!(matches!(
-            chosen(PRICE, PAYOUT, PRICE, QUANTITY).shape(&fields),
-            Dimensioned::Unequal
-        ));
+        assert!(chosen(PRICE, QUANTITY, PRICE, PAYOUT)
+            .shape(&fields)
+            .is_none());
+        assert!(chosen(PRICE, PAYOUT, PRICE, QUANTITY)
+            .shape(&fields)
+            .is_none());
     }
 
     #[test]
@@ -629,9 +593,6 @@ mod tests {
             &fields,
             &Shape::pure()
         ));
-        assert!(matches!(
-            quotient(field(PRICE)).shape(&fields),
-            Dimensioned::Unequal
-        ));
+        assert!(quotient(field(PRICE)).shape(&fields).is_none());
     }
 }

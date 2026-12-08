@@ -26,7 +26,7 @@
 //!
 //! What uses a shape: when a row is compiled, each number slot's formula is given its shape from
 //! the units of the fields it reads, and is compared with the shape the slot takes. A row that
-//! adds a price to a quantity, or fills an amount with a price, is refused then.
+//! adds a price to a quantity, or fills an amount with a price, is not a row.
 
 use alloc::vec::Vec;
 
