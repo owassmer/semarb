@@ -20,11 +20,13 @@ present is, for each clock, the greatest reading of it applied so far: each was 
 
 **A clock ends with its boot.** A tape has one appender at a time, so its runs are successive, and a
 host runs one boot at a time and never returns to one. So the beginning of a run (`began`) on a
-boot of a host proves that every clock of every other boot of that host the tape has read will never
-be read again: each was read before this run began, by a run of an earlier boot. Every clock domain
-of the earlier boot ends at that cut, whichever run read it last, while a change of run or of clock
-domain within one boot ends nothing. The module takes the relation as a parameter, `ends c c'`: the
-beginning of a run reading `c'` proves `c` ended.
+boot of a host proves that every clock of every other boot of that host the tape has already read
+will never be read again: each was read before this run began, so by a run of an earlier boot.
+Every clock domain of the earlier boot ends at that cut, whichever run read it last, while a change
+of run or of clock domain within one boot ends nothing. A clock the tape has not yet read is proved
+nothing of: it may be a later boot's. The module takes the relation of boots as a parameter,
+`ends c c'`, which holds where `c` and `c'` are clocks of two boots of one host; the beginning of a
+run reading `c'` ends `c` where the tape has read `c`.
 
 **An instruction is judged once, at its record.** The desk names each instruction by the digest of
 its bytes, which state its deadline: the last reading of one clock at which its act may be
@@ -166,10 +168,11 @@ def pastLast : Option Int → Int → Bool
 
 def Time.empty : Time C := ⟨fun _ => none, fun _ => false⟩
 
-/-- What the prefix proves with one more record's reading, and whether that record begins a run. -/
+/-- What the prefix proves with one more record's reading, and whether that record begins a run.
+A run's beginning ends each clock of another boot of its host that the tape has already read. -/
 def Time.step (ends : C → C → Bool) (t : Time C) (r : Reading C) (begins : Bool) : Time C where
   passed := fun c => if c = r.clock then bump (t.passed c) r.ns else t.passed c
-  ended := fun c => t.ended c || (begins && ends c r.clock)
+  ended := fun c => t.ended c || (begins && (t.passed c).isSome && ends c r.clock)
 
 /-- Whether a prefix proves a deadline over: its clock read past it, or its clock ended. -/
 def Time.over (t : Time C) (d : Deadline C) : Bool :=
@@ -216,6 +219,14 @@ theorem Time.step_passed_le (ends : C → C → Bool) (t : Time C) (r : Reading 
       rw [← hp]
       exact max_le (ht _ q hq) hr
   · exact ht c p hp
+
+/-- **A run's beginning ends no clock the tape has not read.** A clock no record has read, and
+none has ended, is not ended by the beginning of a run on any clock: it may be a later boot's, so
+an act whose deadline is on it is admissible at its first record. -/
+theorem begin_ends_no_unread_clock (ends : C → C → Bool) (t : Time C) (r : Reading C)
+    (begins : Bool) (c : C) (hunread : t.passed c = none) (hlive : t.ended c = false) :
+    (t.step ends r begins).ended c = false := by
+  simp [Time.step, hunread, hlive]
 
 /-! ## 3. The desk's own records -/
 

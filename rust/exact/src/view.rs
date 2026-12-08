@@ -76,7 +76,10 @@
 //! frame of a flow by `apply`, which hands back what the record gave, and every other record (a
 //! part of a unit not yet whole, the tape's own custody, a run's beginning or its stop) by
 //! `advance`, which establishes nothing of the world and still moves the cut and time past it.
-//! So live and replay reach the same cut with the same answer, whatever the record was.
+//! A record extends the view only where it is the next one, at the cut: one at or before a record
+//! applied is that record again, and one past the cut leaves records unapplied before it, so the
+//! view gives itself back as it was and claims no prefix it has not seen. So live and replay reach
+//! the same cut with the same answer, whatever the record was.
 //!
 //! ## The desk's acts
 //!
@@ -1522,7 +1525,7 @@ pub enum Used {
 }
 
 /// A view extended by a record, with what the record gave and each act its reading expired;
-/// or the view as it was, where the record is not after those applied.
+/// or the view as it was, where the record is not the next one.
 #[allow(
     clippy::large_enum_variant,
     reason = "one of these is made for a record and taken apart at once by the caller"
@@ -1533,20 +1536,28 @@ pub enum Applied {
         gave: Gave,
         expired: Vec<Digest>,
     },
+    /// The record is at or before one applied.
     NotAfter {
+        as_it_was: View,
+    },
+    /// The record is past the cut: records before it were not applied.
+    Ahead {
         as_it_was: View,
     },
 }
 
 /// A view extended by a record that is no frame, with each act its reading expired; or the view
-/// as it was, where the record is not after those applied.
+/// as it was, where the record is not the next one.
 #[allow(
     clippy::large_enum_variant,
     reason = "one of these is made for a record and taken apart at once by the caller"
 )]
 pub enum Advanced {
     After { now: View, expired: Vec<Digest> },
+    /// The record is at or before one applied.
     NotAfter { as_it_was: View },
+    /// The record is past the cut: records before it were not applied.
+    Ahead { as_it_was: View },
 }
 
 /// A view extended by a record, what the record gave, and each act its reading expired.
@@ -1833,12 +1844,13 @@ impl View {
     }
 
     /// The view with this record, what the record gave and each act its reading expired, where
-    /// the record is after every record applied. A record at or before one applied does not
-    /// extend a prefix, and the view is given back as it was.
+    /// the record is the next one, at the cut. A record at or before one applied, or past the cut,
+    /// does not extend the prefix, and the view is given back as it was.
     pub fn apply(self, arrived: Arrived) -> Applied {
         match arrived.position().compare(&self.next) {
             Cmp::Less => Applied::NotAfter { as_it_was: self },
-            Cmp::Equal | Cmp::Greater => {
+            Cmp::Greater => Applied::Ahead { as_it_was: self },
+            Cmp::Equal => {
                 let Extended { now, gave, expired } = extended(self, arrived);
                 Applied::After { now, gave, expired }
             }
@@ -1849,11 +1861,13 @@ impl View {
     /// the record is after every record applied. A part of a unit, the tape's own custody, a run's
     /// beginning and its stop establish nothing of the world, and each still moves the cut and
     /// time past it, so an act expires at the very record that proves its deadline over, whatever
-    /// that record is. A record at or before one applied gives the view back as it was.
+    /// that record is. A record at or before one applied, or past the cut, gives the view back as
+    /// it was.
     pub fn advance(self, unframed: Unframed) -> Advanced {
         match unframed.position().compare(&self.next) {
             Cmp::Less => Advanced::NotAfter { as_it_was: self },
-            Cmp::Equal | Cmp::Greater => {
+            Cmp::Greater => Advanced::Ahead { as_it_was: self },
+            Cmp::Equal => {
                 let View {
                     descriptions,
                     known,
@@ -2282,7 +2296,7 @@ mod tests {
     fn stepped(seen: View, at: Arrived) -> (View, Gave, Vec<Digest>) {
         match seen.apply(at) {
             Applied::After { now, gave, expired } => (now, gave, expired),
-            Applied::NotAfter { .. } => panic!("the record is after those applied"),
+            Applied::NotAfter { .. } | Applied::Ahead { .. } => panic!("the record is the next"),
         }
     }
 
@@ -2290,7 +2304,7 @@ mod tests {
     fn advanced_by(seen: View, at: Unframed) -> (View, Vec<Digest>) {
         match seen.advance(at) {
             Advanced::After { now, expired } => (now, expired),
-            Advanced::NotAfter { .. } => panic!("the record is after those applied"),
+            Advanced::NotAfter { .. } | Advanced::Ahead { .. } => panic!("the record is the next"),
         }
     }
 
@@ -2496,21 +2510,32 @@ mod tests {
         ));
     }
 
-    /// A record extends the view where it is after every record applied. One at or before a
-    /// record applied gives the view back as it was.
+    /// A record extends the view only where it is the next one, at the cut. One at or before a
+    /// record applied gives the view back as it was, and so does one past the cut, which would
+    /// leave the records before it unapplied.
     #[test]
-    fn a_record_extends_the_view_only_after_those_applied() {
+    fn a_record_extends_the_view_only_as_the_next() {
         let seen = View::under(descriptions(), the_venue_writes_its_books());
-        let seen = after(seen, arrived(5, "the venue's feed", a_level("KXBTC", "7")));
-        assert!(*seen.next() == Mag::from_u64(6));
-        let again = arrived(5, "the venue's feed", a_level("KXBTC", "8"));
+        let ahead = arrived(5, "the venue's feed", a_level("KXBTC", "7"));
+        let seen = match seen.apply(ahead) {
+            Applied::Ahead { as_it_was } => as_it_was,
+            Applied::After { .. } | Applied::NotAfter { .. } => {
+                panic!("a record past the cut does not extend the prefix")
+            }
+        };
+        assert!(*seen.next() == Mag::zero());
+        let seen = after(seen, arrived(0, "the venue's feed", a_level("KXBTC", "7")));
+        assert!(*seen.next() == Mag::from_u64(1));
+        let again = arrived(0, "the venue's feed", a_level("KXBTC", "8"));
         let seen = match seen.apply(again) {
             Applied::NotAfter { as_it_was } => as_it_was,
-            Applied::After { .. } => panic!("a record at one applied does not extend the prefix"),
+            Applied::After { .. } | Applied::Ahead { .. } => {
+                panic!("a record at one applied does not extend the prefix")
+            }
         };
-        assert!(*seen.next() == Mag::from_u64(6));
-        let earlier = arrived(3, "the venue's feed", a_level("KXBTC", "8"));
-        assert!(matches!(seen.apply(earlier), Applied::NotAfter { .. }));
+        assert!(*seen.next() == Mag::from_u64(1));
+        let seen = after(seen, arrived(1, "the venue's feed", a_level("KXBTC", "8")));
+        assert!(*seen.next() == Mag::from_u64(2));
     }
 
     /// What a record establishes is usable from the cut just after it, and a read at that cut
@@ -2520,10 +2545,10 @@ mod tests {
         let refused = a_refusal("KXBTC", "buy 1", "no funds");
         let (seen, gave) = applied(
             View::under(descriptions(), the_venue_writes_its_books()),
-            arrived(4, "the venue's refusals", refused),
+            arrived(0, "the venue's refusals", refused),
         );
-        assert!(held_of(&gave)[0].usable_from() == Mag::from_u64(5));
-        assert!(*seen.next() == Mag::from_u64(5));
+        assert!(held_of(&gave)[0].usable_from() == Mag::from_u64(1));
+        assert!(*seen.next() == Mag::from_u64(1));
         assert!(fixed_reason(&seen.reply(&the_refusal("KXBTC", "buy 1"))).is_some());
     }
 
@@ -2541,17 +2566,17 @@ mod tests {
         };
         let (seen, gave) = applied(
             View::under(descriptions(), the_venue_writes_its_books()),
-            arrived(2, "the venue's feed", unknown),
+            arrived(0, "the venue's feed", unknown),
         );
-        assert!(*owed_by(&gave).position() == Mag::from_u64(2));
+        assert!(*owed_by(&gave).position() == Mag::zero());
         assert!(matches!(
             owed_by(&gave).reading(),
             Reading::Row { index: 0 }
         ));
-        assert!(*seen.next() == Mag::from_u64(3));
+        assert!(*seen.next() == Mag::from_u64(1));
         let (_, gave) = applied(
             seen,
-            arrived(3, "an undescribed feed", a_level("KXBTC", "7")),
+            arrived(1, "an undescribed feed", a_level("KXBTC", "7")),
         );
         assert!(matches!(owed_by(&gave).reading(), Reading::Channel));
     }
@@ -2997,9 +3022,14 @@ mod tests {
         assert!(expired.is_empty());
         assert!(standing(&seen, 11) == Some(Standing::Admitted));
         let next_boot = run_on(3, domain("C", "CLOCK_BOOTTIME"));
-        let (seen, expired) = advanced_by(seen, unframed(2, 5, next_boot, true));
+        let (seen, expired) = advanced_by(seen, unframed(2, 5, next_boot.clone(), true));
         assert!(expired == vec![digest(11)]);
         assert!(seen.act(&digest(11)).is_none());
+        // The new boot's own clock is not ended by its beginning: an instruction on it, at its
+        // next record, is admitted.
+        let on_c = instructing(work(0), on(domain("C", "CLOCK_BOOTTIME"), 1_000));
+        let (_, gave) = applied(seen, instructed_by(3, 10, next_boot, 12, &on_c));
+        assert!(matches!(judged(&gave), Judged::Admitted));
     }
 
     /// A record that is no frame (a part of a unit, the tape's own custody) moves the cut and time
@@ -3013,9 +3043,16 @@ mod tests {
         let (seen, expired) = advanced_by(seen, unframed(2, 1_001, first(), false));
         assert!(expired == vec![digest(11)]);
         assert!(seen.act(&digest(11)).is_none());
+        let seen = match seen.advance(unframed(1, 5_000, first(), false)) {
+            Advanced::NotAfter { as_it_was } => as_it_was,
+            Advanced::After { .. } | Advanced::Ahead { .. } => {
+                panic!("a record at one applied does not extend the prefix")
+            }
+        };
+        // One past the cut leaves the records before it unapplied, and does not extend it.
         assert!(matches!(
-            seen.advance(unframed(1, 5_000, first(), false)),
-            Advanced::NotAfter { .. }
+            seen.advance(unframed(4, 5_000, first(), false)),
+            Advanced::Ahead { .. }
         ));
     }
 
