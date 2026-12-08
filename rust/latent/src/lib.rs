@@ -1,112 +1,43 @@
-//! The Centre (`rust/latent`): learned canonical realization `Z* = W / ~_{Q,T}`.
+//! The latent space: the desk's own learned state.
 //!
-//! Realizes every pillar of `lean/SemArb/Realization/Latent.lean` (605 lines) and
-//! `docs/NORTH_STAR_AND_REALITY.md` §2 in `#![forbid(unsafe_code)]` Rust with exact
-//! tensor-for-tensor parity against `model/` (`mlx` Metal GPU autodiff + pretrained semantic
-//! block representations from `bge-small-en-v1.5` / `bison-1` / Gemma 4 31B):
+//! The state holds every subject the desk has a record of (a listing, an account, a rail, an
+//! agreement, a source, a quantity a publisher reports) as a filter its own records advance, and
+//! the subjects together as an exact sum. It is one model, defined once in Burn: what steps in
+//! the loop here is the definition that trains, on whatever device it is given.
 //!
-//! 1. **Open polymorphic `QueryUniverse`:** graded set-valued cash-completion correspondences
-//!    `C : Omega => Q^n`, certified KL-ball credal families, continuation value & capital velocity,
-//!    funded `VoI`, arbitrary-arity scopes, exact-checkable dual proposals, and `ScalarLeafUniverse`
-//!    as one subfamily.
-//! 2. **Authenticated permitted-view boundary (`rust/dataset`):** consumes strictly
-//!    `PermittedAssertionView` and `PermittedCoverageSummary` under the active `InformationTerm`,
-//!    with ZERO raw tape `Seq`/`Cut`/`RunId` in restricted bundles or latent states.
-//! 3. **Orthogonal 3-coordinate state `z_t = (S_t, F_t, A_t)`:**
-//!    - `S_t`: collision-checked `PayloadStore` + writer-scoped `SourceBindingMap` + pretrained
-//!      semantic block states with cross-block attention (ZERO hashed n-grams);
-//!    - `F_t`: continuous-time clock-uncertainty-aware neural SSM + shared market-factor summary
-//!      `g_t` + minute-one semantic initialization (`init_subject_from_meaning`) before first print;
-//!    - `A_t`: 5-stratum non-interfering `ProvenanceWorkspace` (`QueryHyp` isolated).
-//! 4. **Dynamics, test-time CEGIS `RecurrentReasoner`, 3-direction `discover`, & `DeskMove`:**
-//!    action- & exogenous-conditioned `predict`, superposition reasoning consuming
-//!    `CheckerVerdict::Refuted` counterexamples with provable `halt_sound`, all 4 `ProposalKind`s,
-//!    and unified meta-agency `move_value`.
-//! 5. **Checked-enclosure governance & Gate Step 10:** preserves `raw_learned` separately from
-//!    `GovernedAnswer` (`Exact | WithinEnclosure | RejectedOutsideEnclosure`) and measures all 5
-//!    realization equations including two-sided `Eq3_FundedBisimulation`.
+//! Each property below is derived from the law the state answers to (`docs/mathematics.md`, and
+//! `Latent.lean`'s `LatentSystem`):
+//!
+//! - **A record moves the subject its log is about, and no other** (`move_changes_exactly_own_part`
+//!   in `World/Selection.lean`). So the steps of two subjects commute: a replay can step them
+//!   together, and a replay cut in two gives the replay whole.
+//! - **Subjects meet when they are read.** A step reads its own subject's state and nothing else.
+//! - **A set enters as an exact sum.** The members of a set (a book's levels, a trade's legs, a
+//!   listing's terms) and the subjects of the universe are summed as integers on a grid, so a set
+//!   is the same bits in whatever order its members came.
+//! - **What enters, enters whole.** A number enters by its sign, whether it is zero, and its size,
+//!   computed from its exact parts. An instant enters by both ends of its interval. A part its
+//!   writer did not say has a channel of its own, so unsaid is never zero. A name enters by its
+//!   relations to other names and never by its bytes, so renaming every name at once changes no
+//!   bit.
+//! - **A step is a function of the state and what one record gave.** It reads no clock and no
+//!   global: time is the record's stamp.
+//! - **A lone record steps as a batch of two.** On Flex a matrix product of one row takes another
+//!   path than a product of two or more, and gives other bits; from two rows on, a row's bits do
+//!   not depend on the batch or on its place in it. So live stepping and batched replay agree to
+//!   the bit.
+//!
+//! What a record gives reaches the state through [`Latent::step`], once per record, beside the
+//! view that took it.
 
-#![forbid(unsafe_code)]
+mod encode;
+mod model;
+mod number;
+mod state;
+mod step;
+mod subject;
 
-pub mod bridge;
-pub mod bundle;
-pub mod engine;
-pub mod gate;
-pub mod math;
-pub mod query;
-pub mod reason;
-pub mod state;
-
-use std::fmt;
-
-use dataset::DatasetError;
-use dataset::Digest;
-use reading::ReadingError;
-
-/// Positive MECE refusals surfaced by `rust/latent`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LatentError {
-    /// `WeightBundle` digest, byte length, SHA-256, or JSON manifest integrity check failed.
-    BundleIntegrity { detail: String },
-    /// Tensor dimension mismatch against `ArchSpec` or runtime input vector length.
-    TensorShape { detail: String },
-    /// Non-finite floating-point value (`NaN` or `Inf`) encountered in weights or inputs.
-    NonFiniteValue { detail: String },
-    /// Attempted to activate or run a bundle without authenticated cut authorization.
-    UnauthorizedActivation { detail: String },
-    /// Permitted view or record `InformationTerm` disagrees with active `WeightBundle` / `LatentState`.
-    InformationTermMismatch { detail: String },
-    /// Attempted illegal information flow across `ProvenanceStratum` boundaries.
-    StratumViolation { detail: String },
-    /// Missing required subject, source binding, or malformed query specification.
-    QueryError { detail: String },
-    /// Underlying `reading` (System One) refusal.
-    Reading(ReadingError),
-    /// Underlying `dataset` refusal.
-    Dataset(DatasetError),
-    /// Digest mismatch helper.
-    DigestMismatch { expected: Digest, actual: Digest },
-}
-
-impl From<ReadingError> for LatentError {
-    fn from(value: ReadingError) -> Self {
-        LatentError::Reading(value)
-    }
-}
-
-impl From<DatasetError> for LatentError {
-    fn from(value: DatasetError) -> Self {
-        LatentError::Dataset(value)
-    }
-}
-
-impl fmt::Display for LatentError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LatentError::BundleIntegrity { detail } => {
-                write!(f, "weight bundle integrity refusal: {detail}")
-            }
-            LatentError::TensorShape { detail } => write!(f, "tensor shape mismatch: {detail}"),
-            LatentError::NonFiniteValue { detail } => {
-                write!(f, "non-finite value refused: {detail}")
-            }
-            LatentError::UnauthorizedActivation { detail } => {
-                write!(f, "unauthorized bundle activation: {detail}")
-            }
-            LatentError::InformationTermMismatch { detail } => {
-                write!(f, "information-term mismatch: {detail}")
-            }
-            LatentError::StratumViolation { detail } => {
-                write!(f, "provenance stratum violation: {detail}")
-            }
-            LatentError::QueryError { detail } => write!(f, "latent query error: {detail}"),
-            LatentError::Reading(err) => write!(f, "reading error: {err}"),
-            LatentError::Dataset(err) => write!(f, "dataset error: {err}"),
-            LatentError::DigestMismatch { expected, actual } => {
-                write!(f, "digest mismatch: expected {expected}, got {actual}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for LatentError {}
+pub use model::{Latent, LatentError};
+pub use state::{LatentState, SubjectState};
+pub use step::{Record, Stepped, What};
+pub use subject::Subject;

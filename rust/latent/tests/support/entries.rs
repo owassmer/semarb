@@ -1,5 +1,4 @@
-//! Entries of the world's logs, each made by the kernel, for the tests of `dataset` and of
-//! `latent`.
+//! Entries of the world's logs, each made by the kernel, for the tests of `latent`.
 //!
 //! Nothing outside `exact` can make a name, so no test can write an entry down. A test gets one
 //! the way the desk does: a description is compiled to a row, a frame is fitted to the row, and
@@ -14,8 +13,8 @@
 //! the parties to an agreement can be described as writing. A rail's entry and the entries that
 //! hold an agreement's terms have no line there yet, so no frame establishes one.
 //!
-//! This is one file for two test crates, which include it by path, so both run on the same
-//! entries.
+//! `venue_entries` gives a venue's entries with the listing and the trade under codes of the
+//! caller's, so a test can rename them and nothing else.
 
 use exact::amount::ScalarExpr;
 use exact::decimal::Exponents;
@@ -277,19 +276,6 @@ pub fn as_described(described: Description, frame: &Node) -> Vec<Given> {
     }
 }
 
-/// How deep into a frame it parted from its row, for a frame whose price is a flag.
-pub fn a_frame_not_as_described() -> usize {
-    let described = Description {
-        message: group(object(vec![always("price", number(Measure::SubjectPrice))])),
-        outputs: Vec::new(),
-    };
-    let frame = n_object(vec![("price", n_flag(false))]);
-    match established(described, &frame) {
-        Err(depth) => depth,
-        Ok(_) => panic!("a flag is not a price, so the frame is not as described"),
-    }
-}
-
 // One description and one frame for each mechanism.
 
 fn usd() -> NameSlot {
@@ -531,7 +517,7 @@ fn leg() -> Group {
 /// and as it changed, a ranked row put in, restated and taken out, a trade with its legs, a
 /// fill, a step of an interest, a refusal, the listing's terms, and the venue's own statement
 /// of a quantity its logs determine.
-fn venue() -> (Description, Node) {
+fn venue_with(market: &str, trade: &str) -> (Description, Node) {
     let listed = |registry: &str, key: usize, entry: VenueTemplate| {
         output(
             registry,
@@ -726,8 +712,8 @@ fn venue() -> (Description, Node) {
         ],
     };
     let frame = n_object(vec![
-        ("mkt", n_text("KXBTC-15M")),
-        ("tid", n_text("tr-99")),
+        ("mkt", n_text(market)),
+        ("tid", n_text(trade)),
         ("px", n_text("0.55")),
         ("qty", n_text("25")),
         ("delta", n_text("-10")),
@@ -754,6 +740,13 @@ fn venue() -> (Description, Node) {
         ),
     ]);
     (described, frame)
+}
+
+/// What a venue writes for a listing, every kind of it, with the listing and its trade under the
+/// codes given.
+pub fn venue_entries(market: &str, trade: &str) -> Vec<Given> {
+    let (described, frame) = venue_with(market, trade);
+    as_described(described, &frame)
 }
 
 /// What a keeper writes of an account in dollars: a posting to its balance, with the balance
@@ -931,7 +924,7 @@ fn parties() -> (Description, Node) {
 pub fn six_mechanisms() -> Vec<(&'static str, Given)> {
     let (publisher, publisher_frame) = publisher();
     let (power, power_frame) = power();
-    let (venue, venue_frame) = venue();
+    let (venue, venue_frame) = venue_with("KXBTC-15M", "tr-99");
     let (issuer, issuer_frame) = issuer();
     let (parties, parties_frame) = parties();
     let mut entries: Vec<(&'static str, Given)> = Vec::new();

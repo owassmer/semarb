@@ -1,10 +1,9 @@
 # Everything that runs: one workspace, one configuration. A member builds against the `exact` of
 # this tree, and the workspace builds whole at every commit.
 #
-# `dataset`, `reading` and `latent` are members again: each builds on the kernel here, passes
-# its tests, and has the edges the gate's table gives it. `capture` is the recorder, a crate
-# and a binary of its own: the one process that holds the keys and the sockets links nothing
-# that decides.
+# `latent` is the desk's learned state, one Burn model that trains and runs in Rust, on the
+# kernel here alone. `capture` is the recorder, a crate and a binary of its own: the one process
+# that holds the keys and the sockets links nothing that decides.
 [workspace]
 resolver = "2"
 members = [
@@ -13,8 +12,6 @@ members = [
     "wire",
     "codec",
     "capture",
-    "dataset",
-    "reading",
     "latent",
     "proposer",
     "xtask",

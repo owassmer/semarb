@@ -1,12 +1,11 @@
-# The latent space's native runtime: the desk's own learned state, with the desk's own weights
-# (`docs/NORTH_STAR_AND_REALITY.md`, section 2). `model/` trains those weights on MLX and
-# exports them as a bundle; this crate runs them, and the parity test holds the two to one
-# model.
+# The latent space: the desk's own learned state, with the desk's own weights
+# (`docs/NORTH_STAR_AND_REALITY.md`, section 2). One model, defined once in Burn: it steps in the
+# loop on Flex, Burn's pure-Rust CPU device, and the same definition trains on any device Burn
+# reaches. There is no second runtime and no export between two.
 #
-# The crate graph (kernel spec, section 5): what this crate reads, it reads through `dataset`
-# and `reading`. It depends on neither the tape nor a codec, so it cannot read a record or a
-# frame. A bundle's manifest and its parity probe are JSON, read with `serde_json`. The tests
-# write a tape to read.
+# The crate graph (kernel spec, section 5): it reads what a record gave through the kernel's
+# view and nothing else, so it depends on `exact` alone among the workspace's crates. It holds
+# no socket, reads no tape and makes no fact.
 [package]
 name = "latent"
 version.workspace = true
@@ -14,14 +13,9 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-dataset = { path = "../dataset" }
+burn = { version = "=0.22.1", default-features = false, features = ["std", "autodiff", "flex", "simd", "rayon"] }
 exact = { path = "../exact" }
-reading = { path = "../reading" }
-serde_json = "1"
 sha2 = "0.10"
-
-[dev-dependencies]
-tape = { path = "../tape" }
 
 [lints]
 workspace = true
