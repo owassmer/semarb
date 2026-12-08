@@ -4915,5 +4915,116 @@
         "pyth_hermes_openapi"
       ]
     }
+  ],
+  "sent": [
+    {
+      "rowPrefix": "kalshi.ws_v2.command",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true",
+        "kalshi.predictions.sbe.v1",
+        "kalshi.predictions.sbe.v1;use_yes_price=true"
+      ],
+      "grammar": "kalshi/trade-api/ws/v2",
+      "asyncapi": {
+        "documents": [
+          "kalshi_ws_connection"
+        ],
+        "tellBy": [
+          "cmd"
+        ]
+      }
+    },
+    {
+      "rowPrefix": "coinbase.ws.subscribe",
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "grammar": "coinbase/advanced-trade/ws/public",
+      "asyncapi": {
+        "documents": [
+          "coinbase_ws_heartbeats",
+          "coinbase_ws_status",
+          "coinbase_ws_ticker",
+          "coinbase_ws_ticker_batch",
+          "coinbase_ws_level2",
+          "coinbase_ws_market_trades"
+        ],
+        "tellBy": []
+      }
+    },
+    {
+      "rowPrefix": "coinbase.ws_user.subscribe",
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/user"
+      ],
+      "grammar": "coinbase/advanced-trade/ws/user",
+      "asyncapi": {
+        "documents": [
+          "coinbase_ws_user",
+          "coinbase_ws_futures_balance"
+        ],
+        "tellBy": []
+      }
+    },
+    {
+      "rowPrefix": "pmus.ws_markets.request",
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/markets"
+      ],
+      "grammar": "polymarket-us/v1/ws/markets",
+      "wire": {
+        "keys": [
+          "pmus_ws_markets_subscribe"
+        ],
+        "tellBy": []
+      }
+    },
+    {
+      "rowPrefix": "pmus.ws_private.request",
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/private"
+      ],
+      "grammar": "polymarket-us/v1/ws/private",
+      "wire": {
+        "keys": [
+          "pmus_ws_private_subscribe"
+        ],
+        "tellBy": []
+      }
+    },
+    {
+      "rowPrefix": "ntp.v4.client",
+      "origin": "cloudflare_ntp",
+      "channels": [
+        "ntp/v4"
+      ],
+      "grammar": "ntp/v4",
+      "wire": {
+        "keys": [
+          "ntp_v4_client_datagram"
+        ],
+        "tellBy": []
+      }
+    },
+    {
+      "rowPrefix": "cme.ftp",
+      "origin": "cme",
+      "channels": [
+        "cmegroup/fprf-ftp"
+      ],
+      "grammar": "cmegroup/fprf-ftp",
+      "wire": {
+        "keys": [
+          "ftp_transfer_command"
+        ],
+        "tellBy": []
+      }
+    }
   ]
 }

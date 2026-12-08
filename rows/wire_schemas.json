@@ -2085,5 +2085,174 @@
         }
       ]
     }
+  },
+  "pmus_ws_markets_subscribe": {
+    "doc_key": "pmus_ws_markets",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "subscribe": {
+          "type": "object",
+          "properties": {
+            "requestId": {
+              "type": "string"
+            },
+            "subscriptionType": {
+              "type": "string",
+              "enum": [
+                "SUBSCRIPTION_TYPE_MARKET_DATA",
+                "SUBSCRIPTION_TYPE_MARKET_DATA_LITE",
+                "SUBSCRIPTION_TYPE_TRADE"
+              ],
+              "x-enum-name": "SubscriptionType"
+            },
+            "marketSlugs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "responsesDebounced": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "requestId",
+            "subscriptionType",
+            "marketSlugs"
+          ]
+        }
+      },
+      "required": [
+        "subscribe"
+      ]
+    }
+  },
+  "pmus_ws_private_subscribe": {
+    "doc_key": "pmus_ws_private",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "subscribe": {
+          "type": "object",
+          "properties": {
+            "requestId": {
+              "type": "string"
+            },
+            "subscriptionType": {
+              "type": "string",
+              "enum": [
+                "SUBSCRIPTION_TYPE_ORDER",
+                "SUBSCRIPTION_TYPE_ORDER_SNAPSHOT",
+                "SUBSCRIPTION_TYPE_POSITION",
+                "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE",
+                "SUBSCRIPTION_TYPE_RFQ"
+              ],
+              "x-enum-name": "SubscriptionType"
+            },
+            "marketSlugs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "requestId",
+            "subscriptionType"
+          ]
+        }
+      },
+      "required": [
+        "subscribe"
+      ]
+    }
+  },
+  "ntp_v4_client_datagram": {
+    "doc_key": "ietf_rfc5905_ntpv4",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "li": {
+          "type": "integer"
+        },
+        "version": {
+          "type": "integer"
+        },
+        "mode": {
+          "type": "integer",
+          "const": 3
+        },
+        "stratum": {
+          "type": "integer"
+        },
+        "poll": {
+          "type": "integer"
+        },
+        "precision": {
+          "type": "integer"
+        },
+        "rootDelay": {
+          "type": "integer"
+        },
+        "rootDispersion": {
+          "type": "integer"
+        },
+        "refId": {
+          "type": "integer"
+        },
+        "referenceTs": {
+          "type": "integer"
+        },
+        "originTs": {
+          "type": "integer"
+        },
+        "receiveTs": {
+          "type": "integer"
+        },
+        "transmitTs": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "li",
+        "version",
+        "mode",
+        "stratum",
+        "poll",
+        "precision",
+        "rootDelay",
+        "rootDispersion",
+        "refId",
+        "referenceTs",
+        "originTs",
+        "receiveTs",
+        "transmitTs"
+      ]
+    }
+  },
+  "ftp_transfer_command": {
+    "doc_key": "ietf_rfc959_ftp",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "verb": {
+          "type": "string",
+          "enum": [
+            "RETR",
+            "LIST",
+            "NLST"
+          ],
+          "x-enum-name": "verb"
+        },
+        "argument": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "verb",
+        "argument"
+      ]
+    }
   }
 }

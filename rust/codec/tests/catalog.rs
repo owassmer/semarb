@@ -107,6 +107,32 @@ fn sent(catalog: &LoadedCatalog, origin: &str, channel: &str, target: &str) -> E
     ))
 }
 
+/// What a message the desk sent on a stream's channel establishes, its bytes read in the grammar
+/// the channel's sent description states.
+fn sent_frame(catalog: &LoadedCatalog, origin: &str, channel: &str, bytes: &[u8]) -> Establishes {
+    let Some(meta) = catalog.sent_channel(origin, channel) else {
+        panic!("the catalog describes nothing the desk sends on {origin} | {channel}");
+    };
+    let node = match codec::project_grammar_node(&meta.grammar, bytes) {
+        Ok(node) => node,
+        Err(err) => panic!("not of the grammar {}: {err}", meta.grammar),
+    };
+    catalog.establishes(&Arrived::from_delivered(
+        Mag::from_u64(44),
+        Flow::Sent {
+            origin: Text::from_bytes(origin.as_bytes()),
+            channel: Text::from_bytes(channel.as_bytes()),
+        },
+        // Nothing here reads when the record happened, and nobody signed it.
+        Stamp {
+            wall_ns: Mag::from_u64(0),
+            monotonic_ns: Mag::from_u64(0),
+        },
+        Opt::None,
+        Projected::Tree { root: node },
+    ))
+}
+
 /// The body of a reply on `channel`, read by the grammar its description states.
 fn body_of(catalog: &LoadedCatalog, origin: &str, channel: &str, bytes: &[u8]) -> Node {
     let Some(meta) = catalog.received_channel(origin, channel) else {
@@ -144,9 +170,9 @@ fn said(result: &Establishes) -> String {
 fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     let catalog = catalog();
     // The counts are of the tree as committed, so that a catalog that lost a channel or a row
-    // is seen: what 167 channels' origins send; what the desk sends on the 153 of them whose
-    // units are HTTP exchanges, each request as its operation states it, every operation of the
-    // archived API documents at every server they state; and 425 rows.
+    // is seen: what 167 channels' origins send; what the desk sends on 163 of them (each
+    // request as its operation states it, every operation of the archived API documents at
+    // every server they state, and every stream's commands and subscriptions); and 435 rows.
     let flows = |kind: &str| {
         catalog
             .channels
@@ -154,9 +180,109 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
             .filter(|meta| meta.flow_kind == kind)
             .count()
     };
-    assert_eq!((flows("received"), flows("sent")), (167, 153));
-    assert_eq!(catalog.channels.len(), 320);
-    assert_eq!(catalog.rows.len(), 425);
+    assert_eq!((flows("received"), flows("sent")), (167, 163));
+    assert_eq!(catalog.channels.len(), 330);
+    assert_eq!(catalog.rows.len(), 435);
+    // The channels whose sent side is not yet described, by name: no stream on them can be
+    // read, and that is stated here so that it is seen when it changes.
+    let mut unsent: Vec<&str> = catalog
+        .channels
+        .iter()
+        .filter(|meta| meta.flow_kind == "received")
+        .filter(|meta| {
+            let origin = meta
+                .origin
+                .as_deref()
+                .expect("a received flow names its origin");
+            catalog.sent_channel(origin, &meta.channel).is_none()
+        })
+        .map(|meta| meta.channel.as_str())
+        .collect();
+    unsent.sort_unstable();
+    assert_eq!(
+        unsent,
+        [
+            "bison/reply",
+            "forecastex/public-s3/pairs",
+            "forecastex/public-s3/prices",
+            "ibkr/tws-api"
+        ]
+    );
+}
+
+/// What a stream's own encoders write for a subscription is what the desk sends on its channel,
+/// read against the commands the venue's documents state: Kalshi's subscribe (`cmd`), PMUS's
+/// market-data subscribe (transcribed from its WebSocket page) and Coinbase's level2 subscribe.
+/// The control is Kalshi's subscribe with a member its documents do not state: not as
+/// described, at its row.
+#[test]
+fn a_stream_s_subscription_is_as_its_documents_state_it() {
+    use codec::coinbase_ws_advanced::{self, ChannelSpec as CbChannel};
+    use codec::kalshi_ws_v2::{self, ChannelSpec as KChannel, UpdateIntervalMs};
+    use codec::pmus_ws_retail::{self, MarketSlugScope, MarketsSubscription};
+    let catalog = catalog();
+    let one = std::num::NonZeroU64::new(1).expect("one is not zero");
+    let kalshi = kalshi_ws_v2::Request::Subscribe {
+        id: one,
+        channel: KChannel::OrderbookDelta {
+            market_tickers: vec!["KXBTC15M-TEST".to_owned()],
+            update_interval_ms: UpdateIntervalMs::Ms0,
+            use_yes_price: true,
+        },
+    }
+    .to_json_bytes()
+    .expect("a subscribe");
+    let pmus = pmus_ws_retail::Request::SubscribeMarkets {
+        request_id: "md-sub-1".to_owned(),
+        subscription: MarketsSubscription::MarketData {
+            slugs: MarketSlugScope::Explicit(vec!["market-slug-1".to_owned()]),
+            responses_debounced: false,
+        },
+    }
+    .to_json_bytes()
+    .expect("a subscribe");
+    let coinbase = coinbase_ws_advanced::Request::Subscribe {
+        channel: CbChannel::Level2 {
+            product_ids: vec!["BTC-USD".to_owned()],
+        },
+    }
+    .to_json_bytes(None)
+    .expect("a subscribe");
+    for (origin, channel, bytes) in [
+        (
+            "kalshi",
+            "kalshi/trade-api/ws/v2;use_yes_price=true",
+            &kalshi,
+        ),
+        ("polymarket-us", "polymarket-us/v1/ws/markets", &pmus),
+        ("coinbase", "coinbase/advanced-trade/ws/public", &coinbase),
+    ] {
+        let result = sent_frame(&catalog, origin, channel, bytes);
+        assert!(
+            matches!(result, Establishes::What { .. }),
+            "{channel}: {}",
+            said(&result)
+        );
+    }
+    let mut extra: serde_json::Value = serde_json::from_slice(&kalshi).expect("JSON");
+    extra["undocumented"] = serde_json::Value::from(1);
+    let result = sent_frame(
+        &catalog,
+        "kalshi",
+        "kalshi/trade-api/ws/v2;use_yes_price=true",
+        &serde_json::to_vec(&extra).expect("JSON"),
+    );
+    assert!(
+        matches!(
+            result,
+            Establishes::NotAsDescribed {
+                of: Reading::Row { .. },
+                ..
+            }
+        ),
+        "{}",
+        said(&result)
+    );
 }
 
 /// The date-time strings a grammar's projection slices are stated once, in `codec`, and the row

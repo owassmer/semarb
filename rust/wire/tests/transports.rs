@@ -1462,13 +1462,8 @@ fn an_ntp_datagram_is_on_the_tape_whole() {
         server_sock.send_to(&reply, peer).unwrap();
     });
     let tape = TestTape::new("ntp");
-    let mut exchange = ntp::Exchange::open(
-        &tape.receipt(),
-        &opening("ntp/v4"),
-        &server_addr,
-        secs(5),
-    )
-    .unwrap();
+    let mut exchange =
+        ntp::Exchange::open(&tape.receipt(), &opening("ntp/v4"), &server_addr, secs(5)).unwrap();
     let stream = exchange.stream().unwrap();
     let mut datagram = [0u8; 48];
     datagram[0] = 0x23;

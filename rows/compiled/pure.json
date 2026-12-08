@@ -1905,6 +1905,360 @@
     },
     {
       "flow": {
+        "kind": "sent",
+        "origin": "kalshi",
+        "channel": "kalshi/trade-api/ws/v2"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "kalshi/trade-api/ws/v2",
+      "httpExchange": false,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "cmd"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "text",
+              "value": "update_subscription"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.command.update_subscription"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "subscribe"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.command.subscribe"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "unsubscribe"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.command.unsubscribe"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "list_subscriptions"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.command.list_subscriptions"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "kalshi",
+        "channel": "kalshi/trade-api/ws/v2;use_yes_price=true"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "kalshi/trade-api/ws/v2",
+      "httpExchange": false,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "cmd"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "text",
+              "value": "update_subscription"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.command.update_subscription"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "subscribe"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.command.subscribe"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "unsubscribe"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.command.unsubscribe"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "list_subscriptions"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.command.list_subscriptions"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "kalshi",
+        "channel": "kalshi.predictions.sbe.v1"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "kalshi/trade-api/ws/v2",
+      "httpExchange": false,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "cmd"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "text",
+              "value": "update_subscription"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.command.update_subscription"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "subscribe"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.command.subscribe"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "unsubscribe"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.command.unsubscribe"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "list_subscriptions"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.command.list_subscriptions"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "kalshi",
+        "channel": "kalshi.predictions.sbe.v1;use_yes_price=true"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "kalshi/trade-api/ws/v2",
+      "httpExchange": false,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "cmd"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "text",
+              "value": "update_subscription"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.command.update_subscription"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "subscribe"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.command.subscribe"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "unsubscribe"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.command.unsubscribe"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "list_subscriptions"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.command.list_subscriptions"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "coinbase",
+        "channel": "coinbase/advanced-trade/ws/public"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "coinbase/advanced-trade/ws/public",
+      "httpExchange": false,
+      "telling": {
+        "kind": "row",
+        "row": "coinbase.ws.subscribe.message"
+      }
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "coinbase",
+        "channel": "coinbase/advanced-trade/ws/user"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "coinbase/advanced-trade/ws/user",
+      "httpExchange": false,
+      "telling": {
+        "kind": "row",
+        "row": "coinbase.ws_user.subscribe.message"
+      }
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "polymarket-us",
+        "channel": "polymarket-us/v1/ws/markets"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "polymarket-us/v1/ws/markets",
+      "httpExchange": false,
+      "telling": {
+        "kind": "row",
+        "row": "pmus.ws_markets.request.pmus_ws_markets_subscribe"
+      }
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "polymarket-us",
+        "channel": "polymarket-us/v1/ws/private"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "polymarket-us/v1/ws/private",
+      "httpExchange": false,
+      "telling": {
+        "kind": "row",
+        "row": "pmus.ws_private.request.pmus_ws_private_subscribe"
+      }
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "cloudflare_ntp",
+        "channel": "ntp/v4"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "ntp/v4",
+      "httpExchange": false,
+      "telling": {
+        "kind": "row",
+        "row": "ntp.v4.client.ntp_v4_client_datagram"
+      }
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "cme",
+        "channel": "cmegroup/fprf-ftp"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "cmegroup/fprf-ftp",
+      "httpExchange": false,
+      "telling": {
+        "kind": "row",
+        "row": "cme.ftp.ftp_transfer_command"
+      }
+    },
+    {
+      "flow": {
         "kind": "received",
         "origin": "kalshi",
         "channel": "external-api.kalshi.com/trade-api/v2/markets"
@@ -44550,6 +44904,1762 @@
                 ],
                 "additional": {
                   "kind": "absent"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi.ws_v2.command.update_subscription"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true",
+        "kalshi.predictions.sbe.v1",
+        "kalshi.predictions.sbe.v1;use_yes_price=true"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "kalshi_ws_connection"
+      },
+      "passages": [
+        {
+          "version": {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_ws_connection"
+            },
+            "digest": "0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad"
+          },
+          "span": {
+            "start": 1696,
+            "stop": 99942
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "id",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "cmd",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "params",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "sid",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "action",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "action",
+                        "kind": "keyOf",
+                        "registry": "kalshi.action",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "subscribe_matches"
+                            },
+                            "symbol": "subscribe_matches"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "unsubscribe_matches"
+                            },
+                            "symbol": "unsubscribe_matches"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "matchlist"
+                            },
+                            "symbol": "matchlist"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "add_markets"
+                            },
+                            "symbol": "add_markets"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "delete_markets"
+                            },
+                            "symbol": "delete_markets"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "get_snapshot"
+                            },
+                            "symbol": "get_snapshot"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "subscribe_indices"
+                            },
+                            "symbol": "subscribe_indices"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "unsubscribe_indices"
+                            },
+                            "symbol": "unsubscribe_indices"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "indexlist"
+                            },
+                            "symbol": "indexlist"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "subscribe_underlyings"
+                            },
+                            "symbol": "subscribe_underlyings"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "unsubscribe_underlyings"
+                            },
+                            "symbol": "unsubscribe_underlyings"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "underlying_list"
+                            },
+                            "symbol": "underlying_list"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "match_ids",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "sids",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "numeral",
+                            "written": "number",
+                            "exponents": {
+                              "kind": "none"
+                            }
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "market_ticker",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "market_tickers",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "market_id",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "market_ids",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "send_initial_snapshot",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "flag"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "index_ids",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "underlying_tickers",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi.ws_v2.command.subscribe"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true",
+        "kalshi.predictions.sbe.v1",
+        "kalshi.predictions.sbe.v1;use_yes_price=true"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "kalshi_ws_connection"
+      },
+      "passages": [
+        {
+          "version": {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_ws_connection"
+            },
+            "digest": "0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad"
+          },
+          "span": {
+            "start": 1696,
+            "stop": 99942
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "id",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "cmd",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "params",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "channels",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "token",
+                          "read": {
+                            "label": "b",
+                            "kind": "keyOf",
+                            "registry": "kalshi.*",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "orderbook_delta"
+                                },
+                                "symbol": "orderbook_delta"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "ticker"
+                                },
+                                "symbol": "ticker"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "trade"
+                                },
+                                "symbol": "trade"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "fill"
+                                },
+                                "symbol": "fill"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "market_positions"
+                                },
+                                "symbol": "market_positions"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "market_lifecycle_v2"
+                                },
+                                "symbol": "market_lifecycle_v2"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "multivariate_market_lifecycle"
+                                },
+                                "symbol": "multivariate_market_lifecycle"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "cover_market_lifecycle"
+                                },
+                                "symbol": "cover_market_lifecycle"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "communications"
+                                },
+                                "symbol": "communications"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "order_group_updates"
+                                },
+                                "symbol": "order_group_updates"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "user_orders"
+                                },
+                                "symbol": "user_orders"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "cfbenchmarks_value"
+                                },
+                                "symbol": "cfbenchmarks_value"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "cfbenchmarks_value_5hz"
+                                },
+                                "symbol": "cfbenchmarks_value_5hz"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "pyth_value"
+                                },
+                                "symbol": "pyth_value"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "ebattle_scores"
+                                },
+                                "symbol": "ebattle_scores"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        "instants": []
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "market_ticker",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "market_tickers",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "market_id",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "market_ids",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "send_initial_snapshot",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "flag"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "skip_ticker_ack",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "flag"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "use_yes_price",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "flag"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "update_interval_ms",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "update_interval_ms",
+                        "kind": "keyOf",
+                        "registry": "kalshi.update_interval_ms",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "number",
+                              "value": "0"
+                            },
+                            "symbol": "0"
+                          },
+                          {
+                            "token": {
+                              "kind": "number",
+                              "value": "100"
+                            },
+                            "symbol": "100"
+                          },
+                          {
+                            "token": {
+                              "kind": "number",
+                              "value": "1000"
+                            },
+                            "symbol": "1000"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "user_filter",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "user_filter",
+                        "kind": "keyOf",
+                        "registry": "kalshi.user_filter",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": ""
+                            },
+                            "symbol": ""
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "self"
+                            },
+                            "symbol": "self"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "shard_factor",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "shard_key",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "index_ids",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "underlying_tickers",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi.ws_v2.command.unsubscribe"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true",
+        "kalshi.predictions.sbe.v1",
+        "kalshi.predictions.sbe.v1;use_yes_price=true"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "kalshi_ws_connection"
+      },
+      "passages": [
+        {
+          "version": {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_ws_connection"
+            },
+            "digest": "0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad"
+          },
+          "span": {
+            "start": 1696,
+            "stop": 99942
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "id",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "cmd",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "params",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "sids",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "numeral",
+                            "written": "number",
+                            "exponents": {
+                              "kind": "none"
+                            }
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi.ws_v2.command.list_subscriptions"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true",
+        "kalshi.predictions.sbe.v1",
+        "kalshi.predictions.sbe.v1;use_yes_price=true"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "kalshi_ws_connection"
+      },
+      "passages": [
+        {
+          "version": {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_ws_connection"
+            },
+            "digest": "0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad"
+          },
+          "span": {
+            "start": 1696,
+            "stop": 99942
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "id",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "cmd",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.subscribe.message"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_heartbeats"
+      },
+      "passages": [
+        {
+          "version": {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_heartbeats"
+            },
+            "digest": "fd31083d9d6fcd37f87e646ab02817fd2b25d6fe05ecf29059ae0c412deee808"
+          },
+          "span": {
+            "start": 487,
+            "stop": 6562
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "token",
+                "read": {
+                  "label": "type",
+                  "kind": "keyOf",
+                  "registry": "coinbase.type",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "text",
+                        "value": "subscribe"
+                      },
+                      "symbol": "subscribe"
+                    },
+                    {
+                      "token": {
+                        "kind": "text",
+                        "value": "unsubscribe"
+                      },
+                      "symbol": "unsubscribe"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws_user.subscribe.message"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/user"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_user"
+      },
+      "passages": [
+        {
+          "version": {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_user"
+            },
+            "digest": "c3b147524c524353c7550fcfaefe4e3008835ed4ae86262a479164bf72be8864"
+          },
+          "span": {
+            "start": 760,
+            "stop": 40887
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "token",
+                "read": {
+                  "label": "type",
+                  "kind": "keyOf",
+                  "registry": "coinbase.type",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "text",
+                        "value": "subscribe"
+                      },
+                      "symbol": "subscribe"
+                    },
+                    {
+                      "token": {
+                        "kind": "text",
+                        "value": "unsubscribe"
+                      },
+                      "symbol": "unsubscribe"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "pmus.ws_markets.request.pmus_ws_markets_subscribe"
+      },
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/markets"
+      ],
+      "schemaSource": {
+        "kind": "wire_schema",
+        "docKey": "pmus_ws_markets"
+      },
+      "passages": [
+        {
+          "version": {
+            "source": {
+              "registry": "source",
+              "code": "pmus_ws_markets"
+            },
+            "digest": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0"
+          },
+          "span": {
+            "start": 0,
+            "stop": 5471
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "subscribe",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "requestId",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "subscriptionType",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "subscriptionType",
+                        "kind": "keyOf",
+                        "registry": "polymarket-us.SubscriptionType",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "SUBSCRIPTION_TYPE_MARKET_DATA"
+                            },
+                            "symbol": "SUBSCRIPTION_TYPE_MARKET_DATA"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "SUBSCRIPTION_TYPE_MARKET_DATA_LITE"
+                            },
+                            "symbol": "SUBSCRIPTION_TYPE_MARKET_DATA_LITE"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "SUBSCRIPTION_TYPE_TRADE"
+                            },
+                            "symbol": "SUBSCRIPTION_TYPE_TRADE"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "marketSlugs",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "responsesDebounced",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "flag"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "pmus.ws_private.request.pmus_ws_private_subscribe"
+      },
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/private"
+      ],
+      "schemaSource": {
+        "kind": "wire_schema",
+        "docKey": "pmus_ws_private"
+      },
+      "passages": [
+        {
+          "version": {
+            "source": {
+              "registry": "source",
+              "code": "pmus_ws_private"
+            },
+            "digest": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46"
+          },
+          "span": {
+            "start": 0,
+            "stop": 9909
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "subscribe",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "requestId",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "subscriptionType",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "subscriptionType",
+                        "kind": "keyOf",
+                        "registry": "polymarket-us.SubscriptionType",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "SUBSCRIPTION_TYPE_ORDER"
+                            },
+                            "symbol": "SUBSCRIPTION_TYPE_ORDER"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "SUBSCRIPTION_TYPE_ORDER_SNAPSHOT"
+                            },
+                            "symbol": "SUBSCRIPTION_TYPE_ORDER_SNAPSHOT"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "SUBSCRIPTION_TYPE_POSITION"
+                            },
+                            "symbol": "SUBSCRIPTION_TYPE_POSITION"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE"
+                            },
+                            "symbol": "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "SUBSCRIPTION_TYPE_RFQ"
+                            },
+                            "symbol": "SUBSCRIPTION_TYPE_RFQ"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "marketSlugs",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "ntp.v4.client.ntp_v4_client_datagram"
+      },
+      "origin": "cloudflare_ntp",
+      "channels": [
+        "ntp/v4"
+      ],
+      "schemaSource": {
+        "kind": "wire_schema",
+        "docKey": "ietf_rfc5905_ntpv4"
+      },
+      "passages": [
+        {
+          "version": {
+            "source": {
+              "registry": "source",
+              "code": "ietf_rfc5905_ntpv4"
+            },
+            "digest": "8b7abd903c60202e2953ee012fefa6916666c3b0c71825c748cdd262024fb268"
+          },
+          "span": {
+            "start": 0,
+            "stop": 241096
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "li",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "version",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "mode",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "stratum",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "poll",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "precision",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "rootDelay",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "rootDispersion",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "refId",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "referenceTs",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "originTs",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "receiveTs",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "transmitTs",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "cme.ftp.ftp_transfer_command"
+      },
+      "origin": "cme",
+      "channels": [
+        "cmegroup/fprf-ftp"
+      ],
+      "schemaSource": {
+        "kind": "wire_schema",
+        "docKey": "ietf_rfc959_ftp"
+      },
+      "passages": [
+        {
+          "version": {
+            "source": {
+              "registry": "source",
+              "code": "ietf_rfc959_ftp"
+            },
+            "digest": "e2eb01566e64c12ed75a0c4bd02231e62f91eebb86f596abc40999d5e8bc5a91"
+          },
+          "span": {
+            "start": 0,
+            "stop": 147316
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "verb",
+              "presence": "always",
+              "shape": {
+                "kind": "token",
+                "read": {
+                  "label": "verb",
+                  "kind": "keyOf",
+                  "registry": "cme.verb",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "text",
+                        "value": "RETR"
+                      },
+                      "symbol": "RETR"
+                    },
+                    {
+                      "token": {
+                        "kind": "text",
+                        "value": "LIST"
+                      },
+                      "symbol": "LIST"
+                    },
+                    {
+                      "token": {
+                        "kind": "text",
+                        "value": "NLST"
+                      },
+                      "symbol": "NLST"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
+              }
+            },
+            {
+              "kind": "of",
+              "key": "argument",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
                 }
               }
             }
