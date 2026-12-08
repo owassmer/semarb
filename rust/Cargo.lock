@@ -135,7 +135,6 @@ dependencies = [
  "base64",
  "exact",
  "serde_json",
- "tape",
 ]
 
 [[package]]

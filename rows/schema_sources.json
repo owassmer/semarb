@@ -1052,6 +1052,38 @@
             },
             "telling": {
               "kind": "row",
+              "row": "kalshi.rest.market_catalog"
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "kalshi",
+        "channel": "kalshi/trade-api/v2"
+      },
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      }
+    },
+    {
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
               "row": "kalshi.rest.events_catalog"
             }
           }
@@ -1475,6 +1507,38 @@
         "kind": "received",
         "origin": "polymarket-us",
         "channel": "pmus/v1/markets"
+      },
+      "party": {
+        "registry": "party",
+        "code": "polymarket-us"
+      }
+    },
+    {
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "pmus.rest.markets_catalog"
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "polymarket-us",
+        "channel": "polymarket-us/v1/rest"
       },
       "party": {
         "registry": "party",

@@ -398,7 +398,10 @@ def build_http_exchange_schema(
     body_schema: dict[str, Any],
 ) -> dict[str, Any]:
     """Canonical HTTP exchange envelope schema matching `codec::tree::http_exchange_node`."""
+    # `record` is the tape's record number of the sent record the reply answers, placed by
+    # `intake`: a reply that states no identifier of its own is keyed by its request.
     req_props: dict[str, Any] = {
+        "record": {"type": "integer"},
         "method": {"type": "string"},
         "path": {
             "type": "array",
@@ -413,7 +416,7 @@ def build_http_exchange_schema(
             "_query_open": not bool(query_props),
         },
     }
-    req_req = ["method", "path", "query"]
+    req_req = ["record", "method", "path", "query"]
     if request_body_schema is not None:
         req_props["body"] = request_body_schema
         req_req.append("body")

@@ -15,7 +15,6 @@ serde_json = "1"
 
 [dev-dependencies]
 base64 = { version = "0.23", default-features = false, features = ["std"] }
-tape = { path = "../tape" }
 
 [lints]
 workspace = true

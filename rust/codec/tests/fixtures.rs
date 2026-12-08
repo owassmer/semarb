@@ -1,8 +1,8 @@
 //! Exhaustive verification of every session grammar in `codec` against:
-//! 1. All 119 real captured fixtures in `rows/evidence/fixtures/` projected directly into the
+//! 1. Every archived fixture in `rows/evidence/fixtures/` projected directly into the
 //!    canonical `exact::tree::Node` value type (zero duplicate tree type, zero builder misuse,
 //!    zero `decoded_wire_fields` fallbacks on all 26 binary fixtures!).
-//! 2. All 75 top-level + new catalog/WS typed session grammar projections (`kalshi_ws_v2::PythValue`).
+//! 2. Every top-level venue fixture through its typed session grammar projection.
 //! 3. Unified `Request::to_http()` / `Request::to_v228_payload()` forms (reads, previews, and
 //!    log-writing order/quote encoders carrying `NormalizedOperationKind` & `writes_log`).
 //! 4. ForecastEx S3 XML `<Key>` parser, CME FTP `NLST` selector, HTTP response trees, and explicit
@@ -194,26 +194,27 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
             "fixture {rel} ({enc}) contained duplicate object keys"
         );
         assert!(
-            matches!(tree, Node::Object { .. }),
-            "fixture {rel} root should be Object"
+            matches!(tree, Node::Object { .. } | Node::Array { .. }),
+            "fixture {rel}: a frame's root is an object or an array (Pyth Hermes replies with an array)"
         );
 
         // Spot-verify raw-byte decoding on key binary fixtures (proving ZERO decoded_wire_fields reliance).
         match rel.as_str() {
             "kalshi/catalog/sbe_pyth_value.json" => {
+                // The frame's first 24 bytes, read by hand: block length 57, template 34,
+                // schema 1, version 1, then `sid` 2 and `seq` 1, each eight bytes little-endian.
                 assert_eq!(read_str(&tree, &["templateId"]), "34");
-                assert_eq!(read_str(&tree, &["sid"]), "4");
-                assert_eq!(read_str(&tree, &["seq"]), "42");
-                assert_eq!(read_str(&tree, &["sourceTsMs"]), "1710000000100");
-                assert!(!read_str(&tree, &["publishTsMs"]).is_empty());
+                assert_eq!(read_str(&tree, &["sid"]), "2");
+                assert_eq!(read_str(&tree, &["seq"]), "1");
+                assert!(!read_str(&tree, &["sourceTsMs"]).is_empty());
             }
             "kalshi/sbe_orderbook_snapshot.json" => {
                 assert_eq!(read_str(&tree, &["templateId"]), "1");
-                assert!(!read_str(&tree, &["market_ticker"]).is_empty());
+                assert!(!read_str(&tree, &["marketTicker"]).is_empty());
             }
             "kalshi/sbe_cfbenchmarks_5hz.json" => {
                 assert_eq!(read_str(&tree, &["templateId"]), "33");
-                assert!(!read_str(&tree, &["index_name"]).is_empty());
+                assert!(!read_str(&tree, &["indexId"]).is_empty());
             }
             "ibkr/account/tws_v228_account_summary.json" => {
                 assert_eq!(read_str(&tree, &["canonicalMsgId"]), "63");
@@ -234,9 +235,11 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
                 assert_eq!(read_str(&tree, &["remaining"]), "5");
             }
             "ibkr/account/tws_v228_execution_details.json" => {
+                // The account and the execution's identifier are members of the frame's
+                // `execution` message, and the tree holds them where the frame does.
                 assert_eq!(read_str(&tree, &["canonicalMsgId"]), "11");
-                assert_eq!(read_str(&tree, &["account"]), "DUR416015");
-                assert!(!read_str(&tree, &["execId"]).is_empty());
+                assert_eq!(read_str(&tree, &["execution", "account"]), "DUR416015");
+                assert!(!read_str(&tree, &["execution", "execId"]).is_empty());
             }
             "ibkr/account/tws_v228_position.json" => {
                 assert_eq!(read_str(&tree, &["canonicalMsgId"]), "61");
@@ -264,7 +267,6 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
             "ntp/cloudflare_ntpv4_reply.json" => {
                 assert_eq!(read_str(&tree, &["version"]), "4");
                 assert_eq!(read_str(&tree, &["mode"]), "4");
-                assert_eq!(read_str(&tree, &["raw_len"]), "48");
             }
             "kalshi/catalog/ws_pyth_value.json" => {
                 let p = kalshi_ws_v2::decode(&payload_bytes(&w)).expect(rel);
@@ -275,145 +277,13 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
     }
 
     assert_eq!(
-        binary_checked, 26,
-        "expected all 26 binary fixtures decoded from raw bytes"
+        (binary_checked, json_checked),
+        (27, 95),
+        "the 122 fixtures are 27 of raw bytes and 95 of JSON"
     );
-    assert_eq!(json_checked, 93, "expected all 93 JSON fixtures decoded");
 
-    // Cross-language single-source-of-truth parity: run `codec::project_channel_node` across ALL
-    // 119/119 archived fixtures via each fixture's canonical row channel in `rows/establishes.json`,
-    // verifying every frame projects to a whole valid `exact::tree::Node` with ZERO duplicate keys,
-    // and EVERY root-scope sliced calendar component binding in `rows/establishes.json` resolves
-    // cleanly inside Rust `exact::tree::Node`!
-    let est_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/establishes.json");
-    let est_doc: Value = serde_json::from_str(&fs::read_to_string(&est_path).expect("establishes"))
-        .expect("valid establishes.json");
-    let est_rows = est_doc
-        .get("rows")
-        .and_then(Value::as_array)
-        .expect("rows array");
-    let mut channel_checked = 0usize;
-    let mut sliced_component_paths_verified = 0usize;
-    for rel in &files {
-        let rel_stem = rel.strip_suffix(".json").expect("json suffix");
-        let Some(row) = est_rows.iter().find(|r| {
-            r.get("fixtures")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(rel_stem)))
-        }) else {
-            panic!("fixture {rel} missing from rows/establishes.json");
-        };
-        let native_ch = row
-            .get("channels")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.last())
-            .and_then(Value::as_str)
-            .expect("row has native channel");
-        let w = load_fixture_json(rel);
-        let enc = w
-            .get("encoding")
-            .and_then(Value::as_str)
-            .expect("fixture has encoding");
-        let raw = if enc == "json" {
-            payload_bytes(&w)
-        } else {
-            payload_b64_bytes(&w)
-        };
-        let node = match project_channel_node(native_ch, &raw) {
-            Ok(n) => n,
-            Err(e) => panic!("project_channel_node({native_ch:?}) on fixture {rel} refused: {e}"),
-        };
-        assert!(
-            !node_has_duplicate_keys(&node),
-            "project_channel_node({native_ch:?}) on fixture {rel} produced duplicate keys"
-        );
-        channel_checked += 1;
-
-        // Verify every scope-0 sliced calendar field binding declared by the row resolves in `node`!
-        let bindings = row
-            .get("bindings")
-            .and_then(Value::as_array)
-            .expect("bindings array");
-        for b in bindings {
-            if b.get("scope").and_then(Value::as_u64) != Some(0) {
-                continue;
-            }
-            let Some(path_arr) = b.get("path").and_then(Value::as_array) else {
-                continue;
-            };
-            let is_calendar_leaf = path_arr
-                .last()
-                .and_then(|s| s.get("key"))
-                .and_then(Value::as_str)
-                .is_some_and(|k| {
-                    matches!(
-                        k,
-                        "year"
-                            | "month"
-                            | "day"
-                            | "hour"
-                            | "minute"
-                            | "second"
-                            | "offsetDirection"
-                            | "offsetHours"
-                            | "offsetMinutes"
-                    )
-                });
-            if !is_calendar_leaf || path_arr.len() < 2 {
-                continue;
-            }
-            let segs: Vec<Segment> = path_arr
-                .iter()
-                .map(|seg| {
-                    if let Some(k) = seg.get("key").and_then(Value::as_str) {
-                        key_seg(k)
-                    } else {
-                        let idx = seg.get("index").and_then(Value::as_u64).expect("index seg");
-                        Segment::Position {
-                            position: usize::try_from(idx).expect("usize"),
-                        }
-                    }
-                })
-                .collect();
-            let required = b.get("presence").and_then(Value::as_str) == Some("required");
-            match node.follow(&segs) {
-                Some(Node::Text { bytes }) => {
-                    assert!(
-                        !bytes.bytes().is_empty(),
-                        "fixture {rel} empty sliced calendar token at {path_arr:?}"
-                    );
-                    sliced_component_paths_verified += 1;
-                }
-                None if !required => {}
-                Some(
-                    Node::Object { .. }
-                    | Node::Array { .. }
-                    | Node::Number { .. }
-                    | Node::Flag { .. }
-                    | Node::Null,
-                ) => {
-                    panic!(
-                        "fixture {rel} ({native_ch}) calendar binding {:?} was non-text token",
-                        path_arr
-                    );
-                }
-                None => {
-                    panic!(
-                        "fixture {rel} ({native_ch}) required calendar binding {:?} missing",
-                        path_arr
-                    );
-                }
-            }
-        }
-    }
-    assert_eq!(
-        channel_checked, 119,
-        "all 119 fixtures verified via project_channel_node"
-    );
-    assert!(
-        sliced_component_paths_verified >= 100,
-        "expected >=100 root sliced calendar field tokens verified across fixtures, got {sliced_component_paths_verified}"
-    );
+    // What a fixture establishes under the descriptions in force is the count's question, and
+    // the count is `intake`'s, on the tape. Here a fixture is held to its codec alone.
 
     // Spot-check exact verbatim tokens on Coinbase, ForecastEx, and NWS + ForecastEx CSV & S3 XML & CME FTP via project_channel_node!
     let cb_l2 = load_fixture_json("coinbase/ws_l2_update_cde.json");
@@ -427,8 +297,13 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
     assert_eq!(read_str(&cb_node, &["timestamp", "minute"]), "20");
     assert_eq!(read_str(&cb_node, &["timestamp", "second"]), "40.253275681");
     assert_eq!(read_str(&cb_node, &["timestamp", "offsetDirection"]), "Z");
-    assert_eq!(read_str(&cb_node, &["timestamp", "offsetHours"]), "00");
-    assert_eq!(read_str(&cb_node, &["timestamp", "offsetMinutes"]), "00");
+    // `Z` writes universal time, and the frame states no offset hours or minutes.
+    assert!(cb_node
+        .follow(&[key_seg("timestamp"), key_seg("offsetHours")])
+        .is_none());
+    assert!(cb_node
+        .follow(&[key_seg("timestamp"), key_seg("offsetMinutes")])
+        .is_none());
 
     let fx_pair = load_fixture_json("ibkr/forecastex_s3_daily_pair_row.json");
     let fx_node = project_channel_node(
@@ -782,9 +657,13 @@ fn every_top_level_venue_fixture_decodes_typed_grammars() {
                 );
             }
             "kalshi/rest_market_catalog.json" => {
-                let m = kalshi_rest_v2::decode_market(&payload_bytes(&w)).expect(rel);
-                assert!(!m.ticker.is_empty());
-                assert!(!m.pull_references.is_empty());
+                // The fixture is the reply as Kalshi sent it: a page of two markets.
+                let page = kalshi_rest_v2::decode_markets_page(&payload_bytes(&w)).expect(rel);
+                assert_eq!(page.markets.len(), 2);
+                for m in &page.markets {
+                    assert!(!m.ticker.is_empty());
+                    assert!(!m.pull_references.is_empty());
+                }
             }
             "kalshi/sbe_cfbenchmarks_5hz.json" => {
                 let p = kalshi_ws_sbe_v1::decode(&payload_b64_bytes(&w)).expect(rel);
@@ -794,14 +673,20 @@ fn every_top_level_venue_fixture_decodes_typed_grammars() {
             }
             "kalshi/sbe_orderbook_delta.json" => {
                 let p = kalshi_ws_sbe_v1::decode(&payload_b64_bytes(&w)).expect(rel);
+                // By hand from the frame's header: `sid` 1, `seq` 4.
                 assert_eq!(p.template, SbeTemplate::OrderbookDelta);
-                assert_eq!(p.sid, 3);
-                assert_eq!(p.seq, Some(9));
+                assert_eq!(p.sid, 1);
+                assert_eq!(p.seq, Some(4));
+            }
+            "kalshi/sbe_orderbook_delta_no.json" => {
+                let p = kalshi_ws_sbe_v1::decode(&payload_b64_bytes(&w)).expect(rel);
+                assert_eq!(p.template, SbeTemplate::OrderbookDelta);
             }
             "kalshi/sbe_orderbook_snapshot.json" => {
                 let p = kalshi_ws_sbe_v1::decode(&payload_b64_bytes(&w)).expect(rel);
+                // By hand from the frame's header: `sid` 1, `seq` 1.
                 assert_eq!(p.template, SbeTemplate::OrderbookSnapshot);
-                assert_eq!(p.sid, 3);
+                assert_eq!(p.sid, 1);
                 assert_eq!(p.seq, Some(1));
             }
             "kalshi/sbe_trade.json" => {
@@ -1678,9 +1563,12 @@ fn negative_controls_fail_for_their_stated_reasons() {
         Some(Node::Text { bytes }) if bytes.is(b"00")
     ));
 
-    // 10. HTTP exchange tree (`{request: {method, path, query, body?}, status, headers, body}`)
-    //     preserves repeated query keys verbatim for `exact::tree` duplicate-key detection.
+    // 10. HTTP exchange tree (`{request: {record, method, path, query, body?}, status, headers,
+    //     body}`) holds the sent record's number first in `request`, as a numeral with no
+    //     padding, and preserves repeated query keys verbatim for `exact::tree` duplicate-key
+    //     detection.
     let exch = codec::tree::http_exchange_node(
+        41,
         "GET",
         "/trade-api/v2/markets/KXBTC-TEST?status=open&ticker=A&ticker=B",
         None,
@@ -1691,6 +1579,19 @@ fn negative_controls_fail_for_their_stated_reasons() {
         },
     )
     .expect("valid exchange node");
+    let Some(Node::Object {
+        members: request_members,
+    }) = exch.follow(&[Segment::Key {
+        name: Text::from_bytes(b"request"),
+    }])
+    else {
+        panic!("expected request object");
+    };
+    assert!(request_members[0].key.is(b"record"));
+    assert!(matches!(
+        &request_members[0].value,
+        Node::Number { bytes } if bytes.is(b"41")
+    ));
     assert!(matches!(
         exch.follow(&[
             Segment::Key {

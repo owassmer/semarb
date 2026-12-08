@@ -155,14 +155,18 @@ pub fn validate_exact_decimal(raw: &str, field: &'static str) -> Result<(), Refu
 /// Build an owned [`Node`] representing a paired HTTP exchange (`request`, `status`, `headers`,
 /// `body`) matching `exact::description` (§5 of the settled exchange-tree contract).
 ///
-/// - `request`: `{ method: Text, path: Array<Text>, query: Object<Text>, body?: Node }`
-///   (`path` holds each percent-decoded non-empty path segment; `query` holds every parameter as
+/// - `request`: `{ record: Number, method: Text, path: Array<Text>, query: Object<Text>, body?: Node }`
+///   (`record` is the tape's record number of the sent record this reply answers, as a decimal
+///   numeral with no padding: a reply that states no identifier of its own is keyed by the
+///   request it answers, and `intake`, which paired the two records, supplies the number;
+///   `path` holds each percent-decoded non-empty path segment; `query` holds every parameter as
 ///   written so a repeated query key is held twice and detected by `exact::tree`; `body` is
 ///   included iff a request body tree was sent).
 /// - `status`: numeric HTTP status code.
 /// - `headers`: lowercased response headers object.
 /// - `body`: projected response body tree.
 pub fn http_exchange_node(
+    record: u64,
     method: &str,
     target: &str,
     request_body: Option<Node>,
@@ -189,6 +193,7 @@ pub fn http_exchange_node(
         }
     }
     let mut req_members = vec![
+        member(b"record", node_num(record)),
         member(b"method", node_text(method.as_bytes())),
         member(b"path", Node::Array { items: path_items }),
         member(
