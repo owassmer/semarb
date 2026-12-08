@@ -13,15 +13,20 @@
 //!   within an interval marks and gives the file to the drive.
 //!
 //! One hand-over feeds the file and the consumers, so what a consumer is fed is what a reader
-//! of the tape is given: the same records in the same order, from the writer's beginning. A
-//! consumer's cut is the number of the last record it took, and a mark says when records were
-//! with the drive, which is another thing.
+//! of the tape is given: the same records in the same order, from the writer's beginning, each
+//! delivered as the reader delivers it, with the stream it is on and the writer whose clocks
+//! stamped it ([`Feed`]). A consumer's cut is the number of the last record it took, and a mark
+//! says when records were with the drive, which is another thing.
 //!
 //! **Output commit.** Records are not held back until they are with the drive; a consumer has
-//! them at once. What waits is an act: before the desk puts bytes on a stream, it states its
-//! instruction and calls [`Receipt::sync`], which returns once everything handed over before
-//! the call is with the drive. So whatever left the desk, the tape holds what it depended on,
-//! and a writer that stops takes with it only records that nothing sent rested on.
+//! them at once. What waits is an act: before any byte of an act leaves, the writer states the
+//! act's tie with [`Receipt::state_synced`], which returns once the tie and everything handed
+//! over before it are with the drive. The act may then leave on a record no mark covers yet, as
+//! an armed act fires on the frame that meets its condition. Nothing the tape can lose while it
+//! keeps the act rests on that: a tape is lost only from its end, so a tape that holds the
+//! statement of the act's use holds every record before it, the one that released it among
+//! them. A writer that stops between the write and the next mark leaves the tie and nothing
+//! after it, which is a write interrupted, settled from the origin's own records.
 //!
 //! **A hold.** If more is handed over than the writer has appended and the consumers have
 //! taken, beyond a bound, the hand-over waits until the writer or a consumer has made room, and
@@ -50,9 +55,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::directory::{self, Appender};
+use crate::directory::{self, Appender, Delivered};
 use crate::encoding::Fault;
-use crate::record::{Cut, Frame, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why};
+use crate::record::{
+    Cut, Frame, Live, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why,
+};
 use crate::segment;
 use crate::submission::Submissions;
 
@@ -554,47 +561,67 @@ impl Drop for Stream {
 }
 
 /// What a consumer finds when it asks without waiting.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one of these is made for a record and taken apart at once by the consumer; a box \
+              would add an allocation to every record fed"
+)]
 #[derive(Debug)]
 pub enum Polled {
-    Record(Arc<Record>),
+    /// The next record, as a reader of the tape delivers it.
+    Record(Delivered),
     /// Nothing has been handed over since the last record it took.
     Nothing,
     /// The tape is closed, and every record has been given.
     Closed,
 }
 
-/// A consumer's feed: every record, in the tape's order, from the writer's beginning.
+/// A consumer's feed: every record, in the tape's order, from the writer's beginning, each
+/// delivered as a reader of the tape delivers it, with the stream it is on and the writer whose
+/// clocks stamped it. The writer's own decisions read its records here, at once, and stand where
+/// a reader of its tape will.
 pub struct Feed {
     records: Receiver<Arc<Record>>,
     taken: Arc<AtomicU64>,
     shared: Arc<Shared>,
+    /// The writers live and the streams open at the place of the next record fed.
+    live: Live,
 }
 
 impl Feed {
     /// The next record if one has been handed over.
     pub fn poll(&mut self) -> Polled {
         match self.records.try_recv() {
-            Ok(record) => Polled::Record(self.tally(record)),
+            Ok(record) => Polled::Record(self.deliver(record)),
             Err(mpsc::TryRecvError::Empty) => Polled::Nothing,
             Err(mpsc::TryRecvError::Disconnected) => Polled::Closed,
         }
     }
 
-    /// Count a record as taken, against the bound of a hold.
-    fn tally(&self, record: Arc<Record>) -> Arc<Record> {
+    /// Count a record as taken, against the bound of a hold, and deliver it at its place: what is
+    /// taken of its place is read before the record is taken in, as a reader reads it.
+    fn deliver(&mut self, record: Arc<Record>) -> Delivered {
         self.taken.fetch_add(weight(&record.what), Ordering::SeqCst);
         self.shared.wake();
-        record
+        let record = Arc::unwrap_or_clone(record);
+        let seq = record.seq;
+        let delivered = directory::delivered_at(&self.live, record).expect(
+            "receipt hands over only records that name a writer that is live and a stream that \
+             is open where they stand",
+        );
+        let lawful = self.live.take(seq, &delivered.record.what);
+        assert!(lawful, "a record delivered at its place is taken in there");
+        delivered
     }
 }
 
 impl Iterator for Feed {
-    type Item = Arc<Record>;
+    type Item = Delivered;
 
     /// The next record, waiting for it. None once the tape is closed and every record given.
-    fn next(&mut self) -> Option<Arc<Record>> {
+    fn next(&mut self) -> Option<Delivered> {
         match self.records.recv() {
-            Ok(record) => Some(self.tally(record)),
+            Ok(record) => Some(self.deliver(record)),
             Err(mpsc::RecvError) => None,
         }
     }
@@ -632,6 +659,9 @@ pub fn open(
         Appender::open(directory, settings.level, settings.segment_bytes).map_err(failed)?;
     let name = RunId(appender.next());
     let beginning = appender.beginning(run);
+    // What is live where the writer's beginning stands: each feed reads the first record it is
+    // fed against it.
+    let at_beginning = appender.live().clone();
     let (to_writer, inbox) = mpsc::channel();
     let mut queues = Vec::new();
     let mut senders = Vec::new();
@@ -666,6 +696,7 @@ pub fn open(
             records,
             taken,
             shared: shared.clone(),
+            live: at_beginning.clone(),
         })
         .collect();
     let mark_every = settings.mark_every;

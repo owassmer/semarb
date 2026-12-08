@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tape::directory::{End, Next, Reader};
+use tape::directory::{Appender, Delivered, Delivery, End, Next, Reader};
 use tape::receipt::{self, Clock, Held, Polled, Settings, Shut, Synced, HELD};
-use tape::record::{Digest, Frame, Record, Run, RunId, Seq, Stamp, What, Why};
+use tape::record::{Digest, Frame, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why};
 
 /// A directory of this test's own, empty.
 fn scratch(name: &str) -> PathBuf {
@@ -83,7 +83,9 @@ fn every_consumer_is_fed_the_tape_and_each_thread_s_order_is_kept() {
     let (tape, feeds) = receipt::open(&directory, &settings(2), run(), clock.clone()).unwrap();
     let consumers: Vec<_> = feeds
         .into_iter()
-        .map(|feed| thread::spawn(move || feed.map(|record| (*record).clone()).collect::<Vec<_>>()))
+        .map(|feed| {
+            thread::spawn(move || feed.map(|delivered| delivered.record).collect::<Vec<_>>())
+        })
         .collect();
     let producers: Vec<_> = (0..6u64)
         .map(|thread_number| {
@@ -209,7 +211,8 @@ fn a_record_with_no_place_ends_the_thread_that_handed_it_over_and_the_tape_goes_
     let clock = clock();
     let (tape, mut feeds) = receipt::open(&directory, &settings(1), run(), clock.clone()).unwrap();
     let feed = feeds.pop().unwrap();
-    let consumer = thread::spawn(move || feed.map(|record| (*record).clone()).collect::<Vec<_>>());
+    let consumer =
+        thread::spawn(move || feed.map(|delivered| delivered.record).collect::<Vec<_>>());
     let receipt = tape.receipt();
     let stream = receipt
         .open(
@@ -437,17 +440,109 @@ fn a_consumer_that_asks_without_waiting_is_told_which_of_three_things_holds() {
     let (tape, mut feeds) = receipt::open(&directory, &settings(1), run(), clock.clone()).unwrap();
     let mut feed = feeds.pop().unwrap();
     // The writer's beginning has been handed over, and nothing after it.
-    assert!(matches!(feed.poll(), Polled::Record(record) if record.seq == Seq(0)));
+    assert!(matches!(feed.poll(), Polled::Record(delivered) if delivered.record.seq == Seq(0)));
     assert!(matches!(feed.poll(), Polled::Nothing));
     tape.receipt().state("clock", Vec::new(), clock()).unwrap();
-    assert!(matches!(feed.poll(), Polled::Record(record) if record.seq == Seq(1)));
+    assert!(matches!(feed.poll(), Polled::Record(delivered) if delivered.record.seq == Seq(1)));
     tape.close().unwrap();
     // The writer's stop, and then the tape is closed.
     assert!(matches!(
         feed.poll(),
-        Polled::Record(record) if matches!(record.what, What::Stopped { .. })
+        Polled::Record(delivered) if matches!(delivered.record.what, What::Stopped { .. })
     ));
     assert!(matches!(feed.poll(), Polled::Closed));
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A writer's feed delivers each record it hands over as a reader of its tape delivers it: the
+/// same record, the stream it is on, and the writer whose clocks stamped it, by its name and as
+/// it began. That holds of the writer's beginning and of its word that the writer before it
+/// stopped without saying so, of a stream's opening, frames and end, of a statement, and of the
+/// writer's own stop. So a writer that reads its own records from its feed stands, record by
+/// record, where a reader of its tape will, without waiting for any mark.
+#[test]
+fn a_writer_s_feed_delivers_each_record_as_a_reader_of_its_tape_delivers_it() {
+    let directory = scratch("feed-delivers");
+    let clock = clock();
+    // A writer before it, which opened a stream, took a frame on it, and stopped after its last
+    // mark without saying so.
+    {
+        let mut appender = Appender::open(&directory, 3, 256 << 10).unwrap();
+        let first = RunId(appender.next());
+        for what in appender.beginning(run()) {
+            appender.append(clock(), &what).unwrap();
+        }
+        let opened = What::Opened(Opened {
+            run: first,
+            origin: "origin".to_owned(),
+            channel: "ws".to_owned(),
+            transport: "a test's transport".to_owned(),
+            endpoint: "wss://example".to_owned(),
+        });
+        let stream = StreamId(appender.append(clock(), &opened).unwrap());
+        let before = What::Received {
+            stream,
+            frame: text("before".to_owned()),
+        };
+        appender.append(clock(), &before).unwrap();
+        appender.mark(clock()).unwrap();
+    }
+    let (tape, mut feeds) = receipt::open(&directory, &settings(1), run(), clock.clone()).unwrap();
+    let feed = feeds.pop().unwrap();
+    let consumer = thread::spawn(move || feed.collect::<Vec<Delivered>>());
+    let receipt = tape.receipt();
+    let name = receipt.run();
+    let stream = receipt
+        .open(
+            "origin",
+            "ws",
+            "a test's transport",
+            "wss://example",
+            clock(),
+        )
+        .unwrap();
+    stream.received(text("one".to_owned()), clock()).unwrap();
+    stream.sent(text("two".to_owned()), clock()).unwrap();
+    receipt
+        .state("clock", b"a statement".to_vec(), clock())
+        .unwrap();
+    stream.end(Why::Origin, clock()).unwrap();
+    tape.close().unwrap();
+    let fed = consumer.join().unwrap();
+
+    let mut reader = Reader::open(&directory);
+    let mut read = Vec::new();
+    loop {
+        match reader.next_delivered().unwrap() {
+            Delivery::Record(delivered) => read.push(delivered),
+            Delivery::Marked { .. } => {}
+            Delivery::End(_) => break,
+        }
+    }
+    // The writer before it holds the tape's first three records, and this writer's are the rest,
+    // fed exactly as they are read.
+    assert_eq!(name, RunId(Seq(3)));
+    assert_eq!(read.len(), 3 + fed.len());
+    assert_eq!(fed.as_slice(), &read[3..]);
+    // Its beginning, its word that the writer before it stopped, its stream's opening, two
+    // frames, its statement, the stream's end and its own stop, every one on its own clocks.
+    assert_eq!(fed.len(), 8);
+    assert!(fed.iter().all(|delivered| delivered.run == name));
+    assert!(matches!(
+        fed[1].record.what,
+        What::Stopped { run, by } if run == RunId(Seq(0)) && by == name
+    ));
+    // The opening, the two frames and the end are on the stream, and nothing else is.
+    let on_the_stream = fed
+        .iter()
+        .filter(|delivered| {
+            delivered
+                .stream
+                .as_ref()
+                .is_some_and(|opened| opened.run == name)
+        })
+        .count();
+    assert_eq!(on_the_stream, 4);
     fs::remove_dir_all(&directory).unwrap();
 }
 

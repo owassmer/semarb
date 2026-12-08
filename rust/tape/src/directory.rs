@@ -382,10 +382,12 @@ pub enum Next {
     End(End),
 }
 
-/// A record a reader gave, with the stream it is on as that stream was open at the record's
-/// place, and the writer whose clocks stamped it, by its name and as it began. Only a reader
-/// makes one, so whatever holds one holds a record of the tape as it was written, under a mark
-/// that matched.
+/// A record of the tape, with the stream it is on as that stream was open at the record's place,
+/// and the writer whose clocks stamped it, by its name and as it began. Two things make one: a
+/// reader, of a record a matched mark covers, and the writer's own feed (`receipt::Feed`), of each
+/// record the writer hands over, before any mark covers it. Both read a record's place the one
+/// way, so a record fed is delivered exactly as a reader of a tape that holds it delivers it, and
+/// whatever holds one holds a record of the tape, in the tape's order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Delivered {
@@ -479,6 +481,22 @@ impl AtPlace for Place {
             writer,
         })
     }
+}
+
+/// A record delivered at its place, where `live` is what is live there. None where the record
+/// names a writer that is not live or a stream that is not open.
+pub(crate) fn delivered_at(live: &Live, record: Record) -> Option<Delivered> {
+    let Place {
+        stream,
+        run,
+        writer,
+    } = Place::at(live, &record)?;
+    Some(Delivered {
+        record,
+        stream,
+        run,
+        writer,
+    })
 }
 
 /// What reading on comes to: a record, with what was taken of its place; a mark that matched;
