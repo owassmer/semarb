@@ -1340,6 +1340,66 @@
       "subprotocol": null,
       "request_headers": {},
       "grammar_params": {}
+    },
+    {
+      "id": "nws_knyc_observation",
+      "origin": "nws",
+      "channel": "nws/api/stations/{station_id}/observations/latest",
+      "form": "document",
+      "transport": "http1_tls",
+      "endpoint": "https://api.weather.gov/stations/KNYC/observations/latest",
+      "connect_addr": "api.weather.gov:443",
+      "server_name": "api.weather.gov",
+      "allowance_key": "public_catalog",
+      "authority": {
+        "mode": "read_only",
+        "account": "public"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 30000,
+      "refresh_every_secs": 300,
+      "max_subjects_per_connection": null,
+      "auth": null,
+      "feed": null,
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {
+        "User-Agent": "semarb-capture"
+      },
+      "grammar_params": {}
+    },
+    {
+      "id": "bls_cpi_u_latest",
+      "origin": "bls",
+      "channel": "bls/api_v2/timeseries/data/{series_id}",
+      "form": "document",
+      "transport": "http1_tls",
+      "endpoint": "https://api.bls.gov/publicAPI/v2/timeseries/data/CUSR0000SA0?latest=true",
+      "connect_addr": "api.bls.gov:443",
+      "server_name": "api.bls.gov",
+      "allowance_key": "public_catalog",
+      "authority": {
+        "mode": "read_only",
+        "account": "public"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 30000,
+      "refresh_every_secs": 3600,
+      "max_subjects_per_connection": null,
+      "auth": null,
+      "feed": null,
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {
+        "User-Agent": "semarb-capture"
+      },
+      "grammar_params": {}
     }
   ]
 }

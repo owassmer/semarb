@@ -1706,6 +1706,38 @@ pub fn default_plan() -> CapturePlan {
         request_headers: BTreeMap::new(),
         grammar_params: BTreeMap::new(),
     };
+    // A public source read with no key: one document, read again at its interval.
+    let public_source = |id: &str,
+                         origin: &str,
+                         channel: &str,
+                         host: &str,
+                         target: &str,
+                         refresh_secs: u64| PlanEntry {
+        id: id.to_owned(),
+        origin: origin.to_owned(),
+        channel: channel.to_owned(),
+        form: StreamForm::Document,
+        transport: TransportKind::Http1Tls,
+        endpoint: format!("https://{host}{target}"),
+        connect_addr: format!("{host}:443"),
+        server_name: host.to_owned(),
+        allowance_key: "public_catalog".to_owned(),
+        authority: EntryAuthority::ReadOnly {
+            account: "public".to_owned(),
+        },
+        root_rule: RootRule::Whole,
+        silence_timeout_ms: 30_000,
+        refresh_every_secs: Some(refresh_secs),
+        max_subjects_per_connection: None,
+        auth: None,
+        feed: None,
+        initial_subjects: Vec::new(),
+        subscription_mode: SubscriptionMode::WholeChannel,
+        subprotocol: None,
+        // api.weather.gov refuses a request that names no client.
+        request_headers: BTreeMap::from([("User-Agent".to_owned(), "semarb-capture".to_owned())]),
+        grammar_params: BTreeMap::new(),
+    };
     let kalshi_account_read =
         |id: &str, channel: &str, target: &str, form: StreamForm, refresh_secs: u64| PlanEntry {
             id: id.to_owned(),
@@ -2489,6 +2521,23 @@ pub fn default_plan() -> CapturePlan {
                 request_headers: BTreeMap::new(),
                 grammar_params: BTreeMap::new(),
             },
+            // --- Primary sources that need no key: the instances a row describes today ---
+            public_source(
+                "nws_knyc_observation",
+                "nws",
+                "nws/api/stations/{station_id}/observations/latest",
+                "api.weather.gov",
+                "/stations/KNYC/observations/latest",
+                300,
+            ),
+            public_source(
+                "bls_cpi_u_latest",
+                "bls",
+                "bls/api_v2/timeseries/data/{series_id}",
+                "api.bls.gov",
+                "/publicAPI/v2/timeseries/data/CUSR0000SA0?latest=true",
+                3_600,
+            ),
         ],
     }
 }
