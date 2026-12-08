@@ -360,6 +360,17 @@ pub enum PartiesEntry {
     },
 }
 
+/// A kind of the desk's own work, each with a cost, so that it competes with every other act
+/// under one bankroll. `History.lean`'s `DeskWorkKind`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DeskWorkKind {
+    Fetch,
+    Inquire,
+    AcquireSource,
+    Compute,
+    Train,
+}
+
 /// A counterparty's mechanism with an entry of its kind: `History.lean`'s `MechanismEntry`, as
 /// the pairs that exist.
 #[derive(Clone, PartialEq, Eq)]

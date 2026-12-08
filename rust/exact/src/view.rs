@@ -58,9 +58,20 @@
 //! descriptions and the writers are given for the whole prefix: that they arrive as records
 //! of the reader's own channel, and that a record which changes them means the prefix is read
 //! again, comes when the desk's own channels are read.
+//!
+//! ## The principal's statements
+//!
+//! A desk has a principal, who states mandates and stops on a channel of its own
+//! (`View::of_desk`). A record on that channel is read by the kernel's own form of a statement
+//! (`authority`), and by no row: a set of descriptions with one of that channel is not a
+//! desk's. What it states enters the authority the view holds, attested as its record was
+//! and held from the cut after it. A frame there that is not a statement's form established
+//! nothing and is a repair owed, as any other frame that is not as described. A view with no
+//! principal holds no authority, so nothing can be authorized from it.
 
 use alloc::vec::Vec;
 
+use crate::authority::{principal_stated, AuthorityState, Statement};
 use crate::description::{Citation, Code};
 use crate::evidence::{
     establishes, Arrived, Assertion, Descriptions, Establishes, Flow, Reading, Taken,
@@ -358,10 +369,24 @@ pub enum Answer<A> {
     },
 }
 
+/// A desk's principal: who it is, and the channel of statements its statements arrive on.
+pub struct Principal {
+    pub party: Code,
+    pub states_on: Text,
+}
+
+/// The principal's authority as the view holds it: the channel the principal states on, and
+/// what has been stated there and charged.
+struct Own {
+    states_on: Text,
+    state: AuthorityState,
+}
+
 /// What the desk holds at a cut.
 pub struct View {
     descriptions: Descriptions,
     known: Writers,
+    own: Opt<Own>,
     next: Mag,
     held: Vec<Held>,
     owed: Vec<Owed>,
@@ -408,15 +433,15 @@ fn with_owed(so_far: Vec<Owed>, repair: Owed) -> Vec<Owed> {
     owed
 }
 
-/// The view with one more record, which is after every record it has applied.
-fn extended(before: View, arrived: Arrived) -> View {
-    let View {
-        descriptions,
-        known,
-        next: _,
-        held,
-        owed,
-    } = before;
+/// The view with one more record that is a frame of a described flow, or of none.
+fn with_frame(
+    descriptions: Descriptions,
+    known: Writers,
+    own: Opt<Own>,
+    held: Vec<Held>,
+    owed: Vec<Owed>,
+    arrived: Arrived,
+) -> View {
     let after = arrived.position().add(&Mag::one());
     let usable_from = usable_from_of(arrived.taken(), &after);
     match establishes(&descriptions, &arrived) {
@@ -425,6 +450,7 @@ fn extended(before: View, arrived: Arrived) -> View {
             View {
                 descriptions,
                 known,
+                own,
                 next: after,
                 held,
                 owed,
@@ -443,9 +469,126 @@ fn extended(before: View, arrived: Arrived) -> View {
             View {
                 descriptions,
                 known,
+                own,
                 next: after,
                 held,
                 owed,
+            }
+        }
+    }
+}
+
+/// Whether these frames are the statements made on a channel.
+fn is_stated_on(channel: &Text, flow: &Flow) -> bool {
+    match flow {
+        Flow::Stated { channel: of } => of.is(channel.bytes()),
+        Flow::Received {
+            origin: _,
+            channel: _,
+        }
+        | Flow::Sent {
+            origin: _,
+            channel: _,
+        } => false,
+    }
+}
+
+/// What a record on the principal's channel says: a statement, or nothing, with the
+/// description its frame was read against.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one of these is made for a record and folded at once"
+)]
+enum Heard {
+    Statement { statement: Statement },
+    Nothing { of: Reading },
+}
+
+fn heard(arrived: &Arrived) -> Heard {
+    match arrived.root() {
+        None => Heard::Nothing { of: Reading::Codec },
+        Some(root) => match principal_stated(root) {
+            Some(statement) => Heard::Statement { statement },
+            None => Heard::Nothing {
+                of: Reading::Statement,
+            },
+        },
+    }
+}
+
+/// The view with one more record that is on the principal's channel.
+fn with_statement(
+    descriptions: Descriptions,
+    known: Writers,
+    own: Own,
+    held: Vec<Held>,
+    owed: Vec<Owed>,
+    arrived: Arrived,
+) -> View {
+    let after = arrived.position().add(&Mag::one());
+    let Own { states_on, state } = own;
+    match heard(&arrived) {
+        Heard::Statement { statement } => {
+            let state = state.stating(statement, arrived.attested().clone(), after.clone());
+            View {
+                descriptions,
+                known,
+                own: Opt::Some {
+                    value: Own { states_on, state },
+                },
+                next: after,
+                held,
+                owed,
+            }
+        }
+        Heard::Nothing { of } => {
+            let owed = with_owed(
+                owed,
+                Owed {
+                    position: arrived.position().clone(),
+                    flow: arrived.flow().clone(),
+                    reading: of,
+                    place: Vec::new(),
+                },
+            );
+            View {
+                descriptions,
+                known,
+                own: Opt::Some {
+                    value: Own { states_on, state },
+                },
+                next: after,
+                held,
+                owed,
+            }
+        }
+    }
+}
+
+/// The view with one more record, which is after every record it has applied.
+fn extended(before: View, arrived: Arrived) -> View {
+    let View {
+        descriptions,
+        known,
+        own,
+        next: _,
+        held,
+        owed,
+    } = before;
+    match own {
+        Opt::None => with_frame(descriptions, known, Opt::None, held, owed, arrived),
+        Opt::Some { value } => {
+            if is_stated_on(&value.states_on, arrived.flow()) {
+                with_statement(descriptions, known, value, held, owed, arrived)
+            } else {
+                with_frame(
+                    descriptions,
+                    known,
+                    Opt::Some { value },
+                    held,
+                    owed,
+                    arrived,
+                )
             }
         }
     }
@@ -528,9 +671,50 @@ impl View {
         View {
             descriptions,
             known,
+            own: Opt::None,
             next: Mag::zero(),
             held: Vec::new(),
             owed: Vec::new(),
+        }
+    }
+
+    /// The view of the empty prefix of a desk: under these descriptions and writers, with
+    /// this principal, who has stated nothing. None where a description is of the principal's
+    /// channel: its statements have one reading, which is the kernel's own.
+    pub fn of_desk(
+        descriptions: Descriptions,
+        known: Writers,
+        principal: Principal,
+    ) -> Option<View> {
+        let Principal { party, states_on } = principal;
+        let described = descriptions.describes(&Flow::Stated {
+            channel: states_on.clone(),
+        });
+        if described {
+            None
+        } else {
+            Some(View {
+                descriptions,
+                known,
+                own: Opt::Some {
+                    value: Own {
+                        states_on,
+                        state: AuthorityState::of(&party),
+                    },
+                },
+                next: Mag::zero(),
+                held: Vec::new(),
+                owed: Vec::new(),
+            })
+        }
+    }
+
+    /// What the principal has stated and what has been charged to it, where the desk has a
+    /// principal.
+    pub fn authority_state(&self) -> Option<&AuthorityState> {
+        match &self.own {
+            Opt::Some { value } => Some(&value.state),
+            Opt::None => None,
         }
     }
 
@@ -593,15 +777,20 @@ impl View {
 mod tests {
     //! Claims about what the desk holds and what it replies, on records as they arrive.
 
-    use super::{writers, Applied, Force, LogKind, Range, Read, Reply, View, Wanted, Writes};
+    use super::{
+        writers, Applied, Force, LogKind, Principal, Range, Read, Reply, View, Wanted, Writes,
+    };
     use crate::amount::ScalarExpr;
+    use crate::authority::{statement_to, Said, Statement, StopScope};
     use crate::decimal::Exponents;
     use crate::description::{
         Additional, Binding, Citation, Code, Condition, Description, Group, Key, KeyAt, Measure,
         NameSlot, NumberAt, NumberSlot, Output, Part, Presence, Shape, SideSlot, Telling, Template,
         VenueTemplate, Written,
     };
-    use crate::evidence::{in_force, Arrived, Channel, Descriptions, Flow, Projected, Taken};
+    use crate::evidence::{
+        in_force, Arrived, Channel, Descriptions, Flow, Projected, Reading, Signed, Stamp, Taken,
+    };
     use crate::history::{EntryKey, Mechanism, Side, VenueEntry, Written as Entry};
     use crate::name::{Agreement, Scoped};
     use crate::num::{Mag, PosQ, Q};
@@ -772,11 +961,20 @@ mod tests {
         }
     }
 
+    fn clocks() -> Stamp {
+        Stamp {
+            wall_ns: Mag::from_u64(1_700),
+            monotonic_ns: Mag::from_u64(9),
+        }
+    }
+
     fn arrived(position: u64, channel: &str, frame: Projected) -> Arrived {
         Arrived::from_delivered(
             Mag::from_u64(position),
             received(channel),
             Taken::AtReceipt,
+            clocks(),
+            Opt::None,
             frame,
         )
     }
@@ -958,6 +1156,8 @@ mod tests {
             Mag::from_u64(0),
             received("the venue's feed"),
             Taken::Imported,
+            clocks(),
+            Opt::None,
             a_level("KXBTC", "7"),
         );
         let seen = after(
@@ -1023,5 +1223,127 @@ mod tests {
             venue_writes(LogKind::Keeper)
         ])
         .is_some());
+    }
+
+    fn principal() -> Principal {
+        Principal {
+            party: code("party", "the principal"),
+            states_on: held("the principal's statements"),
+        }
+    }
+
+    fn digest(id: u8) -> Digest {
+        Digest::from_bytes(&[id; 32]).expect("32 bytes are a digest")
+    }
+
+    /// A stop of every account, issued after the statement of this digest where after any.
+    fn a_stop(follows: Opt<Digest>) -> Statement {
+        Statement {
+            follows,
+            said: Said::Stop {
+                scope: StopScope::AllAccounts,
+            },
+        }
+    }
+
+    /// A principal's frame: a statement beside its attestation's bytes.
+    fn framed(statement: &Statement) -> Projected {
+        Projected::Tree {
+            root: Node::Array {
+                items: vec![statement_to(statement), text("a signature")],
+            },
+        }
+    }
+
+    /// A record on the principal's channel, with the signature verified on it where any was.
+    fn stated(position: u64, signer: Opt<Signed>, frame: Projected) -> Arrived {
+        Arrived::from_delivered(
+            Mag::from_u64(position),
+            Flow::Stated {
+                channel: held("the principal's statements"),
+            },
+            Taken::AtReceipt,
+            clocks(),
+            signer,
+            frame,
+        )
+    }
+
+    /// A statement on the principal's channel enters the authority the view holds, attested
+    /// as its record was, from the cut after it. A frame there that is not a statement's form
+    /// is a repair owed, and the other flows are read as they were.
+    #[test]
+    fn a_principal_s_statement_is_read_by_the_fold() {
+        let seen = View::of_desk(descriptions(), the_venue_writes_its_books(), principal())
+            .expect("no description is of the principal's channel");
+        let signed = Opt::Some {
+            value: Signed {
+                signer: code("party", "the principal"),
+                digest: digest(1),
+            },
+        };
+        let seen = after(seen, stated(4, signed, framed(&a_stop(Opt::None))));
+        let auth = seen.authority_state().expect("the desk has a principal");
+        assert!(auth.issued().len() == 1);
+        assert!(*auth.issued()[0].after() == Mag::from_u64(5));
+        assert!(matches!(
+            auth.issued()[0].attested(),
+            Opt::Some { value }
+                if *value.party() == *auth.principal() && *value.digest() == digest(1)
+        ));
+        assert!(seen.held().is_empty() && seen.owed().is_empty());
+        // A record there that nobody attested is a statement nobody attested.
+        let after_the_first = a_stop(Opt::Some { value: digest(1) });
+        let seen = after(seen, stated(5, Opt::None, framed(&after_the_first)));
+        let auth = seen.authority_state().expect("the desk has a principal");
+        assert!(auth.issued().len() == 2);
+        assert!(matches!(auth.issued()[1].attested(), Opt::None));
+        // A frame there that is not a statement's form is read against that form, and owed.
+        let seen = after(seen, stated(6, Opt::None, a_level("KXBTC", "7")));
+        assert!(seen.owed().len() == 1);
+        assert!(matches!(seen.owed()[0].reading(), Reading::Statement));
+        // And one that is not of its codec's grammar, against the codec's.
+        let seen = after(seen, stated(7, Opt::None, Projected::NotOfItsGrammar));
+        assert!(seen.owed().len() == 2);
+        assert!(matches!(seen.owed()[1].reading(), Reading::Codec));
+        let auth = seen.authority_state().expect("the desk has a principal");
+        assert!(auth.issued().len() == 2);
+        // The venue's frames are read as before.
+        let seen = after(seen, arrived(8, "the venue's feed", a_level("KXBTC", "7")));
+        assert!(seen.held().len() == 1);
+        assert!(*seen.next() == Mag::from_u64(9));
+    }
+
+    /// A view with no principal holds no authority, and a statement's frame is then a frame
+    /// of a flow no description is of.
+    #[test]
+    fn a_view_with_no_principal_holds_no_authority() {
+        let seen = View::under(descriptions(), the_venue_writes_its_books());
+        assert!(seen.authority_state().is_none());
+        let seen = after(seen, stated(0, Opt::None, framed(&a_stop(Opt::None))));
+        assert!(seen.authority_state().is_none());
+        assert!(seen.owed().len() == 1);
+        assert!(matches!(seen.owed()[0].reading(), Reading::Channel));
+    }
+
+    /// The principal's channel has one reading, the kernel's: descriptions with one of that
+    /// channel are not a desk's.
+    #[test]
+    fn the_principal_s_channel_is_described_by_no_row() {
+        let with_a_row_of_it = in_force(
+            vec![Channel {
+                flow: Flow::Stated {
+                    channel: held("the principal's statements"),
+                },
+                party: code("party", "the principal"),
+                telling: Telling::Row { row: 0 },
+            }],
+            vec![level()],
+        )
+        .expect("the descriptions are in force");
+        assert!(
+            View::of_desk(with_a_row_of_it, the_venue_writes_its_books(), principal()).is_none()
+        );
+        assert!(View::of_desk(descriptions(), the_venue_writes_its_books(), principal()).is_some());
     }
 }

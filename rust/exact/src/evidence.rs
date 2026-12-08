@@ -61,6 +61,7 @@ use crate::name::{Party, Scoped};
 use crate::num::Mag;
 use crate::opt::Opt;
 use crate::row::{compile, same_token, Row};
+use crate::schema::Digest;
 use crate::text::Text;
 use crate::tree::{Node, Segment};
 
@@ -106,23 +107,74 @@ pub enum Taken {
     Imported,
 }
 
+/// When a record happened, on its writer's two clocks, as the tape holds it: nanoseconds on
+/// the host's wall clock, and nanoseconds on the monotonic clock the writer names. Of an
+/// imported writer's record, these are the clocks of the process that first wrote it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Stamp {
+    pub wall_ns: Mag,
+    pub monotonic_ns: Mag,
+}
+
+/// A signature the caller verified on a record's statement: whose it is, and the SHA-256 of
+/// the bytes it is over.
+pub struct Signed {
+    pub signer: Code,
+    pub digest: Digest,
+}
+
+/// Who attested a record's statement, and the digest of the bytes they signed, which is what
+/// that statement is called by any statement made after it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Attested {
+    party: Party,
+    digest: Digest,
+}
+
+impl Attested {
+    pub(crate) fn of(party: Party, digest: Digest) -> Attested {
+        Attested { party, digest }
+    }
+
+    pub fn party(&self) -> &Party {
+        &self.party
+    }
+
+    pub fn digest(&self) -> &Digest {
+        &self.digest
+    }
+}
+
 /// A record that arrived: its position on the tape, which is the number of records before it;
-/// the frames it is one of; how its writer came by it; and what its codec made of its bytes.
+/// the frames it is one of; how its writer came by it; when, on its writer's clocks; who
+/// attested it, where a signature on it was verified; and what its codec made of its bytes.
 pub struct Arrived {
     position: Mag,
     flow: Flow,
     taken: Taken,
+    stamp: Stamp,
+    attested: Opt<Attested>,
     frame: Projected,
 }
 
 impl Arrived {
     /// A record the tape's reader delivered, with what the codec of its channel made of its
-    /// bytes. An `Arrived` is made in no other way.
-    pub fn from_delivered(position: Mag, flow: Flow, taken: Taken, frame: Projected) -> Arrived {
+    /// bytes, and the signature on its statement that the caller verified, where there is
+    /// one. An `Arrived` is made in no other way.
+    pub fn from_delivered(
+        position: Mag,
+        flow: Flow,
+        taken: Taken,
+        stamp: Stamp,
+        attested: Opt<Signed>,
+        frame: Projected,
+    ) -> Arrived {
         Arrived {
             position,
             flow,
             taken,
+            stamp,
+            attested: attester(attested),
             frame,
         }
     }
@@ -138,15 +190,46 @@ impl Arrived {
     pub fn taken(&self) -> Taken {
         self.taken
     }
+
+    pub fn stamp(&self) -> &Stamp {
+        &self.stamp
+    }
+
+    /// Who attested the record's statement, where a signature on it was verified.
+    pub fn attested(&self) -> &Opt<Attested> {
+        &self.attested
+    }
+
+    /// The tree its codec made of its bytes, where the frame is of the codec's grammar.
+    pub(crate) fn root(&self) -> Option<&Node> {
+        match &self.frame {
+            Projected::Tree { root } => Some(root),
+            Projected::NotOfItsGrammar => None,
+        }
+    }
+}
+
+/// A verified signature, with its signer as a name.
+fn attester(attested: Opt<Signed>) -> Opt<Attested> {
+    match attested {
+        Opt::Some { value } => {
+            let Signed { signer, digest } = value;
+            Opt::Some {
+                value: Attested::of(party_of(&signer), digest),
+            }
+        }
+        Opt::None => Opt::None,
+    }
 }
 
 /// One thing a record establishes: an occurrence in a mechanism's log, the instant it is valid
-/// at where the message says one, the position of the record that established it, and the
-/// party who speaks on that record's channel.
+/// at where the message says one, the position and the stamp of the record that established
+/// it, and the party who speaks on that record's channel.
 pub struct Assertion {
     occurrence: Occurrence,
     valid: Opt<UtcInstant>,
     position: Mag,
+    stamp: Stamp,
     party: Party,
 }
 
@@ -163,6 +246,11 @@ impl Assertion {
         &self.position
     }
 
+    /// When its record happened, on its writer's clocks.
+    pub fn stamp(&self) -> &Stamp {
+        &self.stamp
+    }
+
     pub fn party(&self) -> &Party {
         &self.party
     }
@@ -176,6 +264,8 @@ pub enum Reading {
     Channel,
     /// A row.
     Row { index: usize },
+    /// The kernel's own form of a principal's statement (`authority`).
+    Statement,
 }
 
 /// What a record establishes, or that its frame is not as described.
@@ -816,15 +906,16 @@ fn party_of(code: &Code) -> Party {
     Party::of(Scoped::of(code.registry.bytes(), code.code.bytes()))
 }
 
-/// Each entry a row gave, as an assertion of the record at this position, spoken by this party.
-fn stamped(entries: Vec<Given>, position: &Mag, party: &Party) -> Vec<Assertion> {
+/// Each entry a row gave, as an assertion of this record, spoken by this party.
+fn stamped(entries: Vec<Given>, arrived: &Arrived, party: &Party) -> Vec<Assertion> {
     let mut assertions: Vec<Assertion> = Vec::new();
     for entry in entries {
         let Given { occurrence, valid } = entry;
         assertions.push(Assertion {
             occurrence,
             valid,
-            position: position.clone(),
+            position: arrived.position.clone(),
+            stamp: arrived.stamp.clone(),
             party: party.clone(),
         });
     }
@@ -835,13 +926,13 @@ fn stamped(entries: Vec<Given>, position: &Mag, party: &Party) -> Vec<Assertion>
 fn of_row(
     described: &Row,
     index: usize,
-    position: &Mag,
+    arrived: &Arrived,
     party: &Party,
     root: &Node,
 ) -> Establishes {
     match fit(described, root) {
         Fitted::As { scope } => Establishes::What {
-            assertions: stamped(establish(described, &scope).entries, position, party),
+            assertions: stamped(establish(described, &scope).entries, arrived, party),
         },
         Fitted::Not { place } => Establishes::NotAsDescribed {
             of: Reading::Row { index },
@@ -853,18 +944,28 @@ fn of_row(
 fn of_tree(
     descriptions: &Descriptions,
     channel: &Channel,
-    position: &Mag,
+    arrived: &Arrived,
     root: &Node,
 ) -> Establishes {
     match kind_of(&channel.telling, root) {
         Kinded::Row { row: index } => {
             let party = party_of(&channel.party);
-            of_row(&descriptions.rows[index], index, position, &party, root)
+            of_row(&descriptions.rows[index], index, arrived, &party, root)
         }
         Kinded::Not { place } => Establishes::NotAsDescribed {
             of: Reading::Channel,
             place,
         },
+    }
+}
+
+impl Descriptions {
+    /// Whether a description is of these frames.
+    pub(crate) fn describes(&self, flow: &Flow) -> bool {
+        match channel_of(&self.channels, flow) {
+            Found::At { place: _ } => true,
+            Found::NotYet => false,
+        }
     }
 }
 
@@ -880,12 +981,9 @@ pub fn establishes(descriptions: &Descriptions, arrived: &Arrived) -> Establishe
                 of: Reading::Channel,
                 place: nowhere(),
             },
-            Found::At { place } => of_tree(
-                descriptions,
-                &descriptions.channels[place],
-                &arrived.position,
-                root,
-            ),
+            Found::At { place } => {
+                of_tree(descriptions, &descriptions.channels[place], arrived, root)
+            }
         },
     }
 }
@@ -896,7 +994,7 @@ mod tests {
 
     use super::{
         establishes, in_force, Arrived, Assertion, Channel, Descriptions, Establishes, Flow,
-        Projected, Reading, Taken,
+        Projected, Reading, Signed, Stamp, Taken,
     };
     use crate::amount::ScalarExpr;
     use crate::decimal::Exponents;
@@ -908,6 +1006,7 @@ mod tests {
     use crate::history::{Side, VenueEntry};
     use crate::num::{Mag, PosMag, PosQ, Sign, Q};
     use crate::opt::Opt;
+    use crate::schema::Digest;
     use crate::text::Text;
     use crate::tree::{Member, Node, Segment};
 
@@ -1096,9 +1195,29 @@ mod tests {
         }
     }
 
+    /// A record's two clock readings.
+    fn clocks(wall_ns: u64, monotonic_ns: u64) -> Stamp {
+        Stamp {
+            wall_ns: Mag::from_u64(wall_ns),
+            monotonic_ns: Mag::from_u64(monotonic_ns),
+        }
+    }
+
+    /// A record at a position, on a flow, that nobody attested.
+    fn at(position: u64, flow: Flow, frame: Projected) -> Arrived {
+        Arrived::from_delivered(
+            Mag::from_u64(position),
+            flow,
+            Taken::AtReceipt,
+            clocks(1_700, 9),
+            Opt::None,
+            frame,
+        )
+    }
+
     /// The record at position 41 of the tape, received from the venue on a channel.
     fn arrived(name: &str, frame: Projected) -> Arrived {
-        Arrived::from_delivered(Mag::from_u64(41), received(name), Taken::AtReceipt, frame)
+        at(41, received(name), frame)
     }
 
     fn tree(members: Vec<(&str, Node)>) -> Projected {
@@ -1172,11 +1291,41 @@ mod tests {
         assert!(matches!(assertion.valid(), Opt::None));
     }
 
-    /// An assertion is of the record that established it: it has that record's position.
+    /// An assertion is of the record that established it: it has that record's position and
+    /// its stamp.
     #[test]
     fn an_assertion_is_at_its_record_s_position() {
         let assertion = the_one(&closed(), arrived("levels", tree(a_level())));
         assert!(*assertion.position() == Mag::from_u64(41));
+        assert!(*assertion.stamp() == clocks(1_700, 9));
+    }
+
+    /// Who attested a record is the party whose signature its caller verified, with the
+    /// digest of what they signed, and nobody where there was none.
+    #[test]
+    fn a_record_is_attested_by_whoever_signed_it() {
+        let unsigned = arrived("levels", tree(a_level()));
+        assert!(matches!(unsigned.attested(), Opt::None));
+        let signed = Arrived::from_delivered(
+            Mag::from_u64(41),
+            stated("statements"),
+            Taken::AtReceipt,
+            clocks(1_700, 9),
+            Opt::Some {
+                value: Signed {
+                    signer: code("party", "the principal"),
+                    digest: Digest::from_bytes(&[7u8; 32]).expect("32 bytes are a digest"),
+                },
+            },
+            tree(a_level()),
+        );
+        match signed.attested() {
+            Opt::Some { value } => {
+                assert_eq!(value.party().id().code(), b"the principal");
+                assert_eq!(value.digest().bytes(), &[7u8; 32]);
+            }
+            Opt::None => panic!("the record was attested"),
+        }
     }
 
     /// And it is spoken by the party its channel's description names.
@@ -1219,22 +1368,12 @@ mod tests {
     #[test]
     fn a_description_is_of_one_flow() {
         let set = closed();
-        let as_sent = Arrived::from_delivered(
-            Mag::from_u64(42),
-            sent("levels"),
-            Taken::AtReceipt,
-            tree(a_level()),
-        );
+        let as_sent = at(42, sent("levels"), tree(a_level()));
         assert!(matches!(
             not_as_described(&set, as_sent),
             (Reading::Channel, 0)
         ));
-        let as_stated = Arrived::from_delivered(
-            Mag::from_u64(43),
-            stated("levels"),
-            Taken::AtReceipt,
-            tree(a_level()),
-        );
+        let as_stated = at(43, stated("levels"), tree(a_level()));
         assert!(matches!(
             not_as_described(&set, as_stated),
             (Reading::Channel, 0)
@@ -1255,12 +1394,7 @@ mod tests {
             vec![typed()],
         )
         .expect("the descriptions are a set");
-        let as_stated = Arrived::from_delivered(
-            Mag::from_u64(44),
-            stated("levels"),
-            Taken::AtReceipt,
-            tree(a_level()),
-        );
+        let as_stated = at(44, stated("levels"), tree(a_level()));
         let assertion = the_one(&each, as_stated);
         assert_eq!(assertion.party().id().code(), b"the desk");
     }

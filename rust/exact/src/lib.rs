@@ -31,6 +31,7 @@ extern crate alloc;
 mod table;
 
 pub mod amount;
+pub mod authority;
 pub mod decimal;
 pub mod description;
 pub mod establish;
