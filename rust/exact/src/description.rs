@@ -1,0 +1,688 @@
+//! What a kind of message is: a channel's telling, and a row's shape.
+//!
+//! A source's messages on a channel are described in two parts (evidence statement, section 3).
+//! The channel's **telling** says how the source itself tells its kinds of message apart: by the
+//! token at a path, and a table from tokens to what follows. A row's **shape** says what a
+//! message of one kind is, whole: every part of the frame is in the shape, as a part the desk
+//! reads (a binding), a part that tells the kind, or a part the row says the desk does not hold.
+//!
+//! These types are a description as it is written: plain data, which anyone may put together.
+//! Nothing here is a name, and nothing outside this crate can make one. A description writes a
+//! name as two runs of bytes (`Code`), and the kernel makes the name where it builds an entry.
+//!
+//! What the types cannot say is as much the point as what they can:
+//!
+//! - **A telling leads to one row.** It is a table and not a list of conditions, so no two rows
+//!   are of one frame and there is no frame of which it cannot be told. A source tells its kinds
+//!   apart by a token at a path (a `type`, a template's number), or by which one of several keys
+//!   an object holds (a `oneof`), and a telling is a table of the one or of the other.
+//! - **A kind outside the table is of no row.** The source has sent a kind of message the
+//!   description does not have, and the frame is not as described. There is no kind the desk
+//!   passes over: what a message it did not read would have established is not known, whatever
+//!   its source tells a client it may ignore.
+//! - **A shape is of the whole message.** An object's shape lists its members, and a frame
+//!   holding a key the shape lacks is not the message described. The one exception is the
+//!   source's own: where its protocol says it may add keys and that a client does not read a key
+//!   it does not know, the shape says so with the passage that states it
+//!   (`Additional::Unread`), and such a key is then no part of the message.
+//! - **A part the desk does not hold still has its form.** Where the row says such a part is
+//!   text, a numeral or a flag, a frame in which it is anything else is not the message
+//!   described, and nothing of it is bound. So a description made from a source's schema alone,
+//!   with no meaning written yet, is held to the frame in every part, and gives no number a
+//!   measure that nobody stated.
+//! - **A member is there, or its source may leave it out, or write null for it**, as the row
+//!   says its source does (`Presence`). A list whose absence means it has no elements is its own
+//!   kind of member (`Part::ListOrNone`), said of nothing but a list and only with the passage
+//!   that states it, since it reads a part that is not there as a statement.
+//! - **A binding gives a value of one type**, and says what token is of it. A token may be read
+//!   as more than one binding: a result's token is its label, and by a table its basis.
+//! - **A token its source writes where it has nothing to say is not said.** A zero that means
+//!   "unspecified", an empty string for an identifier not yet given: the shape lists those
+//!   tokens with the passage that says what they mean (`Unsaid`), and none is read as a value.
+//! - **An object whose keys are data is a map** (`Shape::Map`): each member is a group of its
+//!   own, its key read as a binding. That keys are data is the message's structure, so it is
+//!   said here and not arranged for in a codec.
+//!
+//! ## Groups, and places
+//!
+//! What is bound once is a **group**: the root's, or one for each element of a list. A binding
+//! has no number. It is known by its **place**: which one it is among the bindings of its type
+//! in its group, in the order the shape lists them (an object's members in the shape's order, a
+//! token's readings in theirs, a tuple's parts in theirs; a list is one place among its group's
+//! lists, and what is within it is its own group's). A place is read from a group or from one
+//! around it: `out` is how many groups outward, and `at` is which one of its type there.
+//!
+//! The type of a place is the type of what it gives (`NumberAt`, `SideAt`, ...), so what reads
+//! a place cannot be given a value of another type. That a place is one its group has is what
+//! compiling a description establishes.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use crate::amount::ScalarExpr;
+use crate::decimal::Exponents;
+use crate::history::{FixBasis, Side};
+use crate::instant::{Offset, Precision};
+use crate::num::{Mag, PosQ, Q};
+use crate::opt::Opt;
+use crate::schema::{ByteSpan, Digest};
+use crate::text::Text;
+use crate::tree::Segment;
+
+/// A code in a registry, as a description writes one.
+#[derive(Clone)]
+pub struct Code {
+    pub registry: Text,
+    pub code: Text,
+}
+
+/// A passage of a version of a source, as a description cites one.
+#[derive(Clone)]
+pub struct Citation {
+    pub source: Code,
+    pub version: Digest,
+    pub span: ByteSpan,
+}
+
+macro_rules! places {
+    ($( $(#[$about:meta])* $name:ident; )+) => {
+        $(
+            $(#[$about])*
+            #[derive(Clone, Copy)]
+            pub struct $name {
+                pub out: usize,
+                pub at: usize,
+            }
+        )+
+    };
+}
+
+places! {
+    /// The place of a binding that gives a code in a registry.
+    KeyAt;
+    /// The place of a binding that gives a number.
+    NumberAt;
+    /// The place of a binding that gives a natural number.
+    CountAt;
+    /// The place of a binding that gives text.
+    TextAt;
+    /// The place of a binding that gives a flag.
+    FlagAt;
+    /// The place of a binding that gives a side.
+    SideAt;
+    /// The place of a binding that gives the basis of a fix.
+    BasisAt;
+    /// The place of a binding that gives the direction of an offset.
+    DirectionAt;
+    /// The place of a binding that gives a digest.
+    DigestAt;
+    /// The place of an instant among those made in a group.
+    InstantAt;
+}
+
+/// A token as a table names it: text by its bytes, a number by its value, a flag, or null.
+pub enum Token {
+    Text { bytes: Text },
+    Number { value: Q },
+    Flag { value: bool },
+    Null,
+}
+
+/// How a channel's kinds of message are told apart.
+pub enum Telling {
+    /// Every frame that reaches here is of this row's kind.
+    Row { row: usize },
+    /// By the token at a path from the frame's root.
+    ByToken {
+        path: Vec<Segment>,
+        kinds: Vec<Told>,
+    },
+    /// By which one of these keys the object at a path holds. The object holds exactly one of
+    /// them, once.
+    ByKey {
+        path: Vec<Segment>,
+        kinds: Vec<ToldByKey>,
+    },
+}
+
+/// One entry of a telling's table: a token, and what follows for a frame that has it.
+pub struct Told {
+    pub token: Token,
+    pub telling: Telling,
+}
+
+/// One entry of a telling by key: a key, and what follows for a frame whose object holds it.
+pub struct ToldByKey {
+    pub key: Text,
+    pub telling: Telling,
+}
+
+/// Tokens a source writes where it has nothing to say, by the passage that says what they mean.
+pub struct Unsaid {
+    pub tokens: Vec<Token>,
+    pub by: Citation,
+}
+
+/// How a source writes a member of an object.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    /// The key, once, with the part.
+    Always,
+    /// The key once with the part, or no such key.
+    MayBeLeftOut,
+    /// The key once, with the part or with null.
+    MayBeNull,
+    /// Any of those.
+    MayBeLeftOutOrNull,
+}
+
+/// What an object may hold beside the members its shape lists.
+pub enum Additional {
+    /// Nothing: a key the shape lacks is not of the message described.
+    Absent,
+    /// Keys its source's protocol lets it add, which by that protocol a client does not read.
+    /// `by` is the passage of the source that states it.
+    Unread { by: Citation },
+}
+
+/// What is bound once: the shape that binds it, and the instants made of what it binds.
+pub struct Group {
+    pub shape: Shape,
+    pub instants: Vec<Instant>,
+}
+
+/// The description of one kind of message, as it is written: a proposal, which anyone may put
+/// together. `row::compile` is what makes one a row.
+pub struct Description {
+    /// The message, whole: its shape, and the instants made of what the shape binds.
+    pub message: Group,
+    /// What a message of this kind establishes.
+    pub outputs: Vec<Output>,
+}
+
+// What a message establishes.
+//
+// An output is given once for each group of its scope: the root's, or each element's of a list
+// (or each member's of a map) reached from the root by a chain of lists. Its places are read
+// from that group, `out` counting outward from it. It is given at a group where its condition
+// holds and every binding its key, its names and its slots that are not optional read is said.
+// That need is not written a second time as a condition: it is what the output reads.
+
+/// A place of any type, for asking whether its binding was said.
+#[derive(Clone, Copy)]
+pub enum Place {
+    Key { at: KeyAt },
+    Number { at: NumberAt },
+    Count { at: CountAt },
+    Text { at: TextAt },
+    Flag { at: FlagAt },
+    Side { at: SideAt },
+    Basis { at: BasisAt },
+    Direction { at: DirectionAt },
+    Digest { at: DigestAt },
+    Instant { at: InstantAt },
+}
+
+/// When an output is given, beside what it needs being said. A test of what a binding gives
+/// is false where the binding is not said.
+pub enum Condition {
+    Always,
+    Said {
+        place: Place,
+    },
+    NotSaid {
+        place: Place,
+    },
+    IsSide {
+        side: SideAt,
+        is: Side,
+    },
+    IsFlag {
+        flag: FlagAt,
+        is: bool,
+    },
+    IsBasis {
+        basis: BasisAt,
+        is: FixBasis,
+    },
+    IsDirection {
+        direction: DirectionAt,
+        is: Direction,
+    },
+    IsCount {
+        count: CountAt,
+        is: Mag,
+    },
+    /// The key binding gives this code, in the binding's own registry.
+    IsCode {
+        key: KeyAt,
+        is: Text,
+    },
+    Both {
+        left: Box<Condition>,
+        right: Box<Condition>,
+    },
+    Either {
+        left: Box<Condition>,
+        right: Box<Condition>,
+    },
+}
+
+/// The key an entry is filed under: its writer's identifier for it, in a registry the row
+/// states, made of one or more key bindings (each one's bytes after their length, so that no
+/// two lists of parts make one identifier); and the instant and the sequence number the writer
+/// states with it, where it states them.
+pub struct Key {
+    pub registry: Text,
+    pub first: KeyAt,
+    pub more: Vec<KeyAt>,
+    pub at: Opt<InstantAt>,
+    pub seq: Opt<CountAt>,
+}
+
+/// What fills a name: a key binding, or a code the row states. The kind of thing named is the
+/// kind of the part being filled. A measure names an asset, an instrument or a quantity the
+/// same way, its place read from the binding's own group.
+#[derive(Clone)]
+pub enum NameSlot {
+    At { key: KeyAt },
+    Stated { code: Code },
+}
+
+/// What fills a number: an expression over number bindings. `Input { name: i }` is the binding
+/// at `inputs[i]`. A constant in the expression is a pure number, and a row states no quantity
+/// of its own: a number the frame does not carry is a term of something, and is read there.
+pub struct NumberSlot {
+    pub inputs: Vec<NumberAt>,
+    pub expr: ScalarExpr<usize>,
+}
+
+pub enum SideSlot {
+    At { side: SideAt },
+    Stated { side: Side },
+}
+
+pub enum CountSlot {
+    At { count: CountAt },
+    Stated { count: Mag },
+}
+
+/// What fills a reference to another entry by its writer's code.
+pub enum CodeSlot {
+    At { key: KeyAt },
+    Stated { code: Code },
+}
+
+/// A level of a book: a price and a quantity.
+pub struct LevelSlots {
+    pub price: NumberSlot,
+    pub qty: NumberSlot,
+}
+
+/// The levels of one side of a book: the elements of a list of the output's group at which
+/// `when` holds, each read as a level. Their places are read from the element's group, so the
+/// output's own group is one group outward there.
+pub struct Levels {
+    pub list: usize,
+    pub when: Condition,
+    pub each: LevelSlots,
+}
+
+/// What a leg of a trade delivered.
+pub struct LegSlots {
+    pub instrument: NameSlot,
+    pub signed_qty: NumberSlot,
+    pub price: Opt<NumberSlot>,
+}
+
+/// The legs of a trade or a fill: the elements of a list of the output's group, each a leg.
+pub struct Legs {
+    pub list: usize,
+    pub each: LegSlots,
+}
+
+pub enum FlagSlot {
+    At { flag: FlagAt },
+    Stated { flag: bool },
+}
+
+pub enum BasisSlot {
+    At { basis: BasisAt },
+    Stated { basis: FixBasis },
+}
+
+/// Text a writer attached, which no law reads: a text binding, or text the row states.
+pub enum TextSlot {
+    At { at: TextAt },
+    Stated { stated: Text },
+}
+
+/// The unit an entry carries with its number, where nothing else fixes it: the dimensions the
+/// row states, an asset among them by a code or by a key binding, at a scale of one.
+pub struct UnitSlot {
+    pub numerator: StatedDimension,
+    pub denominator: Opt<StatedDimension>,
+}
+
+/// A provision by its source and its issuer's own locator for it.
+pub struct ProvisionSlot {
+    pub source: NameSlot,
+    pub locator: TextSlot,
+}
+
+/// Where a posting lands.
+pub enum TargetSlot {
+    Balance,
+    Encumbrance { purpose: ProvisionSlot },
+}
+
+/// A version of a source: the source's name, and the digest of the version's bytes.
+pub struct VersionSlot {
+    pub source: NameSlot,
+    pub digest: DigestAt,
+}
+
+/// One named number of a step: the quantity it is, and what it holds. A step's fields are a
+/// list of these, and the entry holds those of them that are said.
+pub struct NamedSlot {
+    pub quantity: NameSlot,
+    pub value: NumberSlot,
+}
+
+/// What a parameter of an agreement holds, as a slot.
+pub enum ValueSlot {
+    Number { value: NumberSlot },
+    Instant { at: InstantAt },
+    Asset { asset: NameSlot },
+    Quantity { quantity: NameSlot },
+    Flag { flag: FlagSlot },
+}
+
+/// One parameter of an agreement: the quantity it is, and what it holds. An entry's parameters
+/// are a list of these, and the entry holds those of them that are said.
+pub struct ParamSlot {
+    pub quantity: NameSlot,
+    pub value: ValueSlot,
+}
+
+// The templates. Each is generated from its table in `table.rs`, one variant a line. A legs
+// part that the row does not fill, or that the message does not say, is not said: that is not
+// an entry of no legs.
+venue_entries!(template_of);
+report_entries!(template_of);
+exercise_entries!(template_of);
+keeper_entries!(template_of);
+issuer_entries!(template_of);
+parties_entries!(template_of);
+
+/// A mechanism and an entry of its kind, as slots: `history::Written`'s. The rail's entry and
+/// the entries that hold an agreement's parameters are not here yet.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a description is built once and read by reference"
+)]
+pub enum Template {
+    Publisher {
+        party: NameSlot,
+        quantity: NameSlot,
+        entry: ReportTemplate,
+    },
+    Power {
+        agreement: NameSlot,
+        provision: ProvisionSlot,
+        entry: ExerciseTemplate,
+    },
+    Venue {
+        listing: NameSlot,
+        entry: VenueTemplate,
+    },
+    Keeper {
+        account: NameSlot,
+        entry: KeeperTemplate,
+    },
+    Issuer {
+        source: NameSlot,
+        entry: IssuerTemplate,
+    },
+    Parties {
+        agreement: NameSlot,
+        entry: PartiesTemplate,
+    },
+}
+
+/// One thing a message of a kind establishes.
+pub struct Output {
+    /// The chain of lists from the root to the group this is given once for each of: each a
+    /// place among the lists of the group before it. Empty for the root.
+    pub scope: Vec<usize>,
+    pub condition: Condition,
+    pub key: Key,
+    /// The instant the entry is valid at, where the message says one.
+    pub valid: Opt<InstantAt>,
+    pub written: Template,
+}
+
+/// What a part the desk does not hold is, so far as its row says.
+pub enum Form {
+    /// Any node: an object, an array or a token.
+    Any,
+    /// A text token.
+    Text,
+    /// A decimal numeral, as its source writes numbers.
+    Numeral {
+        written: Written,
+        exponents: Exponents,
+    },
+    /// A flag.
+    Flag,
+}
+
+/// What a kind of message is, at one node of its frame.
+pub enum Shape {
+    /// An object of these members, and of what else its source's protocol provides for.
+    Object {
+        members: Vec<Part>,
+        additional: Additional,
+    },
+    /// An array, each element a group of its own.
+    List { element: Box<Group> },
+    /// An array of exactly these, in order.
+    Tuple { parts: Vec<Shape> },
+    /// A token, read as a binding, and as each further binding the row reads it as; and the
+    /// tokens its source writes here where it has nothing to say.
+    Token {
+        read: Binding,
+        also: Vec<Binding>,
+        unsaid: Opt<Unsaid>,
+    },
+    /// An object whose keys are data: each member a group of its own, in which its key is read
+    /// as this binding (the first of its type there) and what it holds is of the element's shape.
+    Map { key: Binding, element: Box<Group> },
+    /// The token the channel's telling read.
+    Telling,
+    /// A part the row says the desk does not hold. The frame's node is of the form the row
+    /// says, and nothing of it is bound.
+    NotHeld { form: Form },
+}
+
+/// One member of an object's shape.
+pub enum Part {
+    /// A key, how its source writes it, and its shape.
+    Of {
+        key: Text,
+        presence: Presence,
+        shape: Shape,
+    },
+    /// A key holding a list, which its source leaves out where the list has no elements. `by` is
+    /// the passage of the source that states it.
+    ListOrNone {
+        key: Text,
+        element: Group,
+        by: Citation,
+    },
+}
+
+impl Part {
+    pub fn key(&self) -> &Text {
+        match self {
+            Part::Of {
+                key,
+                presence: _,
+                shape: _,
+            } => key,
+            Part::ListOrNone {
+                key,
+                element: _,
+                by: _,
+            } => key,
+        }
+    }
+}
+
+/// How a source writes a number or a key: as a number token, as text, or as either.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Written {
+    Number,
+    Text,
+    Either,
+}
+
+/// The direction of an offset from universal time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Universal,
+    Ahead,
+    Behind,
+}
+
+/// One entry of a choice's table: a token, and what the table gives for it.
+pub struct Choice<S> {
+    pub token: Token,
+    pub symbol: S,
+}
+
+/// A dimension a row states: `Schema.lean`'s `BaseDimension`, with an asset as a row says one:
+/// one it names, or the one a key binding names, so that a frame that names its own currency is
+/// read in it.
+#[derive(Clone)]
+pub enum StatedDimension {
+    Asset { asset: NameSlot },
+    Nanoseconds,
+    Ratio,
+    Probability,
+    Count,
+}
+
+/// What a number binding's number is in (evidence statement, section 3.5): what the field is,
+/// by its source's own document. A dimension is said once, by what fixes it, so a row names an
+/// asset only where nothing else does.
+///
+/// A slot of an entry takes a dimension too, which is what that part of the entry is
+/// (`table.rs`). Compiling a row holds each slot's expression, over the measures of the
+/// bindings it reads, to the dimension its slot takes. So a row that wires a quantity into a
+/// price, one currency's amount into another's posting, or one term's number into another
+/// term, is not a row.
+#[derive(Clone)]
+pub enum Measure {
+    /// A price of the subject of the entry it fills, in what the subject's terms make a price.
+    SubjectPrice,
+    /// A quantity of that subject.
+    SubjectQuantity,
+    /// The quantity of a name, of that subject, in what the subject's terms make it: a field
+    /// of a protocol's step, a parameter, a quantity its venue states of its own logs. The
+    /// name is one the row states, or the one a key of the frame gives.
+    SubjectNamed { quantity: NameSlot },
+    /// A price of an instrument the row names beside it, as a leg's is.
+    PriceOf { instrument: NameSlot },
+    /// A unit the row states, over another or over nothing.
+    Stated {
+        numerator: StatedDimension,
+        denominator: Opt<StatedDimension>,
+    },
+}
+
+/// A kind of binding: what token is of it, and what it gives.
+pub enum Binding {
+    /// A writer's code for a thing: the token's bytes, in this registry. What kind of thing it
+    /// names is said by what it fills.
+    Key { registry: Text, written: Written },
+    /// A decimal numeral: its value times the scale, in the measure the row names.
+    Number {
+        written: Written,
+        exponents: Exponents,
+        scale: PosQ,
+        measure: Measure,
+    },
+    /// A decimal numeral whose value is a natural number.
+    Count {
+        written: Written,
+        exponents: Exponents,
+    },
+    /// A text token's bytes, which no law reads.
+    Text,
+    /// A flag.
+    Flag,
+    /// A text token of 32 bytes.
+    Digest,
+    /// A token in a closed table, which gives a code in this registry.
+    KeyOf {
+        registry: Text,
+        table: Vec<Choice<Text>>,
+    },
+    /// A token in a closed table, which gives a natural number.
+    CountOf { table: Vec<Choice<Mag>> },
+    /// A token in a closed table, which gives a flag.
+    FlagOf { table: Vec<Choice<bool>> },
+    /// A token in a closed table, which gives a side.
+    SideOf { table: Vec<Choice<Side>> },
+    /// A token in a closed table, which gives the basis of a fix.
+    BasisOf { table: Vec<Choice<FixBasis>> },
+    /// A token in a closed table, which gives the direction of an offset.
+    DirectionOf { table: Vec<Choice<Direction>> },
+}
+
+/// How far what a source wrote is from universal time.
+#[derive(Clone)]
+pub enum OffsetFrom {
+    /// As the row states: universal time, or a fixed offset.
+    Stated { offset: Offset },
+    /// As the message gives: a direction, and hours and minutes, which are read where the
+    /// direction is ahead or behind.
+    Message {
+        direction: DirectionAt,
+        hours: CountAt,
+        minutes: CountAt,
+    },
+}
+
+/// What an instant is made of.
+#[derive(Clone)]
+pub enum Made {
+    /// A count of steps from the Unix epoch.
+    Count { count: NumberAt, step: Precision },
+    /// A date of the proleptic Gregorian calendar: the first instant of that day.
+    Date {
+        year: CountAt,
+        month: CountAt,
+        day: CountAt,
+        offset: OffsetFrom,
+    },
+    /// A date and a time of day.
+    DateTime {
+        year: CountAt,
+        month: CountAt,
+        day: CountAt,
+        hour: CountAt,
+        minute: CountAt,
+        second: NumberAt,
+        offset: OffsetFrom,
+    },
+}
+
+/// An instant a group's bindings make: a reading of a clock at a precision.
+#[derive(Clone)]
+pub struct Instant {
+    pub clock: Code,
+    pub precision: Precision,
+    pub made: Made,
+}

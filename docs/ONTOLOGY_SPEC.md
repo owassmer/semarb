@@ -49,7 +49,7 @@ Three proved results say what the finest cut buys ([`CanonicalRealization.lean`]
 
 Two consequences are checked against every choice in this document. The next instance takes the fewest rows, because independent mechanisms are how the domain itself makes new things. And every seam where one party's statement and another's can come apart is a part of its own, so each gap is a row the desk can price. The field's names break ties: where a practitioner's word names one mechanism, the schema uses it, and where it names a bundle (an exchange as a kind of company, margin as one number, a catalog's event), the schema cuts by mechanism and the word names the bundle.
 
-**The rule selects one cut** ([`Ontology.lean`](../lean/SemArb/Ontology.lean)). Attribute each move of the world to the mechanism that makes it. Then, for every world-system:
+**The rule selects one cut** ([`Selection.lean`](../lean/SemArb/World/Selection.lean)). Attribute each move of the world to the mechanism that makes it. Then, for every world-system:
 
 - The part a mechanism moves exists and is the finest reading that mechanism alone can change: every such reading is computed from it, in exactly one way (`ownPart_finest`). Any other reading with that property identifies exactly the same worlds (`finest_part_unique`).
 - A cut that determines the world with one writer per reading exists only when the mechanisms are independent (`independent_of_faithful_cut`). A move then changes its own mechanism's part and that part alone (`move_changes_exactly_own_part`).
@@ -271,9 +271,8 @@ The register is the evidence relation as data: one row per hypothesis of each ex
 
 | Layer | Realization |
 |---|---|
-| Lean | The schema's source. [`Ontology.lean`](../lean/SemArb/Ontology.lean) declares the primitive types and relations as one structure (a world at an instant is a term of it), the defined types, the derived role names, amount expressions with their evaluator, the payload of each occurrence, and the two kinds of statement. It proves the selection theorem of section 2 and the invariants of section 10. [`OntologyBindings.lean`](../lean/SemArb/OntologyBindings.lean) states each bound pillar's hypothesis on the schema. |
-| Export | [`export_schema.py`](../lean/tools/export_schema.py) has Lean print its own declarations, each type as a tree read off the term, and evaluate `Occurrence.change`, `Stratum.flowsTo`, and `Expr.eval` on finite inputs, into [`ontology_schema.json`](../tests/fixtures/ontology_schema.json). |
-| Python | [`semarb/ontology`](../semarb/ontology/) holds one immutable record per type, and the expression evaluator. [`test_ontology_schema.py`](../tests/test_ontology_schema.py) holds every class to Lean's printout, field by field, and the evaluator to 440 values Lean computed. Storage, codecs, the exact core, and `semarb/latent` take the package up with the market-structure replacement. |
+| Lean | The schema's source: the files of [`lean/SemArb/World/`](../lean/SemArb/World/). [`Schema.lean`](../lean/SemArb/World/Schema.lean) declares names, units and terms, [`Amount.lean`](../lean/SemArb/World/Amount.lean) amount expressions with their evaluator, [`History.lean`](../lean/SemArb/World/History.lean) the mechanisms and what each writes, and [`Selection.lean`](../lean/SemArb/World/Selection.lean) proves the selection theorem of section 2. |
+| Rust | [`rust/exact`](../rust/exact/) realizes those types one for one. Charon and Aeneas translate the crate into a Lean model, and the refinement proofs are stated over that model. It is the one realization: no second copy of the schema is kept in another language. |
 | Storage | The tape of records, the statements folded from it, and one ledger of postings. |
 | Codecs | One per channel, turning wire bytes into records and statements. A codec carries zero semantics: fees, pool rules, and protocol behavior are terms it loads. |
 | Reader | Its questions are propositions of the schema, and its answers are constraints and laws with a read trace. |

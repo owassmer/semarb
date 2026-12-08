@@ -25,12 +25,18 @@
 //!   never one either. A price becomes a probability only through a law.
 //!
 //! What uses a shape: when a row is compiled, each number slot's formula is given its shape from
-//! the units of the fields it reads, and is compared with the shape the slot takes. A row that
-//! adds a price to a quantity, or fills an amount with a price, is refused then.
+//! what the bindings it reads are in, and is compared with the shape the slot takes. A row that
+//! adds a price to a quantity, or fills an amount with a price, is not a row.
+//!
+//! A row is compiled before any frame is read and without the terms of what it describes. So
+//! what a row's number is in is often not an asset anyone can yet name: a price of the entry's
+//! subject, a quantity of it, an amount of the asset a key of the frame will name. Each of those
+//! is a base dimension as itself (`Base`). That a listing's price is one asset for another is
+//! what its terms say, and a law that reads the terms is where that is used.
 
 use alloc::vec::Vec;
 
-use crate::name::Asset;
+use crate::name::{Asset, Scoped};
 use crate::num::{PosQ, Sign, Q};
 
 /// A dimension a unit is stated in. One constructor for each of `Schema.lean`'s `BaseDimension`.
@@ -94,12 +100,43 @@ impl UnitSpec {
     }
 }
 
-/// A dimension that has a size. A ratio and a count have none.
+/// What a description calls a thing by, before any frame is read: a code it states, or the key
+/// binding at a place. A place is how many lists its group is from the root, along the chain of
+/// lists being read, and which of that group's keys it is. On one chain that is one binding.
 #[derive(Clone, PartialEq, Eq)]
-enum Base {
-    Asset { asset: Asset },
+pub(crate) enum Called {
+    Code { id: Scoped },
+    At { depth: usize, at: usize },
+}
+
+/// A dimension that has a size. A ratio and a count have none.
+///
+/// The first three are what an entry's unit is stated in. The rest are what a number of a
+/// description is in, where no frame has yet said which asset that is.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Base {
+    Asset {
+        asset: Asset,
+    },
     Nanoseconds,
     Probability,
+    /// The asset the key binding at a place names.
+    AssetAt {
+        depth: usize,
+        at: usize,
+    },
+    /// A price of the subject of an entry, in what the subject's terms make a price.
+    SubjectPrice,
+    /// A quantity of that subject.
+    SubjectQuantity,
+    /// The quantity of a name, of that subject: a step's field, a parameter, a projection.
+    Named {
+        quantity: Called,
+    },
+    /// The price of an instrument.
+    PriceOf {
+        instrument: Called,
+    },
 }
 
 /// A dimension as a base, or that it is a pure number.
@@ -260,8 +297,13 @@ impl Shape {
         }
     }
 
+    /// The shape that is one base dimension.
+    pub(crate) fn atom(base: &Base) -> Shape {
+        Shape::pure().by_base(base, true)
+    }
+
     /// This shape times `base` where `on_top`, and over it otherwise.
-    fn by_base(&self, base: &Base, on_top: bool) -> Shape {
+    pub(crate) fn by_base(&self, base: &Base, on_top: bool) -> Shape {
         if on_top {
             multiplied(&self.over, &self.under, base)
         } else {

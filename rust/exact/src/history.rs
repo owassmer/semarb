@@ -21,7 +21,27 @@
 //! - **A number is bare where the subject's terms fix what it is in** (a venue's price and
 //!   quantity), is of the asset the entry names where it names one (a posting's amount), and
 //!   carries its unit where nothing else fixes it (a report, a fix, an attestation).
-//! - **A liquidity role is a role** the venue's source names, never a flag.
+//! - **A liquidity role is a role** the venue's source names, never a flag, and it is said only
+//!   where the venue says it.
+//!
+//! Where these differ from `History.lean`, it is because a venue's own message could not be
+//! entered as written (each case met in the venues' documents, 2026-12-07):
+//!
+//! - **A book is updated in three ways, and an entry says which its venue wrote**: a level's
+//!   quantity as it now stands, a change to a level's quantity, or an operation on a ranked row.
+//!   The Lean has the first alone, so a venue that writes a change ("-54.00") could only be
+//!   entered as a level of that size.
+//! - **A fill has no route.** No venue states one. The route is the interest's, said when the
+//!   desk opened it.
+//! - **A report's value is a number in a unit, a code, or an instant.** A status a publisher
+//!   announces is not a number, and entering one as 1 states a value nobody reported.
+//! - **A venue states quantities that its own logs determine**: the last trade's price, the best
+//!   bid, the volume traded, the interest open. That is what a ticker is. The Lean has such a
+//!   statement for a keeper alone, so a last price could only be entered as a parameter of the
+//!   listing, which is a term nobody set.
+//! - **A listing's legs, and an amendment's, are said or not said.** A message that publishes
+//!   a tick or a trading state and lists no legs has not said that the listing has none. The
+//!   Lean has a list, whose empty value would state exactly that.
 
 use alloc::vec::Vec;
 
@@ -33,7 +53,7 @@ use crate::name::{
 use crate::num::{Mag, Q};
 use crate::opt::Opt;
 use crate::schema::{
-    AccountEntitlement, AgreementSpec, Leg, Param, PostingTarget, ProvisionId, Route, SourceVersion,
+    AccountEntitlement, AgreementSpec, Leg, Param, PostingTarget, ProvisionId, SourceVersion,
 };
 use crate::text::Text;
 use crate::unit::UnitSpec;
@@ -101,15 +121,25 @@ pub struct LegDelivery {
 /// A named number of an interest's step: the step's field, and what it holds.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NamedNumber {
-    pub name: Quantity,
+    pub quantity: Quantity,
     pub value: Q,
+}
+
+/// What a publisher says a quantity is.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Reported {
+    /// A number, in the unit the report states.
+    Number { value: Q, unit: UnitSpec },
+    /// One of the publisher's own codes for a state of the thing: a status, a category.
+    Code { code: Scoped },
+    /// An instant: when a thing is scheduled, or happened.
+    Instant { at: UtcInstant },
 }
 
 /// What a publisher writes of a quantity.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ReportEntry {
-    pub value: Q,
-    pub unit: UnitSpec,
+    pub reported: Reported,
     pub revises: Opt<Scoped>,
 }
 
@@ -154,10 +184,11 @@ pub enum ExerciseEntry {
         proceeds_asset: Asset,
         proceeds: Q,
     },
-    /// The agreement's parameters or legs amended.
+    /// The agreement's parameters or legs amended. The legs are said only where the amendment
+    /// speaks of them.
     Amend {
         updated_params: Vec<Param>,
-        updated_legs: Vec<Leg>,
+        updated_legs: Opt<Vec<Leg>>,
     },
     /// The agreement terminated early.
     Terminate { effective_at: UtcInstant },
@@ -172,12 +203,43 @@ pub enum VenueEntry {
         bids: Vec<BookLevel>,
         asks: Vec<BookLevel>,
     },
-    /// One level's new quantity, of which zero removes the level.
-    BookDelta {
+    /// One level's quantity as it now stands, of which zero removes the level.
+    LevelNow {
         protocol: Protocol,
         side: Side,
         price: Q,
-        new_qty: Q,
+        qty: Q,
+    },
+    /// One level's quantity changed by this much, of either sign.
+    LevelChange {
+        protocol: Protocol,
+        side: Side,
+        price: Q,
+        by: Q,
+    },
+    /// A row put into a side's ranked rows at a position. The rows at and after it move one
+    /// place on.
+    RowInserted {
+        protocol: Protocol,
+        side: Side,
+        position: Mag,
+        price: Q,
+        qty: Q,
+    },
+    /// The row at a position of a side's ranked rows, as it now stands.
+    RowUpdated {
+        protocol: Protocol,
+        side: Side,
+        position: Mag,
+        price: Q,
+        qty: Q,
+    },
+    /// The row at a position taken out of a side's ranked rows. The rows after it move one
+    /// place back.
+    RowDeleted {
+        protocol: Protocol,
+        side: Side,
+        position: Mag,
     },
     /// A trade printed.
     Trade {
@@ -186,18 +248,19 @@ pub enum VenueEntry {
         aggressor_side: Side,
         price: Q,
         qty: Q,
-        legs: Vec<LegDelivery>,
+        /// What each leg delivered, where the print says. A print that lists no legs has not
+        /// said that there are none.
+        legs: Opt<Vec<LegDelivery>>,
     },
     /// A trade allotted to an interest and an account.
     Fill {
         interest: Interest,
         account: Agreement,
-        route: Route,
-        liquidity_role: Role,
+        liquidity_role: Opt<Role>,
         trade_id: Scoped,
         price: Q,
         qty: Q,
-        delivered_legs: Vec<LegDelivery>,
+        delivered_legs: Opt<Vec<LegDelivery>>,
         spawned_interest: Opt<Interest>,
     },
     /// A step in the life of an interest.
@@ -217,12 +280,16 @@ pub enum VenueEntry {
         code: Text,
         reason: Text,
     },
-    /// The listing's terms published or changed.
+    /// The listing's terms published or changed: the parameters the message says, its legs
+    /// where the message says them, and the state of trading where it says that.
     ListingTerms {
         params: Vec<Param>,
-        legs: Vec<Leg>,
+        legs: Opt<Vec<Leg>>,
         trading_state: Opt<State>,
     },
+    /// The venue's own statement of a quantity of the listing that its logs determine, in
+    /// what the listing's terms make that quantity.
+    Attestation { projection: Quantity, value: Q },
 }
 
 /// What a rail writes: one step of a transfer.
@@ -232,7 +299,7 @@ pub struct RailEntry {
     pub from_account: Agreement,
     pub to_account: Agreement,
     pub asset: Asset,
-    pub amount: Q,
+    pub moved: Q,
     pub step: Step,
     pub causing_act: Opt<Scoped>,
 }
