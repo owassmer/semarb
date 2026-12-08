@@ -50,10 +50,18 @@ impl TrustStore {
         hasher.update(b"webpki-roots\0");
         for anchor in webpki_roots::TLS_SERVER_ROOTS {
             let subject = anchor.subject.as_ref();
-            hasher.update(u64::try_from(subject.len()).expect("a length fits 64 bits").to_le_bytes());
+            hasher.update(
+                u64::try_from(subject.len())
+                    .expect("a length fits 64 bits")
+                    .to_le_bytes(),
+            );
             hasher.update(subject);
             let spki = anchor.subject_public_key_info.as_ref();
-            hasher.update(u64::try_from(spki.len()).expect("a length fits 64 bits").to_le_bytes());
+            hasher.update(
+                u64::try_from(spki.len())
+                    .expect("a length fits 64 bits")
+                    .to_le_bytes(),
+            );
             hasher.update(spki);
         }
         let mut digest = [0u8; 32];
@@ -66,14 +74,21 @@ impl TrustStore {
     }
 
     /// Roots given as DER certificates, under a name: a private CA, or a test's.
-    pub fn from_der_roots(name: impl Into<String>, ders: &[Vec<u8>]) -> Result<Self, rustls::Error> {
+    pub fn from_der_roots(
+        name: impl Into<String>,
+        ders: &[Vec<u8>],
+    ) -> Result<Self, rustls::Error> {
         let name = name.into();
         let mut roots = RootCertStore::empty();
         let mut hasher = Sha256::new();
         hasher.update(name.as_bytes());
         hasher.update([0]);
         for der in ders {
-            hasher.update(u64::try_from(der.len()).expect("a length fits 64 bits").to_le_bytes());
+            hasher.update(
+                u64::try_from(der.len())
+                    .expect("a length fits 64 bits")
+                    .to_le_bytes(),
+            );
             hasher.update(der);
             roots.add(CertificateDer::from(der.clone()))?;
         }
@@ -124,10 +139,17 @@ impl ServerCertVerifier for KeepingVerifier {
         for certificate in intermediates {
             chain.push(certificate.as_ref().to_vec());
         }
-        let verdict =
-            self.inner
-                .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now);
-        let mut seen = self.seen.lock().expect("no thread panics holding what was seen");
+        let verdict = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        );
+        let mut seen = self
+            .seen
+            .lock()
+            .expect("no thread panics holding what was seen");
         seen.presented_chain_der = chain;
         if let Err(error) = &verdict {
             seen.failure = Some(error.to_string());
@@ -192,10 +214,7 @@ pub struct TlsConnection {
     pub peer_verification: PeerVerification,
 }
 
-fn failed(
-    endpoints: Option<&Endpoints>,
-    message: String,
-) -> Box<TlsConnectError> {
+fn failed(endpoints: Option<&Endpoints>, message: String) -> Box<TlsConnectError> {
     Box::new(TlsConnectError {
         endpoints: endpoints.cloned(),
         peer_verification: None,
@@ -218,9 +237,10 @@ pub fn connect_tls(peer: &Peer<'_>) -> Result<TlsConnection, Box<TlsConnectError
         .map_err(|error| failed(Some(&endpoints), format!("setting TCP_NODELAY: {error}")))?;
 
     let provider = Arc::new(aws_lc_rs::default_provider());
-    let inner = WebPkiServerVerifier::builder_with_provider(peer.trust.roots.clone(), provider.clone())
-        .build()
-        .map_err(|error| failed(Some(&endpoints), format!("building the verifier: {error}")))?;
+    let inner =
+        WebPkiServerVerifier::builder_with_provider(peer.trust.roots.clone(), provider.clone())
+            .build()
+            .map_err(|error| failed(Some(&endpoints), format!("building the verifier: {error}")))?;
     let seen = Arc::new(Mutex::new(Seen::default()));
     let verifier = Arc::new(KeepingVerifier {
         inner,

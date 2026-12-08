@@ -79,7 +79,12 @@ impl Recording {
 
     /// A unit's bytes the transport sent, as frames of `kind` no larger than a part, all at
     /// `at`: the record of the first, where the unit has any bytes.
-    pub(crate) fn sent_parts(&self, kind: u8, bytes: &[u8], at: Stamp) -> Result<Option<Seq>, Shut> {
+    pub(crate) fn sent_parts(
+        &self,
+        kind: u8,
+        bytes: &[u8],
+        at: Stamp,
+    ) -> Result<Option<Seq>, Shut> {
         let mut first = None;
         for part in bytes.chunks(PART_BYTES) {
             let seq = self.sent(kind, part.to_vec(), at)?;

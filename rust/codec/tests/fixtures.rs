@@ -48,11 +48,11 @@ use codec::pmus_ws_retail::{
     PrivateSubscription, RfqVariant, SettlementCalculationMethod,
 };
 use codec::primary_sources;
+use codec::rows_description::LoadedCatalog;
 use codec::tree::{
     http_response_node, node_has_duplicate_keys, parse_json_node, slice_ibkr_datetime_node,
     slice_iso_date_node, slice_rfc3339_node,
 };
-use codec::rows_description::LoadedCatalog;
 use codec::{
     aws_s3, parse_query, percent_decode, project_grammar_node, target_with_query_updates,
     NormalizedOperationKind, Refusal, SourceInstant,
@@ -662,7 +662,10 @@ fn every_top_level_venue_fixture_decodes_typed_grammars() {
                 ibkr_tws::project_handshake_node(&payload_b64_bytes(&w)).expect(rel);
                 // By its place alone: the same bytes later in a session are no unit of the
                 // grammar's.
-                assert!(ibkr_tws::project_node(&payload_b64_bytes(&w)).is_err(), "{rel}");
+                assert!(
+                    ibkr_tws::project_node(&payload_b64_bytes(&w)).is_err(),
+                    "{rel}"
+                );
             }
             "ibkr/tws_v187_frame_0.json" => {
                 let p = ibkr_tws::decode_v187_text(&payload_b64_bytes(&w)).expect(rel);
@@ -989,16 +992,14 @@ fn the_publishers_csv_files_read_row_by_row() {
     assert_eq!(price.event_contract, "ACD_1226_432.0");
     assert_eq!(price.subtype, ForecastExSide::Yes);
     assert_eq!(price.settlement_price.as_deref(), Some("0.06"));
-    let pair =
-        catalog_sources::project_forecastex_pair(&first_row("forecastex_s3_pairs_20261206"))
-            .expect("a pair row");
+    let pair = catalog_sources::project_forecastex_pair(&first_row("forecastex_s3_pairs_20261206"))
+        .expect("a pair row");
     assert_eq!(pair.pair_id, "E4NY0SKJPGNC");
     assert_eq!(pair.event_contract, "UHLAX_120526_65");
     assert_eq!(pair.quantity, "100");
-    let contract = catalog_sources::project_cme_event_contract(&first_row(
-        "cme_ftp_event_contracts_20261204",
-    ))
-    .expect("an event contract row");
+    let contract =
+        catalog_sources::project_cme_event_contract(&first_row("cme_ftp_event_contracts_20261204"))
+            .expect("an event contract row");
     assert_eq!(contract.exchange, "CBT");
     assert_eq!(contract.pf_code, "ECD10");
     assert_eq!(contract.gbx_id, "42281364");
@@ -1714,8 +1715,9 @@ fn negative_controls_fail_for_their_stated_reasons() {
 
     // 10. HTTP exchange tree (`{request: {record, method, path, query, body?}, status, headers,
     //     body}`) holds the sent record's number first in `request`, as a numeral with no
-    //     padding, and preserves repeated query keys verbatim for `exact::tree` duplicate-key
-    //     detection.
+    //     padding, and holds a key the query repeats once, with every value it was given in the
+    //     order they came (OpenAPI's exploded form writes a list as its key repeated): nothing
+    //     written is dropped and no key is held twice.
     let exch = codec::tree::http_exchange_node(
         41,
         "GET",
@@ -1766,5 +1768,28 @@ fn negative_controls_fail_for_their_stated_reasons() {
     else {
         panic!("expected request.query object");
     };
-    assert!(matches!(held_under(query_members, b"ticker"), Held::Twice));
+    let Held::Once {
+        value: Node::Array { items: tickers },
+    } = held_under(query_members, b"ticker")
+    else {
+        panic!("the repeated key is held once, as the list of its values");
+    };
+    let tickers: Vec<&[u8]> = tickers
+        .iter()
+        .map(|item| match item {
+            Node::Text { bytes } => bytes.bytes(),
+            Node::Object { .. }
+            | Node::Array { .. }
+            | Node::Number { .. }
+            | Node::Flag { .. }
+            | Node::Null => panic!("a query value is text"),
+        })
+        .collect();
+    assert_eq!(tickers, [b"A".as_slice(), b"B".as_slice()]);
+    assert!(matches!(
+        held_under(query_members, b"status"),
+        Held::Once {
+            value: Node::Array { items }
+        } if items.len() == 1
+    ));
 }

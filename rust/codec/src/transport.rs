@@ -259,7 +259,10 @@ fn put_varint(out: &mut Vec<u8>, value: u64) {
 }
 
 fn put_length(out: &mut Vec<u8>, count: usize) {
-    put_varint(out, u64::try_from(count).expect("a length in memory fits 64 bits"));
+    put_varint(
+        out,
+        u64::try_from(count).expect("a length in memory fits 64 bits"),
+    );
 }
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -745,7 +748,10 @@ mod tests {
             local: "127.0.0.1:1".to_owned(),
             peer: "127.0.0.1:2".to_owned(),
         };
-        assert_eq!(Endpoints::decode(&endpoints.encode()), Ok(endpoints.clone()));
+        assert_eq!(
+            Endpoints::decode(&endpoints.encode()),
+            Ok(endpoints.clone())
+        );
         let peer = PeerVerification {
             server_name: "example".to_owned(),
             trust_store_name: "roots".to_owned(),

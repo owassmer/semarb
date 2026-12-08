@@ -491,7 +491,9 @@ fn an_http_exchange_is_on_the_tape_as_it_arrived() {
         "X-API-Key",
         RedactedCredential::secret("API-KEY", "v1", true, "REAL_API_SECRET_123"),
     );
-    let prepared = connection.prepare(&request("/v1/a?b=c", vec![secret])).unwrap();
+    let prepared = connection
+        .prepare(&request("/v1/a?b=c", vec![secret]))
+        .unwrap();
     let readings = whole(connection.send(permitted(), prepared));
     let answer = connection.receive().unwrap();
     assert_eq!(answer.status, 200);
@@ -509,7 +511,9 @@ fn an_http_exchange_is_on_the_tape_as_it_arrived() {
         }
     );
 
-    let prepared = connection.prepare(&request("/v1/close", Vec::new())).unwrap();
+    let prepared = connection
+        .prepare(&request("/v1/close", Vec::new()))
+        .unwrap();
     whole(connection.send(permitted(), prepared));
     let answer = connection.receive().unwrap();
     assert_eq!(answer.end, BodyEnd::ConnectionClose { total_bytes: 10 });
@@ -524,7 +528,10 @@ fn an_http_exchange_is_on_the_tape_as_it_arrived() {
     use transport::http1::*;
     assert_eq!((frames[0].dir, frames[0].kind), (Dir::In, ADDRESSES));
     Endpoints::decode(&frames[0].bytes).unwrap();
-    assert_eq!((frames[1].dir, frames[1].kind), (Dir::In, PEER_VERIFICATION));
+    assert_eq!(
+        (frames[1].dir, frames[1].kind),
+        (Dir::In, PEER_VERIFICATION)
+    );
     let verification = PeerVerification::decode(&frames[1].bytes).unwrap();
     assert_eq!(verification.presented_chain_der[0], certs.leaf);
     assert!(matches!(verification.outcome, PeerOutcome::Verified { .. }));
@@ -535,7 +542,10 @@ fn an_http_exchange_is_on_the_tape_as_it_arrived() {
     stamped(&requests[0], &frames, REQUEST_PART, readings);
     let first = &requests[0].0;
     let head = request_head(&first[..head_end(first).unwrap()]).unwrap();
-    assert_eq!((head.method.as_str(), head.target.as_str()), ("GET", "/v1/a?b=c"));
+    assert_eq!(
+        (head.method.as_str(), head.target.as_str()),
+        ("GET", "/v1/a?b=c")
+    );
     assert_eq!(
         head.headers,
         vec![
@@ -606,7 +616,8 @@ fn an_http_request_leaves_only_under_its_gate() {
             let mut carry = Vec::new();
             let head = read_head_from(&mut tls, &mut carry);
             assert_eq!(request_head(&head).unwrap().target, "/v1/permitted");
-            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
             tls.conn.send_close_notify();
             tls.flush().unwrap();
         }
@@ -615,7 +626,8 @@ fn an_http_request_leaves_only_under_its_gate() {
         let mut tls = accept_tls(&listener, &config);
         let mut carry = Vec::new();
         read_head_from(&mut tls, &mut carry);
-        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort").unwrap();
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
+            .unwrap();
         tls.conn.send_close_notify();
         tls.flush().unwrap();
     });
@@ -650,7 +662,10 @@ fn an_http_request_leaves_only_under_its_gate() {
     // A request that states a field the transport states is refused before it is prepared.
     let mut hosted = request("/v1/x");
     hosted.headers.push(Header::plain("Host", "elsewhere"));
-    assert!(matches!(connection.prepare(&hosted), Err(http1::Error::Request(_))));
+    assert!(matches!(
+        connection.prepare(&hosted),
+        Err(http1::Error::Request(_))
+    ));
 
     // Refused at its reading: no byte leaves, and nothing is on the tape.
     let prepared = connection.prepare(&request("/v1/refused")).unwrap();
@@ -664,7 +679,9 @@ fn an_http_request_leaves_only_under_its_gate() {
     // withholds the right.
     let prepared = connection.prepare(&request("/v1/early")).unwrap();
     match connection.send(permitted(), prepared) {
-        Err(NotEntered::Unready { withheld, .. }) => assert_eq!(withheld, "withheld by the transport"),
+        Err(NotEntered::Unready { withheld, .. }) => {
+            assert_eq!(withheld, "withheld by the transport")
+        }
         Ok(_) | Err(NotEntered::Refused { .. }) => panic!("the transport withheld it"),
     }
     assert_eq!(connection.receive().unwrap().status, 200);
@@ -695,7 +712,12 @@ fn an_http_request_leaves_only_under_its_gate() {
 
     let records = tape.close_and_read_all();
     let frames_first = frames(&records, first);
-    let requests = units(&frames_first, Dir::Out, transport::http1::REQUEST_PART, transport::http1::REQUEST_END);
+    let requests = units(
+        &frames_first,
+        Dir::Out,
+        transport::http1::REQUEST_PART,
+        transport::http1::REQUEST_END,
+    );
     assert_eq!(requests.len(), 1);
     let head = request_head(&requests[0].0[..head_end(&requests[0].0).unwrap()]).unwrap();
     assert_eq!(head.target, "/v1/permitted");
@@ -710,12 +732,22 @@ fn an_http_request_leaves_only_under_its_gate() {
     assert_eq!(end_of(&records, first), Why::Origin);
 
     let frames_second = frames(&records, second);
-    let faults = of_kind(&frames_second, Dir::In, transport::http1::PARTIAL_OR_MALFORMED);
+    let faults = of_kind(
+        &frames_second,
+        Dir::In,
+        transport::http1::PARTIAL_OR_MALFORMED,
+    );
     assert_eq!(faults.len(), 1);
     let fault = PartialUnit::decode(&faults[0].bytes).unwrap();
     assert_eq!(fault.reason, "the connection closed within the body");
     assert_eq!(
-        units(&frames_second, Dir::In, transport::http1::BODY_PART, transport::http1::BODY_END).len(),
+        units(
+            &frames_second,
+            Dir::In,
+            transport::http1::BODY_PART,
+            transport::http1::BODY_END
+        )
+        .len(),
         0
     );
     assert_eq!(
@@ -813,9 +845,16 @@ fn a_websocket_message_is_on_the_tape_in_parts_and_its_end() {
         let mut tls = accept_tls(&listener, &config);
         let mut carry = Vec::new();
         let request = read_head_from(&mut tls, &mut carry);
-        assert_eq!(field(&request, "authorization").unwrap(), "Bearer TOP_SECRET_JWT");
+        assert_eq!(
+            field(&request, "authorization").unwrap(),
+            "Bearer TOP_SECRET_JWT"
+        );
         assert_eq!(field(&request, "sec-websocket-extensions"), None);
-        tls.write_all(&upgrade_response(&request, "Set-Cookie: s=SECRET_COOKIE\r\n")).unwrap();
+        tls.write_all(&upgrade_response(
+            &request,
+            "Set-Cookie: s=SECRET_COOKIE\r\n",
+        ))
+        .unwrap();
         let mut burst = Vec::new();
         burst.extend(server_frame(true, 0x1, b"hello"));
         burst.extend(server_frame(true, 0x2, &[0xde, 0xad]));
@@ -830,12 +869,18 @@ fn a_websocket_message_is_on_the_tape_in_parts_and_its_end() {
         assert_eq!(read_client_frame(&mut tls), (0x1, b"ack".to_vec()));
         // A message larger than a part; a code point cut between two frames; then bytes that
         // are not UTF-8.
-        tls.write_all(&server_frame(true, 0x2, &big_server)).unwrap();
-        tls.write_all(&server_frame(false, 0x1, b"caf\xc3")).unwrap();
+        tls.write_all(&server_frame(true, 0x2, &big_server))
+            .unwrap();
+        tls.write_all(&server_frame(false, 0x1, b"caf\xc3"))
+            .unwrap();
         tls.write_all(&server_frame(true, 0x0, b"\xa9")).unwrap();
-        tls.write_all(&server_frame(true, 0x1, &[0xff, 0xfe])).unwrap();
+        tls.write_all(&server_frame(true, 0x1, &[0xff, 0xfe]))
+            .unwrap();
         tls.flush().unwrap();
-        assert_eq!(read_client_frame(&mut tls), (0x8, 1007u16.to_be_bytes().to_vec()));
+        assert_eq!(
+            read_client_frame(&mut tls),
+            (0x8, 1007u16.to_be_bytes().to_vec())
+        );
     });
 
     let tape = TestTape::new("ws_messages");
@@ -916,12 +961,18 @@ fn a_websocket_message_is_on_the_tape_in_parts_and_its_end() {
         field(&upgrade[0].bytes, "authorization").unwrap(),
         "<redacted scheme=Bearer version=cb-v1 reusable=true wire_len=21>"
     );
-    let heads = units(&frames, Dir::In, UPGRADE_RESPONSE_PART, UPGRADE_RESPONSE_END);
+    let heads = units(
+        &frames,
+        Dir::In,
+        UPGRADE_RESPONSE_PART,
+        UPGRADE_RESPONSE_END,
+    );
     let head = response_head(&heads[0].0).unwrap();
     assert_eq!(head.status, 101);
-    assert!(head
-        .headers
-        .contains(&("Set-Cookie".to_owned(), "<redacted-response-credential wire_len=15>".to_owned())));
+    assert!(head.headers.contains(&(
+        "Set-Cookie".to_owned(),
+        "<redacted-response-credential wire_len=15>".to_owned()
+    )));
 
     let received = units(&frames, Dir::In, MESSAGE_PART, MESSAGE_END);
     let messages: Vec<(Vec<u8>, Vec<u8>)> = received
@@ -947,20 +998,32 @@ fn a_websocket_message_is_on_the_tape_in_parts_and_its_end() {
 
     let sent = units(&frames, Dir::Out, MESSAGE_PART, MESSAGE_END);
     assert_eq!(sent.len(), 1);
-    assert_eq!((sent[0].0.as_slice(), sent[0].1.bytes.as_slice()), (b"ack".as_slice(), [OPCODE_TEXT].as_slice()));
+    assert_eq!(
+        (sent[0].0.as_slice(), sent[0].1.bytes.as_slice()),
+        (b"ack".as_slice(), [OPCODE_TEXT].as_slice())
+    );
     stamped(&sent[0], &frames, MESSAGE_PART, readings);
 
     let backlogs = of_kind(&frames, Dir::In, BACKLOG);
-    assert!(!backlogs.is_empty(), "the burst was read with bytes waiting");
+    assert!(
+        !backlogs.is_empty(),
+        "the burst was read with bytes waiting"
+    );
     for backlog in &backlogs {
         BacklogInterval::decode(&backlog.bytes).unwrap();
     }
 
     let faults = of_kind(&frames, Dir::In, PARTIAL_OR_MALFORMED);
     let fault = PartialUnit::decode(&faults[0].bytes).unwrap();
-    assert_eq!(fault.reason, "a text message is not UTF-8 (RFC 6455 section 8.1)");
+    assert_eq!(
+        fault.reason,
+        "a text message is not UTF-8 (RFC 6455 section 8.1)"
+    );
     assert_eq!(fault.observed, vec![0xff, 0xfe]);
-    assert_eq!(of_kind(&frames, Dir::Out, CLOSE)[0].bytes, 1007u16.to_be_bytes().to_vec());
+    assert_eq!(
+        of_kind(&frames, Dir::Out, CLOSE)[0].bytes,
+        1007u16.to_be_bytes().to_vec()
+    );
     assert_eq!(end_of(&records, stream), Why::Failed(fault.reason));
 }
 
@@ -1038,9 +1101,13 @@ fn a_websocket_upgrade_is_held_to_rfc_6455() {
     assert_eq!(
         ends,
         vec![
-            Why::Failed("the origin chose an extension none was offered: \"permessage-deflate\"".to_owned()),
+            Why::Failed(
+                "the origin chose an extension none was offered: \"permessage-deflate\"".to_owned()
+            ),
             Why::Desk,
-            Why::Failed("the origin chose the subprotocol \"bogus.v99\", which was not offered".to_owned()),
+            Why::Failed(
+                "the origin chose the subprotocol \"bogus.v99\", which was not offered".to_owned()
+            ),
         ]
     );
 }
@@ -1060,7 +1127,10 @@ fn a_close_handshake_ends_the_stream_by_the_origin() {
         close.extend_from_slice(b"bye");
         tls.write_all(&server_frame(true, 0x8, &close)).unwrap();
         tls.flush().unwrap();
-        assert_eq!(read_client_frame(&mut tls), (0x8, 1000u16.to_be_bytes().to_vec()));
+        assert_eq!(
+            read_client_frame(&mut tls),
+            (0x8, 1000u16.to_be_bytes().to_vec())
+        );
         tls.conn.send_close_notify();
         tls.flush().unwrap();
     });
@@ -1097,7 +1167,10 @@ fn a_close_handshake_ends_the_stream_by_the_origin() {
     let frames = frames(&records, stream);
     let mut close = 1000u16.to_be_bytes().to_vec();
     close.extend_from_slice(b"bye");
-    assert_eq!(of_kind(&frames, Dir::In, transport::ws::CLOSE)[0].bytes, close);
+    assert_eq!(
+        of_kind(&frames, Dir::In, transport::ws::CLOSE)[0].bytes,
+        close
+    );
     assert_eq!(
         of_kind(&frames, Dir::Out, transport::ws::CLOSE)[0].bytes,
         1000u16.to_be_bytes().to_vec()
@@ -1136,12 +1209,19 @@ fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
         let mut opening = [0u8; 8];
         sock.read_exact(&mut opening).unwrap();
         assert_eq!(&opening[..4], b"API\0");
-        let mut versions = vec![0u8; usize::try_from(u32::from_be_bytes([opening[4], opening[5], opening[6], opening[7]])).unwrap()];
+        let mut versions = vec![
+            0u8;
+            usize::try_from(u32::from_be_bytes([
+                opening[4], opening[5], opening[6], opening[7]
+            ]))
+            .unwrap()
+        ];
         sock.read_exact(&mut versions).unwrap();
         assert_eq!(versions, b"v100..187 +PACEAPI");
         sock.write_all(&tws_unit(REPLY)).unwrap();
         assert_eq!(read_tws_unit(&mut sock), START_API);
-        sock.write_all(&tws_unit(b"15\x001\x00DUR416015\x00")).unwrap();
+        sock.write_all(&tws_unit(b"15\x001\x00DUR416015\x00"))
+            .unwrap();
         sock.write_all(&tws_unit(&big_server)).unwrap();
         assert_eq!(read_tws_unit(&mut sock), b"49\x001\x00");
         // Half of a unit's length, and the session closes.
@@ -1184,20 +1264,27 @@ fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
     let mut opening_bytes = b"API\0".to_vec();
     opening_bytes.extend_from_slice(&18u32.to_be_bytes());
     opening_bytes.extend_from_slice(b"v100..187 +PACEAPI");
-    assert_eq!(of_kind(&frames, Dir::Out, CLIENT_OPENING)[0].bytes, opening_bytes);
+    assert_eq!(
+        of_kind(&frames, Dir::Out, CLIENT_OPENING)[0].bytes,
+        opening_bytes
+    );
     assert_eq!(of_kind(&frames, Dir::Out, SESSION_UNIT)[0].bytes, START_API);
     let received: Vec<Vec<u8>> = units(&frames, Dir::In, UNIT_PART, UNIT_END)
         .into_iter()
         .map(|(unit, _)| unit)
         .collect();
-    assert_eq!(received, vec![REPLY.to_vec(), b"15\x001\x00DUR416015\x00".to_vec(), big]);
+    assert_eq!(
+        received,
+        vec![REPLY.to_vec(), b"15\x001\x00DUR416015\x00".to_vec(), big]
+    );
     assert!(of_kind(&frames, Dir::In, UNIT_PART)
         .iter()
         .all(|part| part.bytes.len() <= PART_BYTES));
     let sent = units(&frames, Dir::Out, UNIT_PART, UNIT_END);
     assert_eq!(sent.len(), 1);
     stamped(&sent[0], &frames, UNIT_PART, readings);
-    let fault = PartialUnit::decode(&of_kind(&frames, Dir::In, PARTIAL_OR_MALFORMED)[0].bytes).unwrap();
+    let fault =
+        PartialUnit::decode(&of_kind(&frames, Dir::In, PARTIAL_OR_MALFORMED)[0].bytes).unwrap();
     assert_eq!(fault.reason, "the session closed within a unit's length");
     assert_eq!(fault.observed, vec![0, 0]);
     assert_eq!(end_of(&records, stream), Why::Failed(fault.reason));
@@ -1228,7 +1315,10 @@ fn an_ftp_transfer_is_on_the_tape_with_its_command() {
             lines.read_line(&mut text).unwrap();
             text
         };
-        say(&mut sock, b"220-Welcome to the test server\r\n220 Ready.\r\n");
+        say(
+            &mut sock,
+            b"220-Welcome to the test server\r\n220 Ready.\r\n",
+        );
         assert_eq!(line(), "USER tester\r\n");
         say(&mut sock, b"331 Password required.\r\n");
         assert_eq!(line(), "PASS SUPER_SECRET_FTP_PASS\r\n");
@@ -1236,7 +1326,10 @@ fn an_ftp_transfer_is_on_the_tape_with_its_command() {
         assert_eq!(line(), "TYPE I\r\n");
         say(&mut sock, b"200 Binary.\r\n");
         assert_eq!(line(), "EPSV\r\n");
-        say(&mut sock, format!("229 Entering Extended Passive Mode (|||{first_port}|)\r\n").as_bytes());
+        say(
+            &mut sock,
+            format!("229 Entering Extended Passive Mode (|||{first_port}|)\r\n").as_bytes(),
+        );
         let (mut data, _) = first_data.accept().unwrap();
         assert_eq!(line(), "RETR /fprf/csv/test.csv\r\n");
         say(&mut sock, b"150 Opening BINARY data connection.\r\n");
@@ -1244,7 +1337,10 @@ fn an_ftp_transfer_is_on_the_tape_with_its_command() {
         drop(data);
         say(&mut sock, b"226 Transfer complete.\r\n");
         assert_eq!(line(), "EPSV\r\n");
-        say(&mut sock, format!("229 Entering Extended Passive Mode (|||{second_port}|)\r\n").as_bytes());
+        say(
+            &mut sock,
+            format!("229 Entering Extended Passive Mode (|||{second_port}|)\r\n").as_bytes(),
+        );
         let (data, _) = second_data.accept().unwrap();
         assert_eq!(line(), "NLST /fprf/missing\r\n");
         say(&mut sock, b"550 No such directory.\r\n");
@@ -1322,9 +1418,20 @@ fn an_ftp_transfer_is_on_the_tape_with_its_command() {
         .flat_map(|frame| frame.bytes)
         .collect();
     assert_eq!(received, control_bytes);
-    let commands = units(&frames, Dir::Out, TRANSFER_COMMAND_PART, TRANSFER_COMMAND_END);
+    let commands = units(
+        &frames,
+        Dir::Out,
+        TRANSFER_COMMAND_PART,
+        TRANSFER_COMMAND_END,
+    );
     let lines: Vec<&[u8]> = commands.iter().map(|(line, _)| line.as_slice()).collect();
-    assert_eq!(lines, vec![b"RETR /fprf/csv/test.csv\r\n".as_slice(), b"NLST /fprf/missing\r\n"]);
+    assert_eq!(
+        lines,
+        vec![
+            b"RETR /fprf/csv/test.csv\r\n".as_slice(),
+            b"NLST /fprf/missing\r\n"
+        ]
+    );
     stamped(&commands[0], &frames, TRANSFER_COMMAND_PART, readings);
     assert_eq!(of_kind(&frames, Dir::In, DATA_ADDRESSES).len(), 2);
     let transfers: Vec<(Vec<u8>, TransferEnd)> = units(&frames, Dir::In, DATA_PART, DATA_END)
@@ -1396,6 +1503,9 @@ fn an_ntp_datagram_is_on_the_tape_whole() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].0, datagram.to_vec());
     stamped(&sent[0], &frames, CLIENT_DATAGRAM, readings);
-    assert_eq!(of_kind(&frames, Dir::In, SERVER_DATAGRAM)[0].bytes, reply.to_vec());
+    assert_eq!(
+        of_kind(&frames, Dir::In, SERVER_DATAGRAM)[0].bytes,
+        reply.to_vec()
+    );
     assert_eq!(end_of(&records, stream), Why::Desk);
 }

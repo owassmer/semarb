@@ -3918,18 +3918,7 @@
         "openapi_path": "/markets",
         "method": "get",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -3983,18 +3972,7 @@
         "openapi_path": "/events",
         "method": "get",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -4033,18 +4011,7 @@
         "openapi_path": "/series",
         "method": "get",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -4083,21 +4050,7 @@
         "openapi_path": "/portfolio/balance",
         "method": "get",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -4134,21 +4087,7 @@
         "openapi_path": "/portfolio/orders",
         "method": "get",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -4187,21 +4126,7 @@
         "openapi_path": "/portfolio/fills",
         "method": "get",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -4240,21 +4165,7 @@
         "openapi_path": "/portfolio/positions",
         "method": "get",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -4291,21 +4202,7 @@
         "openapi_path": "/portfolio/settlements",
         "method": "get",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -4344,24 +4241,7 @@
         "openapi_path": "/portfolio/events/orders",
         "method": "post",
         "status": 201,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -4398,27 +4278,7 @@
         "openapi_path": "/portfolio/events/orders/{order_id}",
         "method": "delete",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -4877,15 +4737,7 @@
         "openapi_path": "/v1/markets",
         "method": "get",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -4924,21 +4776,7 @@
         "openapi_path": "/v1/market/slug/{slug}",
         "method": "get",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -4978,21 +4816,7 @@
         "openapi_path": "/v1/markets/{slug}/settlement",
         "method": "get",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -5043,21 +4867,7 @@
         "openapi_path": "/v1/markets/{slug}/settlement",
         "method": "get",
         "status": 404,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -5094,18 +4904,7 @@
         "openapi_path": "/v1/account/balances",
         "method": "get",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -5142,18 +4941,7 @@
         "openapi_path": "/v1/orders/open",
         "method": "get",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -5190,15 +4978,7 @@
         "openapi_path": "/v1/orders",
         "method": "post",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -5235,18 +5015,7 @@
         "openapi_path": "/v1/portfolio/positions",
         "method": "get",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -5283,18 +5052,7 @@
         "openapi_path": "/v1/portfolio/activities",
         "method": "get",
         "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "wrap_http_exchange": true
       },
       "additional": {
         "kind": "absent"
@@ -5662,26 +5420,7 @@
         "method": "get",
         "status": 200,
         "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "media_type": "application/json"
       },
       "additional": {
         "kind": "absent"
@@ -5719,26 +5458,7 @@
         "method": "get",
         "status": 200,
         "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "media_type": "application/json"
       },
       "additional": {
         "kind": "absent"
@@ -5776,20 +5496,7 @@
         "method": "get",
         "status": 200,
         "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "media_type": "application/json"
       },
       "additional": {
         "kind": "absent"
@@ -5829,20 +5536,7 @@
         "method": "get",
         "status": 200,
         "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "media_type": "application/json"
       },
       "additional": {
         "kind": "absent"
@@ -5880,23 +5574,7 @@
         "method": "get",
         "status": 200,
         "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "media_type": "application/json"
       },
       "additional": {
         "kind": "absent"
@@ -5934,23 +5612,7 @@
         "method": "get",
         "status": 200,
         "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "media_type": "application/json"
       },
       "additional": {
         "kind": "absent"
@@ -6763,20 +6425,7 @@
         "method": "get",
         "status": 200,
         "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "media_type": "application/geo+json"
       },
       "additional": {
         "kind": "absent"
@@ -6813,27 +6462,7 @@
         "source": "wire_schema",
         "wire_key": "sec_edgar_company_concept",
         "wrap_http_exchange": true,
-        "status": 200,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "status": 200
       },
       "additional": {
         "kind": "absent"
@@ -6868,24 +6497,7 @@
         "source": "wire_schema",
         "wire_key": "bls_api_v2_timeseries_data",
         "wrap_http_exchange": true,
-        "status": 200,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "status": 200
       },
       "additional": {
         "kind": "absent"
@@ -6920,15 +6532,7 @@
         "source": "wire_schema",
         "wire_key": "pyth_hermes_price_feed_meta",
         "wrap_http_exchange": true,
-        "status": 200,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "status": 200
       },
       "additional": {
         "kind": "absent"
@@ -6963,18 +6567,7 @@
         "source": "wire_schema",
         "wire_key": "chainlink_streams_v3_report",
         "wrap_http_exchange": true,
-        "status": 200,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "status": 200
       },
       "additional": {
         "kind": "absent"
@@ -7011,28 +6604,12 @@
       "rowId": "coinbase.rest.public_products",
       "schema": {
         "doc_key": "coinbase_rest_list_public_products",
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ],
         "method": "get",
         "openapi_path": "/api/v3/brokerage/market/products",
         "source": "openapi",
         "status": 200,
-        "wrap_http_exchange": true
+        "wrap_http_exchange": true,
+        "media_type": "application/json"
       },
       "slicedDateTimes": {}
     },
@@ -7050,7 +6627,6 @@
         "source": "wire_schema",
         "wire_key": "aws_s3_list_objects_v2",
         "wrap_http_exchange": true,
-        "http_path_segments": [],
         "status": 200
       },
       "slicedDateTimes": {}

@@ -32,6 +32,7 @@ import io
 import json
 import pathlib
 import sys
+import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any
 
@@ -71,6 +72,21 @@ def citation_for_doc(
     }
 
 
+def yaml_fence(line: str) -> str | None:
+    """The fence a line opens a fenced code block with, where its info string's first word is
+    `yaml` (CommonMark section 4.5: a run of three or more backticks, then the info string)."""
+    stripped = line.strip()
+    run = 0
+    while run < len(stripped) and stripped[run] == "`":
+        run += 1
+    if run < 3:
+        return None
+    words = stripped[run:].split()
+    if words and words[0] == "yaml":
+        return stripped[:run]
+    return None
+
+
 def extract_yaml_fence(text: str) -> tuple[str, int, int]:
     """Extract the first fenced YAML block from a Markdown document with exact byte offsets."""
     raw = text.encode("utf-8")
@@ -82,9 +98,10 @@ def extract_yaml_fence(text: str) -> tuple[str, int, int]:
     buf: list[str] = []
     for ln in lines:
         stripped = ln.strip()
-        if not in_block and (stripped.startswith("````yaml") or stripped.startswith("```yaml")):
+        opening = None if in_block else yaml_fence(ln)
+        if opening is not None:
             in_block = True
-            fence = "````" if stripped.startswith("````") else "```"
+            fence = opening
             start_off = offset + len(ln.encode("utf-8"))
         elif in_block and stripped == fence:
             return "".join(buf), start_off, offset
@@ -140,10 +157,14 @@ class SchemaStore:
         return parsed, span
 
     def resolve_pointer(self, doc: Any, ref: str) -> Any:
-        if not ref.startswith("#/"):
+        # A local reference is a URI of an empty base and a fragment that is a JSON Pointer
+        # (RFC 6901): `#`, then each token after a `/`.
+        base, sep, pointer = ref.partition("#")
+        tokens = pointer.split("/")
+        if sep != "#" or base != "" or tokens[0] != "":
             raise ValueError(f"unsupported non-local $ref: {ref}")
         cur = doc
-        for part in ref[2:].split("/"):
+        for part in tokens[1:]:
             key = part.replace("~1", "/").replace("~0", "~")
             if isinstance(cur, dict) and key in cur:
                 cur = cur[key]
@@ -309,36 +330,36 @@ class SchemaStore:
             content = resp.get("content") or {}
             media = spec.get("media_type")
             if media is None:
-                for cand in ("application/json", "application/geo+json"):
-                    if cand in content:
-                        media = cand
-                        break
-                if media is None and content:
-                    media = next(iter(content.keys()))
+                # The row names the media type, or the response states exactly one.
+                if len(content) != 1:
+                    raise ValueError(
+                        f"{dk} {method.upper()} {path_tpl} {status}: the response states "
+                        f"{sorted(content)} and the row names none"
+                    )
+                (media,) = content.keys()
             body_schema = self.expand_schema(content[media]["schema"], doc)
             if spec.get("wrap_http_exchange", False):
-                req_body_schema = None
-                if "requestBody" in op:
-                    rb = op["requestBody"]
-                    if "$ref" in rb:
-                        rb = self.resolve_pointer(doc, rb["$ref"])
-                    rb_content = rb.get("content") or {}
-                    if "application/json" in rb_content:
-                        req_body_schema = self.expand_schema(
-                            rb_content["application/json"]["schema"], doc
-                        )
-                return (
-                    build_http_exchange_schema(
-                        spec["http_path_segments"],
-                        spec.get("http_query_properties", {}),
-                        req_body_schema,
-                        int(status),
-                        body_schema,
-                    ),
-                    dk,
-                    span,
-                )
+                request = self.request_of_operation(dk, path_tpl, method)
+                return build_http_exchange_schema(request, int(status), body_schema), dk, span
             return body_schema, dk, span
+
+        if kind == "openapi_request":
+            dk = spec["doc_key"]
+            _, span = self.load_doc(dk)
+            return self.request_of_operation(dk, spec["openapi_path"], spec["method"]), dk, span
+
+        if kind == "asyncapi_send":
+            # A kind of message the desk sends: the variants the documents state of it, merged.
+            schemas = []
+            for ref in spec["messages"]:
+                doc, _ = self.load_doc(ref["doc_key"])
+                found = [m for m in doc.get("sendMessages") or [] if m.get("id") == ref["message_id"]]
+                if len(found) != 1:
+                    raise KeyError(f"{ref['doc_key']} states {len(found)} send messages {ref['message_id']!r}")
+                schemas.append(self.expand_schema(found[0]["jsonPayloadSchema"], doc))
+            dk = spec["messages"][0]["doc_key"]
+            _, span = self.load_doc(dk)
+            return merge_variants(schemas), dk, span
 
         if kind == "asyncapi":
             dk = spec["doc_key"]
@@ -372,59 +393,244 @@ class SchemaStore:
             doc_entry = self.manifest[dk]
             span = (0, doc_entry["bytes"])
             if spec.get("wrap_http_exchange", False):
-                req_body_schema = None
-                if "request_body_schema" in wspec:
-                    req_body_schema = self.expand_schema(wspec["request_body_schema"], wspec)
-                return (
-                    build_http_exchange_schema(
-                        spec["http_path_segments"],
-                        spec.get("http_query_properties", {}),
-                        req_body_schema,
-                        int(spec["status"]),
-                        raw_schema,
-                    ),
-                    dk,
-                    span,
-                )
+                request = self.request_of_wire(wkey)
+                return build_http_exchange_schema(request, int(spec["status"]), raw_schema), dk, span
             return raw_schema, dk, span
+
+        if kind == "wire_request":
+            wkey = spec["wire_key"]
+            dk = self.wire_schemas[wkey]["doc_key"]
+            return self.request_of_wire(wkey), dk, (0, self.manifest[dk]["bytes"])
 
         raise ValueError(f"unknown schema source kind {kind!r}")
 
+    def parameter(self, doc: Any, param: dict[str, Any]) -> dict[str, Any]:
+        if "$ref" in param:
+            return self.resolve_pointer(doc, param["$ref"])
+        return param
+
+    def request_of_operation(self, doc_key: str, path_tpl: str, method: str) -> dict[str, Any]:
+        """The request an OpenAPI operation states (OpenAPI 3, section 4.8.10): its method, its
+        path (the servers' base path, then the template's segments), each query parameter the
+        path item and the operation state (the operation's taking the place of the path item's of
+        the same name), and its JSON body."""
+        doc, _ = self.load_doc(doc_key)
+        item = doc["paths"][path_tpl]
+        op = item[method.lower()]
+        params: dict[tuple[str, str], dict[str, Any]] = {}
+        for raw in list(item.get("parameters") or []) + list(op.get("parameters") or []):
+            p = self.parameter(doc, raw)
+            params[(p["in"], p["name"])] = p
+        segments: list[dict[str, Any]] = [
+            {"literal": s} for s in server_base_segments(doc, doc_key)
+        ]
+        for seg in path_tpl.split("/"):
+            if seg == "":
+                continue
+            name = template_parameter(seg)
+            if name is None:
+                segments.append({"literal": seg})
+                continue
+            if ("path", name) not in params:
+                raise KeyError(f"{doc_key} {path_tpl}: no parameter states the path's {{{name}}}")
+            segments.append({"param": name, "schema": self.expand_schema(params[("path", name)]["schema"], doc)})
+        query = []
+        for (where, name), p in params.items():
+            if where == "query":
+                query.append(
+                    {
+                        "name": name,
+                        "required": bool(p.get("required", False)),
+                        "explode": p.get("explode", p.get("style", "form") == "form"),
+                        "schema": self.expand_schema(p["schema"], doc),
+                    }
+                )
+            elif where not in ("path", "header", "cookie"):
+                raise ValueError(f"{doc_key} {path_tpl}: a parameter in {where!r}")
+        body = None
+        body_required = False
+        if "requestBody" in op:
+            rb = self.parameter(doc, op["requestBody"])
+            rb_content = rb.get("content") or {}
+            if list(rb_content.keys()) != ["application/json"]:
+                raise ValueError(f"{doc_key} {path_tpl}: a request body of {sorted(rb_content)}")
+            body = self.expand_schema(rb_content["application/json"]["schema"], doc)
+            body_required = bool(rb.get("required", False))
+        return build_http_request_schema(method.upper(), segments, query, body, body_required)
+
+    def request_of_wire(self, wire_key: str) -> dict[str, Any]:
+        """The request a wire schema transcribes from its publisher's document, in the form of
+        `request_of_operation`: `{method, segments, query, body?}`."""
+        wspec = self.wire_schemas[wire_key]
+        req = wspec["request"]
+        segments = []
+        for seg in req["segments"]:
+            if "literal" in seg:
+                segments.append({"literal": seg["literal"]})
+            else:
+                segments.append({"param": seg["param"], "schema": self.expand_schema(seg["schema"], wspec)})
+        query = [
+            {
+                "name": q["name"],
+                "required": q["required"],
+                "explode": q["explode"],
+                "schema": self.expand_schema(q["schema"], wspec),
+            }
+            for q in req["query"]
+        ]
+        body = None
+        if "body" in req:
+            body = self.expand_schema(req["body"], wspec)
+        return build_http_request_schema(req["method"], segments, query, body, "body" in req)
+
+
+def template_parameter(segment: str) -> str | None:
+    """The parameter a path segment is, where the whole segment is one template expression
+    `{name}` (RFC 6570 level 1)."""
+    if len(segment) >= 2 and segment[0] == "{" and segment[-1] == "}":
+        inner = segment[1:-1]
+        if inner and all(ch not in "{}" for ch in inner):
+            return inner
+    if any(ch in "{}" for ch in segment):
+        raise ValueError(f"a path segment {segment!r} mixes text and a template expression")
+    return None
+
+
+def server_base_segments(doc: Any, doc_key: str) -> list[str]:
+    """The segments of the path every server of the document is at (OpenAPI 3, section 4.8.5).
+    Servers that differ in their path are no one base."""
+    servers = doc.get("servers") or []
+    if not servers:
+        raise ValueError(f"{doc_key} states no server")
+    paths = {urllib.parse.urlsplit(s["url"]).path for s in servers}
+    if len(paths) != 1:
+        raise ValueError(f"{doc_key}: its servers are at different paths {sorted(paths)}")
+    (path,) = paths
+    return [seg for seg in path.split("/") if seg != ""]
+
+
+def as_text(schema: dict[str, Any]) -> dict[str, Any]:
+    """A parameter's value as a request holds it: text (a path segment, or a query value),
+    written as its schema states it."""
+    t = schema.get("type")
+    if isinstance(schema.get("enum"), list):
+        values = [v if isinstance(v, str) else json.dumps(v) for v in schema["enum"]]
+        return {"type": "string", "enum": values, "x-enum-name": schema.get("x-enum-name")}
+    if t == "integer":
+        return {"type": "integer", "_written": "text"}
+    if t == "number":
+        return {"type": "number", "_written": "text"}
+    if t == "boolean":
+        return {"type": "string", "enum": ["true", "false"], "x-enum-name": "boolean"}
+    if t == "string" or t is None:
+        return {"type": "string"}
+    raise ValueError(f"a parameter of type {t!r} is not text")
+
+
+def build_http_request_schema(
+    method: str,
+    segments: list[dict[str, Any]],
+    query: list[dict[str, Any]],
+    body: dict[str, Any] | None,
+    body_required: bool,
+) -> dict[str, Any]:
+    """The tree `codec::tree::http_request_node` builds of a request of this operation:
+    `{record, method, path, query, body?}`. `record` is the tape's record number of the
+    request's first sent part; each literal segment of the path is itself and each parameter
+    its value as text; the query holds each key once with the list of its values, a scalar
+    parameter one value and a list (exploded, OpenAPI's form style) any number; nothing the
+    operation does not state is in a request of it."""
+    path_items = []
+    for seg in segments:
+        if "literal" in seg:
+            path_items.append({"type": "string", "enum": [seg["literal"]], "x-enum-name": "path"})
+        else:
+            path_items.append(as_text(seg["schema"]))
+    query_props: dict[str, Any] = {}
+    query_req: list[str] = []
+    for q in query:
+        sc = q["schema"]
+        if sc.get("type") == "array":
+            if not q["explode"]:
+                raise ValueError(f"the query parameter {q['name']!r} is a list not exploded")
+            query_props[q["name"]] = {"type": "array", "items": as_text(sc.get("items") or {})}
+        else:
+            query_props[q["name"]] = {
+                "type": "array",
+                "prefixItems": [as_text(sc)],
+                "minItems": 1,
+                "maxItems": 1,
+            }
+        if q["required"]:
+            query_req.append(q["name"])
+    props: dict[str, Any] = {
+        "record": {"type": "integer"},
+        "method": {"type": "string", "enum": [method], "x-enum-name": "method"},
+        "path": {
+            "type": "array",
+            "prefixItems": path_items,
+            "minItems": len(path_items),
+            "maxItems": len(path_items),
+        },
+        "query": {"type": "object", "properties": query_props, "required": query_req, "_closed": True},
+    }
+    required = ["record", "method", "path", "query"]
+    if body is not None:
+        props["body"] = body
+        if body_required:
+            required.append("body")
+    return {"type": "object", "properties": props, "required": required, "_closed": True}
+
+
+def merge_variants(schemas: list[dict[str, Any]]) -> dict[str, Any]:
+    """The messages several documented variants of one kind of message may be: each property any
+    variant states, required where every variant requires it, and a property several state
+    merged the same way."""
+    if not schemas:
+        raise ValueError("no variant to merge")
+    if len(schemas) == 1:
+        return copy.deepcopy(schemas[0])
+    objects = [s for s in schemas if isinstance(s.get("properties"), dict)]
+    if len(objects) != len(schemas):
+        if all(s == schemas[0] for s in schemas):
+            return copy.deepcopy(schemas[0])
+        enums = [s.get("enum") for s in schemas]
+        if all(isinstance(e, list) for e in enums) and all(s.get("type") == schemas[0].get("type") for s in schemas):
+            merged = copy.deepcopy(schemas[0])
+            merged["enum"] = list(dict.fromkeys(v for e in enums for v in e))
+            return merged
+        consts = [s.get("const") for s in schemas]
+        if all(c is not None for c in consts) and all(s.get("type") == schemas[0].get("type") for s in schemas):
+            return {"type": schemas[0].get("type"), "enum": list(dict.fromkeys(consts))}
+        types = {s.get("type") for s in schemas}
+        if len(types) == 1:
+            merged = {k: v for k, v in schemas[0].items() if k not in ("enum", "const", "default", "description")}
+            return merged
+        raise ValueError(f"variants of different forms {sorted(map(str, types))}")
+    keys: list[str] = []
+    for s in schemas:
+        for k in s["properties"]:
+            if k not in keys:
+                keys.append(k)
+    props = {}
+    for k in keys:
+        stated = [s["properties"][k] for s in schemas if k in s["properties"]]
+        props[k] = merge_variants(stated)
+    required = [k for k in keys if all(k in (s.get("required") or []) for s in schemas)]
+    return {"type": "object", "properties": props, "required": required}
+
 
 def build_http_exchange_schema(
-    path_segments: list[dict[str, Any]],
-    query_props: dict[str, Any],
-    request_body_schema: dict[str, Any] | None,
+    request: dict[str, Any],
     status: int,
     body_schema: dict[str, Any],
 ) -> dict[str, Any]:
-    """Canonical HTTP exchange envelope schema matching `codec::tree::http_exchange_node`."""
-    # `record` is the tape's record number of the sent record the reply answers, placed by
-    # `intake`: a reply that states no identifier of its own is keyed by its request.
-    req_props: dict[str, Any] = {
-        "record": {"type": "integer"},
-        "method": {"type": "string"},
-        "path": {
-            "type": "array",
-            "prefixItems": path_segments,
-            "minItems": len(path_segments),
-            "maxItems": len(path_segments),
-        },
-        "query": {
-            "type": "object",
-            "properties": query_props,
-            "required": [],
-            "_query_open": not bool(query_props),
-        },
-    }
-    req_req = ["record", "method", "path", "query"]
-    if request_body_schema is not None:
-        req_props["body"] = request_body_schema
-        req_req.append("body")
+    """Canonical HTTP exchange envelope schema matching `codec::tree::http_exchange_node`: the
+    request, the one its operation states, then the response."""
     return {
         "type": "object",
         "properties": {
-            "request": {"type": "object", "properties": req_props, "required": req_req},
+            "request": request,
             "status": {"type": "integer", "const": status},
             "headers": {"_opaque_headers": True},
             "body": body_schema,
@@ -877,8 +1083,9 @@ def compile_group(
         # 6. Opaque / untyped / recursive schema nodes -> Shape::NotHeld { form: Any }
         if sc.get("_opaque_headers"):
             return {"kind": "notHeld", "form": {"kind": "any"}, "why": "HTTP transport response headers"}
-        if sc.get("_query_open"):
-            return {"kind": "notHeld", "form": {"kind": "any"}, "why": "HTTP query parameters carry no bindings for this row"}
+        if sc.get("_closed") and sc.get("properties") == {}:
+            # An object the schema closes with nothing in it: a request with no query.
+            return {"kind": "object", "members": [], "additional": {"kind": "absent"}}
         if sc.get("_opaque") or sc.get("_recursive_opaque"):
             return {"kind": "notHeld", "form": {"kind": "any"}, "why": "untyped or recursive schema object"}
         if "_union_types" in sc:
@@ -966,10 +1173,11 @@ def compile_group(
                         }
                     )
                 # HTTP exchange root & `request` wrapper are always strictly closed (`Additional::Absent`).
-                is_http_envelope = (path == () and set(props.keys()) == {"request", "status", "headers", "body"}) or (
-                    path == ("request",)
-                )
-                add_pol = {"kind": "absent"} if is_http_envelope else copy.deepcopy(additional_policy)
+                # A request is closed by its operation (`_closed`): nothing it does not state is in
+                # one.
+                is_http_envelope = path == () and set(props.keys()) == {"request", "status", "headers", "body"}
+                closed = is_http_envelope or bool(sc.get("_closed"))
+                add_pol = {"kind": "absent"} if closed else copy.deepcopy(additional_policy)
                 return {"kind": "object", "members": members, "additional": add_pol}
 
             add_props = sc.get("additionalProperties")
@@ -1082,7 +1290,7 @@ def compile_group(
         if stype == "boolean":
             return {"kind": "notHeld", "form": {"kind": "flag"}}
         if stype == "integer":
-            written = "either" if sc.get("_written_either") else "number"
+            written = written_of(sc)
             return {
                 "kind": "notHeld",
                 "form": {
@@ -1092,7 +1300,7 @@ def compile_group(
                 },
             }
         if stype == "number":
-            written = "either" if sc.get("_written_either") else "number"
+            written = written_of(sc)
             return {
                 "kind": "notHeld",
                 "form": {
@@ -1160,6 +1368,17 @@ def compile_group(
     return {"shape": shape, "instants": instants}
 
 
+def written_of(sc: dict[str, Any]) -> str:
+    """How a numeral is written: as text where it is a request's parameter (`_written`), as
+    either where the venue's wire departs to text (`_written_either`), and as a number
+    otherwise."""
+    if sc.get("_written") == "text":
+        return "text"
+    if sc.get("_written_either"):
+        return "either"
+    return "number"
+
+
 def is_schema_nullable(sc: Any) -> bool:
     if not isinstance(sc, dict):
         return False
@@ -1225,6 +1444,149 @@ def collect_telling_paths_by_row(
     return by_token, by_key
 
 
+DESK = {"registry": "party", "code": "desk"}
+
+
+def rows_told(telling: dict[str, Any]) -> list[str]:
+    """Every row a telling leads to, in order."""
+    if telling["kind"] == "row":
+        return [telling["row"]]
+    found: list[str] = []
+    for entry in telling["kinds"]:
+        for row in rows_told(entry["telling"]):
+            if row not in found:
+                found.append(row)
+    return found
+
+
+def sent_flow(origin: str, channel: str, grammar: str, telling: dict[str, Any]) -> dict[str, Any]:
+    """A channel's sent flow: what the desk sends the origin on it, spoken by the desk."""
+    return {
+        "flow": {"kind": "sent", "origin": origin, "channel": channel},
+        "party": copy.deepcopy(DESK),
+        "grammar": grammar,
+        "httpExchange": False,
+        "telling": telling,
+    }
+
+
+def derived_http_sent(sources_cfg: dict[str, Any], store: SchemaStore) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The sent flow of every HTTP channel, from the operation its exchange rows read: the
+    request that operation states, as its document names it."""
+    rows_by_id = {r["rowId"]: r for r in sources_cfg["rows"]}
+    channels: list[dict[str, Any]] = []
+    rows: dict[str, dict[str, Any]] = {}
+    for ch in sources_cfg["channels"]:
+        flow = ch["flow"]
+        if flow["kind"] != "received" or not ch["httpExchange"]:
+            continue
+        told = rows_told(ch["telling"])
+        operations: list[tuple[str, ...]] = []
+        for row_id in told:
+            sch = rows_by_id[row_id]["schema"]
+            if sch["source"] == "openapi" and sch.get("wrap_http_exchange"):
+                op: tuple[str, ...] = ("openapi", sch["doc_key"], sch["openapi_path"], sch["method"].lower())
+            elif sch["source"] == "wire_schema" and sch.get("wrap_http_exchange"):
+                op = ("wire", sch["wire_key"])
+            else:
+                raise ValueError(f"{row_id}: an exchange row whose request no document states")
+            if op not in operations:
+                operations.append(op)
+        if len(operations) != 1:
+            raise ValueError(f"{flow['channel']}: its exchange rows read {len(operations)} operations")
+        (op,) = operations
+        prefix = told[0].split(".")[0]
+        if op[0] == "openapi":
+            doc, _ = store.load_doc(op[1])
+            operation_id = doc["paths"][op[2]][op[3]]["operationId"]
+            row_id = f"{prefix}.request.{operation_id}"
+            schema = {"source": "openapi_request", "doc_key": op[1], "openapi_path": op[2], "method": op[3]}
+        else:
+            row_id = f"{prefix}.request.{op[1]}"
+            schema = {"source": "wire_request", "wire_key": op[1]}
+        channels.append(sent_flow(flow["origin"], flow["channel"], ch["grammar"], {"kind": "row", "row": row_id}))
+        if row_id in rows:
+            rows[row_id]["channels"].append(flow["channel"])
+        else:
+            rows[row_id] = {
+                "rowId": row_id,
+                "origin": rows_by_id[told[0]]["origin"],
+                "channels": [flow["channel"]],
+                "schema": schema,
+                "additional": {"kind": "absent"},
+                "fixtures": [],
+            }
+    return channels, list(rows.values())
+
+
+def const_at(schema: dict[str, Any], keys: list[str]) -> str:
+    """The one value a message's schema states at a path of keys: a `const`, or an enum of one."""
+    cur = schema
+    for k in keys:
+        cur = cur["properties"][k]
+    if "const" in cur:
+        return str(cur["const"])
+    if isinstance(cur.get("enum"), list) and len(cur["enum"]) == 1:
+        return str(cur["enum"][0])
+    raise ValueError(f"a message states no one value at {keys}")
+
+
+def generated_sent(sources_cfg: dict[str, Any], store: SchemaStore) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The sent flows `schema_sources.json`'s `sent` section generates: from an AsyncAPI
+    document's send messages, one row for each value the messages are told apart by (their
+    variants merged), or from transcribed wire schemas, one row each."""
+    channels: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    for entry in sources_cfg.get("sent", []):
+        prefix = entry["rowPrefix"]
+        kinds: list[tuple[str | None, str, dict[str, Any]]] = []
+        if "asyncapi" in entry:
+            spec = entry["asyncapi"]
+            groups: dict[str | None, list[dict[str, str]]] = {}
+            for dk in spec["documents"]:
+                doc, _ = store.load_doc(dk)
+                for m in doc.get("sendMessages") or []:
+                    payload = store.expand_schema(m["jsonPayloadSchema"], doc)
+                    value = const_at(payload, spec["tellBy"]) if spec["tellBy"] else None
+                    groups.setdefault(value, []).append({"doc_key": dk, "message_id": m["id"]})
+            for value, messages in groups.items():
+                name = value if value is not None else "message"
+                kinds.append((value, f"{prefix}.{name}", {"source": "asyncapi_send", "messages": messages}))
+            tell_by = spec["tellBy"]
+        else:
+            tell_by = entry["wire"]["tellBy"]
+            for wkey in entry["wire"]["keys"]:
+                value = const_at(store.expand_schema(store.wire_schemas[wkey]["schema"], store.wire_schemas[wkey]), tell_by) if tell_by else None
+                kinds.append((value, f"{prefix}.{wkey}", {"source": "wire_schema", "wire_key": wkey}))
+        if tell_by:
+            telling: dict[str, Any] = {
+                "kind": "byToken",
+                "path": [{"key": k} for k in tell_by],
+                "kinds": [
+                    {"token": {"kind": "text", "value": value}, "telling": {"kind": "row", "row": row_id}}
+                    for value, row_id, _ in kinds
+                ],
+            }
+        else:
+            if len(kinds) != 1:
+                raise ValueError(f"{prefix}: {len(kinds)} kinds of message told apart by nothing")
+            telling = {"kind": "row", "row": kinds[0][1]}
+        for channel in entry["channels"]:
+            channels.append(sent_flow(entry["origin"], channel, entry["grammar"], copy.deepcopy(telling)))
+        for _, row_id, schema in kinds:
+            rows.append(
+                {
+                    "rowId": row_id,
+                    "origin": entry["origin"],
+                    "channels": list(entry["channels"]),
+                    "schema": schema,
+                    "additional": {"kind": "absent"},
+                    "fixtures": [],
+                }
+            )
+    return channels, rows
+
+
 def compile_catalog(
     mode: str,
     sources_path: pathlib.Path,
@@ -1243,6 +1605,11 @@ def compile_catalog(
         meaning_by_row = json.loads(meaning_path.read_text(encoding="utf-8")).get("rows", {})
 
     store = SchemaStore(manifest, wire_schemas)
+    http_channels, http_rows = derived_http_sent(sources_cfg, store)
+    stream_channels, stream_rows = generated_sent(sources_cfg, store)
+    sources_cfg = dict(sources_cfg)
+    sources_cfg["channels"] = list(sources_cfg["channels"]) + http_channels + stream_channels
+    sources_cfg["rows"] = list(sources_cfg["rows"]) + http_rows + stream_rows
     channels_out = []
     for ch in sources_cfg["channels"]:
         flow = copy.deepcopy(ch["flow"])

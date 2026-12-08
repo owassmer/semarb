@@ -117,7 +117,10 @@ fn reply_code(line: &[u8]) -> Option<(u16, u8)> {
                 && matches!(separator, b' ' | b'-') =>
         {
             let digit = |byte: &u8| u16::from(byte - b'0');
-            Some((digit(hundreds) * 100 + digit(tens) * 10 + digit(units), *separator))
+            Some((
+                digit(hundreds) * 100 + digit(tens) * 10 + digit(units),
+                *separator,
+            ))
         }
         _ => None,
     }
@@ -140,7 +143,9 @@ fn epsv_port(line: &[u8]) -> Result<u16, String> {
         ["", "", "", port, ""] => port
             .parse::<u16>()
             .map_err(|error| format!("the EPSV reply's port {port:?}: {error}")),
-        _ => Err(format!("the EPSV reply's parentheses are not of RFC 2428's form: {inside:?}")),
+        _ => Err(format!(
+            "the EPSV reply's parentheses are not of RFC 2428's form: {inside:?}"
+        )),
     }
 }
 
@@ -246,14 +251,20 @@ impl Session {
         let data = match TcpStream::connect_timeout(&address, self.timeouts.connect) {
             Ok(data) => data,
             Err(error) => {
-                return Err(self.fail(format!("the data connection to {address}: {error}"), Vec::new()))
+                return Err(self.fail(
+                    format!("the data connection to {address}: {error}"),
+                    Vec::new(),
+                ))
             }
         };
         let endpoints = match connected(&data, self.timeouts.io) {
             Ok((endpoints, _)) => endpoints,
-            Err(error) => return Err(self.fail(format!("the data connection: {error}"), Vec::new())),
+            Err(error) => {
+                return Err(self.fail(format!("the data connection: {error}"), Vec::new()))
+            }
         };
-        self.recording.received_now(DATA_ADDRESSES, endpoints.encode())?;
+        self.recording
+            .received_now(DATA_ADDRESSES, endpoints.encode())?;
         Ok(Prepared {
             line: format!("{command}\r\n").into_bytes(),
             data,
@@ -314,7 +325,8 @@ impl Session {
                 Ok(0) => break,
                 Ok(count) => {
                     total += u64::try_from(count).expect("a length fits 64 bits");
-                    self.recording.received_now(DATA_PART, part[..count].to_vec())?;
+                    self.recording
+                        .received_now(DATA_PART, part[..count].to_vec())?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => {
@@ -367,8 +379,11 @@ impl Session {
             Some(tape) => tape,
             None => wire,
         };
-        self.recording
-            .sent(CONTROL_SENT, recorded.as_bytes().to_vec(), self.recording.now())?;
+        self.recording.sent(
+            CONTROL_SENT,
+            recorded.as_bytes().to_vec(),
+            self.recording.now(),
+        )?;
         Ok(())
     }
 
@@ -406,21 +421,32 @@ impl Session {
             return Err(Error::Ended);
         }
         loop {
-            if let Some(at) = self.buffer.available().iter().position(|byte| *byte == b'\n') {
+            if let Some(at) = self
+                .buffer
+                .available()
+                .iter()
+                .position(|byte| *byte == b'\n')
+            {
                 return Ok(self.buffer.take(at + 1));
             }
             match self.buffer.fill(&mut self.control) {
                 Ok(0) => {
                     let observed = self.buffer.take_all();
-                    return Err(self.fail("the control connection closed within a reply".to_owned(), observed));
+                    return Err(self.fail(
+                        "the control connection closed within a reply".to_owned(),
+                        observed,
+                    ));
                 }
                 Ok(count) => {
                     let arrived = self.buffer.newest(count).to_vec();
-                    self.recording.received_now(CONTROL_RECEIVED_PART, arrived)?;
+                    self.recording
+                        .received_now(CONTROL_RECEIVED_PART, arrived)?;
                 }
                 Err(error) => {
                     let observed = self.buffer.take_all();
-                    return Err(self.fail(format!("reading the control connection: {error}"), observed));
+                    return Err(
+                        self.fail(format!("reading the control connection: {error}"), observed)
+                    );
                 }
             }
         }
@@ -428,7 +454,9 @@ impl Session {
 
     /// A step the server refused, and the stream's end for it.
     fn refused(&mut self, step: &'static str, reply: u16) -> Error {
-        match self.recording.end(Why::Failed(format!("the server refused {step} with {reply}"))) {
+        match self.recording.end(Why::Failed(format!(
+            "the server refused {step} with {reply}"
+        ))) {
             Ok(_) => Error::Refused { step, reply },
             Err(shut) => Error::Tape(shut),
         }
@@ -437,7 +465,10 @@ impl Session {
     /// A fault recorded at its extent, and the stream's end for it.
     fn fail(&mut self, reason: String, observed: Vec<u8>) -> Error {
         self.data = None;
-        if let Err(shut) = self.recording.fault(PARTIAL_OR_MALFORMED, &reason, observed) {
+        if let Err(shut) = self
+            .recording
+            .fault(PARTIAL_OR_MALFORMED, &reason, observed)
+        {
             return Error::Tape(shut);
         }
         if let Err(shut) = self.recording.end(Why::Failed(reason.clone())) {

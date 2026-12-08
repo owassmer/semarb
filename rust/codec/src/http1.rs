@@ -192,10 +192,13 @@ pub fn body_framing(
             }
         } else if name.eq_ignore_ascii_case("content-length") {
             for length in value.split(',') {
-                let length = length.trim().parse::<u64>().map_err(|_| Refusal::BadFraming {
-                    part: "content_length",
-                    detail: format!("{value:?} is not a length"),
-                })?;
+                let length = length
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| Refusal::BadFraming {
+                        part: "content_length",
+                        detail: format!("{value:?} is not a length"),
+                    })?;
                 lengths.push(length);
             }
         }
@@ -294,7 +297,10 @@ mod tests {
             body_framing("GET", head.status, &head.headers),
             Ok(BodyFraming::Length(2))
         );
-        assert_eq!(body_framing("HEAD", 200, &head.headers), Ok(BodyFraming::NoBody));
+        assert_eq!(
+            body_framing("HEAD", 200, &head.headers),
+            Ok(BodyFraming::NoBody)
+        );
         let chunked = vec![("Transfer-Encoding".to_owned(), "chunked".to_owned())];
         assert_eq!(body_framing("GET", 200, &chunked), Ok(BodyFraming::Chunked));
         assert_eq!(body_framing("GET", 200, &[]), Ok(BodyFraming::ToClose));

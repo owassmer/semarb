@@ -368,7 +368,10 @@ mod tests {
         )
         .expect("a document");
         assert_eq!(document.root, "r");
-        assert_eq!(document.attributes, vec![("a".to_owned(), "1 & 2".to_owned())]);
+        assert_eq!(
+            document.attributes,
+            vec![("a".to_owned(), "1 & 2".to_owned())]
+        );
         let Node::Object { members } = &document.content else {
             panic!("the root holds elements");
         };

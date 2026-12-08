@@ -1536,6 +1536,39 @@
         "tag",
         "units"
       ]
+    },
+    "request": {
+      "method": "GET",
+      "segments": [
+        {
+          "literal": "api"
+        },
+        {
+          "literal": "xbrl"
+        },
+        {
+          "literal": "companyconcept"
+        },
+        {
+          "param": "cik",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "param": "taxonomy",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "param": "tag",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "query": []
     }
   },
   "bls_api_v2_timeseries_data": {
@@ -1627,6 +1660,79 @@
         "status",
         "Results"
       ]
+    },
+    "request": {
+      "method": "GET",
+      "segments": [
+        {
+          "literal": "publicAPI"
+        },
+        {
+          "literal": "v2"
+        },
+        {
+          "literal": "timeseries"
+        },
+        {
+          "literal": "data"
+        },
+        {
+          "param": "series_id",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "query": [
+        {
+          "name": "catalog",
+          "required": false,
+          "explode": false,
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "startyear",
+          "required": false,
+          "explode": false,
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "endyear",
+          "required": false,
+          "explode": false,
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "calculations",
+          "required": false,
+          "explode": false,
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "annualaverage",
+          "required": false,
+          "explode": false,
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "aspects",
+          "required": false,
+          "explode": false,
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ]
     }
   },
   "pyth_hermes_price_feed_meta": {
@@ -1671,6 +1777,49 @@
           "attributes"
         ]
       }
+    },
+    "request": {
+      "method": "GET",
+      "segments": [
+        {
+          "literal": "v2"
+        },
+        {
+          "literal": "price_feeds"
+        }
+      ],
+      "query": [
+        {
+          "name": "query",
+          "required": false,
+          "explode": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "asset_type",
+          "required": false,
+          "explode": false,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "crypto",
+              "fx",
+              "equity",
+              "metal",
+              "rates",
+              "crypto_redemption_rate",
+              "commodities",
+              "crypto_index",
+              "crypto_nav",
+              "eco",
+              "kalshi"
+            ],
+            "x-enum-name": "AssetType"
+          }
+        }
+      ]
     }
   },
   "chainlink_streams_v3_report": {
@@ -1716,6 +1865,38 @@
         "price",
         "bid",
         "ask"
+      ]
+    },
+    "request": {
+      "method": "GET",
+      "segments": [
+        {
+          "literal": "api"
+        },
+        {
+          "literal": "v1"
+        },
+        {
+          "literal": "reports"
+        }
+      ],
+      "query": [
+        {
+          "name": "feedID",
+          "required": true,
+          "explode": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "timestamp",
+          "required": true,
+          "explode": false,
+          "schema": {
+            "type": "integer"
+          }
+        }
       ]
     }
   },
@@ -1825,6 +2006,84 @@
         }
       },
       "required": []
+    },
+    "request": {
+      "method": "GET",
+      "segments": [],
+      "query": [
+        {
+          "name": "list-type",
+          "required": true,
+          "explode": false,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "2"
+            ],
+            "x-enum-name": "list-type"
+          }
+        },
+        {
+          "name": "continuation-token",
+          "required": false,
+          "explode": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "delimiter",
+          "required": false,
+          "explode": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "encoding-type",
+          "required": false,
+          "explode": false,
+          "schema": {
+            "type": "string",
+            "enum": [
+              "url"
+            ],
+            "x-enum-name": "encoding-type"
+          }
+        },
+        {
+          "name": "fetch-owner",
+          "required": false,
+          "explode": false,
+          "schema": {
+            "type": "boolean"
+          }
+        },
+        {
+          "name": "max-keys",
+          "required": false,
+          "explode": false,
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "prefix",
+          "required": false,
+          "explode": false,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "start-after",
+          "required": false,
+          "explode": false,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ]
     }
   }
 }

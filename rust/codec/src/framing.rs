@@ -240,7 +240,11 @@ fn backlog(bytes: &[u8]) -> Read {
 
 fn malformed(bytes: &[u8]) -> Read {
     Read::Malformed {
-        tree: form_node("partial_unit", PartialUnit::decode(bytes), PartialUnit::node),
+        tree: form_node(
+            "partial_unit",
+            PartialUnit::decode(bytes),
+            PartialUnit::node,
+        ),
     }
 }
 
@@ -488,11 +492,7 @@ impl Ws {
                     tree: end_of_unit(bytes)
                         .and_then(|()| http1::response_head(&head))
                         .map(|head| {
-                            crate::tree::http_response_node(
-                                head.status,
-                                &head.headers,
-                                Node::Null,
-                            )
+                            crate::tree::http_response_node(head.status, &head.headers, Node::Null)
                         }),
                 }
             }
@@ -692,13 +692,13 @@ impl Ftp {
                 let line = whole_unit(&mut self.command);
                 self.transfer = None;
                 Read::Whole {
-                    tree: end_of_unit(bytes).and_then(|()| command_of(&line)).map(
-                        |command| {
+                    tree: end_of_unit(bytes)
+                        .and_then(|()| command_of(&line))
+                        .map(|command| {
                             let node = command.node();
                             self.transfer = Some(command);
                             node
-                        },
-                    ),
+                        }),
                 }
             }
             other => unknown_kind(ftp::TRANSPORT, "sent", other),

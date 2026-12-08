@@ -64,7 +64,11 @@ fn connected(peer_addr: &str, timeout: Duration) -> io::Result<(UdpSocket, Endpo
             format!("{peer_addr:?} resolves to no socket address"),
         )
     })?;
-    let any = if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let any = if peer.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
     let sock = UdpSocket::bind(any)?;
     sock.connect(peer)?;
     sock.set_read_timeout(Some(timeout))?;

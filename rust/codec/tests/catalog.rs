@@ -57,9 +57,8 @@ fn reply(
     body: Node,
     with_record: bool,
 ) -> Establishes {
-    let mut node =
-        codec::tree::http_exchange_node(41, "GET", target, None, 200, headers, body)
-            .expect("an exchange");
+    let mut node = codec::tree::http_exchange_node(41, "GET", target, None, 200, headers, body)
+        .expect("an exchange");
     if !with_record {
         if let Node::Object { members } = &mut node {
             for m in members.iter_mut() {
@@ -74,6 +73,26 @@ fn reply(
     catalog.establishes(&Arrived::from_delivered(
         Mag::from_u64(42),
         Flow::Received {
+            origin: Text::from_bytes(origin.as_bytes()),
+            channel: Text::from_bytes(channel.as_bytes()),
+        },
+        // Nothing here reads when the record happened, and nobody signed it.
+        Stamp {
+            wall_ns: Mag::from_u64(0),
+            monotonic_ns: Mag::from_u64(0),
+        },
+        Opt::None,
+        Projected::Tree { root: node },
+    ))
+}
+
+/// What a request the desk sent on `channel` establishes, its tree built as framing builds a sent
+/// request's: the act read against what the desk sends on the channel.
+fn sent(catalog: &LoadedCatalog, origin: &str, channel: &str, target: &str) -> Establishes {
+    let node = codec::tree::http_request_node(43, "GET", target, None).expect("a request");
+    catalog.establishes(&Arrived::from_delivered(
+        Mag::from_u64(43),
+        Flow::Sent {
             origin: Text::from_bytes(origin.as_bytes()),
             channel: Text::from_bytes(channel.as_bytes()),
         },
@@ -124,9 +143,57 @@ fn said(result: &Establishes) -> String {
 fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     let catalog = catalog();
     // The counts are of the tree as committed, so that a catalog that lost a channel or a row
-    // is seen.
-    assert_eq!(catalog.channels.len(), 44);
-    assert_eq!(catalog.rows.len(), 103);
+    // is seen: what 44 channels' origins send, what the desk sends on the 30 of them whose units
+    // are HTTP exchanges (each request as its operation states it), and 133 rows.
+    let flows = |kind: &str| {
+        catalog
+            .channels
+            .iter()
+            .filter(|meta| meta.flow_kind == kind)
+            .count()
+    };
+    assert_eq!((flows("received"), flows("sent")), (44, 30));
+    assert_eq!(catalog.channels.len(), 74);
+    assert_eq!(catalog.rows.len(), 133);
+}
+
+/// What the desk sends is read against the request its operation states, and against nothing
+/// else: a request for Kalshi's markets holding query keys `GetMarkets` states, with a status of
+/// its enum and a limit written as a numeral, is as described. The controls are the same request
+/// with a key the operation does not state, and with a status outside its enum: each is not as
+/// described, at its row.
+#[test]
+fn a_request_is_as_its_operation_states_it_and_no_more() {
+    let catalog = catalog();
+    let channel = "kalshi/trade-api/v2/markets";
+    let stated = sent(
+        &catalog,
+        "kalshi",
+        channel,
+        "/trade-api/v2/markets?status=open&limit=100",
+    );
+    assert!(
+        matches!(stated, Establishes::What { .. }),
+        "{}",
+        said(&stated)
+    );
+    for target in [
+        "/trade-api/v2/markets?status=open&limit=100&bogus=1",
+        "/trade-api/v2/markets?status=pending&limit=100",
+    ] {
+        let refused = sent(&catalog, "kalshi", channel, target);
+        assert!(
+            matches!(
+                refused,
+                Establishes::NotAsDescribed {
+                    of: Reading::Row { .. },
+                    ..
+                }
+            ),
+            "{target}: {}",
+            said(&refused)
+        );
+    }
 }
 
 /// The exchange tree `codec::tree::http_exchange_node` builds is the message its endpoint's
@@ -158,11 +225,7 @@ fn an_exchange_tree_is_as_its_endpoint_s_row_describes() {
     let channel = "kalshi/trade-api/v2/markets";
     let body = || body_of(&catalog, "kalshi", channel, &payload);
     let fits = reply(&catalog, "kalshi", channel, target, &headers, body(), true);
-    assert!(
-        matches!(fits, Establishes::What { .. }),
-        "{}",
-        said(&fits)
-    );
+    assert!(matches!(fits, Establishes::What { .. }), "{}", said(&fits));
     assert!(matches!(
         reply(&catalog, "kalshi", channel, target, &headers, body(), false),
         Establishes::NotAsDescribed {
@@ -209,11 +272,7 @@ fn the_bucket_listing_is_as_its_row_describes() {
         body_of(&catalog, "forecastex", channel, sample),
         true,
     );
-    assert!(
-        matches!(fits, Establishes::What { .. }),
-        "{}",
-        said(&fits)
-    );
+    assert!(matches!(fits, Establishes::What { .. }), "{}", said(&fits));
     let mut extra = body_of(&catalog, "forecastex", channel, sample);
     if let Node::Object { members } = &mut extra {
         members.push(Member {
