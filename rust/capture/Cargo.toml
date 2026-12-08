@@ -12,8 +12,8 @@ publish.workspace = true
 
 [dependencies]
 codec = { path = "../codec" }
-# The host's monotonic clock as a number, and volume free-byte checks (`statvfs`).
-rustix = { version = "1", features = ["fs", "time"] }
+# Volume free-byte checks (`statvfs`).
+rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

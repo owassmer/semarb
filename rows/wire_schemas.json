@@ -1718,5 +1718,113 @@
         "ask"
       ]
     }
+  },
+  "aws_s3_list_objects_v2": {
+    "doc_key": "aws_s3_api_list_objects_v2",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "Name": {
+          "type": "string"
+        },
+        "Prefix": {
+          "type": "string"
+        },
+        "Delimiter": {
+          "type": "string"
+        },
+        "EncodingType": {
+          "type": "string"
+        },
+        "KeyCount": {
+          "type": "string"
+        },
+        "MaxKeys": {
+          "type": "string"
+        },
+        "IsTruncated": {
+          "type": "string"
+        },
+        "ContinuationToken": {
+          "type": "string"
+        },
+        "NextContinuationToken": {
+          "type": "string"
+        },
+        "StartAfter": {
+          "type": "string"
+        },
+        "Contents": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "Key": {
+                "type": "string"
+              },
+              "LastModified": {
+                "type": "string"
+              },
+              "ETag": {
+                "type": "string"
+              },
+              "ChecksumAlgorithm": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "ChecksumType": {
+                "type": "string"
+              },
+              "Size": {
+                "type": "string"
+              },
+              "StorageClass": {
+                "type": "string"
+              },
+              "Owner": {
+                "type": "object",
+                "properties": {
+                  "DisplayName": {
+                    "type": "string"
+                  },
+                  "ID": {
+                    "type": "string"
+                  }
+                },
+                "required": []
+              },
+              "RestoreStatus": {
+                "type": "object",
+                "properties": {
+                  "IsRestoreInProgress": {
+                    "type": "string"
+                  },
+                  "RestoreExpiryDate": {
+                    "type": "string"
+                  }
+                },
+                "required": []
+              }
+            },
+            "required": []
+          }
+        },
+        "CommonPrefixes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "Prefix": {
+                "type": "string"
+              }
+            },
+            "required": []
+          }
+        }
+      },
+      "required": []
+    }
   }
 }

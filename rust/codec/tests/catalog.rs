@@ -5,46 +5,140 @@
 //! channel's telling and every row's shape, from each publisher's own schema, with no departure
 //! and no meaning. Loading it is the claim that the reader resolves every label to a place, that
 //! every description is a row, and that the set is one a frame has one reading under.
+//!
+//! (This file makes an `Arrived` outside `intake` because the builder of the exchange tree and
+//! the compiler of its shape are both here, and this is what holds them together.)
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use codec::rows_description::LoadedCatalog;
+use exact::evidence::{Arrived, Establishes, Flow, Projected, Reading, Stamp};
+use exact::num::Mag;
+use exact::opt::Opt;
+use exact::text::Text;
+use exact::tree::{Member, Node, Segment};
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn catalog() -> LoadedCatalog {
+    let path = root().join("rows/compiled/pure.json");
+    let bytes = fs::read(&path).expect("rows/compiled/pure.json is in the tree");
+    match LoadedCatalog::from_json_bytes(&bytes) {
+        Ok(loaded) => loaded,
+        Err(err) => panic!("{} is not in force: {err}", path.display()),
+    }
+}
+
+/// The bytes of a publisher's document as archived, found by its key in the sources manifest.
+fn source_document(doc_key: &str) -> Vec<u8> {
+    let sources = root().join("rows/evidence/sources");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(sources.join("manifest.json")).expect("manifest"))
+            .expect("manifest is JSON");
+    let documents = manifest["documents"].as_array().expect("documents");
+    let Some(document) = documents.iter().find(|d| d["doc_key"] == doc_key) else {
+        panic!("the manifest has no document {doc_key}");
+    };
+    fs::read(sources.join(document["file"].as_str().expect("file"))).expect("document bytes")
+}
+
+/// What a reply establishes when it arrives on `channel` beside its request: the body is read
+/// by the grammar the channel's description states, and the exchange tree is built as `intake`
+/// builds it.
+fn reply(
+    catalog: &LoadedCatalog,
+    origin: &str,
+    channel: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: Node,
+    with_record: bool,
+) -> Establishes {
+    let mut node =
+        codec::tree::http_exchange_node(41, "GET", target, None, 200, headers, body)
+            .expect("an exchange");
+    if !with_record {
+        if let Node::Object { members } = &mut node {
+            for m in members.iter_mut() {
+                if m.key.is(b"request") {
+                    if let Node::Object { members: rm } = &mut m.value {
+                        rm.retain(|x| !x.key.is(b"record"));
+                    }
+                }
+            }
+        }
+    }
+    catalog.establishes(&Arrived::from_delivered(
+        Mag::from_u64(42),
+        Flow::Received {
+            origin: Text::from_bytes(origin.as_bytes()),
+            channel: Text::from_bytes(channel.as_bytes()),
+        },
+        // Nothing here reads when the record happened, and nobody signed it.
+        Stamp {
+            wall_ns: Mag::from_u64(0),
+            monotonic_ns: Mag::from_u64(0),
+        },
+        Opt::None,
+        Projected::Tree { root: node },
+    ))
+}
+
+/// The body of a reply on `channel`, read by the grammar its description states.
+fn body_of(catalog: &LoadedCatalog, origin: &str, channel: &str, bytes: &[u8]) -> Node {
+    let Some(meta) = catalog.received_channel(origin, channel) else {
+        panic!("the catalog holds no channel {origin} | {channel}");
+    };
+    match codec::project_grammar_node(&meta.grammar, bytes) {
+        Ok(node) => node,
+        Err(err) => panic!("not of the grammar {}: {err}", meta.grammar),
+    }
+}
+
+fn said(result: &Establishes) -> String {
+    match result {
+        Establishes::What { .. } => "as described".to_owned(),
+        Establishes::NotAsDescribed { of, place } => {
+            let which = match of {
+                Reading::Codec => "codec".to_owned(),
+                Reading::Channel => "channel".to_owned(),
+                Reading::Row { index } => format!("row {index}"),
+                Reading::Statement => "statement".to_owned(),
+            };
+            let path: Vec<String> = place
+                .iter()
+                .map(|segment| match segment {
+                    Segment::Key { name } => String::from_utf8_lossy(name.bytes()).into_owned(),
+                    Segment::Position { position } => position.to_string(),
+                })
+                .collect();
+            format!("not as described, of {which}, at {}", path.join("."))
+        }
+    }
+}
 
 #[test]
 fn the_catalog_compiled_from_schemas_alone_is_in_force() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/compiled/pure.json");
-    let bytes = fs::read(&path).expect("rows/compiled/pure.json is in the tree");
-    let catalog = match LoadedCatalog::from_json_bytes(&bytes) {
-        Ok(loaded) => loaded,
-        Err(err) => panic!("{} is not in force: {err}", path.display()),
-    };
+    let catalog = catalog();
     // The counts are of the tree as committed, so that a catalog that lost a channel or a row
     // is seen.
     assert_eq!(catalog.channels.len(), 44);
-    assert_eq!(catalog.rows.len(), 101);
+    assert_eq!(catalog.rows.len(), 103);
 }
 
 /// The exchange tree `codec::tree::http_exchange_node` builds is the message its endpoint's
 /// compiled row describes: a real Kalshi `/markets` reply, beside its request, fits. The
 /// control takes `record` out of `request`, and the frame is then not as its row describes:
-/// the member is always there. The same reply is read under the venue-wide name the recorder
-/// opened Kalshi's REST stream under before a channel was an endpoint, and under a name no
-/// description is of it is not as described, at the channel. (This is the one place outside
-/// `intake` that makes an `Arrived`; it does so because the builder and the compiler of the
-/// shape are both here.)
+/// the member is always there. Under the venue-wide name the recorder once opened Kalshi's REST
+/// stream under, which no description is of, the same reply is not as described, at the
+/// channel.
 #[test]
 fn an_exchange_tree_is_as_its_endpoint_s_row_describes() {
-    use exact::evidence::{Arrived, Establishes, Flow, Projected, Reading, Stamp};
-    use exact::num::Mag;
-    use exact::opt::Opt;
-    use exact::text::Text;
-    use exact::tree::Node;
-
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let bytes = fs::read(root.join("rows/compiled/pure.json")).expect("pure.json");
-    let catalog = LoadedCatalog::from_json_bytes(&bytes).expect("in force");
-    let fx = fs::read(root.join("rows/evidence/fixtures/kalshi/rest_market_catalog.json"))
+    let catalog = catalog();
+    let fx = fs::read(root().join("rows/evidence/fixtures/kalshi/rest_market_catalog.json"))
         .expect("fixture");
     let w: serde_json::Value = serde_json::from_slice(&fx).expect("json");
     let payload = serde_json::to_vec(&w["payload"]).expect("payload");
@@ -60,74 +154,115 @@ fn an_exchange_tree_is_as_its_endpoint_s_row_describes() {
             )
         })
         .collect();
-    let make = |with_record: bool, channel: &str| {
-        let body =
-            codec::project_channel_node("kalshi/trade-api/v2/markets", &payload).expect("body");
-        let mut node = codec::tree::http_exchange_node(
-            41,
-            ex["method"].as_str().expect("method"),
-            ex["target"].as_str().expect("target"),
-            None,
-            200,
-            &headers,
-            body,
-        )
-        .expect("exchange");
-        if !with_record {
-            if let Node::Object { members } = &mut node {
-                for m in members.iter_mut() {
-                    if m.key.is(b"request") {
-                        if let Node::Object { members: rm } = &mut m.value {
-                            rm.retain(|x| !x.key.is(b"record"));
-                        }
-                    }
-                }
-            }
-        }
-        Arrived::from_delivered(
-            Mag::from_u64(42),
-            Flow::Received {
-                origin: Text::from_bytes(b"kalshi"),
-                channel: Text::from_bytes(channel.as_bytes()),
-            },
-            // Nothing here reads when the record happened, and nobody signed it.
-            Stamp {
-                wall_ns: Mag::from_u64(0),
-                monotonic_ns: Mag::from_u64(0),
-            },
-            Opt::None,
-            Projected::Tree { root: node },
-        )
-    };
-    for channel in ["kalshi/trade-api/v2/markets", "kalshi/trade-api/v2"] {
-        match catalog.establishes(&make(true, channel)) {
-            Establishes::What { .. } => {}
-            Establishes::NotAsDescribed { of, place } => {
-                let which = match of {
-                    Reading::Codec => "codec".to_owned(),
-                    Reading::Channel => "channel".to_owned(),
-                    Reading::Row { index } => format!("row {index}"),
-                    Reading::Statement => "statement".to_owned(),
-                };
-                panic!(
-                    "under {channel}: not as described, of {which}, at depth {}",
-                    place.len()
-                );
-            }
-        }
-        assert!(matches!(
-            catalog.establishes(&make(false, channel)),
-            Establishes::NotAsDescribed {
-                of: Reading::Row { .. },
-                ..
-            }
-        ));
-    }
+    let target = ex["target"].as_str().expect("target");
+    let channel = "kalshi/trade-api/v2/markets";
+    let body = || body_of(&catalog, "kalshi", channel, &payload);
+    let fits = reply(&catalog, "kalshi", channel, target, &headers, body(), true);
+    assert!(
+        matches!(fits, Establishes::What { .. }),
+        "{}",
+        said(&fits)
+    );
     assert!(matches!(
-        catalog.establishes(&make(true, "kalshi/trade-api")),
+        reply(&catalog, "kalshi", channel, target, &headers, body(), false),
+        Establishes::NotAsDescribed {
+            of: Reading::Row { .. },
+            ..
+        }
+    ));
+    assert!(catalog
+        .received_channel("kalshi", "kalshi/trade-api/v2")
+        .is_none());
+    assert!(matches!(
+        reply(
+            &catalog,
+            "kalshi",
+            "kalshi/trade-api/v2",
+            target,
+            &headers,
+            body(),
+            true
+        ),
         Establishes::NotAsDescribed {
             of: Reading::Channel,
             ..
         }
     ));
+}
+
+/// The sample reply of Amazon's ListObjectsV2 reference ("Using a continuation token"), as the
+/// ForecastEx bucket's listing: it is as the row compiled from that reference describes. The
+/// control adds an element the API does not name, and the reply is then not as described, at
+/// the row.
+#[test]
+fn the_bucket_listing_is_as_its_row_describes() {
+    let catalog = catalog();
+    let sample: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bucket</Name><Prefix></Prefix><NextContinuationToken>1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=</NextContinuationToken><KeyCount>1000</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>true</IsTruncated><Contents><Key>happyface.jpg</Key><LastModified>2014-11-21T19:40:05.000Z</LastModified><ETag>&quot;70ee1738b6b21e2c8a43f3a5ab0eee71&quot;</ETag><Size>11</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>";
+    let channel = "forecastex/public-s3";
+    let target = "/?list-type=2&prefix=prices/";
+    let fits = reply(
+        &catalog,
+        "forecastex",
+        channel,
+        target,
+        &[],
+        body_of(&catalog, "forecastex", channel, sample),
+        true,
+    );
+    assert!(
+        matches!(fits, Establishes::What { .. }),
+        "{}",
+        said(&fits)
+    );
+    let mut extra = body_of(&catalog, "forecastex", channel, sample);
+    if let Node::Object { members } = &mut extra {
+        members.push(Member {
+            key: Text::from_bytes(b"Bogus"),
+            value: Node::Text {
+                bytes: Text::from_bytes(b"x"),
+            },
+        });
+    }
+    assert!(matches!(
+        reply(&catalog, "forecastex", channel, target, &[], extra, true),
+        Establishes::NotAsDescribed {
+            of: Reading::Row { .. },
+            ..
+        }
+    ));
+}
+
+/// Coinbase's product list as archived from the venue itself (ten spot products, and every
+/// futures product), read against the row compiled from Coinbase's published schema for the
+/// endpoint. This measures the publisher's schema against the publisher's wire, and the wire
+/// departs from it. Coinbase writes `null` where its schema states an object and does not say
+/// `nullable`: on a spot product the whole `fcm_trading_session_details`, and on a futures
+/// product its `maintenance`. The fit stops at the first place it fails.
+#[test]
+fn coinbase_s_product_list_departs_from_its_published_schema() {
+    let catalog = catalog();
+    let channel = "coinbase/api/v3/brokerage/market/products";
+    for (doc_key, target, departs_at) in [
+        (
+            "coinbase_rest_spot_products_sample",
+            "/api/v3/brokerage/market/products?product_type=SPOT&limit=10",
+            "body.products.0.fcm_trading_session_details",
+        ),
+        (
+            "coinbase_rest_future_products",
+            "/api/v3/brokerage/market/products?product_type=FUTURE&limit=1000",
+            "body.products.0.fcm_trading_session_details.maintenance",
+        ),
+    ] {
+        let body = body_of(&catalog, "coinbase", channel, &source_document(doc_key));
+        let result = reply(&catalog, "coinbase", channel, target, &[], body, true);
+        let row = catalog
+            .row_index("coinbase.rest.public_products")
+            .expect("the product list's row");
+        assert_eq!(
+            said(&result),
+            format!("not as described, of row {row}, at {departs_at}"),
+            "{doc_key}"
+        );
+    }
 }

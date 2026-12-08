@@ -2,6 +2,7 @@
   "schemaVersion": 1,
   "channels": [
     {
+      "grammar": "kalshi/trade-api/ws/v2",
       "httpExchange": false,
       "telling": {
         "kind": "byToken",
@@ -431,6 +432,7 @@
       }
     },
     {
+      "grammar": "kalshi/trade-api/ws/v2",
       "httpExchange": false,
       "telling": {
         "kind": "byToken",
@@ -880,6 +882,7 @@
       }
     },
     {
+      "grammar": "kalshi.predictions.sbe.v1",
       "httpExchange": false,
       "telling": {
         "kind": "byToken",
@@ -932,6 +935,7 @@
       }
     },
     {
+      "grammar": "kalshi.predictions.sbe.v1",
       "httpExchange": false,
       "telling": {
         "kind": "byToken",
@@ -1004,6 +1008,7 @@
       }
     },
     {
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1036,38 +1041,7 @@
       }
     },
     {
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "kalshi.rest.market_catalog"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "kalshi",
-        "channel": "kalshi/trade-api/v2"
-      },
-      "party": {
-        "registry": "party",
-        "code": "kalshi"
-      }
-    },
-    {
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1100,6 +1074,7 @@
       }
     },
     {
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1132,6 +1107,7 @@
       }
     },
     {
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1164,6 +1140,7 @@
       }
     },
     {
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1196,6 +1173,7 @@
       }
     },
     {
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1228,6 +1206,7 @@
       }
     },
     {
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1260,6 +1239,7 @@
       }
     },
     {
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1292,6 +1272,7 @@
       }
     },
     {
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1324,6 +1305,7 @@
       }
     },
     {
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1356,6 +1338,7 @@
       }
     },
     {
+      "grammar": "polymarket-us/v1/ws/markets",
       "httpExchange": false,
       "telling": {
         "kind": "byKey",
@@ -1395,6 +1378,7 @@
       }
     },
     {
+      "grammar": "polymarket-us/v1/ws/private",
       "httpExchange": false,
       "telling": {
         "kind": "byKey",
@@ -1482,6 +1466,7 @@
       }
     },
     {
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1514,38 +1499,7 @@
       }
     },
     {
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "pmus.rest.markets_catalog"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "polymarket-us",
-        "channel": "polymarket-us/v1/rest"
-      },
-      "party": {
-        "registry": "party",
-        "code": "polymarket-us"
-      }
-    },
-    {
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1578,6 +1532,7 @@
       }
     },
     {
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1620,6 +1575,7 @@
       }
     },
     {
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1652,6 +1608,7 @@
       }
     },
     {
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1684,6 +1641,7 @@
       }
     },
     {
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1716,6 +1674,7 @@
       }
     },
     {
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1748,6 +1707,7 @@
       }
     },
     {
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1780,6 +1740,7 @@
       }
     },
     {
+      "grammar": "coinbase/advanced-trade/ws/public",
       "httpExchange": false,
       "telling": {
         "kind": "byToken",
@@ -1872,6 +1833,7 @@
       }
     },
     {
+      "grammar": "coinbase/advanced-trade/ws/user",
       "httpExchange": false,
       "telling": {
         "kind": "byToken",
@@ -1914,6 +1876,7 @@
       }
     },
     {
+      "grammar": "coinbase/api/v3/brokerage",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1975,6 +1938,7 @@
       }
     },
     {
+      "grammar": "coinbase/api/v3/brokerage",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2007,6 +1971,7 @@
       }
     },
     {
+      "grammar": "coinbase/api/v3/brokerage",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2039,6 +2004,7 @@
       }
     },
     {
+      "grammar": "coinbase/api/v3/brokerage",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2071,6 +2037,7 @@
       }
     },
     {
+      "grammar": "coinbase/api/v3/brokerage",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2103,6 +2070,7 @@
       }
     },
     {
+      "grammar": "ibkr/tws-api",
       "httpExchange": false,
       "telling": {
         "kind": "byToken",
@@ -2353,6 +2321,7 @@
       }
     },
     {
+      "grammar": "forecastex/public-s3",
       "httpExchange": false,
       "telling": {
         "kind": "row",
@@ -2369,6 +2338,7 @@
       }
     },
     {
+      "grammar": "forecastex/public-s3",
       "httpExchange": false,
       "telling": {
         "kind": "row",
@@ -2385,6 +2355,7 @@
       }
     },
     {
+      "grammar": "cmegroup/fprf-ftp",
       "httpExchange": false,
       "telling": {
         "kind": "row",
@@ -2401,6 +2372,7 @@
       }
     },
     {
+      "grammar": "ntp/v4",
       "httpExchange": false,
       "telling": {
         "kind": "byToken",
@@ -2433,6 +2405,7 @@
       }
     },
     {
+      "grammar": "bison/reply",
       "httpExchange": false,
       "telling": {
         "kind": "row",
@@ -2449,6 +2422,7 @@
       }
     },
     {
+      "grammar": "nws/api",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2481,6 +2455,7 @@
       }
     },
     {
+      "grammar": "sec/edgar",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2513,6 +2488,7 @@
       }
     },
     {
+      "grammar": "bls/api_v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2564,6 +2540,7 @@
       }
     },
     {
+      "grammar": "pyth/hermes",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2596,6 +2573,7 @@
       }
     },
     {
+      "grammar": "chainlink/streams",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2625,6 +2603,72 @@
       "party": {
         "registry": "party",
         "code": "chainlink"
+      }
+    },
+    {
+      "grammar": "coinbase/api/v3/brokerage",
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "coinbase.rest.public_products"
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "coinbase",
+        "channel": "coinbase/api/v3/brokerage/market/products"
+      },
+      "party": {
+        "registry": "party",
+        "code": "coinbase"
+      }
+    },
+    {
+      "grammar": "aws/s3/list-objects-v2",
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "aws.s3.list_objects_v2"
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "forecastex",
+        "channel": "forecastex/public-s3"
+      },
+      "party": {
+        "registry": "party",
+        "code": "forecastex"
       }
     }
   ],
@@ -6561,9 +6605,7 @@
           }
         }
       ],
-      "fixtures": [
-        "ibkr/forecastex_s3_daily_pair_row"
-      ]
+      "fixtures": []
     },
     {
       "rowId": "forecastex.s3.daily_price",
@@ -6596,9 +6638,7 @@
           }
         }
       ],
-      "fixtures": [
-        "ibkr/forecastex_s3_daily_price_row"
-      ]
+      "fixtures": []
     },
     {
       "rowId": "cme.ftp.event_contract",
@@ -6629,9 +6669,7 @@
           }
         }
       ],
-      "fixtures": [
-        "ibkr/cme_ftp_event_contract_row"
-      ]
+      "fixtures": []
     },
     {
       "rowId": "ntp.v4.server_datagram",
@@ -6960,6 +6998,62 @@
       "fixtures": [
         "sources/chainlink_streams_v3_report"
       ]
+    },
+    {
+      "additional": {
+        "kind": "absent"
+      },
+      "channels": [
+        "coinbase/api/v3/brokerage/market/products"
+      ],
+      "fixtures": [],
+      "origin": "coinbase",
+      "rowId": "coinbase.rest.public_products",
+      "schema": {
+        "doc_key": "coinbase_rest_list_public_products",
+        "http_path_segments": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "string"
+          },
+          {
+            "type": "string"
+          },
+          {
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "method": "get",
+        "openapi_path": "/api/v3/brokerage/market/products",
+        "source": "openapi",
+        "status": 200,
+        "wrap_http_exchange": true
+      },
+      "slicedDateTimes": {}
+    },
+    {
+      "additional": {
+        "kind": "absent"
+      },
+      "channels": [
+        "forecastex/public-s3"
+      ],
+      "fixtures": [],
+      "origin": "aws",
+      "rowId": "aws.s3.list_objects_v2",
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "aws_s3_list_objects_v2",
+        "wrap_http_exchange": true,
+        "http_path_segments": [],
+        "status": 200
+      },
+      "slicedDateTimes": {}
     }
   ]
 }

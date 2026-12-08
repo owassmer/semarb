@@ -23,6 +23,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod aws_s3;
 pub mod catalog_sources;
 pub mod coinbase_rest_v3;
 pub mod coinbase_ws_advanced;
@@ -36,6 +37,7 @@ pub mod pmus_ws_retail;
 pub mod primary_sources;
 pub mod rows_description;
 pub mod tree;
+pub mod xml;
 
 use std::fmt;
 
@@ -160,9 +162,8 @@ impl PullReference {
     }
 }
 
-/// Closed normalized protocol operation kind (derived strictly from the typed request encoder,
-/// never from caller-supplied labels — binds directly to `MaySend` authority checks and `world.json`
-/// `wireBinding.normalizedOp`).
+/// Closed normalized protocol operation kind, derived from the typed request encoder and never
+/// from a caller's label: what an authority check reads of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NormalizedOperationKind {
     Read,
@@ -200,7 +201,8 @@ pub struct EncodedHttpRequest {
     pub op: NormalizedOperationKind,
     /// True iff this request can write the counterparty's log (never auto-retried on indeterminate write).
     pub writes_log: bool,
-    /// Explicit retry policy matching `rows/world.json` (`writes_log => !retry_on_indeterminate_write`).
+    /// Whether a request whose outcome is indeterminate may be sent again: never one that writes
+    /// the counterparty's log.
     pub retry_on_indeterminate_write: bool,
     pub host: String,
     pub method: String,
@@ -242,66 +244,6 @@ impl EncodedHttpRequest {
             Some(q) if !q.is_empty() => format!("{}?{q}", self.path),
             Some(_) | None => self.path.clone(),
         }
-    }
-}
-
-/// Closed MECE enumeration of every wire encoding projected directly into [`exact::tree::Node`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum WireEncoding {
-    Json,
-    Sbe,
-    Tws,
-    NtpV4,
-    Csv,
-    S3ListXml,
-    FtpNlst,
-    OpaqueDocument,
-}
-
-impl WireEncoding {
-    /// Parse a wire encoding label from data (`establishes.json`, fixtures, or capture metadata).
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "json" => Some(WireEncoding::Json),
-            "sbe" => Some(WireEncoding::Sbe),
-            "tws_proto" | "tws_text" | "tws" => Some(WireEncoding::Tws),
-            "ntp_v4" => Some(WireEncoding::NtpV4),
-            "csv" => Some(WireEncoding::Csv),
-            "s3_list_xml" => Some(WireEncoding::S3ListXml),
-            "ftp_nlst" => Some(WireEncoding::FtpNlst),
-            "opaque_document" | "document" => Some(WireEncoding::OpaqueDocument),
-            _ => None,
-        }
-    }
-}
-
-/// Project one raw wire frame directly into a whole [`exact::tree::Node`] using its typed
-/// [`WireEncoding`], or return [`Refusal`] when the frame is not of that encoding's grammar.
-pub fn project_encoding_node(
-    encoding: WireEncoding,
-    bytes: &[u8],
-) -> Result<exact::tree::Node, Refusal> {
-    match encoding {
-        WireEncoding::Json => tree::parse_json_node(bytes),
-        WireEncoding::Sbe => kalshi_ws_sbe_v1::project_node(bytes),
-        WireEncoding::Tws => ibkr_tws::project_node(bytes),
-        WireEncoding::NtpV4 => primary_sources::project_ntp_v4_node(bytes),
-        WireEncoding::Csv => catalog_sources::project_csv_node(bytes),
-        WireEncoding::S3ListXml => catalog_sources::project_s3_list_xml_node(bytes),
-        WireEncoding::FtpNlst => catalog_sources::project_ftp_nlst_node(bytes),
-        WireEncoding::OpaqueDocument => Ok(primary_sources::project_opaque_bytes_node(bytes)),
-    }
-}
-
-/// Project one raw wire frame directly into a whole [`exact::tree::Node`] dispatched by wire
-/// encoding label, or return [`Refusal`] when unsupported or malformed.
-pub fn project_wire_node(encoding: &str, bytes: &[u8]) -> Result<exact::tree::Node, Refusal> {
-    match WireEncoding::parse(encoding) {
-        Some(enc) => project_encoding_node(enc, bytes),
-        None => Err(Refusal::UnknownVariant {
-            field: "wire_encoding",
-            value: encoding.to_owned(),
-        }),
     }
 }
 
@@ -405,17 +347,15 @@ pub fn canonical_channel(base: &str, params: &[(&str, &str)]) -> Result<String, 
     Ok(out)
 }
 
-/// Project one raw wire frame directly into a whole [`exact::tree::Node`] using its origin grammar
-/// channel (`Opened.channel`), applying that grammar's own date-time token slicing (§3.3 & §9), or
-/// return [`Refusal`] when the frame is not of that channel's grammar.
+/// The tree of one unit written in a grammar, by the grammar's whole name, or how the unit is
+/// not of that grammar.
 ///
-/// Accepts canonical meaning-bearing channel parameters (`;use_yes_price=true`, `;key=<id>`) and
-/// one-channel-per-endpoint REST channel identifiers (`kalshi/trade-api/v2/...`, `pmus/v1/...`,
-/// `coinbase/api/v3/...`, etc.).
-pub fn project_channel_node(channel: &str, bytes: &[u8]) -> Result<exact::tree::Node, Refusal> {
-    let _ = channel_params(channel)?;
-    let base = channel_base(channel);
-    match base {
+/// A grammar is one of this crate's readers. Which grammar a channel's units are in is stated
+/// by the channel's description (`ChannelMeta::grammar` in [`rows_description`]) and looked up
+/// there by the channel's whole bytes. Nothing here reads a channel's name: a name that is no
+/// grammar's is refused, and no part of a name selects a reader.
+pub fn project_grammar_node(grammar: &str, bytes: &[u8]) -> Result<exact::tree::Node, Refusal> {
+    match grammar {
         kalshi_ws_v2::GRAMMAR => kalshi_ws_v2::project_node(bytes),
         kalshi_ws_sbe_v1::GRAMMAR => kalshi_ws_sbe_v1::project_node(bytes),
         kalshi_rest_v2::GRAMMAR => kalshi_rest_v2::project_node(bytes),
@@ -428,6 +368,7 @@ pub fn project_channel_node(channel: &str, bytes: &[u8]) -> Result<exact::tree::
         }
         coinbase_rest_v3::GRAMMAR => coinbase_rest_v3::project_node(bytes),
         ibkr_tws::GRAMMAR => ibkr_tws::project_node(bytes),
+        aws_s3::GRAMMAR_LIST_OBJECTS_V2 => aws_s3::project_list_objects_v2_node(bytes),
         catalog_sources::GRAMMAR_FORECASTEX_S3 => catalog_sources::project_forecastex_node(bytes),
         catalog_sources::GRAMMAR_CME_FTP => catalog_sources::project_cme_ftp_node(bytes),
         primary_sources::GRAMMAR_NTP_V4 => primary_sources::project_ntp_v4_node(bytes),
@@ -442,23 +383,8 @@ pub fn project_channel_node(channel: &str, bytes: &[u8]) -> Result<exact::tree::
         primary_sources::GRAMMAR_HTTP_DOCUMENT => {
             Ok(primary_sources::project_opaque_bytes_node(bytes))
         }
-        other if other.starts_with("kalshi/trade-api/v2/") => kalshi_rest_v2::project_node(bytes),
-        other if other.starts_with("pmus/v1/") => pmus_rest_retail::project_node(bytes),
-        other if other.starts_with("coinbase/api/v3/") => coinbase_rest_v3::project_node(bytes),
-        other if other.starts_with("forecastex/public-s3/") => {
-            catalog_sources::project_forecastex_node(bytes)
-        }
-        other if other.starts_with("nws/api/") => primary_sources::project_nws_node(bytes),
-        other
-            if other.starts_with("sec/edgar/")
-                || other.starts_with("bls/api_v2/")
-                || other.starts_with("pyth/hermes/")
-                || other.starts_with("chainlink/streams/") =>
-        {
-            primary_sources::project_json_source_node(bytes)
-        }
         other => Err(Refusal::UnknownVariant {
-            field: "channel_grammar",
+            field: "grammar",
             value: other.to_owned(),
         }),
     }

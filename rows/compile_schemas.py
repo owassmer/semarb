@@ -3,7 +3,8 @@
 
 Compiles archived primary issuer machine-readable schemas directly into
 `exact::description::{Telling, Group, Shape, Part, Presence, Additional, Others, Unsaid, Binding}`
-JSON (`rows/establishes.json`, `schemaVersion: 6`), separating orthogonal coordinates:
+JSON (a catalog, `schemaVersion: 6`, such as `rows/compiled/pure.json`), separating orthogonal
+coordinates:
 
   1. Primary wire structure (`rows/evidence/sources/` + `rows/schema_sources.json` + `rows/wire_schemas.json`):
      - OpenAPI 3.0 / 3.1 (JSON and Markdown-embedded YAML)
@@ -1250,6 +1251,9 @@ def compile_catalog(
             {
                 "flow": flow,
                 "party": party,
+                # The grammar the channel's units are written in: which of the codec's readers
+                # makes their tree. Stated here, once, and looked up by the channel's whole name.
+                "grammar": ch["grammar"],
                 "httpExchange": ch["httpExchange"],
                 "telling": resolve_telling_citations(manifest, ch["telling"]),
             }
@@ -1343,13 +1347,13 @@ def compile_catalog(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Compile primary issuer schemas into v6 establishes.json")
-    ap.add_argument("--mode", choices=["pure", "full"], default="full")
+    ap = argparse.ArgumentParser(description="Compile primary issuer schemas into a v6 catalog")
+    ap.add_argument("--mode", choices=["pure", "full"], required=True)
     ap.add_argument("--sources", type=pathlib.Path, default=ROWS_DIR / "schema_sources.json")
     ap.add_argument("--wire-schemas", type=pathlib.Path, default=ROWS_DIR / "wire_schemas.json")
     ap.add_argument("--departures", type=pathlib.Path, default=ROWS_DIR / "schema_departures.json")
     ap.add_argument("--meaning", type=pathlib.Path, default=ROWS_DIR / "meaning.json")
-    ap.add_argument("--out", type=pathlib.Path, default=ROWS_DIR / "establishes.json")
+    ap.add_argument("--out", type=pathlib.Path, required=True)
     args = ap.parse_args()
 
     out = compile_catalog(

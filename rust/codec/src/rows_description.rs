@@ -1,4 +1,5 @@
-//! Canonical JSON reader from `rows/establishes.json` (`schemaVersion: 6`) directly into
+//! Canonical JSON reader from a compiled catalog (`schemaVersion: 6`, such as
+//! `rows/compiled/pure.json`) directly into
 //! Lean-accepted [`exact::description`] types and validated [`exact::evidence::Descriptions`].
 //!
 //! Uses [`crate::tree::parse_json_node`] (one exact tree parser, zero floats, duplicate-key
@@ -33,7 +34,7 @@ use exact::tree::{held_under, Held, Member, Node, Segment};
 
 use crate::tree::parse_json_node;
 
-/// Failure reading, resolving, or compiling a v6 `establishes.json` description.
+/// Failure reading, resolving, or compiling a description of a v6 catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescriptionError {
     pub path: String,
@@ -87,7 +88,7 @@ pub struct GroupLabels {
     pub lists: Vec<GroupLabels>,
 }
 
-/// Metadata for one channel loaded from `rows/establishes.json`.
+/// Metadata for one channel of a loaded catalog.
 #[derive(Debug, Clone)]
 pub struct ChannelMeta {
     pub flow_kind: String,
@@ -95,10 +96,13 @@ pub struct ChannelMeta {
     pub channel: String,
     pub party_registry: String,
     pub party_code: String,
+    /// The grammar the channel's units are written in, as the description states it: the
+    /// name of the codec's reader that makes their tree ([`crate::project_grammar_node`]).
+    pub grammar: String,
     pub http_exchange: bool,
 }
 
-/// Metadata for one row loaded from `rows/establishes.json`.
+/// Metadata for one row of a loaded catalog.
 #[derive(Debug, Clone)]
 pub struct RowMeta {
     pub row_id: String,
@@ -117,7 +121,7 @@ pub struct LoadedCatalog {
 }
 
 impl LoadedCatalog {
-    /// Parse `rows/establishes.json` (`schemaVersion: 6`) bytes, resolve every semantic binding
+    /// Parse a compiled catalog's (`schemaVersion: 6`) bytes, resolve every semantic binding
     /// label to its typed place, verify reachability, and validate the whole catalog through
     /// [`exact::evidence::in_force`].
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, DescriptionError> {
@@ -189,6 +193,7 @@ impl LoadedCatalog {
             let party = parse_code(party_node, &format!("{cp}.party"))?;
             let party_registry = String::from_utf8_lossy(party.registry.bytes()).into_owned();
             let party_code = String::from_utf8_lossy(party.code.bytes()).into_owned();
+            let grammar = req_str(cm, "grammar", &cp)?.to_owned();
             let http_exchange = req_bool(cm, "httpExchange", &cp)?;
             let telling_node = req_member(cm, "telling", &cp)?;
             let telling = parse_telling(telling_node, &row_index_by_id, &format!("{cp}.telling"))?;
@@ -204,6 +209,7 @@ impl LoadedCatalog {
                 channel: channel_str,
                 party_registry,
                 party_code,
+                grammar,
                 http_exchange,
             });
         }

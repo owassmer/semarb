@@ -1,6 +1,6 @@
 {
   "plan_version": 1,
-  "rows_version": "2026-12-07-canonical-v4",
+  "rows_version": "rows/compiled/pure.json",
   "divisibility_chain": [
     1,
     20,
@@ -309,6 +309,34 @@
       },
       "silence_timeout_ms": 30000,
       "refresh_every_secs": 21600,
+      "max_subjects_per_connection": null,
+      "auth": null,
+      "feed": null,
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {},
+      "grammar_params": {}
+    },
+    {
+      "id": "kalshi_rest_settled_markets",
+      "origin": "kalshi",
+      "channel": "kalshi/trade-api/v2/markets",
+      "form": "paged_read",
+      "transport": "http1_tls",
+      "endpoint": "https://api.elections.kalshi.com/trade-api/v2/markets?status=settled&limit=1000",
+      "connect_addr": "api.elections.kalshi.com:443",
+      "server_name": "api.elections.kalshi.com",
+      "allowance_key": "kalshi_rest",
+      "authority": {
+        "mode": "read_only",
+        "account": "kalshi-read"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 30000,
+      "refresh_every_secs": 86400,
       "max_subjects_per_connection": null,
       "auth": null,
       "feed": null,
@@ -1050,6 +1078,42 @@
       "grammar_params": {}
     },
     {
+      "id": "pmus_rest_closed_markets",
+      "origin": "polymarket-us",
+      "channel": "pmus/v1/markets",
+      "form": "paged_read",
+      "transport": "http1_tls",
+      "endpoint": "https://api.polymarket.us/v1/markets?closed=true&limit=100",
+      "connect_addr": "api.polymarket.us:443",
+      "server_name": "api.polymarket.us",
+      "allowance_key": "pmus_rest",
+      "authority": {
+        "mode": "read_only",
+        "account": "pmus-read"
+      },
+      "root_rule": {
+        "kind": "whole"
+      },
+      "silence_timeout_ms": 30000,
+      "refresh_every_secs": 86400,
+      "max_subjects_per_connection": null,
+      "auth": {
+        "scheme": "timestamp_method_path",
+        "key_id_env": "PMUS_API_KEY_ID",
+        "secret_env": "PMUS_SECRET_KEY",
+        "secret_path_env": null,
+        "key_header": "X-PM-Access-Key",
+        "timestamp_header": "X-PM-Timestamp",
+        "signature_header": "X-PM-Signature"
+      },
+      "feed": null,
+      "initial_subjects": [],
+      "subscription_mode": "whole_channel",
+      "subprotocol": null,
+      "request_headers": {},
+      "grammar_params": {}
+    },
+    {
       "id": "ibkr_tws_l1",
       "origin": "ibkr",
       "channel": "ibkr/tws-api",
@@ -1111,37 +1175,6 @@
       "grammar_params": {
         "client_id": 12,
         "depth_rows": 10,
-        "version_range": "v226..228 +PACEAPI"
-      }
-    },
-    {
-      "id": "ibkr_tws_account",
-      "origin": "ibkr",
-      "channel": "ibkr/tws-api",
-      "form": "request_scoped_callbacks",
-      "transport": "tws_tcp",
-      "endpoint": "tws://127.0.0.1:4001",
-      "connect_addr": "127.0.0.1:4001",
-      "server_name": "127.0.0.1",
-      "allowance_key": "ibkr_tws_lines",
-      "authority": {
-        "mode": "read_only",
-        "account": "ibkr-read"
-      },
-      "root_rule": {
-        "kind": "whole"
-      },
-      "silence_timeout_ms": 60000,
-      "refresh_every_secs": null,
-      "max_subjects_per_connection": null,
-      "auth": null,
-      "feed": "account",
-      "initial_subjects": [],
-      "subscription_mode": "whole_channel",
-      "subprotocol": null,
-      "request_headers": {},
-      "grammar_params": {
-        "client_id": 13,
         "version_range": "v226..228 +PACEAPI"
       }
     },
@@ -1474,7 +1507,7 @@
     },
     {
       "id": "ntp_cloudflare",
-      "origin": "time.cloudflare.com",
+      "origin": "cloudflare_ntp",
       "channel": "ntp/v4",
       "form": "document",
       "transport": "ntp_udp",

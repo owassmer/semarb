@@ -40,7 +40,26 @@ use capture::supervisor::{
     check_trace_against_state, replay_verify, AcquisitionPolicy, IssueOutcome, RecordingView,
     ReplayMismatch, StateView, Supervisor, SupervisorError, SyncMode, TraceValidity,
 };
-use capture::{default_plan, run_record_session, CaptureEngine, PlanPolicy, RecordRuntime};
+use capture::{run_record_session, CaptureEngine, PlanPolicy, RecordRuntime};
+use codec::rows_description::LoadedCatalog;
+
+/// The compiled catalog the recorder is built from.
+fn catalog() -> &'static LoadedCatalog {
+    static CATALOG: std::sync::OnceLock<LoadedCatalog> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        capture::load_catalog(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rows/compiled/pure.json"),
+        )
+        .expect("the compiled catalog")
+    })
+}
+
+/// The plan the recorder is run on: the file `plans/default.json`, the one copy of it.
+fn default_plan() -> CapturePlan {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plans/default.json");
+    let bytes = std::fs::read(&path).expect("plans/default.json is in the tree");
+    CapturePlan::parse_json(&bytes).expect("the plan").0
+}
 use rustls::ServerConnection;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tape::directory::{self, Next};
@@ -2988,7 +3007,7 @@ fn sierra_44d_ntp_after_send_timeout_preserves_unresolved_effect() {
     let mut plan = sample_plan(2_000);
     plan.entries = vec![PlanEntry {
         id: "ntp_silent".to_owned(),
-        origin: "loopback-ntp".to_owned(),
+        origin: "cloudflare_ntp".to_owned(),
         channel: "ntp/v4".to_owned(),
         form: StreamForm::Document,
         transport: TransportKind::NtpUdp,
@@ -3025,7 +3044,7 @@ fn sierra_44d_ntp_after_send_timeout_preserves_unresolved_effect() {
                 decision: HostDiskDecision::Continue,
             })
         }),
-        projector_factory: Box::new(capture::grammars::projector_for_entry),
+        projector_factory: Box::new(|entry| capture::grammars::projector_in(catalog(), entry)),
     };
 
     let _ = run_record_session(plan.clone(), plan_bytes, plan_digest, &dir, runtime).expect("run");
@@ -5396,7 +5415,7 @@ fn meta_philosophy_warm_pool_entry_timeout_subscription_mode_and_gate_at_signing
         plan.entries = vec![PlanEntry {
             id: "primary_source_headers".to_owned(),
             origin: "nws".to_owned(),
-            channel: codec::primary_sources::GRAMMAR_NWS_API.to_owned(),
+            channel: "nws/api/stations/{station_id}/observations/latest".to_owned(),
             form: StreamForm::Document,
             transport: TransportKind::Http1Tls,
             endpoint: format!("https://localhost:{}/stations/KNYC", addr.port()),
@@ -5425,7 +5444,7 @@ fn meta_philosophy_warm_pool_entry_timeout_subscription_mode_and_gate_at_signing
             grammar_params: BTreeMap::new(),
         }];
         assert!(plan.validate().is_ok());
-        assert!(capture::grammars::validate_plan_grammars(&plan).is_ok());
+        assert!(capture::grammars::validate_plan_in(catalog(), &plan).is_ok());
 
         // Malformed headers (CR/LF injection) AND credential-bearing plain headers (`Authorization`,
         // `Cookie`, `X-Api-Key`) MUST be refused directly inside `CapturePlan::validate()`.

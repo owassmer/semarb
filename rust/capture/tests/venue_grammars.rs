@@ -1,5 +1,5 @@
-//! Integration verification wiring `rust/codec` session grammars into `desk record`
-//! (`grammars::projector_for_entry`) across all registered venue/source grammars, real archived
+//! Integration verification wiring `rust/codec` session grammars into the recorder
+//! (`grammars::projector_in`, through the compiled catalog) across all registered grammars, real archived
 //! fixtures, Rule 5.3(n)(vii) release gating, documented request bounds, and live TLS 1.3 loopback
 //! capture with pre-filter continuity, evidenced graph deltas, and replay verification.
 
@@ -9,7 +9,7 @@ use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -18,10 +18,7 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::Ed25519KeyPair;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use capture::grammars::{
-    parse_ibkr_contract_spec, pmus_released_observation, projector_for_entry,
-    validate_plan_grammars,
-};
+use capture::grammars::{parse_ibkr_contract_spec, pmus_released_observation};
 use capture::graph::{hash_key_u64, GraphDelta, ReleasedObservation};
 use capture::plan::{
     AllowanceSpec, AuthSpec, CapturePlan, DiskGuard, EntryAuthority, PlanEntry, PlanTapeSettings,
@@ -30,13 +27,11 @@ use capture::plan::{
 use capture::statements::{
     ActIntent, HostDiskDecision, HostReadingStatement, PassedOverStatement, CHANNEL_PASSED_OVER,
 };
-use capture::stream_runner::{OutboundPayload, SeqField};
+use capture::stream_runner::{FrameProjector, OutboundPayload, SeqField};
 use capture::supervisor::{replay_verify, Supervisor};
-use capture::{default_plan, run_record_session, PlanPolicy, RecordRuntime};
-use codec::{
-    catalog_sources, coinbase_rest_v3, coinbase_ws_advanced, ibkr_tws, kalshi_rest_v2,
-    kalshi_ws_sbe_v1, kalshi_ws_v2, pmus_rest_retail, pmus_ws_retail,
-};
+use capture::{run_record_session, PlanPolicy, RecordRuntime};
+use codec::rows_description::LoadedCatalog;
+use codec::{coinbase_ws_advanced, ibkr_tws, kalshi_ws_sbe_v1, kalshi_ws_v2, pmus_ws_retail};
 use rustls::ServerConnection;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::Value;
@@ -87,32 +82,55 @@ fn payload_b64_bytes(wrapper: &Value) -> Vec<u8> {
     STANDARD.decode(b64).expect("valid base64 payload")
 }
 
-fn json_object_to_csv_bytes(wrapper: &Value) -> Vec<u8> {
-    let map = wrapper
-        .get("payload")
-        .and_then(Value::as_object)
-        .expect("fixture payload object");
-    let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
-    keys.sort_unstable();
-    let header_line = keys.join(",");
-    let row_cells: Vec<String> = keys
-        .iter()
-        .map(|k| {
-            let val = match map.get(*k) {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Number(n)) => n.to_string(),
-                Some(Value::Bool(b)) => b.to_string(),
-                Some(Value::Null) | None => String::new(),
-                Some(other) => other.to_string(),
-            };
-            if val.contains(',') || val.contains('"') || val.contains('\n') {
-                format!("\"{}\"", val.replace('"', "\"\""))
-            } else {
-                val
-            }
-        })
-        .collect();
-    format!("{header_line}\n{}\n", row_cells.join(",")).into_bytes()
+/// The compiled catalog the recorder is built from.
+fn catalog() -> &'static LoadedCatalog {
+    static CATALOG: OnceLock<LoadedCatalog> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        capture::load_catalog(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rows/compiled/pure.json"),
+        )
+        .expect("the compiled catalog")
+    })
+}
+
+/// An entry's projector, found as the live runtime finds it: by the grammar the catalog states
+/// for the entry's origin and channel.
+fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>, String> {
+    capture::grammars::projector_in(catalog(), entry)
+}
+
+fn validate_plan_grammars(plan: &CapturePlan) -> Result<(), String> {
+    capture::grammars::validate_plan_in(catalog(), plan)
+}
+
+/// The plan the recorder is run on: the file `plans/default.json`, the one copy of it.
+fn default_plan() -> CapturePlan {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plans/default.json");
+    let bytes = fs::read(&path).expect("plans/default.json is in the tree");
+    CapturePlan::parse_json(&bytes).expect("the plan").0
+}
+
+/// The bytes of a publisher's document as archived, found by its key in the sources manifest.
+fn source_document(doc_key: &str) -> Vec<u8> {
+    let sources = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence/sources");
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(sources.join("manifest.json")).expect("manifest"))
+            .expect("manifest is JSON");
+    let documents = manifest["documents"].as_array().expect("documents");
+    let Some(document) = documents.iter().find(|d| d["doc_key"] == doc_key) else {
+        panic!("the manifest has no document {doc_key}");
+    };
+    fs::read(sources.join(document["file"].as_str().expect("file"))).expect("document bytes")
+}
+
+/// A CSV document's header line and its first `rows` data lines, as written.
+fn first_rows(doc_key: &str, rows: usize) -> Vec<u8> {
+    let bytes = source_document(doc_key);
+    let mut out = Vec::new();
+    for line in bytes.split_inclusive(|b| *b == b'\n').take(rows + 1) {
+        out.extend_from_slice(line);
+    }
+    out
 }
 
 fn entry_for(
@@ -121,9 +139,22 @@ fn entry_for(
     form: StreamForm,
     root_rule: RootRule,
 ) -> PlanEntry {
+    // The entry is of the origin the catalog's channel of that name is of. A channel the catalog
+    // does not hold makes an entry of the origin `unheld`, which has no projector.
+    let origins: Vec<&str> = catalog()
+        .channels
+        .iter()
+        .filter(|c| c.channel == channel)
+        .filter_map(|c| c.origin.as_deref())
+        .collect();
+    let origin = match origins.as_slice() {
+        [one] => (*one).to_owned(),
+        [] => "unheld".to_owned(),
+        _ => panic!("the catalog has {} channels named {channel}", origins.len()),
+    };
     PlanEntry {
         id: format!("entry_{}", channel.replace('/', "_")),
-        origin: "test".to_owned(),
+        origin,
         channel: channel.to_owned(),
         form,
         transport,
@@ -275,38 +306,39 @@ fn default_plan_resolves_every_grammar_and_rejects_unknown_channel() {
 
     let dir = fresh_temp_dir("unknown-channel-preflight");
     let (plan_bytes, plan_digest) = bad_plan.canonical_bytes_and_digest().expect("plan");
-    let runtime = RecordRuntime::live().expect("live runtime");
+    let runtime = RecordRuntime::live(
+        capture::load_catalog(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rows/compiled/pure.json"),
+        )
+        .expect("the compiled catalog"),
+    )
+    .expect("live runtime");
     let res = run_record_session(bad_plan.clone(), plan_bytes, plan_digest, &dir, runtime);
     assert!(res.is_err(), "unregistered channel MUST fail preflight");
     let written = fs::read_dir(&dir).expect("read dir").count();
     assert_eq!(written, 0, "preflight refusal must write ZERO tape files");
 
-    bad_plan.entries[0].channel = "raw/passthrough".to_owned();
+    // A channel the catalog holds, under an origin it does not hold it of, has no reader: the
+    // NTP stream the recorder once opened under the server's host name is refused, and under
+    // the catalog's origin it is read.
+    bad_plan.entries[0].channel = "ntp/v4".to_owned();
+    bad_plan.entries[0].origin = "time.cloudflare.com".to_owned();
+    assert!(projector_for_entry(&bad_plan.entries[0]).is_err());
+    bad_plan.entries[0].origin = "cloudflare_ntp".to_owned();
     assert!(projector_for_entry(&bad_plan.entries[0]).is_ok());
 
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// The plan the recorder is run on is the file `plans/default.json`, and it is byte for byte
-/// what `default_plan()` writes. It reads the Polymarket US account as its keeper states it:
+/// The plan the recorder is run on is the file `plans/default.json`, and every entry of it is
+/// held by the compiled catalog. It reads the Polymarket US account as its keeper states it:
 /// every account entry is read-only and signed, the balance read is ahead of the history, the
 /// history is a paged read, and the private stream's three subscriptions are the publisher's
-/// own subscription types. (With `CAPTURE_WRITE_DEFAULT_PLAN` set, the file is written first.)
+/// own subscription types. It reads the settled and closed markets of both prediction venues.
 #[test]
-fn the_committed_plan_is_the_default_plan_and_reads_the_polymarket_us_account() {
+fn the_plan_is_held_by_the_catalog_and_reads_the_polymarket_us_account() {
     let plan = default_plan();
-    validate_plan_grammars(&plan).expect("the default plan's grammars");
-    let (bytes, _digest) = plan.canonical_bytes_and_digest().expect("the default plan");
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plans/default.json");
-    if std::env::var_os("CAPTURE_WRITE_DEFAULT_PLAN").is_some() {
-        fs::create_dir_all(path.parent().expect("the plan's directory")).expect("make plans/");
-        fs::write(&path, &bytes).expect("write plans/default.json");
-    }
-    let on_disk = fs::read(&path).expect("plans/default.json is in the tree");
-    assert!(
-        on_disk == bytes,
-        "plans/default.json is not what default_plan() writes"
-    );
+    validate_plan_grammars(&plan).expect("every entry is held by the catalog");
 
     let at = |id: &str| -> usize {
         match plan.entries.iter().position(|e| e.id == id) {
@@ -424,20 +456,21 @@ fn the_committed_plan_is_the_default_plan_and_reads_the_polymarket_us_account() 
             .map(String::as_str),
         Some("semarb owassmer1@gmail.com")
     );
-    // The IBKR account entry opens with the session's start and its three reads.
-    let ibkr_account = &plan.entries[at("ibkr_tws_account")];
-    let mut ibkr_proj = projector_for_entry(ibkr_account).expect("ibkr account");
-    let opening = ibkr_proj
-        .encode_intent_batch(&ActIntent::Subscribe {
-            entry_id: ibkr_account.id.clone(),
-            subjects: Vec::new(),
-        })
-        .expect("encode the account's opening");
-    assert_eq!(opening.len(), 4);
-    assert!(opening
-        .iter()
-        .all(|(payload, _)| matches!(payload, OutboundPayload::TwsUnit(_))));
-    // An IBKR entry with another feed opens with the session's start alone.
+    for (id, endpoint) in [
+        (
+            "kalshi_rest_settled_markets",
+            "https://api.elections.kalshi.com/trade-api/v2/markets?status=settled&limit=1000",
+        ),
+        (
+            "pmus_rest_closed_markets",
+            "https://api.polymarket.us/v1/markets?closed=true&limit=100",
+        ),
+    ] {
+        let entry = &plan.entries[at(id)];
+        assert_eq!(entry.endpoint, endpoint);
+        assert_eq!(entry.form, StreamForm::PagedRead);
+    }
+    // An IBKR entry with the market data feed opens with the session's start alone.
     let mut l1_proj = projector_for_entry(&plan.entries[at("ibkr_tws_l1")]).expect("ibkr l1");
     let l1_opening = l1_proj
         .encode_intent_batch(&ActIntent::Subscribe {
@@ -563,7 +596,7 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
     // --- 3. Kalshi REST v2 ---
     {
         let entry = entry_for(
-            kalshi_rest_v2::GRAMMAR,
+            "kalshi/trade-api/v2/markets",
             TransportKind::Http1Tls,
             StreamForm::PagedRead,
             RootRule::Whole,
@@ -696,7 +729,7 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
     // --- 5. Polymarket US Retail REST ---
     {
         let entry = entry_for(
-            pmus_rest_retail::GRAMMAR,
+            "pmus/v1/markets",
             TransportKind::Http1Tls,
             StreamForm::Document,
             RootRule::Whole,
@@ -887,7 +920,7 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
     // --- 8. Coinbase REST v3 ---
     {
         let entry = entry_for(
-            coinbase_rest_v3::GRAMMAR,
+            "coinbase/api/v3/brokerage/market/products",
             TransportKind::Http1Tls,
             StreamForm::PagedRead,
             RootRule::Whole,
@@ -933,43 +966,16 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
         )));
     }
 
-    // --- 9. ForecastEx S3 CSV ---
+    // --- 9. CME Group Anonymous FTP CSV: the event contracts file as archived ---
     {
         let entry = entry_for(
-            catalog_sources::GRAMMAR_FORECASTEX_S3,
-            TransportKind::Http1Tls,
-            StreamForm::Document,
-            RootRule::Whole,
-        );
-        let mut proj = projector_for_entry(&entry).expect("forecastex s3");
-        let price_csv = json_object_to_csv_bytes(&load_fixture_json(
-            "ibkr/forecastex_s3_daily_price_row.json",
-        ));
-        let p_price = proj.project_bytes(&price_csv);
-        assert!(
-            !p_price.graph_deltas.is_empty(),
-            "expected ForecastEx daily price graph deltas"
-        );
-        let pair_csv =
-            json_object_to_csv_bytes(&load_fixture_json("ibkr/forecastex_s3_daily_pair_row.json"));
-        let p_pair = proj.project_bytes(&pair_csv);
-        assert!(
-            !p_pair.graph_deltas.is_empty(),
-            "expected ForecastEx daily pair graph deltas"
-        );
-    }
-
-    // --- 10. CME Group Anonymous FTP CSV ---
-    {
-        let entry = entry_for(
-            catalog_sources::GRAMMAR_CME_FTP,
+            "cmegroup/fprf-ftp",
             TransportKind::FtpPassive,
             StreamForm::Document,
             RootRule::Whole,
         );
         let mut proj = projector_for_entry(&entry).expect("cme ftp");
-        let cme_csv =
-            json_object_to_csv_bytes(&load_fixture_json("ibkr/cme_ftp_event_contract_row.json"));
+        let cme_csv = first_rows("cme_ftp_event_contracts_20261204", 1);
         let p = proj.project_bytes(&cme_csv);
         assert!(p.graph_deltas.iter().any(|d| matches!(
             d,
@@ -1532,7 +1538,7 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
     //    and all registered primary-source channels.
     {
         let pmus_rest = entry_for(
-            pmus_rest_retail::GRAMMAR,
+            "pmus/v1/markets",
             TransportKind::Http1Tls,
             StreamForm::PagedRead,
             RootRule::Whole,
@@ -1564,7 +1570,7 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
         // across FRESH projectors per page (matching `ProtocolWorkerPool::spawn_http_or_ftp`),
         // preserving all query parameters (`product_type=FUTURE&limit=2`) with zero hidden state!
         let mut cb_rest = entry_for(
-            coinbase_rest_v3::GRAMMAR,
+            "coinbase/api/v3/brokerage/market/products",
             TransportKind::Http1Tls,
             StreamForm::PagedRead,
             RootRule::Whole,
@@ -1691,7 +1697,7 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
         std::env::remove_var("SEMARB_TEST_CB_JWT_PRIVATE_KEY");
 
         let mut s3_entry = entry_for(
-            catalog_sources::GRAMMAR_FORECASTEX_S3,
+            "forecastex/public-s3",
             TransportKind::Http1Tls,
             StreamForm::PagedRead,
             RootRule::Whole,
@@ -1724,13 +1730,12 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
         );
 
         for primary_ch in [
-            codec::primary_sources::GRAMMAR_BISON_REPLY,
-            codec::primary_sources::GRAMMAR_NWS_API,
-            codec::primary_sources::GRAMMAR_SEC_EDGAR,
-            codec::primary_sources::GRAMMAR_BLS_API_V2,
-            codec::primary_sources::GRAMMAR_PYTH_HERMES,
-            codec::primary_sources::GRAMMAR_CHAINLINK_STREAMS,
-            codec::primary_sources::GRAMMAR_HTTP_DOCUMENT,
+            "bison/reply",
+            "nws/api/stations/{station_id}/observations/latest",
+            "sec/edgar/xbrl/companyconcept/{cik}/{taxonomy}/{tag}",
+            "bls/api_v2/timeseries/data/{series_id}",
+            "pyth/hermes/v2/price_feeds",
+            "chainlink/streams/v3/reports",
         ] {
             let pe = entry_for(
                 primary_ch,
@@ -1749,8 +1754,7 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
     //    PASV + RETR -> DBSP graph delta + replay_verify 0 mismatches!
     {
         let dir = fresh_temp_dir("cme-ftp-nlst-e2e");
-        let cme_csv =
-            json_object_to_csv_bytes(&load_fixture_json("ibkr/cme_ftp_event_contract_row.json"));
+        let cme_csv = first_rows("cme_ftp_event_contracts_20261204", 1);
         let ctrl_listener = TcpListener::bind("127.0.0.1:0").expect("bind ftp ctrl");
         let ctrl_addr = ctrl_listener.local_addr().expect("ctrl addr");
 
@@ -1816,7 +1820,7 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
         });
 
         let mut ftp_entry = entry_for(
-            catalog_sources::GRAMMAR_CME_FTP,
+            "cmegroup/fprf-ftp",
             TransportKind::FtpPassive,
             StreamForm::Document,
             RootRule::Whole,
@@ -1893,7 +1897,7 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
     {
         // Coinbase live production nests `has_next` + `next_cursor` under `"pagination"`.
         let cb_entry = entry_for(
-            coinbase_rest_v3::GRAMMAR,
+            "coinbase/api/v3/brokerage/market/products",
             TransportKind::Http1Tls,
             StreamForm::PagedRead,
             RootRule::Whole,
@@ -1931,7 +1935,7 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
 
         // PMUS live `/v1/markets` paginates via `offset` (no `nextPageToken`) and requires auth in default_plan().
         let pmus_entry = entry_for(
-            pmus_rest_retail::GRAMMAR,
+            "pmus/v1/markets",
             TransportKind::Http1Tls,
             StreamForm::PagedRead,
             RootRule::Whole,
@@ -1963,7 +1967,7 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
         );
         assert_eq!(pr2.next_cursor, None);
 
-        let def_plan = capture::default_plan();
+        let def_plan = default_plan();
         let pmus_rest = def_plan
             .entries
             .iter()

@@ -5,8 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::json::parse_object;
-use crate::tree::{member, node_flag, node_text, parse_json_node, Node};
+use crate::tree::{member, node_text, Node};
 use crate::{EncodedHttpRequest, PullReference, Refusal, SourceInstant, SubjectKey};
 
 pub const GRAMMAR_FORECASTEX_S3: &str = "forecastex/public-s3";
@@ -106,16 +105,19 @@ impl ForecastExRequest {
                 false,
             )),
             ForecastExRequest::ObjectPath { key } => {
-                if key.is_empty() || key.contains("..") {
+                // The key is cut at its separators. A segment `.` or `..` is one a server may
+                // resolve away, so the request would not be for this key; a key that begins with
+                // the separator is its own path.
+                let segments: Vec<&str> = key.split('/').collect();
+                if key.is_empty() || segments.iter().any(|s| *s == "." || *s == "..") {
                     return Err(Refusal::RequestBound {
                         parameter: "key",
                         detail: format!("invalid S3 object key `{key}`"),
                     });
                 }
-                let path = if key.starts_with('/') {
-                    key.clone()
-                } else {
-                    format!("/{key}")
+                let path = match segments.first() {
+                    Some(&"") => key.clone(),
+                    Some(_) | None => format!("/{key}"),
                 };
                 Ok(EncodedHttpRequest::get(
                     FORECASTEX_S3_HOST,
@@ -209,38 +211,12 @@ pub struct CmeEventContractRow {
     pub pull_references: Vec<PullReference>,
 }
 
-fn decode_row_map(bytes: &[u8]) -> Result<BTreeMap<String, String>, Refusal> {
-    let root = parse_object(bytes)?;
-    let mut out = BTreeMap::new();
-    for (key, val) in root.iter() {
-        match val {
-            crate::json::JsonValue::String(s) => {
-                out.insert(key.to_owned(), s.clone());
-            }
-            crate::json::JsonValue::Null => {}
-            crate::json::JsonValue::Bool(_)
-            | crate::json::JsonValue::Number(_)
-            | crate::json::JsonValue::Array(_)
-            | crate::json::JsonValue::Object(_) => {
-                return Err(Refusal::BadFieldType {
-                    field: "catalog_row",
-                    expected: "string or null",
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Parse one RFC 4180 CSV line (handling quoted fields and doubled quotes) without regexes.
+/// Parse one RFC 4180 CSV record (handling quoted fields and doubled quotes), given as a line
+/// without its terminator (`str::lines` takes CRLF and LF off).
 pub fn parse_csv_line(line: &str) -> Result<Vec<String>, Refusal> {
-    let stripped = match line.strip_suffix('\r') {
-        Some(s) => s,
-        None => line,
-    };
     let mut out = Vec::new();
     let mut current = String::new();
-    let mut chars = stripped.chars().peekable();
+    let mut chars = line.chars().peekable();
     let mut in_quotes = false;
     while let Some(ch) = chars.next() {
         if in_quotes {
@@ -326,13 +302,6 @@ pub fn project_forecastex_daily_price(
     })
 }
 
-pub fn decode_forecastex_daily_price_json(
-    bytes: &[u8],
-) -> Result<ForecastExDailyPriceRow, Refusal> {
-    let map = decode_row_map(bytes)?;
-    project_forecastex_daily_price(&map)
-}
-
 pub fn project_forecastex_pair(
     map: &BTreeMap<String, String>,
 ) -> Result<ForecastExPairRow, Refusal> {
@@ -355,11 +324,6 @@ pub fn project_forecastex_pair(
         quantity,
         subject_keys,
     })
-}
-
-pub fn decode_forecastex_pair_json(bytes: &[u8]) -> Result<ForecastExPairRow, Refusal> {
-    let map = decode_row_map(bytes)?;
-    project_forecastex_pair(&map)
 }
 
 pub fn project_cme_event_contract(
@@ -399,115 +363,6 @@ pub fn project_cme_event_contract(
     })
 }
 
-pub fn decode_cme_event_contract_json(bytes: &[u8]) -> Result<CmeEventContractRow, Refusal> {
-    let map = decode_row_map(bytes)?;
-    project_cme_event_contract(&map)
-}
-
-/// Decode XML character entities inside an S3 `<Key>` element without regex.
-fn decode_xml_entities(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp..];
-        if let Some(stripped) = after.strip_prefix("&amp;") {
-            out.push('&');
-            rest = stripped;
-        } else if let Some(stripped) = after.strip_prefix("&lt;") {
-            out.push('<');
-            rest = stripped;
-        } else if let Some(stripped) = after.strip_prefix("&gt;") {
-            out.push('>');
-            rest = stripped;
-        } else if let Some(stripped) = after.strip_prefix("&quot;") {
-            out.push('"');
-            rest = stripped;
-        } else if let Some(stripped) = after.strip_prefix("&apos;") {
-            out.push('\'');
-            rest = stripped;
-        } else {
-            out.push('&');
-            rest = &after[1..];
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Parsed S3 `ListBucketResult` XML response (keys + optional pagination `NextContinuationToken`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct S3ListBucketResult {
-    pub keys: Vec<String>,
-    pub is_truncated: bool,
-    pub next_continuation_token: Option<String>,
-}
-
-/// Extract `<Key>`, `<IsTruncated>`, and `<NextContinuationToken>` from an S3 XML listing
-/// response without regex.
-pub fn parse_s3_list_bucket_xml(bytes: &[u8]) -> Result<S3ListBucketResult, Refusal> {
-    let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
-    if !text.contains("<ListBucketResult") {
-        return Err(Refusal::BadFraming {
-            part: "s3_xml",
-            detail: "missing <ListBucketResult root element".to_owned(),
-        });
-    }
-    let mut keys = Vec::new();
-    let mut cursor = text;
-    while let Some(open) = cursor.find("<Key>") {
-        let after_open = &cursor[open + 5..];
-        let close = after_open
-            .find("</Key>")
-            .ok_or_else(|| Refusal::BadFraming {
-                part: "s3_xml_key",
-                detail: "unterminated <Key> element".to_owned(),
-            })?;
-        let key = decode_xml_entities(&after_open[..close]);
-        if !key.is_empty() {
-            keys.push(key);
-        }
-        cursor = &after_open[close + 6..];
-    }
-
-    let is_truncated = match text.find("<IsTruncated>") {
-        Some(open) => {
-            let after = &text[open + 13..];
-            match after.find("</IsTruncated>") {
-                Some(close) => after[..close].trim().eq_ignore_ascii_case("true"),
-                None => false,
-            }
-        }
-        None => false,
-    };
-
-    let next_continuation_token = match text.find("<NextContinuationToken>") {
-        Some(open) => {
-            let after = &text[open + 23..];
-            let close =
-                after
-                    .find("</NextContinuationToken>")
-                    .ok_or_else(|| Refusal::BadFraming {
-                        part: "s3_xml_token",
-                        detail: "unterminated <NextContinuationToken> element".to_owned(),
-                    })?;
-            let tok = decode_xml_entities(after[..close].trim());
-            if tok.is_empty() {
-                None
-            } else {
-                Some(tok)
-            }
-        }
-        None => None,
-    };
-
-    Ok(S3ListBucketResult {
-        keys,
-        is_truncated,
-        next_continuation_token,
-    })
-}
-
 /// Parse an FTP `NLST` directory listing into clean non-empty entry names (zero regex).
 pub fn parse_ftp_nlst_entries(bytes: &[u8]) -> Result<Vec<String>, Refusal> {
     let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
@@ -529,13 +384,16 @@ pub fn select_latest_cme_event_contracts(entries: &[String]) -> Option<String> {
             Some((_, tail)) => tail,
             None => entry.as_str(),
         };
-        let rest = match basename.strip_prefix("CME.EventContracts.") {
-            Some(r) => r,
-            None => continue,
-        };
-        let date = match rest.strip_suffix(".csv") {
-            Some(d) if d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit()) => d,
-            Some(_) | None => continue,
+        // The file name's grammar is `CME.EventContracts.<YYYYMMDD>.csv`, cut at its dots and
+        // each token compared whole.
+        let tokens: Vec<&str> = basename.split('.').collect();
+        let date = match tokens.as_slice() {
+            ["CME", "EventContracts", date, "csv"]
+                if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                *date
+            }
+            _ => continue,
         };
         match best {
             None => best = Some((date, entry.as_str())),
@@ -596,22 +454,6 @@ pub fn project_csv_node(bytes: &[u8]) -> Result<Node, Refusal> {
     })
 }
 
-/// Project an S3 `ListObjectsV2` XML response directly into [`Node`].
-pub fn project_s3_list_xml_node(bytes: &[u8]) -> Result<Node, Refusal> {
-    let list = parse_s3_list_bucket_xml(bytes)?;
-    let mut members = vec![member(b"isTruncated", node_flag(list.is_truncated))];
-    if let Some(ref tok) = list.next_continuation_token {
-        members.push(member(b"nextContinuationToken", node_text(tok.as_bytes())));
-    }
-    members.push(member(
-        b"keys",
-        Node::Array {
-            items: list.keys.iter().map(|k| node_text(k.as_bytes())).collect(),
-        },
-    ));
-    Ok(Node::Object { members })
-}
-
 /// Project an RFC 959 FTP `NLST` directory listing directly into [`Node`].
 pub fn project_ftp_nlst_node(bytes: &[u8]) -> Result<Node, Refusal> {
     let entries = parse_ftp_nlst_entries(bytes)?;
@@ -625,39 +467,11 @@ pub fn project_ftp_nlst_node(bytes: &[u8]) -> Result<Node, Refusal> {
     })
 }
 
-/// Project a JSON-encoded catalog row directly into [`Node`], slicing ForecastEx RFC 3339
-/// timestamps (`expiration_date`, `pair_time`) into verbatim calendar field tokens (§3.3).
-pub fn project_json_node(bytes: &[u8]) -> Result<Node, Refusal> {
-    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
-    const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
-        (
-            &[SliceStep::Key(b"expiration_date")],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (&[SliceStep::Key(b"pair_time")], DateTimeGrammar::Rfc3339),
-    ];
-    let mut node = parse_json_node(bytes)?;
-    slice_datetime_fields(&mut node, DT_PATHS)?;
-    Ok(node)
-}
-
-/// Project one ForecastEx public S3 wire payload (S3 `ListObjectsV2` XML, RFC 4180 CSV with
-/// RFC 3339 `expiration_date`/`pair_time` slicing on every row, or a JSON-encoded catalog row)
-/// directly into a whole [`Node`].
+/// Project one ForecastEx daily CSV file (RFC 4180, with the RFC 3339 `expiration_date` and
+/// `pair_time` of every row sliced into their calendar fields) into a whole [`Node`]. The
+/// bucket's listing is another endpoint, read by [`crate::aws_s3`].
 pub fn project_forecastex_node(bytes: &[u8]) -> Result<Node, Refusal> {
     use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
-    let Some(first) = bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) else {
-        return Err(Refusal::BadFraming {
-            part: "forecastex_s3",
-            detail: "empty payload".to_owned(),
-        });
-    };
-    if first == b'<' {
-        return project_s3_list_xml_node(bytes);
-    }
-    if first == b'{' || first == b'[' {
-        return project_json_node(bytes);
-    }
     const CSV_DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
         (
             &[
@@ -681,18 +495,12 @@ pub fn project_forecastex_node(bytes: &[u8]) -> Result<Node, Refusal> {
     Ok(node)
 }
 
-/// Project one CME Group FTP wire payload (JSON catalog row, RFC 4180 CSV, or RFC 959 `NLST`
-/// directory listing) directly into a whole [`Node`].
+/// Project one CME Group FTP transfer (an RFC 4180 CSV file, or an RFC 959 `NLST` directory
+/// listing) into a whole [`Node`]. Which of the two a transfer is, is stated by the FTP command
+/// that opened its data connection, and this reader is not given that command: it tells them
+/// apart by whether the first line holds a comma. That is a guess, and it goes when a transfer's
+/// tree carries its command, the way an HTTP exchange's tree carries its request.
 pub fn project_cme_ftp_node(bytes: &[u8]) -> Result<Node, Refusal> {
-    let Some(first) = bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) else {
-        return Err(Refusal::BadFraming {
-            part: "cme_ftp",
-            detail: "empty payload".to_owned(),
-        });
-    };
-    if first == b'{' || first == b'[' {
-        return parse_json_node(bytes);
-    }
     let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
     let Some(first_line) = text.lines().find(|l| !l.trim().is_empty()) else {
         return Err(Refusal::BadFraming {

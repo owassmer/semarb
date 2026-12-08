@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 102,
-  "total_bytes": 12976949,
+  "document_count": 115,
+  "total_bytes": 13220729,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -1360,6 +1360,30 @@
       "content_type": "text/markdown; charset=utf-8",
       "bytes": 9648,
       "sha256": "4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103"
+    },
+    {
+      "doc_key": "coinbase_rest_list_public_products",
+      "sha256": "718df1e3a33de1805bbcefa8bec65bd9cdf19b5c87c08d6b71c8e1b2b001cf06",
+      "file": "718df1e3a33de1805bbcefa8bec65bd9cdf19b5c87c08d6b71c8e1b2b001cf06.md",
+      "origin": "coinbase",
+      "issuer": "Coinbase, Inc.",
+      "url": "https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/public/list-public-products.md",
+      "fetched_utc": "2026-12-08T04:01:47.932209+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 41754
+    },
+    {
+      "doc_key": "aws_s3_api_list_objects_v2",
+      "sha256": "6c7b83eccf46bdafaa5d03d6d0e0bd43f34a2fcd8849a2bfe4f27250d66167a6",
+      "file": "6c7b83eccf46bdafaa5d03d6d0e0bd43f34a2fcd8849a2bfe4f27250d66167a6.md",
+      "origin": "aws",
+      "issuer": "Amazon Web Services, Inc.",
+      "url": "https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.md",
+      "fetched_utc": "2026-12-08T04:02:03.128689+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 30582
     }
   ]
 }
