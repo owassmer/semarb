@@ -189,6 +189,11 @@ impl CheckpointEvidence {
                 return false;
             }
         }
+        if let Some(undescribed) = coverage.undescribed_events_by_stream.get(&self.stream_id) {
+            if undescribed.iter().any(|&s| s < self.covered_to_seq) {
+                return false;
+            }
+        }
         match &cov.basis {
             WriterCoverageBasis::NativeAtReceipt { .. } => {}
             WriterCoverageBasis::ImportedRequiresAttestation {
@@ -287,6 +292,9 @@ pub enum ContinuityProof {
     },
     /// Backpressure hold (`tape/held`) interrupted capture on this writer.
     HeldBackpressure { held_record_seqs: Vec<Seq> },
+    /// One or more frames on this stream were `NotAsDescribed` (`exact::evidence`), breaking
+    /// stream coverage from the first undescribed record onward.
+    UndescribedFrame { undescribed_record_seqs: Vec<Seq> },
 }
 
 /// Evaluate a [`SequenceSpanReport`] under a sourced sequence law without conflating span equality
@@ -398,6 +406,11 @@ pub struct CoverageState {
     pub stopped_runs: BTreeMap<RunId, (Seq, Stamp, RunId)>,
     pub streams: BTreeMap<StreamId, StreamCoverage>,
     pub held_events_by_run: BTreeMap<RunId, Vec<Seq>>,
+    /// Sequence positions of `NotAsDescribed` records on each stream (breaks stream coverage from
+    /// that record onward!).
+    pub undescribed_events_by_stream: BTreeMap<StreamId, Vec<Seq>>,
+    /// Count of `NotAsDescribed` records per `(origin, channel)` for export accounting.
+    pub undescribed_counts_by_channel: BTreeMap<(String, String), u64>,
     /// Optional external attestation refs keyed by imported `host_pid`.
     pub imported_attestations: BTreeMap<u64, String>,
 }
@@ -416,7 +429,34 @@ impl CoverageState {
             stopped_runs: BTreeMap::new(),
             streams: BTreeMap::new(),
             held_events_by_run: BTreeMap::new(),
+            undescribed_events_by_stream: BTreeMap::new(),
+            undescribed_counts_by_channel: BTreeMap::new(),
             imported_attestations: BTreeMap::new(),
+        }
+    }
+
+    /// Record a `NotAsDescribed` frame (`exact::evidence`), incrementing the per-`(origin, channel)`
+    /// counter and breaking stream coverage on `stream` from `record_seq` onward.
+    pub fn record_undescribed_frame(
+        &mut self,
+        stream: Option<StreamId>,
+        origin: String,
+        channel: String,
+        record_seq: Seq,
+    ) {
+        let count = self
+            .undescribed_counts_by_channel
+            .entry((origin, channel))
+            .or_insert(0);
+        *count += 1;
+        if let Some(sid) = stream {
+            let entry = self.undescribed_events_by_stream.entry(sid).or_default();
+            entry.push(record_seq);
+            if let Some(cov) = self.streams.get_mut(&sid) {
+                cov.continuity = ContinuityProof::UndescribedFrame {
+                    undescribed_record_seqs: entry.clone(),
+                };
+            }
         }
     }
 
@@ -594,6 +634,11 @@ impl CoverageState {
                 return false;
             }
         }
+        if let Some(undescribed) = self.undescribed_events_by_stream.get(&stream) {
+            if undescribed.iter().any(|&s| s < to_seq) {
+                return false;
+            }
+        }
         match &cov.basis {
             WriterCoverageBasis::NativeAtReceipt { .. } => {}
             WriterCoverageBasis::ImportedRequiresAttestation {
@@ -615,7 +660,8 @@ impl CoverageState {
             | ContinuityProof::GapOrDuplicateDetected { .. }
             | ContinuityProof::UnnumberedChannel { .. }
             | ContinuityProof::PostCheckpointOnly { .. }
-            | ContinuityProof::HeldBackpressure { .. } => false,
+            | ContinuityProof::HeldBackpressure { .. }
+            | ContinuityProof::UndescribedFrame { .. } => false,
         }
     }
 }

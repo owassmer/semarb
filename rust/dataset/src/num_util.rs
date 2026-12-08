@@ -10,7 +10,8 @@ use std::cmp::Ordering;
 
 use exact::history::{
     BookLevel, EntryKey, ExerciseEntry, FixBasis, IssuerEntry, KeeperEntry, LegDelivery,
-    NamedNumber, Occurrence, PartiesEntry, RailEntry, ReportEntry, Side, VenueEntry, Written,
+    NamedNumber, Occurrence, PartiesEntry, RailEntry, ReportEntry, Reported, Side, VenueEntry,
+    Written,
 };
 use exact::instant::{Precision, UtcInstant};
 use exact::name::{Clock, Scoped};
@@ -18,7 +19,7 @@ use exact::num::{Cmp, Int, Mag, Part, PosMag, PosQ, Sign, Q};
 use exact::opt::Opt;
 use exact::schema::{
     AccountEntitlement, AgreementSpec, Leg, NettingMode, Param, ParamValue, PostingTarget,
-    ProvisionId, Route, SourceVersion, ValuationRule,
+    ProvisionId, SourceVersion, ValuationRule,
 };
 use exact::unit::{Denominator, Dimension, UnitSpec};
 use sha2::{Digest as _, Sha256};
@@ -498,7 +499,7 @@ fn hash_leg(h: &mut Sha256, leg: &Leg) {
 }
 
 fn hash_param(h: &mut Sha256, p: &Param) {
-    hash_scoped(h, p.name.id());
+    hash_scoped(h, p.quantity.id());
     match &p.value {
         ParamValue::Scalar { value } => {
             h.update([0u8]);
@@ -523,6 +524,9 @@ fn hash_param(h: &mut Sha256, p: &Param) {
                 hash_leg(h, l);
             }
         }
+        ParamValue::Flag { value } => {
+            h.update([5u8, u8::from(*value)]);
+        }
     }
 }
 
@@ -539,23 +543,38 @@ fn hash_agreement_spec(h: &mut Sha256, spec: &AgreementSpec) {
     }
 }
 
-fn hash_route(h: &mut Sha256, r: &Route) {
-    hash_scoped(h, r.account.id());
-    h.update(
-        u64::try_from(r.agreements.len())
-            .expect("len")
-            .to_le_bytes(),
-    );
-    for a in &r.agreements {
-        hash_scoped(h, a.id());
-    }
-    hash_scoped(h, r.listing.id());
-}
-
 fn hash_leg_delivery(h: &mut Sha256, d: &LegDelivery) {
     hash_scoped(h, d.instrument.id());
     hash_q(h, &d.signed_qty);
     hash_opt_q(h, &d.price);
+}
+
+fn hash_opt_leg_deliveries(h: &mut Sha256, legs: &Opt<Vec<LegDelivery>>) {
+    match legs {
+        Opt::None => h.update([0u8]),
+        Opt::Some { value } => {
+            h.update([1u8]);
+            h.update(u64::try_from(value.len()).expect("len").to_le_bytes());
+            for l in value {
+                hash_leg_delivery(h, l);
+            }
+        }
+    }
+}
+
+/// An agreement's legs, where its writer said them. Legs not said, and legs said to be none,
+/// are two hashes.
+fn hash_opt_legs(h: &mut Sha256, legs: &Opt<Vec<Leg>>) {
+    match legs {
+        Opt::None => h.update([0u8]),
+        Opt::Some { value } => {
+            h.update([1u8]);
+            h.update(u64::try_from(value.len()).expect("len").to_le_bytes());
+            for l in value {
+                hash_leg(h, l);
+            }
+        }
+    }
 }
 
 fn hash_book_level(h: &mut Sha256, lv: &BookLevel) {
@@ -571,7 +590,7 @@ fn hash_side(h: &mut Sha256, s: Side) {
 }
 
 fn hash_named_number(h: &mut Sha256, nn: &NamedNumber) {
-    hash_scoped(h, nn.name.id());
+    hash_scoped(h, nn.quantity.id());
     hash_q(h, &nn.value);
 }
 
@@ -605,13 +624,22 @@ pub fn hash_occurrence(h: &mut Sha256, occ: &Occurrence) {
             h.update([0u8]);
             hash_scoped(h, party.id());
             hash_scoped(h, quantity.id());
-            let ReportEntry {
-                value,
-                unit,
-                revises,
-            } = entry;
-            hash_q(h, value);
-            hash_unit_spec(h, unit);
+            let ReportEntry { reported, revises } = entry;
+            match reported {
+                Reported::Number { value, unit } => {
+                    h.update([0u8]);
+                    hash_q(h, value);
+                    hash_unit_spec(h, unit);
+                }
+                Reported::Code { code } => {
+                    h.update([1u8]);
+                    hash_scoped(h, code);
+                }
+                Reported::Instant { at } => {
+                    h.update([2u8]);
+                    hash_utc_instant(h, at);
+                }
+            }
             hash_opt_scoped(h, revises);
         }
         Written::Power {
@@ -712,14 +740,7 @@ pub fn hash_occurrence(h: &mut Sha256, occ: &Occurrence) {
                     for p in updated_params {
                         hash_param(h, p);
                     }
-                    h.update(
-                        u64::try_from(updated_legs.len())
-                            .expect("len")
-                            .to_le_bytes(),
-                    );
-                    for l in updated_legs {
-                        hash_leg(h, l);
-                    }
+                    hash_opt_legs(h, updated_legs);
                 }
                 ExerciseEntry::Terminate { effective_at } => {
                     h.update([6u8]);
@@ -747,17 +768,67 @@ pub fn hash_occurrence(h: &mut Sha256, occ: &Occurrence) {
                         hash_book_level(h, lv);
                     }
                 }
-                VenueEntry::BookDelta {
+                VenueEntry::LevelNow {
                     protocol,
                     side,
                     price,
-                    new_qty,
+                    qty,
                 } => {
                     h.update([1u8]);
                     hash_scoped(h, protocol.id());
                     hash_side(h, *side);
                     hash_q(h, price);
-                    hash_q(h, new_qty);
+                    hash_q(h, qty);
+                }
+                VenueEntry::LevelChange {
+                    protocol,
+                    side,
+                    price,
+                    by,
+                } => {
+                    h.update([7u8]);
+                    hash_scoped(h, protocol.id());
+                    hash_side(h, *side);
+                    hash_q(h, price);
+                    hash_q(h, by);
+                }
+                VenueEntry::RowInserted {
+                    protocol,
+                    side,
+                    position,
+                    price,
+                    qty,
+                } => {
+                    h.update([8u8]);
+                    hash_scoped(h, protocol.id());
+                    hash_side(h, *side);
+                    hash_mag(h, position);
+                    hash_q(h, price);
+                    hash_q(h, qty);
+                }
+                VenueEntry::RowUpdated {
+                    protocol,
+                    side,
+                    position,
+                    price,
+                    qty,
+                } => {
+                    h.update([9u8]);
+                    hash_scoped(h, protocol.id());
+                    hash_side(h, *side);
+                    hash_mag(h, position);
+                    hash_q(h, price);
+                    hash_q(h, qty);
+                }
+                VenueEntry::RowDeleted {
+                    protocol,
+                    side,
+                    position,
+                } => {
+                    h.update([10u8]);
+                    hash_scoped(h, protocol.id());
+                    hash_side(h, *side);
+                    hash_mag(h, position);
                 }
                 VenueEntry::Trade {
                     protocol,
@@ -773,15 +844,11 @@ pub fn hash_occurrence(h: &mut Sha256, occ: &Occurrence) {
                     hash_side(h, *aggressor_side);
                     hash_q(h, price);
                     hash_q(h, qty);
-                    h.update(u64::try_from(legs.len()).expect("len").to_le_bytes());
-                    for l in legs {
-                        hash_leg_delivery(h, l);
-                    }
+                    hash_opt_leg_deliveries(h, legs);
                 }
                 VenueEntry::Fill {
                     interest,
                     account,
-                    route,
                     liquidity_role,
                     trade_id,
                     price,
@@ -792,19 +859,17 @@ pub fn hash_occurrence(h: &mut Sha256, occ: &Occurrence) {
                     h.update([3u8]);
                     hash_scoped(h, interest.id());
                     hash_scoped(h, account.id());
-                    hash_route(h, route);
-                    hash_scoped(h, liquidity_role.id());
+                    match liquidity_role {
+                        Opt::None => h.update([0u8]),
+                        Opt::Some { value } => {
+                            h.update([1u8]);
+                            hash_scoped(h, value.id());
+                        }
+                    }
                     hash_scoped(h, trade_id);
                     hash_q(h, price);
                     hash_q(h, qty);
-                    h.update(
-                        u64::try_from(delivered_legs.len())
-                            .expect("len")
-                            .to_le_bytes(),
-                    );
-                    for l in delivered_legs {
-                        hash_leg_delivery(h, l);
-                    }
+                    hash_opt_leg_deliveries(h, delivered_legs);
                     match spawned_interest {
                         Opt::None => h.update([0u8]),
                         Opt::Some { value } => {
@@ -874,10 +939,7 @@ pub fn hash_occurrence(h: &mut Sha256, occ: &Occurrence) {
                     for p in params {
                         hash_param(h, p);
                     }
-                    h.update(u64::try_from(legs.len()).expect("len").to_le_bytes());
-                    for l in legs {
-                        hash_leg(h, l);
-                    }
+                    hash_opt_legs(h, legs);
                     match trading_state {
                         Opt::None => h.update([0u8]),
                         Opt::Some { value } => {
@@ -885,6 +947,11 @@ pub fn hash_occurrence(h: &mut Sha256, occ: &Occurrence) {
                             hash_scoped(h, value.id());
                         }
                     }
+                }
+                VenueEntry::Attestation { projection, value } => {
+                    h.update([11u8]);
+                    hash_scoped(h, projection.id());
+                    hash_q(h, value);
                 }
             }
         }
@@ -899,7 +966,7 @@ pub fn hash_occurrence(h: &mut Sha256, occ: &Occurrence) {
                 from_account,
                 to_account,
                 asset,
-                amount,
+                moved,
                 step,
                 causing_act,
             } = entry;
@@ -907,7 +974,7 @@ pub fn hash_occurrence(h: &mut Sha256, occ: &Occurrence) {
             hash_scoped(h, from_account.id());
             hash_scoped(h, to_account.id());
             hash_scoped(h, asset.id());
-            hash_q(h, amount);
+            hash_q(h, moved);
             hash_scoped(h, step.id());
             hash_opt_scoped(h, causing_act);
         }

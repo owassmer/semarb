@@ -353,7 +353,7 @@ def _make_causal_cross_venue_export_v5(
                             "from_account": _scoped("coinbase", "usdc"),
                             "to_account": _scoped("kalshi", "acct-main"),
                             "asset": _scoped("iso", "USD"),
-                            "amount": "25/1",
+                            "moved": "25/1",
                             "causing_act": _scoped("act", "xfer-1"),
                         },
                         _instant(clk_k, 1_200_000_000),
@@ -405,10 +405,9 @@ def _make_causal_cross_venue_export_v5(
                     payload=_world_occ(
                         {
                             "mechanism": "Publisher",
-                            "source": _scoped("coinbase", "feed"),
+                            "party": _scoped("coinbase", "feed"),
                             "quantity": _scoped("coinbase", "BTC-USD"),
-                            "value": "90000/1",
-                            "unit": usd_unit,
+                            "reported": {"kind": "Number", "value": "90000/1", "unit": usd_unit},
                             "revises": None,
                         },
                         _instant(clk_cb, 1_500_000_000),
@@ -522,10 +521,9 @@ def _make_causal_cross_venue_export_v5(
                         payload=_world_occ(
                             {
                                 "mechanism": "Publisher",
-                                "source": _scoped("coinbase", "feed"),
+                                "party": _scoped("coinbase", "feed"),
                                 "quantity": _scoped("coinbase", "BTC-USD"),
-                                "value": cb_px,
-                                "unit": usd_unit,
+                                "reported": {"kind": "Number", "value": cb_px, "unit": usd_unit},
                                 "revises": None,
                             },
                             _instant(clk_cb, base_ns + 1_000_000_000),
@@ -548,8 +546,8 @@ def _make_causal_cross_venue_export_v5(
                                     "account": None,
                                     "step": _scoped("kalshi", "rfqCreated"),
                                     "fields": [
-                                        {"name": _scoped("kalshi", "qty"), "value": "10/1"},
-                                        {"name": _scoped("kalshi", "price"), "value": "50/100"},
+                                        {"quantity": _scoped("kalshi", "qty"), "value": "10/1"},
+                                        {"quantity": _scoped("kalshi", "price"), "value": "50/100"},
                                     ],
                                     "deadline": _instant(clk_k, base_ns + 30_000_000_000),
                                     "spawned_interest": None,
@@ -1085,8 +1083,8 @@ class CentreCanonicalV5Tests(unittest.TestCase):
                         "account": _scoped("kalshi", "acct"),
                         "step": _scoped("kalshi", "rfqCreated"),
                         "fields": [
-                            {"name": _scoped("kalshi", "size"), "value": "100/1"},
-                            {"name": _scoped("kalshi", "price"), "value": "52/100"},
+                            {"quantity": _scoped("kalshi", "size"), "value": "100/1"},
+                            {"quantity": _scoped("kalshi", "price"), "value": "52/100"},
                         ],
                         "deadline": _instant(clk, 20_000_000_000),
                         "spawned_interest": None,
@@ -1111,8 +1109,10 @@ class CentreCanonicalV5Tests(unittest.TestCase):
             _assertion(
                 proj_idx=3, step=1, entity=ek, valid_time=t0,
                 payload=_world_occ({
-                    "mechanism": "Publisher", "source": _scoped("cb", "feed"),
-                    "quantity": _scoped("cb", "BTC"), "value": "90135/1", "unit": usd, "revises": None,
+                    "mechanism": "Publisher", "party": _scoped("cb", "feed"),
+                    "quantity": _scoped("cb", "BTC"),
+                    "reported": {"kind": "Number", "value": "90135/1", "unit": usd},
+                    "revises": None,
                 }, t0, "pub"),
             ),
             # 5. keeper_rail (Attestation + Rail)
@@ -1743,7 +1743,7 @@ class CentreCanonicalV5Tests(unittest.TestCase):
                 if int(b["tape_cut"]["next"]) >= meta["selection_cut_next"]:
                     for a in b.get("newly_visible") or []:
                         if a["payload"]["family"] == "World" and a["payload"]["occurrence"]["written"]["mechanism"] == "Publisher":
-                            a["payload"]["occurrence"]["written"]["value"] = "95000/1"
+                            a["payload"]["occurrence"]["written"]["reported"]["value"] = "95000/1"
                             break
             perturbed_p.write_text("\n".join(json.dumps(b) for b in pert_batches) + "\n", encoding="utf-8")
 
@@ -1778,7 +1778,7 @@ class CentreCanonicalV5Tests(unittest.TestCase):
             u = _unit_asset("iso", "USD", scale=sc_s)
             a_pub = _assertion(
                 proj_idx=0, step=1, entity=ek, valid_time=t0,
-                payload=_world_occ({"mechanism": "Publisher", "source": _scoped("cb", "f"), "quantity": _scoped("cb", "p"), "value": val_s, "unit": u, "revises": None}, t0, "p"),
+                payload=_world_occ({"mechanism": "Publisher", "party": _scoped("cb", "f"), "quantity": _scoped("cb", "p"), "reported": {"kind": "Number", "value": val_s, "unit": u}, "revises": None}, t0, "p"),
             )
             a_fix = _assertion(
                 proj_idx=1, step=1, entity=ek, valid_time=t0,
@@ -1801,12 +1801,86 @@ class CentreCanonicalV5Tests(unittest.TestCase):
         # Failing unit control: genuine 100x different economic value MUST diverge!
         a_wrong = _assertion(
             proj_idx=0, step=1, entity=ek, valid_time=t0,
-            payload=_world_occ({"mechanism": "Publisher", "source": _scoped("cb", "f"), "quantity": _scoped("cb", "p"), "value": "53/1", "unit": _unit_asset("iso", "USD", scale="1/1"), "revises": None}, t0, "w"),
+            payload=_world_occ({"mechanism": "Publisher", "party": _scoped("cb", "f"), "quantity": _scoped("cb", "p"), "reported": {"kind": "Number", "value": "53/1", "unit": _unit_asset("iso", "USD", scale="1/1")}, "revises": None}, t0, "w"),
         )
         ing_wrong = extract_typed_ingress(a_wrong, cov, prev_quoted_mid=0.50)
         emb_wrong = model.encode_ingress(ing_wrong.family, ing_wrong.tokens, ing_wrong.prov_vec)
         mx.eval(emb_wrong)
         self.assertGreater(float(np.max(np.abs(pub_vecs[0] - np.array(emb_wrong, dtype=np.float32)))), 1e-3)
+
+        # 3. Kernel 7e873af Gate §6.4 controls: Reported::Code (bijection-invariant transitions),
+        #    Reported::Instant (bridged clock-shift invariance), LevelNow vs signed LevelChange vs
+        #    ranked RowInserted/RowDeleted vs Venue::Attestation, Trade unsaid vs empty legs,
+        #    ParamValue::Flag, and ProtocolObservation::UndescribedFrame!
+        code_a = _scoped("milestone", "scheduled")
+        code_b = _scoped("milestone", "finished")
+        code_a_ren = _scoped("x_reg_99", "x_code_01")
+        code_b_ren = _scoped("x_reg_99", "x_code_02")
+        a_c1 = _assertion(
+            proj_idx=0, step=1, entity=ek, valid_time=t0,
+            payload=_world_occ({"mechanism": "Publisher", "party": _scoped("p", "s"), "quantity": _scoped("p", "st"), "reported": {"kind": "Code", "code": code_a}, "revises": None}, t0, "c1"),
+        )
+        a_c1_ren = _assertion(
+            proj_idx=0, step=1, entity=ek, valid_time=t0,
+            payload=_world_occ({"mechanism": "Publisher", "party": _scoped("p2", "s2"), "quantity": _scoped("p2", "st2"), "reported": {"kind": "Code", "code": code_a_ren}, "revises": None}, t0, "c1r"),
+        )
+        a_c2_chg = _assertion(
+            proj_idx=1, step=2, entity=ek, valid_time=t0,
+            payload=_world_occ({"mechanism": "Publisher", "party": _scoped("p", "s"), "quantity": _scoped("p", "st"), "reported": {"kind": "Code", "code": code_b}, "revises": None}, t0, "c2"),
+        )
+        a_c2_chg_ren = _assertion(
+            proj_idx=1, step=2, entity=ek, valid_time=t0,
+            payload=_world_occ({"mechanism": "Publisher", "party": _scoped("p2", "s2"), "quantity": _scoped("p2", "st2"), "reported": {"kind": "Code", "code": code_b_ren}, "revises": None}, t0, "c2r"),
+        )
+        a_c2_same = _assertion(
+            proj_idx=1, step=2, entity=ek, valid_time=t0,
+            payload=_world_occ({"mechanism": "Publisher", "party": _scoped("p", "s"), "quantity": _scoped("p", "st"), "reported": {"kind": "Code", "code": code_a}, "revises": None}, t0, "c2s"),
+        )
+        i_c1 = extract_typed_ingress(a_c1, cov)
+        i_c1r = extract_typed_ingress(a_c1_ren, cov)
+        i_c2_chg = extract_typed_ingress(a_c2_chg, cov, prev_reported_code=i_c1.reported_code)
+        i_c2_chgr = extract_typed_ingress(a_c2_chg_ren, cov, prev_reported_code=i_c1r.reported_code)
+        i_c2_same = extract_typed_ingress(a_c2_same, cov, prev_reported_code=i_c1.reported_code)
+        self.assertEqual(float(np.max(np.abs(i_c1.tokens - i_c1r.tokens))), 0.0)
+        self.assertEqual(float(np.max(np.abs(i_c2_chg.tokens - i_c2_chgr.tokens))), 0.0)
+        self.assertGreater(float(np.max(np.abs(i_c2_chg.tokens - i_c2_same.tokens))), 1.0)
+
+        # Reported::Instant bridged clock-shift invariance (+ future vs past separation!)
+        clk_a = _clock_exact("pub", "clk_a")
+        clk_b = _clock_exact("pub", "clk_b")
+        shift = 777_000_000_000
+        bridges = [{"from_clock": clk_a, "to_clock": clk_b, "min_offset_ns": shift, "max_offset_ns": shift, "evidence_seqs": [1]}]
+        t_ref_a = _instant(clk_a, 10_000_000_000)
+        t_ref_b = _instant(clk_b, 10_000_000_000 + shift)
+        t_fut_a = _instant(clk_a, 40_000_000_000)
+        t_fut_b = _instant(clk_b, 40_000_000_000 + shift)
+        t_past_a = _instant(clk_a, 1_000_000_000)
+        a_ifut_same = _assertion(proj_idx=0, step=1, entity=ek, valid_time=t_ref_a, payload=_world_occ({"mechanism": "Publisher", "party": _scoped("p", "s"), "quantity": _scoped("p", "t"), "reported": {"kind": "Instant", "at": t_fut_a}, "revises": None}, t_ref_a, "i1"))
+        a_ifut_bridged = _assertion(proj_idx=0, step=1, entity=ek, valid_time=t_ref_b, payload=_world_occ({"mechanism": "Publisher", "party": _scoped("p", "s"), "quantity": _scoped("p", "t"), "reported": {"kind": "Instant", "at": t_fut_a}, "revises": None}, t_ref_b, "i2"))
+        a_ifut_shifted = _assertion(proj_idx=0, step=1, entity=ek, valid_time=t_ref_b, payload=_world_occ({"mechanism": "Publisher", "party": _scoped("p", "s"), "quantity": _scoped("p", "t"), "reported": {"kind": "Instant", "at": t_fut_b}, "revises": None}, t_ref_b, "i3"))
+        a_ipast = _assertion(proj_idx=0, step=1, entity=ek, valid_time=t_ref_a, payload=_world_occ({"mechanism": "Publisher", "party": _scoped("p", "s"), "quantity": _scoped("p", "t"), "reported": {"kind": "Instant", "at": t_past_a}, "revises": None}, t_ref_a, "i4"))
+        i_fs = extract_typed_ingress(a_ifut_same, cov, clock_bridges=bridges)
+        i_fb = extract_typed_ingress(a_ifut_bridged, cov, clock_bridges=bridges)
+        i_fsh = extract_typed_ingress(a_ifut_shifted, cov, clock_bridges=bridges)
+        i_pa = extract_typed_ingress(a_ipast, cov, clock_bridges=bridges)
+        self.assertEqual(float(np.max(np.abs(i_fs.tokens - i_fb.tokens))), 0.0)
+        self.assertEqual(float(np.max(np.abs(i_fs.tokens - i_fsh.tokens))), 0.0)
+        self.assertGreater(float(i_fs.tokens[0]), 0.0)
+        self.assertLess(float(i_pa.tokens[0]), 0.0)
+
+        # LevelNow vs signed LevelChange vs RowInserted vs Venue::Attestation vs Trade(unsaid vs empty legs) vs UndescribedFrame!
+        a_lnow = _assertion(proj_idx=0, step=1, entity=ek, valid_time=t0, payload=_world_occ({"mechanism": "Venue", "listing": _scoped("v", "m"), "entry": {"kind": "LevelNow", "protocol": _scoped("v", "clob"), "side": "Buy", "price": "50/100", "qty": "10/1"}}, t0, "ln"))
+        a_lchg = _assertion(proj_idx=0, step=1, entity=ek, valid_time=t0, payload=_world_occ({"mechanism": "Venue", "listing": _scoped("v", "m"), "entry": {"kind": "LevelChange", "protocol": _scoped("v", "clob"), "side": "Buy", "price": "50/100", "by": "-10/1"}}, t0, "lc"))
+        a_rins = _assertion(proj_idx=0, step=1, entity=ek, valid_time=t0, payload=_world_occ({"mechanism": "Venue", "listing": _scoped("v", "m"), "entry": {"kind": "RowInserted", "protocol": _scoped("v", "l2"), "side": "Buy", "position": "0", "price": "50/100", "qty": "10/1"}}, t0, "ri"))
+        a_vatt = _assertion(proj_idx=0, step=1, entity=ek, valid_time=t0, payload=_world_occ({"mechanism": "Venue", "listing": _scoped("v", "m"), "entry": {"kind": "Attestation", "projection": _scoped("v", "volume"), "value": "5000/1"}}, t0, "va"))
+        a_tr_unsaid = _assertion(proj_idx=0, step=1, entity=ek, valid_time=t0, payload=_world_occ({"mechanism": "Venue", "listing": _scoped("v", "m"), "entry": {"kind": "Trade", "protocol": _scoped("v", "clob"), "trade_id": _scoped("v", "t1"), "aggressor_side": "Buy", "price": "50/100", "qty": "5/1", "legs": None}}, t0, "tu"))
+        a_tr_empty = _assertion(proj_idx=0, step=1, entity=ek, valid_time=t0, payload=_world_occ({"mechanism": "Venue", "listing": _scoped("v", "m"), "entry": {"kind": "Trade", "protocol": _scoped("v", "clob"), "trade_id": _scoped("v", "t2"), "aggressor_side": "Buy", "price": "50/100", "qty": "5/1", "legs": []}}, t0, "te"))
+        a_undesc = _assertion(proj_idx=0, step=1, entity=ek, valid_time=t0, payload={"family": "Protocol", "observation": {"kind": "UndescribedFrame", "origin": "kalshi", "channel": "ws/v2:trade", "of": "Row(0)", "place": "price"}})
+        self.assertGreater(float(np.max(np.abs(extract_typed_ingress(a_lnow, cov).tokens - extract_typed_ingress(a_lchg, cov).tokens))), 0.5)
+        self.assertGreater(float(np.max(np.abs(extract_typed_ingress(a_rins, cov).tokens - extract_typed_ingress(a_lnow, cov).tokens))), 0.2)
+        self.assertIsNone(extract_typed_ingress(a_vatt, cov).quoted_mid)
+        self.assertGreater(float(np.max(np.abs(extract_typed_ingress(a_tr_unsaid, cov).tokens - extract_typed_ingress(a_tr_empty, cov).tokens))), 0.5)
+        self.assertEqual(float(extract_typed_ingress(a_undesc, cov).prov_vec[9]), -1.0)
 
     def test_catastrophic_tail_exercise_entries_and_minute_one_leg_incidence_ablation(self) -> None:
         """Prove real OOS learning & counterfactual ablation on BOTH brand-new v5 mechanisms:
@@ -1917,16 +1991,20 @@ class CentreCanonicalV5Tests(unittest.TestCase):
                                 proj_idx=proj_idx, step=cut_n, entity=leg_a_ek,
                                 valid_time=_instant(clk, base_ns + 5_000_000_000),
                                 payload=_world_occ({
-                                    "mechanism": "Publisher", "source": _scoped("exch", "pub"),
-                                    "quantity": _scoped("exch", leg_a_code), "value": px_a, "unit": usd, "revises": None,
+                                    "mechanism": "Publisher", "party": _scoped("exch", "pub"),
+                                    "quantity": _scoped("exch", leg_a_code),
+                                    "reported": {"kind": "Number", "value": px_a, "unit": usd},
+                                    "revises": None,
                                 }, _instant(clk, base_ns + 5_000_000_000), f"la-{ep}"),
                             ),
                             _assertion(
                                 proj_idx=proj_idx + 1, step=cut_n, entity=leg_b_ek,
                                 valid_time=_instant(clk, base_ns + 5_100_000_000),
                                 payload=_world_occ({
-                                    "mechanism": "Publisher", "source": _scoped("exch", "pub"),
-                                    "quantity": _scoped("exch", leg_b_code), "value": px_b, "unit": usd, "revises": None,
+                                    "mechanism": "Publisher", "party": _scoped("exch", "pub"),
+                                    "quantity": _scoped("exch", leg_b_code),
+                                    "reported": {"kind": "Number", "value": px_b, "unit": usd},
+                                    "revises": None,
                                 }, _instant(clk, base_ns + 5_100_000_000), f"lb-{ep}"),
                             ),
                             # Brand-new ZERO-PRINT combo constituted purely via `Parties::Begun.spec.legs`!

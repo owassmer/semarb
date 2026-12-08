@@ -18,14 +18,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use dataset::clock::{compare_instants, ClockBridge, ClockInstant, TemporalOrder};
 use dataset::evaluator::{PermittedCoverageSummary, ProvenanceStratum};
 use dataset::num_util::{int_sub, q_div};
-use dataset::objects::EntityKey;
+use dataset::objects::{EntityKey, OpaqueScopedKey};
 use dataset::permission::InformationTerm;
+use dataset::Digest;
 use exact::num::{Int, Mag, Sign, Q};
 use reading::passage::{
     PayloadStore, SourceBindingMap, SourceStatus, SourceVersionBinding, WriterScopedSourceId,
 };
 use sha2::{Digest as _, Sha256};
-use tape::record::Digest;
 
 use crate::bundle::ArchSpec;
 use crate::math::{f32_to_exact_q, i128_to_f32, l2_distance};
@@ -158,6 +158,9 @@ pub struct SubjectFilterState {
     pub uncertainty_var: Vec<f32>,
     pub last_instant: Option<ClockInstant>,
     pub last_quoted_mid: Option<f32>,
+    /// Last opaque publisher status code (`Reported::Code`) seen for this entity, used strictly
+    /// for Gate §6.4 bijection-invariant `code_changed` detection (zero raw bytes in features!).
+    pub last_reported_code: Option<OpaqueScopedKey>,
     pub initialized_from_meaning: bool,
     pub update_count: u64,
 }

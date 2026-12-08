@@ -18,7 +18,7 @@ pub mod tail;
 use std::fmt;
 
 use dataset::DatasetError;
-use tape::record::Digest;
+use dataset::Digest;
 
 /// Positive MECE refusals surfaced by System One (`rust/reading`).
 #[derive(Debug, Clone, PartialEq, Eq)]

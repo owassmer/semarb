@@ -1,9 +1,12 @@
 # Everything that runs: one workspace, one configuration. A member builds against the `exact` of
 # this tree, and the workspace builds whole at every commit.
 #
-# `dataset`, `reading`, `latent` and `desk` are in the tree and are not members: they are
-# written against `exact` as it was at c9ace17. Each is a member again in the commit where it
-# builds on the kernel here.
+# `dataset`, `reading` and `latent` are members again: each builds on the kernel here, passes
+# its tests, and has the edges the gate's table gives it.
+#
+# `desk` is in the tree and is not a member. It builds on the kernel here, and one of its
+# tests fails: `all_registered_grammars_project_real_archived_venue_fixtures`, in
+# tests/venue_grammars.rs. It is a member again in the commit where its tests pass.
 [workspace]
 resolver = "2"
 members = [
@@ -11,6 +14,9 @@ members = [
     "tape",
     "wire",
     "codec",
+    "dataset",
+    "reading",
+    "latent",
     "proposer",
     "xtask",
 ]

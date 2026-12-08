@@ -1,9 +1,11 @@
-# The Centre (`rust/latent`): learned canonical realization Z* = W / ~_{Q,T}.
+# The latent space's native runtime: the desk's own learned state, with the desk's own weights
+# (`docs/NORTH_STAR_AND_REALITY.md`, section 2). `model/` trains those weights on MLX and
+# exports them as a bundle; this crate runs them, and the parity test holds the two to one
+# model.
 #
-# Realizes all 6 pillars of `lean/SemArb/Realization/Latent.lean` (605 lines) and
-# `docs/NORTH_STAR_AND_REALITY.md` §2 in pure `#![forbid(unsafe_code)]` Rust with
-# exact tensor-for-tensor parity against `model/` (`mlx` Metal GPU autodiff + pretrained
-# semantic backbones `bge-small-en-v1.5` ONNX CoreML / `bison-1` / Gemma 4 31B).
+# The crate graph (kernel spec, section 5): what this crate reads, it reads through `dataset`
+# and `reading`. It depends on neither the tape nor a codec, so it cannot read a record or a
+# frame. A bundle's manifest is JSON, read with `serde_json`. The tests write a tape to read.
 [package]
 name = "latent"
 version.workspace = true
@@ -11,11 +13,14 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-codec = { path = "../codec" }
 dataset = { path = "../dataset" }
 exact = { path = "../exact" }
 reading = { path = "../reading" }
+serde_json = "1"
 sha2 = "0.10"
+
+[dev-dependencies]
+codec = { path = "../codec" }
 tape = { path = "../tape" }
 
 [lints]

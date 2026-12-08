@@ -7,7 +7,7 @@ similarity proxies, Gate §6.4 renaming & unit-rescaling equivariance by constru
   `exact::history::Written` mechanisms (`Publisher`, `Power`, `Venue`, `Rail`, `Keeper`, `Issuer`,
   `Parties`), `ProtocolObservation`, and `DeskReaderRecord` with **batched Metal GPU window
   kernels** matching single-event Rust bit-for-formula (`< 1e-5`):
-  - `enc.venue_book` (`[d_z, 7]`): unbounded L2 `BookSnapshot`/`BookDelta`/`Trade` + multi-leg deliveries
+  - `enc.venue_book` (`[d_z, 7]`): unbounded L2 `BookSnapshot`/`LevelNow`/`LevelChange`/`Row*`/`Trade`/`Attestation` + multi-leg deliveries
   - `enc.venue_flow` (`[d_z, 8]`): `Fill`, `InterestStep` RFQ firehose, `Refusal`, `ListingTerms`
   - `enc.power` (`[d_z, 16]`): ALL 7 `ExerciseEntry` variants + `FixBasis` + trivalent `preliminary` + `revises` + `UnitSpec`
   - `enc.publisher` (`[d_z, 10]`): `ReportEntry` via exact `UnitSpec::quantity` + signed innovation + relative return + `revises` + 5-dim renaming-invariant `Shape`

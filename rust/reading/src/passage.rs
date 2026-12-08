@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 
 use dataset::clock::{ClockId, ClockInstant};
 use dataset::num_util::{hash_int, hash_precision};
+use dataset::Digest;
 use sha2::{Digest as _, Sha256};
-use tape::record::Digest;
 
 use crate::ReadingError;
 

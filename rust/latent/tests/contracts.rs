@@ -28,12 +28,12 @@ use codec::json::{parse_value, JsonValue};
 use dataset::clock::{precision_ms, precision_ns, ClockBridge, ClockId, ClockInstant};
 use dataset::coverage::CoverageClaimId;
 use dataset::evaluator::{
-    AssertionForce, AssertionPayload, DeskReaderRecord, EstablishedAssertion,
+    AssertionForce, AssertionPayload, DeskReaderRecord, EntryOrigin, EstablishedAssertion,
     EvaluatedPermittedQuery, PermittedAssertion, PermittedAssertionView, PermittedCensoring,
     PermittedCoverageSummary, PermittedFinality, PermittedSupport, PosingProposal, PosingRule,
-    ProvenanceStratum, RawRecordEvaluator, RestrictedAssessor, ViewAttribution,
+    ProvenanceStratum, RawRecordEvaluator, RecordEvaluation, RestrictedAssessor, ViewAttribution,
 };
-use dataset::fold::Fold;
+use dataset::fold::{Fold, PermittedTapeExporter};
 use dataset::num_util::{int_from_i64, q_ratio_i128, q_to_ratio_string};
 use dataset::objects::{
     AnswerType, AnswerValue, EntityKey, EntityKind, OpenPremise, PosingId, Query, QueryId,
@@ -42,7 +42,15 @@ use dataset::objects::{
 use dataset::permission::InformationTerm;
 use dataset::scoring::verify_pinsker_outer_radius;
 use dataset::DatasetError;
-use exact::num::Q;
+use exact::description::{
+    CodeSlot, Description, FlagAt, FlagSlot, Group, KeyAt, LegSlots, Legs, Measure, ParamSlot,
+    ReportTemplate, SideSlot, Template, ValueSlot, VenueTemplate,
+};
+use exact::establish::Given;
+use exact::history::Side;
+use exact::num::{PosMag, PosQ, Q};
+use exact::opt::Opt;
+use exact::tree::Node as TreeNode;
 use latent::bridge::CorpusClosureBridge;
 use latent::bundle::{
     digest_hex, ArchSpec, AuthorizedActivation, WeightBundle, ARCHITECTURE_VERSION,
@@ -62,6 +70,7 @@ use reading::client::RecordedModelReply;
 use reading::closure::IncomingPushCoverage;
 use reading::passage::{SourceStatus, SourceVersionBinding, WriterScopedSourceId};
 use reading::tail::{OmittedInfluenceCertificate, OmittedInfluenceEvent, ProvenanceAtom};
+use tape::directory::Appender;
 use tape::record::{
     Carried, Cut, Digest, Frame, Identity, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What,
 };
@@ -138,10 +147,10 @@ impl RawRecordEvaluator for LatentTestEval {
         _run: Option<&Run>,
         _stream: Option<&Opened>,
         _cut_after: Cut,
-    ) -> Result<Vec<EstablishedAssertion>, DatasetError> {
+    ) -> Result<RecordEvaluation, DatasetError> {
         match self.items.get(&record.seq.0) {
-            Some(a) => Ok(vec![a.clone()]),
-            None => Ok(Vec::new()),
+            Some(a) => Ok(RecordEvaluation::What(vec![a.clone()])),
+            None => Ok(RecordEvaluation::What(Vec::new())),
         }
     }
 }
@@ -265,14 +274,17 @@ fn seal_assertions_via_fold(
             seq,
             EstablishedAssertion {
                 record_seq: Seq(seq),
-                view: ViewAttribution {
-                    force,
-                    usable_from_cut: Seq(seq + 1),
+                origin: EntryOrigin {
                     valid_time,
                     row_id: format!("row_{seq}"),
                     row_version: "v5".to_owned(),
                     stratum,
                     lineage: vec!["test".to_owned()],
+                    party: None,
+                },
+                view: ViewAttribution {
+                    force,
+                    usable_from_cut: Seq(seq + 1),
                     releases_condition: None,
                 },
                 entity,
@@ -1413,14 +1425,17 @@ fn recurrent_reasoner_film_cegis_permutation_equivariance_and_governed_enclosure
                 2,
                 EstablishedAssertion {
                     record_seq: Seq(2),
-                    view: ViewAttribution {
-                        force: AssertionForce::Constitutive,
-                        usable_from_cut: Seq(3),
+                    origin: EntryOrigin {
                         valid_time: None,
                         row_id: "px".to_owned(),
                         row_version: "v5".to_owned(),
                         stratum: ProvenanceStratum::RecordObs,
                         lineage: vec!["kalshi".to_owned()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force: AssertionForce::Constitutive,
+                        usable_from_cut: Seq(3),
                         releases_condition: None,
                     },
                     entity: sa.clone(),
@@ -1439,14 +1454,17 @@ fn recurrent_reasoner_film_cegis_permutation_equivariance_and_governed_enclosure
                 3,
                 EstablishedAssertion {
                     record_seq: Seq(3),
-                    view: ViewAttribution {
-                        force: AssertionForce::Constitutive,
-                        usable_from_cut: Seq(4),
+                    origin: EntryOrigin {
                         valid_time: None,
                         row_id: "settle".to_owned(),
                         row_version: "v5".to_owned(),
                         stratum: ProvenanceStratum::RecordObs,
                         lineage: vec!["kalshi".to_owned()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force: AssertionForce::Constitutive,
+                        usable_from_cut: Seq(4),
                         releases_condition: None,
                     },
                     entity: sa.clone(),
@@ -1859,5 +1877,495 @@ fn verify_exported_mlx_bundle_parity_if_present() {
     assert!(
         (combo_p - exp_combo_p).abs() < 1e-4,
         "2-leg combo_m1_p Rust ({combo_p}) != MLX ({exp_combo_p})"
+    );
+}
+
+// =================================================================================================
+// 9. Entries the kernel made, through a real tape, the fold and the engine: one for every line
+//    of the kernel's tables of entries, and a frame that is not as described. Then, on such
+//    entries, the state is the same under a renaming and a change of unit (Gate §6.4), and
+//    differs where the economics do.
+// =================================================================================================
+
+#[path = "../../dataset/tests/support/entries.rs"]
+mod entries;
+
+use entries::{
+    a_frame_not_as_described, always, amount_of, as_described, at_instant, epoch_seconds, flag,
+    group, key, key_at, list, n_array, n_flag, n_number, n_object, n_text, number, number_scaled,
+    object, output, seconds_at, six_mechanisms, stated, the_number, unit_of,
+};
+
+/// What this test's evaluator says of a record: the entry it established, or the reading and
+/// the place where its frame was not as described.
+type Evaluated = Result<Given, (String, String)>;
+
+struct GivenSeqEvaluator {
+    items: BTreeMap<u64, Evaluated>,
+}
+
+impl RawRecordEvaluator for GivenSeqEvaluator {
+    fn version_digest(&self) -> Digest {
+        Digest::of(b"latent-live-kernel-eval-v5")
+    }
+
+    fn evaluate_record(
+        &self,
+        record: &Record,
+        _run: Option<&Run>,
+        stream: Option<&Opened>,
+        cut_after: Cut,
+    ) -> Result<RecordEvaluation, DatasetError> {
+        let Some(item) = self.items.get(&record.seq.0) else {
+            return Ok(RecordEvaluation::What(Vec::new()));
+        };
+        match item {
+            Ok(given) => {
+                let valid_time = match &given.valid {
+                    Opt::Some { value } => Some(ClockInstant::from_utc(value)),
+                    Opt::None => None,
+                };
+                let lineage = match stream {
+                    Some(o) => vec![o.origin.clone(), o.channel.clone()],
+                    None => vec!["kernel".to_owned()],
+                };
+                Ok(RecordEvaluation::What(vec![
+                    EstablishedAssertion::from_world_occurrence(
+                        record.seq,
+                        EntryOrigin {
+                            valid_time,
+                            row_id: "kernel.live".to_owned(),
+                            row_version: "a test's row".to_owned(),
+                            stratum: ProvenanceStratum::RecordObs,
+                            lineage,
+                            party: None,
+                        },
+                        ViewAttribution {
+                            force: AssertionForce::Constitutive,
+                            usable_from_cut: cut_after.next,
+                            releases_condition: None,
+                        },
+                        given.occurrence.clone(),
+                        None,
+                    ),
+                ]))
+            }
+            Err((of, place)) => Ok(RecordEvaluation::NotAsDescribed {
+                of: of.clone(),
+                place: place.clone(),
+            }),
+        }
+    }
+}
+
+fn run_given_sequence_through_tape_and_engine(
+    engine: &LatentEngine,
+    givens: Vec<Evaluated>,
+    tag: &str,
+) -> LatentState {
+    let dir = std::env::temp_dir().join(format!(
+        "semarb_latent_live_kernel_{tag}_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let mut app = Appender::open(&dir, 3, 1 << 20).expect("open appender");
+    let st = |s: u64| Stamp {
+        wall_ns: s * 1_000_000_000,
+        monotonic_ns: s * 1_000,
+    };
+    let s0 = app
+        .append(
+            st(10),
+            &What::Began(Run {
+                process: 42,
+                monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
+                identity: Identity::AtReceipt {
+                    host: "h".to_owned(),
+                    boot: "b".to_owned(),
+                    binary: Digest::of(b"bin"),
+                },
+            }),
+        )
+        .expect("began");
+    let s1 = app
+        .append(
+            st(11),
+            &What::Opened(Opened {
+                run: RunId(s0),
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2:live".to_owned(),
+                carried: Carried::Connection {
+                    transport: "wss".to_owned(),
+                    endpoint: "wss://kalshi.test/v2".to_owned(),
+                },
+            }),
+        )
+        .expect("opened");
+    let mut map = BTreeMap::new();
+    for (idx, item) in givens.into_iter().enumerate() {
+        let t = 12 + u64::try_from(idx).expect("fits u64");
+        let seq = app
+            .append(
+                st(t),
+                &What::Received {
+                    stream: StreamId(s1),
+                    frame: Frame {
+                        kind: 1,
+                        bytes: format!("rec-{idx}").into_bytes(),
+                    },
+                },
+            )
+            .expect("append");
+        map.insert(seq.0, item);
+    }
+    let _ = app.mark(st(1000)).expect("mark");
+    drop(app);
+
+    let eval = GivenSeqEvaluator { items: map };
+    let fold = Fold::unrestricted(&eval, &SimpleAssessor, &SimplePosingRule);
+    let mut exporter = PermittedTapeExporter::open(fold, &dir);
+    let mut state = LatentState::empty(engine.bundle().spec(), InformationTerm::Unrestricted)
+        .expect("empty state");
+    while let Some(batch) = exporter.next_transition().expect("step") {
+        engine
+            .step_view_delta(&mut state, &batch)
+            .expect("engine step");
+    }
+    let _ = fs::remove_dir_all(&dir);
+    state
+}
+
+fn single_subject_latent(state: &LatentState) -> Vec<f32> {
+    assert_eq!(
+        state.streams.subjects.len(),
+        1,
+        "expected exactly one subject in single-entity control"
+    );
+    state
+        .streams
+        .subjects
+        .values()
+        .next()
+        .expect("one subject")
+        .latent
+        .clone()
+}
+
+/// The one entry a frame establishes under a description that gives one.
+fn the_one(described: Description, frame: &TreeNode) -> Given {
+    let mut made = as_described(described, frame);
+    assert_eq!(made.len(), 1, "the description gives one entry");
+    made.pop().expect("one entry")
+}
+
+/// A publisher's report of a number: an amount of an asset, written at a scale, valid at an
+/// instant of a clock. Every name in it is the caller's.
+fn a_reported_amount(
+    party: &str,
+    quantity: &str,
+    asset: &str,
+    clock: &str,
+    written: &str,
+    scale: PosQ,
+) -> Given {
+    let described = Description {
+        message: Group {
+            shape: object(vec![
+                always("id", key("id")),
+                always(
+                    "px",
+                    number_scaled(amount_of(stated("asset", asset)), scale),
+                ),
+                always("ts", epoch_seconds()),
+            ]),
+            instants: vec![seconds_at(clock, 1)],
+        },
+        outputs: vec![output(
+            "k",
+            0,
+            at_instant(0),
+            Template::Publisher {
+                party: stated("party", party),
+                quantity: stated("qty", quantity),
+                entry: ReportTemplate::Number {
+                    value: the_number(0, 0),
+                    in_unit: unit_of(stated("asset", asset)),
+                    revises: Opt::None,
+                },
+            },
+        )],
+    };
+    the_one(
+        described,
+        &n_object(vec![
+            ("id", n_text("x")),
+            ("px", n_text(written)),
+            ("ts", n_number("1798070400")),
+        ]),
+    )
+}
+
+/// A publisher's report of one of its own codes, in a registry of the caller's.
+fn a_reported_code(party: &str, registry: &str, reported: &str) -> Given {
+    let described = Description {
+        message: group(object(vec![
+            always("id", key("id")),
+            always("st", key(registry)),
+        ])),
+        outputs: vec![output(
+            "k",
+            0,
+            Opt::None,
+            Template::Publisher {
+                party: stated("party", party),
+                quantity: stated("qty", "status"),
+                entry: ReportTemplate::Code {
+                    code: CodeSlot::At {
+                        key: KeyAt { out: 0, at: 1 },
+                    },
+                    revises: Opt::None,
+                },
+            },
+        )],
+    };
+    the_one(
+        described,
+        &n_object(vec![("id", n_text("c")), ("st", n_text(reported))]),
+    )
+}
+
+/// A trade printed with an empty list of legs, which the row reads as the trade's legs
+/// (so they are said, and are none) or does not read (so they are not said).
+fn a_trade(legs_are_read: bool) -> Given {
+    let leg = group(object(vec![
+        always("inst", key("asset")),
+        always("sq", number(amount_of(key_at(0, 0)))),
+    ]));
+    let legs = if legs_are_read {
+        Opt::Some {
+            value: Legs {
+                list: 0,
+                each: LegSlots {
+                    instrument: key_at(0, 0),
+                    signed_qty: the_number(0, 0),
+                    price: Opt::None,
+                },
+            },
+        }
+    } else {
+        Opt::None
+    };
+    let described = Description {
+        message: group(object(vec![
+            always("mkt", key("mkt")),
+            always("tid", key("tid")),
+            always("px", number(Measure::SubjectPrice)),
+            always("qty", number(Measure::SubjectQuantity)),
+            always("legs", list(leg)),
+        ])),
+        outputs: vec![output(
+            "tr",
+            1,
+            Opt::None,
+            Template::Venue {
+                listing: key_at(0, 0),
+                entry: VenueTemplate::Trade {
+                    protocol: stated("proto", "clob"),
+                    trade_id: CodeSlot::At {
+                        key: KeyAt { out: 0, at: 1 },
+                    },
+                    aggressor_side: SideSlot::Stated { side: Side::Buy },
+                    price: the_number(0, 0),
+                    qty: the_number(0, 1),
+                    legs,
+                },
+            },
+        )],
+    };
+    the_one(
+        described,
+        &n_object(vec![
+            ("mkt", n_text("M")),
+            ("tid", n_text("T")),
+            ("px", n_text("0.50")),
+            ("qty", n_text("10")),
+            ("legs", n_array(Vec::new())),
+        ]),
+    )
+}
+
+/// A listing's terms: whether its outcomes exclude one another, as the frame's flag says.
+fn terms_with_exclusive(said: bool) -> Given {
+    let described = Description {
+        message: group(object(vec![
+            always("mkt", key("mkt")),
+            always("ex", flag()),
+        ])),
+        outputs: vec![output(
+            "lt",
+            0,
+            Opt::None,
+            Template::Venue {
+                listing: key_at(0, 0),
+                entry: VenueTemplate::ListingTerms {
+                    params: vec![ParamSlot {
+                        quantity: stated("term", "exclusive"),
+                        value: ValueSlot::Flag {
+                            flag: FlagSlot::At {
+                                flag: FlagAt { out: 0, at: 0 },
+                            },
+                        },
+                    }],
+                    trading_state: Opt::None,
+                },
+            },
+        )],
+    };
+    the_one(
+        described,
+        &n_object(vec![("mkt", n_text("M")), ("ex", n_flag(said))]),
+    )
+}
+
+#[test]
+fn entries_the_kernel_made_drive_the_engine_and_the_state_keeps_the_gauge() {
+    let spec = small_spec();
+    let bundle = WeightBundle::deterministic_init(
+        spec,
+        "v5-live-kernel-rust",
+        Digest::of(b"eval-live"),
+        InformationTerm::Unrestricted,
+        Digest::of(b"train-live"),
+        20261207,
+    )
+    .expect("bundle");
+    let engine = LatentEngine::for_off_path_evaluation(bundle);
+    let latent_of = |entries: Vec<Given>, tag: &str| {
+        single_subject_latent(&run_given_sequence_through_tape_and_engine(
+            &engine,
+            entries.into_iter().map(Ok).collect(),
+            tag,
+        ))
+    };
+
+    // 1. One entry for every line of the kernel's tables of entries, and a frame that is not as
+    //    described, through the appender, the fold and `LatentEngine::step_view_delta`.
+    let mut all: Vec<Evaluated> = Vec::new();
+    for (_, entry) in six_mechanisms() {
+        all.push(Ok(entry));
+    }
+    all.push(Err((
+        "Row(0)".to_owned(),
+        format!("depth {}", a_frame_not_as_described()),
+    )));
+    let full_state = run_given_sequence_through_tape_and_engine(&engine, all, "six_mech");
+    assert!(
+        full_state.streams.subjects.len() >= 8,
+        "the six mechanisms' entries are of at least 8 distinct subjects of the state"
+    );
+    assert!(
+        full_state
+            .active_coverage
+            .streams
+            .iter()
+            .any(|s| s.undescribed_frames == 1),
+        "a frame not as described is one undescribed frame of its stream's coverage"
+    );
+
+    // 2. Gate §6.4 on entries the kernel made.
+    // (a) $0.53 written in dollars, and 53 written in cents with every name changed, are one
+    //     state. 53 written in dollars is another.
+    let cents = PosQ::unit_fraction(PosMag::from_u64(100).expect("a hundred is not zero"));
+    let z_dollars = latent_of(
+        vec![a_reported_amount(
+            "cb",
+            "BTC",
+            "USD",
+            "utc",
+            "0.53",
+            PosQ::one(),
+        )],
+        "unit_usd",
+    );
+    let z_cents_renamed = latent_of(
+        vec![a_reported_amount(
+            "renamed_p",
+            "renamed_q",
+            "renamed_a",
+            "renamed_c",
+            "53",
+            cents,
+        )],
+        "unit_cents_ren",
+    );
+    let z_other_amount = latent_of(
+        vec![a_reported_amount(
+            "cb",
+            "BTC",
+            "USD",
+            "utc",
+            "53",
+            PosQ::one(),
+        )],
+        "unit_wrong",
+    );
+    assert_eq!(
+        l2_distance(&z_dollars, &z_cents_renamed).expect("l2"),
+        0.0,
+        "$0.53 and a renamed 53 cents are not one state"
+    );
+    assert!(
+        l2_distance(&z_dollars, &z_other_amount).expect("l2") > 1e-3,
+        "$0.53 and $53.00 are one state"
+    );
+
+    // (b) A reported code that changes is one state under a renaming of the codes, and another
+    //     state than the same code reported twice.
+    let z_code_changed = latent_of(
+        vec![
+            a_reported_code("ms", "regA", "scheduled"),
+            a_reported_code("ms", "regA", "finished"),
+        ],
+        "code_chg",
+    );
+    let z_code_changed_renamed = latent_of(
+        vec![
+            a_reported_code("ms_bijected", "regZ", "opaque_01"),
+            a_reported_code("ms_bijected", "regZ", "opaque_02"),
+        ],
+        "code_chg_ren",
+    );
+    let z_code_repeated = latent_of(
+        vec![
+            a_reported_code("ms", "regA", "scheduled"),
+            a_reported_code("ms", "regA", "scheduled"),
+        ],
+        "code_same",
+    );
+    assert_eq!(
+        l2_distance(&z_code_changed, &z_code_changed_renamed).expect("l2"),
+        0.0,
+        "a change of code and the same change under renamed codes are not one state"
+    );
+    assert!(
+        l2_distance(&z_code_changed, &z_code_repeated).expect("l2") > 1e-3,
+        "a change of code and a code repeated are one state"
+    );
+
+    // (c) A trade whose legs were not said is another state than one whose legs are said to be
+    //     none, and a listing whose outcomes exclude one another is another than one whose do
+    //     not.
+    let z_legs_not_said = latent_of(vec![a_trade(false)], "tr_unsaid");
+    let z_legs_said_none = latent_of(vec![a_trade(true)], "tr_empty");
+    assert!(
+        l2_distance(&z_legs_not_said, &z_legs_said_none).expect("l2") > 1e-3,
+        "a trade's legs not said and its legs said to be none are one state"
+    );
+    let z_exclusive = latent_of(vec![terms_with_exclusive(true)], "flag_t");
+    let z_not_exclusive = latent_of(vec![terms_with_exclusive(false)], "flag_f");
+    assert!(
+        l2_distance(&z_exclusive, &z_not_exclusive).expect("l2") > 1e-3,
+        "a flag that is true and one that is false are one state"
     );
 }

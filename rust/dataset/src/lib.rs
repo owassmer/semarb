@@ -34,7 +34,10 @@ pub mod scoring;
 
 use std::fmt;
 
-use tape::record::{Cut, Seq};
+/// A prefix of the tape, a record's position on it, and a digest, as the tape names them, for
+/// the crates that read the permitted view. Those crates do not depend on the tape (kernel
+/// spec, section 5), so with these they can hold a cut and cannot read a record.
+pub use tape::record::{Cut, Digest, Seq};
 
 /// Refusals and contract violations surfaced positively by the dataset fold.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -31,17 +31,19 @@ use dataset::coverage::{
     WindowMembership, WriterCoverageBasis, TAPE_HELD_CHANNEL,
 };
 use dataset::evaluator::{
-    AssertionForce, AssertionPayload, DeskReaderRecord, EstablishedAssertion,
+    AssertionForce, AssertionPayload, DeskReaderRecord, EntryOrigin, EstablishedAssertion,
     EvaluatedPermittedQuery, PermittedAssertionView, PermittedCensoring, PermittedCoverageSummary,
     PermittedFinality, PermittedSupport, PosingProposal, PosingRule, ProtocolObservation,
-    ProvenanceStratum, RawRecordEvaluator, RestrictedAssessor, ViewAttribution,
+    ProvenanceStratum, RawRecordEvaluator, RecordEvaluation, RestrictedAssessor, ViewAttribution,
 };
 use dataset::export::ZstdBatchWriter;
 use dataset::fold::{
     assert_no_posing_erased, verify_prefix_agreement, verify_reencoding_semantic_equivalence, Fold,
+    PermittedTapeExporter,
 };
 use dataset::num_util::{
-    hash_q, int_from_i64, parse_q_ratio, q_cmp, q_ratio_i128, q_ratio_u64, q_to_ratio_string,
+    hash_occurrence, hash_q, int_from_i64, parse_q_ratio, q_cmp, q_ratio_i128, q_ratio_u64,
+    q_to_ratio_string,
 };
 use dataset::objects::{
     AnswerSupport, AnswerType, AnswerValue, Censoring, EntityKey, EntityKind, Finality, ForecastId,
@@ -61,9 +63,15 @@ use dataset::scoring::{
     TrajectoryOutcome,
 };
 use dataset::DatasetError;
+use exact::description::Measure;
+use exact::establish::Given;
+use exact::history::{VenueEntry, Written as HistoryWritten};
 use exact::instant::Precision;
 use exact::num::{Mag, PosMag, Sign, Q};
+use exact::opt::Opt;
+use exact::row::compile as compile_row;
 use sha2::{Digest as _, Sha256};
+use tape::directory::Appender;
 use tape::record::{
     Carried, Cut, Digest, Frame, Identity, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What,
 };
@@ -185,17 +193,17 @@ impl RawRecordEvaluator for KernelTestEvaluator {
         _run: Option<&Run>,
         stream: Option<&Opened>,
         cut_after: Cut,
-    ) -> Result<Vec<EstablishedAssertion>, DatasetError> {
+    ) -> Result<RecordEvaluation, DatasetError> {
         if self.fail_once.swap(false, Ordering::SeqCst) {
             return Err(DatasetError::ContractViolation {
                 detail: "injected atomic rollback refusal".to_owned(),
             });
         }
         let Some(opened) = stream else {
-            return Ok(Vec::new());
+            return Ok(RecordEvaluation::What(Vec::new()));
         };
         let What::Received { frame, .. } = &record.what else {
-            return Ok(Vec::new());
+            return Ok(RecordEvaluation::What(Vec::new()));
         };
         let text =
             std::str::from_utf8(&frame.bytes).map_err(|e| DatasetError::ContractViolation {
@@ -203,7 +211,7 @@ impl RawRecordEvaluator for KernelTestEvaluator {
             })?;
         let parts: Vec<&str> = text.split(':').collect();
         if parts.is_empty() {
-            return Ok(Vec::new());
+            return Ok(RecordEvaluation::What(Vec::new()));
         }
         let usable = cut_after.next;
         match parts[0] {
@@ -221,11 +229,9 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                     .get(5)
                     .filter(|s| !s.is_empty())
                     .map(|s| OpaqueScopedKey::from_bytes(b"kalshi", s.as_bytes()));
-                Ok(vec![EstablishedAssertion {
+                Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                     record_seq: record.seq,
-                    view: ViewAttribution {
-                        force,
-                        usable_from_cut: usable,
+                    origin: EntryOrigin {
                         valid_time: Some(ClockInstant::new(
                             clock_kalshi(),
                             int_from_i64(i64::try_from(record.at.wall_ns).expect("fits i64")),
@@ -235,6 +241,11 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                         row_version: "v5".to_owned(),
                         stratum: ProvenanceStratum::RecordObs,
                         lineage: vec![opened.origin.clone(), opened.channel.clone()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force,
+                        usable_from_cut: usable,
                         releases_condition: None,
                     },
                     entity: ek(slug),
@@ -247,7 +258,7 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                     occurrence_id: Some(occ_id),
                     revises,
                     arrival: None,
-                }])
+                }]))
             }
             // `settle:<slug>:<yes|no>:<force>[:<release_cond>]`
             "settle" => {
@@ -259,11 +270,9 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                     AssertionForce::Reportive
                 };
                 let rel = parts.get(4).map(|s| (*s).to_owned());
-                Ok(vec![EstablishedAssertion {
+                Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                     record_seq: record.seq,
-                    view: ViewAttribution {
-                        force,
-                        usable_from_cut: usable,
+                    origin: EntryOrigin {
                         valid_time: Some(ClockInstant::new(
                             clock_kalshi(),
                             int_from_i64(i64::try_from(record.at.wall_ns).expect("fits i64")),
@@ -273,6 +282,11 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                         row_version: "v5".to_owned(),
                         stratum: ProvenanceStratum::RecordObs,
                         lineage: vec![opened.origin.clone()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force,
+                        usable_from_cut: usable,
                         releases_condition: rel,
                     },
                     entity: ek(slug),
@@ -285,7 +299,7 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                     )),
                     revises: None,
                     arrival: None,
-                }])
+                }]))
             }
             // `forecast:<posing_id>:<forecast_id>:<scope>:<prob_num>/<prob_den>:<bundle_hex>`
             "forecast" => {
@@ -294,16 +308,19 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                 let scope = parts[3].to_owned();
                 let prob = parse_q_ratio(parts[4])?;
                 let dig = parse_hex_digest(parts[5]);
-                Ok(vec![EstablishedAssertion {
+                Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                     record_seq: record.seq,
-                    view: ViewAttribution {
-                        force: AssertionForce::Constitutive,
-                        usable_from_cut: usable,
+                    origin: EntryOrigin {
                         valid_time: None,
                         row_id: "desk.forecast".to_owned(),
                         row_version: "v5".to_owned(),
                         stratum: ProvenanceStratum::NormConseq,
                         lineage: vec!["desk".to_owned()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force: AssertionForce::Constitutive,
+                        usable_from_cut: usable,
                         releases_condition: None,
                     },
                     entity: EntityKey::opaque(EntityKind::Desk, b"desk", b"forecast"),
@@ -322,7 +339,7 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                     occurrence_id: None,
                     revises: None,
                     arrival: None,
-                }])
+                }]))
             }
             // `verdict:<slug>:<est|ref>:<lo>:<hi>`
             "verdict" => {
@@ -330,11 +347,9 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                 let established = parts[2] == "est";
                 let lo = parse_q_ratio(parts[3])?;
                 let hi = parse_q_ratio(parts[4])?;
-                Ok(vec![EstablishedAssertion {
+                Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                     record_seq: record.seq,
-                    view: ViewAttribution {
-                        force: AssertionForce::Constitutive,
-                        usable_from_cut: usable,
+                    origin: EntryOrigin {
                         valid_time: Some(ClockInstant::new(
                             clock_kalshi(),
                             int_from_i64(i64::try_from(record.at.wall_ns).expect("fits i64")),
@@ -344,6 +359,11 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                         row_version: "v5".to_owned(),
                         stratum: ProvenanceStratum::NormConseq,
                         lineage: vec!["exact".to_owned()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force: AssertionForce::Constitutive,
+                        usable_from_cut: usable,
                         releases_condition: None,
                     },
                     entity: ek(slug),
@@ -367,22 +387,25 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                     occurrence_id: None,
                     revises: None,
                     arrival: None,
-                }])
+                }]))
             }
             // `law_atom:<atom_id>:<num>/<den>`
             "law_atom" => {
                 let atom_id = parts[1].to_owned();
                 let bound = parse_q_ratio(parts[2])?;
-                Ok(vec![EstablishedAssertion {
+                Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                     record_seq: record.seq,
-                    view: ViewAttribution {
-                        force: AssertionForce::Constitutive,
-                        usable_from_cut: usable,
+                    origin: EntryOrigin {
                         valid_time: None,
                         row_id: "law.atom".to_owned(),
                         row_version: "v5".to_owned(),
                         stratum: ProvenanceStratum::NormConseq,
                         lineage: vec!["law_family".to_owned()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force: AssertionForce::Constitutive,
+                        usable_from_cut: usable,
                         releases_condition: None,
                     },
                     entity: EntityKey::opaque(EntityKind::Reader, b"s1", atom_id.as_bytes()),
@@ -394,7 +417,7 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                     occurrence_id: None,
                     revises: None,
                     arrival: None,
-                }])
+                }]))
             }
             // `auth:<scope>:<bundle_hex>:<force>`
             "auth" => {
@@ -405,16 +428,19 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                 } else {
                     AssertionForce::Constitutive
                 };
-                Ok(vec![EstablishedAssertion {
+                Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                     record_seq: record.seq,
-                    view: ViewAttribution {
-                        force,
-                        usable_from_cut: usable,
+                    origin: EntryOrigin {
                         valid_time: None,
                         row_id: "desk.auth".to_owned(),
                         row_version: "v5".to_owned(),
                         stratum: ProvenanceStratum::CorpusDecl,
                         lineage: vec!["desk".to_owned()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force,
+                        usable_from_cut: usable,
                         releases_condition: None,
                     },
                     entity: EntityKey::opaque(EntityKind::Desk, b"desk", b"auth"),
@@ -428,19 +454,22 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                     occurrence_id: None,
                     revises: None,
                     arrival: None,
-                }])
+                }]))
             }
             // `notice:<code>:<detail>`
-            "notice" => Ok(vec![EstablishedAssertion {
+            "notice" => Ok(RecordEvaluation::What(vec![EstablishedAssertion {
                 record_seq: record.seq,
-                view: ViewAttribution {
-                    force: AssertionForce::Constitutive,
-                    usable_from_cut: usable,
+                origin: EntryOrigin {
                     valid_time: None,
                     row_id: "proto.notice".to_owned(),
                     row_version: "v5".to_owned(),
                     stratum: ProvenanceStratum::RecordObs,
                     lineage: vec![opened.origin.clone()],
+                    party: None,
+                },
+                view: ViewAttribution {
+                    force: AssertionForce::Constitutive,
+                    usable_from_cut: usable,
                     releases_condition: None,
                 },
                 entity: EntityKey::opaque(EntityKind::Desk, b"proto", b"ws"),
@@ -451,8 +480,12 @@ impl RawRecordEvaluator for KernelTestEvaluator {
                 occurrence_id: None,
                 revises: None,
                 arrival: None,
-            }]),
-            _ => Ok(Vec::new()),
+            }])),
+            "undescribed" => Ok(RecordEvaluation::NotAsDescribed {
+                of: parts[1].to_owned(),
+                place: parts[2].to_owned(),
+            }),
+            _ => Ok(RecordEvaluation::What(Vec::new())),
         }
     }
 }
@@ -1342,4 +1375,371 @@ fn three_claim_scoring_exact_q_censoring_escrow_kl_pinsker_and_kr_transport() {
     assert!(matches!(q_cmp(&net_lo, &net_hi), std::cmp::Ordering::Less));
     assert_q_eq(&kr.worst_prefix_downside_upper_bound(), &q(10, 1));
     assert_eq!(kr.resolved_issuance_count(), 1);
+}
+
+// =================================================================================================
+// 6. Entries the kernel made, one for every line of its tables of entries, through a real tape,
+//    the fold and the export; a frame that is not as described, which breaks its stream's
+//    coverage; and two controls: a posting whose amount is not an amount of its asset is not a
+//    row, and legs that were not said are not legs said to be none.
+// =================================================================================================
+
+#[path = "support/entries.rs"]
+mod entries;
+
+/// What this test's evaluator says of a record: the entry it established, under a row's name,
+/// or the reading and the place where its frame was not as described.
+type Evaluated = Result<(String, Given), (String, String)>;
+
+struct LiveKernelEvaluator {
+    by_seq: BTreeMap<u64, Evaluated>,
+}
+
+impl RawRecordEvaluator for LiveKernelEvaluator {
+    fn version_digest(&self) -> Digest {
+        Digest::of(b"live-kernel-occurrence-evaluator-v5")
+    }
+
+    fn evaluate_record(
+        &self,
+        record: &Record,
+        _run: Option<&Run>,
+        stream: Option<&Opened>,
+        cut_after: Cut,
+    ) -> Result<RecordEvaluation, DatasetError> {
+        let Some(entry) = self.by_seq.get(&record.seq.0) else {
+            return Ok(RecordEvaluation::What(Vec::new()));
+        };
+        match entry {
+            Ok((row_id, given)) => {
+                let valid_time = match &given.valid {
+                    Opt::Some { value } => Some(ClockInstant::from_utc(value)),
+                    Opt::None => None,
+                };
+                let lineage = match stream {
+                    Some(o) => vec![o.origin.clone(), o.channel.clone()],
+                    None => vec!["kernel".to_owned()],
+                };
+                let ea = EstablishedAssertion::from_world_occurrence(
+                    record.seq,
+                    EntryOrigin {
+                        valid_time,
+                        row_id: row_id.clone(),
+                        row_version: "a test's row".to_owned(),
+                        stratum: ProvenanceStratum::RecordObs,
+                        lineage,
+                        party: None,
+                    },
+                    ViewAttribution {
+                        force: AssertionForce::Constitutive,
+                        usable_from_cut: cut_after.next,
+                        releases_condition: None,
+                    },
+                    given.occurrence.clone(),
+                    None,
+                );
+                Ok(RecordEvaluation::What(vec![ea]))
+            }
+            Err((of, place)) => Ok(RecordEvaluation::NotAsDescribed {
+                of: of.clone(),
+                place: place.clone(),
+            }),
+        }
+    }
+}
+
+fn is_listing_terms(entry: &Given) -> bool {
+    matches!(
+        &entry.occurrence.written,
+        HistoryWritten::Venue {
+            entry: VenueEntry::ListingTerms { .. },
+            ..
+        }
+    )
+}
+
+/// A listing's terms as the kernel made them, where no row can yet say a listing's legs, with
+/// the legs said to be none in place of not said.
+fn with_legs_said_to_be_none(terms: &Given) -> Given {
+    let mut occurrence = terms.occurrence.clone();
+    if let HistoryWritten::Venue {
+        entry: VenueEntry::ListingTerms { legs, .. },
+        ..
+    } = &mut occurrence.written
+    {
+        *legs = Opt::Some { value: Vec::new() };
+    } else {
+        panic!("the entry is a listing's terms");
+    }
+    Given {
+        occurrence,
+        valid: terms.valid.clone(),
+    }
+}
+
+fn occurrence_digest(entry: &Given) -> Vec<u8> {
+    let mut h = Sha256::new();
+    hash_occurrence(&mut h, &entry.occurrence);
+    h.finalize().to_vec()
+}
+
+#[test]
+fn entries_the_kernel_made_go_through_the_tape_the_fold_and_the_export() {
+    let minted = entries::six_mechanisms();
+    assert_eq!(
+        minted.len(),
+        26,
+        "one entry for every line of the kernel's tables of entries"
+    );
+
+    // All six mechanisms a description can give an entry of are among them.
+    let mut seen_mechs: BTreeSet<&'static str> = BTreeSet::new();
+    for (_, g) in &minted {
+        let m = match &g.occurrence.written {
+            HistoryWritten::Publisher { .. } => "Publisher",
+            HistoryWritten::Power { .. } => "Power",
+            HistoryWritten::Venue { .. } => "Venue",
+            HistoryWritten::Rail { .. } => "Rail",
+            HistoryWritten::Keeper { .. } => "Keeper",
+            HistoryWritten::Issuer { .. } => "Issuer",
+            HistoryWritten::Parties { .. } => "Parties",
+        };
+        seen_mechs.insert(m);
+    }
+    assert_eq!(seen_mechs.len(), 6);
+
+    // Control: a posting's amount is an amount of the posting's asset. Read as a quantity of
+    // the entry's subject, the same description is not a row, and the kernel makes no entry.
+    assert!(
+        compile_row(entries::keeper(entries::amount_of(entries::stated(
+            "asset", "USD"
+        ))))
+        .is_some()
+    );
+    assert!(compile_row(entries::keeper(Measure::SubjectQuantity)).is_none());
+
+    // Control: legs that were not said are not legs said to be none. The two are two hashes
+    // here, and two lines of the export below.
+    let terms = minted
+        .iter()
+        .map(|(_, entry)| entry)
+        .find(|entry| is_listing_terms(entry))
+        .expect("a listing's terms are among the entries");
+    let said_none = with_legs_said_to_be_none(terms);
+    assert!(
+        occurrence_digest(terms) != occurrence_digest(&said_none),
+        "legs not said and legs said to be none have one hash"
+    );
+    assert!(occurrence_digest(terms) == occurrence_digest(terms));
+
+    let mut on_tape: Vec<(String, Given)> = minted
+        .into_iter()
+        .map(|(mechanism, entry)| (format!("kernel.{mechanism}"), entry))
+        .collect();
+    on_tape.push(("kernel.venue.legs_said_to_be_none".to_owned(), said_none));
+    let world_entries = on_tape.len();
+
+    // A frame that `exact::fit::fit` says is not as its row describes.
+    let fit_err = format!(
+        "not_as_described_at_depth_{}",
+        entries::a_frame_not_as_described()
+    );
+
+    // A real tape, written by `tape::directory::Appender`.
+    let tape_dir = std::env::temp_dir().join(format!(
+        "semarb_dataset_live_kernel_6mech_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tape_dir);
+    std::fs::create_dir_all(&tape_dir).expect("mkdir");
+    let mut app = Appender::open(&tape_dir, 3, 1 << 20).expect("open appender");
+    let s0 = app
+        .append(stamp(100, 100), &What::Began(at_receipt_run(777)))
+        .expect("began");
+    let s1 = app
+        .append(
+            stamp(101, 200),
+            &What::Opened(Opened {
+                run: RunId(s0),
+                origin: "kalshi".to_owned(),
+                channel: "ws/v2:kernel".to_owned(),
+                carried: Carried::Connection {
+                    transport: "wss".to_owned(),
+                    endpoint: "wss://kalshi.test/v2".to_owned(),
+                },
+            }),
+        )
+        .expect("opened");
+    let mut by_seq: BTreeMap<u64, Evaluated> = BTreeMap::new();
+    let mut seq_cursor = 102u64;
+    for (row_id, g) in on_tape {
+        let s = app
+            .append(
+                stamp(seq_cursor, seq_cursor * 10),
+                &What::Received {
+                    stream: StreamId(s1),
+                    frame: Frame {
+                        kind: 1,
+                        bytes: row_id.as_bytes().to_vec(),
+                    },
+                },
+            )
+            .expect("append world");
+        by_seq.insert(s.0, Ok((row_id, g)));
+        seq_cursor += 1;
+    }
+    let bad_seq = app
+        .append(
+            stamp(seq_cursor, seq_cursor * 10),
+            &What::Received {
+                stream: StreamId(s1),
+                frame: Frame {
+                    kind: 1,
+                    bytes: b"bad_frame".to_vec(),
+                },
+            },
+        )
+        .expect("append bad");
+    by_seq.insert(bad_seq.0, Err(("Row(0)".to_owned(), fit_err)));
+    seq_cursor += 1;
+    let tail_seq = app
+        .append(
+            stamp(seq_cursor, seq_cursor * 10),
+            &What::Received {
+                stream: StreamId(s1),
+                frame: Frame {
+                    kind: 1,
+                    bytes: b"noop_after_bad".to_vec(),
+                },
+            },
+        )
+        .expect("append tail");
+    let _ = app.mark(stamp(seq_cursor + 1, 9999)).expect("mark");
+    drop(app);
+
+    let eval = LiveKernelEvaluator { by_seq };
+    let assessor = ConstitutiveBooleanAssessor;
+    let posing_rule = FirstPxPosingRule;
+    let fold = Fold::unrestricted(&eval, &assessor, &posing_rule);
+    let mut exporter = PermittedTapeExporter::open(fold, &tape_dir);
+
+    let mut zst_buf = Vec::new();
+    let mut writer = ZstdBatchWriter::new(Cursor::new(&mut zst_buf), 3).expect("zst");
+    let mut total_world_emitted = 0usize;
+    let mut saw_undescribed = false;
+
+    while let Some(batch) = exporter.next_transition().expect("step") {
+        for a in &batch.newly_visible {
+            match a.payload() {
+                AssertionPayload::World(_) => total_world_emitted += 1,
+                AssertionPayload::Protocol(ProtocolObservation::UndescribedFrame { .. }) => {
+                    saw_undescribed = true;
+                }
+                AssertionPayload::Protocol(_) | AssertionPayload::DeskReader(_) => {}
+            }
+        }
+        writer
+            .write_batch(&batch, &InformationTerm::Unrestricted, &[], &[])
+            .expect("write zst");
+    }
+    let _ = writer.finish().expect("finish zst");
+    let mut fold = exporter.into_fold();
+
+    assert_eq!(total_world_emitted, world_entries);
+    assert!(saw_undescribed);
+    assert_eq!(
+        fold.coverage()
+            .undescribed_counts_by_channel
+            .get(&("kalshi".to_owned(), "ws/v2:kernel".to_owned())),
+        Some(&1)
+    );
+
+    // Even if a contiguous sequence attestation claims to span the whole stream, `NotAsDescribed`
+    // at `bad_seq` MUST keep earlier prefix `[s1..bad_seq)` valid while BREAKING every interval
+    // ending after `bad_seq`!
+    let full_end = Seq(tail_seq.0 + 1);
+    fold.coverage_mut().set_stream_attestation(
+        StreamId(s1),
+        KeepClass::Whole,
+        classify_sequence_span(
+            SequenceSpanReport {
+                subscription_id: 1,
+                first_seq: 1,
+                last_seq: full_end.0 - s1.0,
+                frames_observed: full_end.0 - s1.0,
+                breaks: Some(0),
+                unsequenced_frames: 0,
+                covered_from_seq: s1,
+                covered_to_seq: full_end,
+            },
+            "kalshi.seq.v2",
+        ),
+    );
+    assert!(
+        fold.coverage()
+            .stream_covers_unbroken(StreamId(s1), s1, bad_seq),
+        "clean prefix strictly before NotAsDescribed MUST stay covered"
+    );
+    assert!(
+        !fold
+            .coverage()
+            .stream_covers_unbroken(StreamId(s1), s1, full_end),
+        "NotAsDescribed MUST break stream coverage across any interval reaching it"
+    );
+    assert!(
+        !fold
+            .coverage()
+            .stream_covers_unbroken(StreamId(s1), Seq(bad_seq.0 + 1), full_end),
+        "NotAsDescribed MUST break stream coverage from that record onward"
+    );
+
+    // The export, decompressed, holds every kind of entry, and the two ways a listing's legs
+    // can stand: not said (`null`) and said to be none (`[]`).
+    let raw_jsonl = zstd::stream::decode_all(Cursor::new(&zst_buf)).expect("decode zst");
+    let jsonl_str = std::str::from_utf8(&raw_jsonl).expect("utf8");
+    for needle in [
+        "\"mechanism\":\"Publisher\"",
+        "\"reported\":{\"kind\":\"Number\"",
+        "\"reported\":{\"kind\":\"Code\"",
+        "\"reported\":{\"kind\":\"Instant\"",
+        "\"mechanism\":\"Power\"",
+        "\"kind\":\"Fix\"",
+        "\"kind\":\"Halt\"",
+        "\"kind\":\"Bust\"",
+        "\"kind\":\"Amend\"",
+        "\"kind\":\"Terminate\"",
+        "\"kind\":\"Flag\",\"value\":true",
+        "\"mechanism\":\"Venue\"",
+        "\"kind\":\"BookSnapshot\"",
+        "\"kind\":\"LevelNow\"",
+        "\"kind\":\"LevelChange\"",
+        "\"kind\":\"RowInserted\"",
+        "\"kind\":\"RowUpdated\"",
+        "\"kind\":\"RowDeleted\"",
+        "\"kind\":\"Trade\"",
+        "\"kind\":\"Fill\"",
+        "\"kind\":\"InterestStep\"",
+        "\"kind\":\"Refusal\"",
+        "\"kind\":\"ListingTerms\"",
+        "\"kind\":\"Attestation\"",
+        "\"mechanism\":\"Keeper\"",
+        "\"kind\":\"Posting\"",
+        "\"mechanism\":\"Issuer\"",
+        "\"kind\":\"VersionIssued\"",
+        "\"kind\":\"Withdrawn\"",
+        "\"mechanism\":\"Parties\"",
+        "\"kind\":\"RoleAssigned\"",
+        "\"kind\":\"Ended\"",
+        "\"kind\":\"UndescribedFrame\"",
+        "\"legs\":null",
+        "\"legs\":[]",
+        "\"updated_legs\":null",
+    ] {
+        assert!(
+            jsonl_str.contains(needle),
+            "the export does not hold: {needle}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tape_dir);
 }

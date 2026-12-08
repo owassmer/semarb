@@ -19,17 +19,17 @@ use tape::record::{Cut, Digest, Identity, Live, Record, RunId, Seq, StreamId, Wh
 use crate::clock::{compare_instants, ClockBridge, ClockId, ClockInstant, TemporalOrder};
 use crate::coverage::{CoverageState, KeepClass, ProjectionSpec, TimeWindow, WriterCoverageBasis};
 use crate::evaluator::{
-    AssertionForce, AssertionPayload, DeskReaderRecord, EstablishedAssertion, PermittedAssertion,
-    PermittedAssertionView, PermittedCensoring, PermittedCheckpointSummary,
+    AssertionForce, AssertionPayload, DeskReaderRecord, EntryOrigin, EstablishedAssertion,
+    PermittedAssertion, PermittedAssertionView, PermittedCensoring, PermittedCheckpointSummary,
     PermittedCoverageSummary, PermittedFinality, PermittedStreamCoverage, PermittedSupport,
     PosingProposal, PosingRule, ProtocolObservation, ProvenanceStratum, RawRecordEvaluator,
-    RestrictedAssessor,
+    RecordEvaluation, RestrictedAssessor, ViewAttribution,
 };
 use crate::num_util::{hash_int, hash_occurrence, hash_precision, hash_q};
 use crate::objects::{
     AnswerSupport, AnswerValue, Assessment, Censoring, Dataset, DeskActionAttribution, EntityKey,
-    Finality, OccurrenceArrival, OpaqueScopedKey, OpenPremise, Posing, PosingId, PosingIssuance,
-    RecordedAuthorization, RecordedForecastStatement, RecordedLawAtomBound,
+    EntityKind, Finality, OccurrenceArrival, OpaqueScopedKey, OpenPremise, Posing, PosingId,
+    PosingIssuance, RecordedAuthorization, RecordedForecastStatement, RecordedLawAtomBound,
     RecordedTransformAttestation, RevisionRecord,
 };
 use crate::permission::{AvailabilityTracker, InformationTerm, RecordClearance};
@@ -377,6 +377,18 @@ fn hash_payload(h: &mut Sha256, payload: &AssertionPayload) {
                     hash_str(h, code);
                     hash_str(h, detail);
                 }
+                ProtocolObservation::UndescribedFrame {
+                    origin,
+                    channel,
+                    of,
+                    place,
+                } => {
+                    h.update([3u8]);
+                    hash_str(h, origin);
+                    hash_str(h, channel);
+                    hash_str(h, of);
+                    hash_str(h, place);
+                }
             }
         }
         AssertionPayload::DeskReader(rec) => {
@@ -597,6 +609,13 @@ fn hash_permitted_entry(h: &mut Sha256, entry: &PermittedAssertion) {
         Some(inst) => {
             h.update([1u8]);
             hash_clock_instant(h, inst);
+        }
+        None => h.update([0u8]),
+    }
+    match &entry.party {
+        Some(party) => {
+            h.update([1u8]);
+            hash_opaque_scoped(h, party);
         }
         None => h.update([0u8]),
     }
@@ -834,12 +853,18 @@ impl<
                         attestation_ref, ..
                     } => attestation_ref.is_some(),
                 };
+                let undescribed_frames =
+                    match self.coverage.undescribed_events_by_stream.get(&raw_sid) {
+                        Some(v) => u64::try_from(v.len()).expect("len fits u64"),
+                        None => 0,
+                    };
                 streams.push(PermittedStreamCoverage {
                     projected_stream_id: psid,
                     origin: cov.origin.clone(),
                     channel: cov.channel.clone(),
                     keep_class: cov.keep_class.clone(),
                     has_attested_basis,
+                    undescribed_frames,
                     licensed_projections: match self.permitted_stream_projections.get(&psid) {
                         Some(v) => v.clone(),
                         None => Vec::new(),
@@ -1003,12 +1028,69 @@ impl<
             Some(Identity::Imported { .. })
         );
 
-        let new_assertions = self.evaluator.evaluate_record(
+        let record_stream_id = match &record.what {
+            What::Opened(_) => Some(StreamId(record.seq)),
+            What::Received { stream, .. }
+            | What::Sent { stream, .. }
+            | What::Ended { stream, .. } => Some(*stream),
+            What::Began(_) | What::Stopped { .. } | What::Stated { .. } => None,
+        };
+        let (new_assertions, undescribed_info) = match self.evaluator.evaluate_record(
             record,
             run_meta.as_ref(),
             stream_meta.as_ref(),
             next_cut,
-        )?;
+        )? {
+            RecordEvaluation::What(assertions) => (assertions, None),
+            RecordEvaluation::NotAsDescribed { of, place } => {
+                let (origin_name, channel_name) = match &stream_meta {
+                    Some(o) => (o.origin.clone(), o.channel.clone()),
+                    None => match &record.what {
+                        What::Stated { channel, .. } => ("desk".to_owned(), channel.clone()),
+                        What::Began(_)
+                        | What::Stopped { .. }
+                        | What::Opened(_)
+                        | What::Received { .. }
+                        | What::Sent { .. }
+                        | What::Ended { .. } => ("tape".to_owned(), "unscoped".to_owned()),
+                    },
+                };
+                let notice = EstablishedAssertion {
+                    record_seq: record.seq,
+                    origin: EntryOrigin {
+                        valid_time: None,
+                        row_id: "exact.evidence.not_as_described".to_owned(),
+                        row_version: "v5".to_owned(),
+                        stratum: ProvenanceStratum::RecordObs,
+                        lineage: vec![origin_name.clone(), channel_name.clone()],
+                        party: None,
+                    },
+                    view: ViewAttribution {
+                        force: AssertionForce::Constitutive,
+                        usable_from_cut: next_cut.next,
+                        releases_condition: None,
+                    },
+                    entity: EntityKey::opaque(
+                        EntityKind::Desk,
+                        origin_name.as_bytes().to_vec(),
+                        channel_name.as_bytes().to_vec(),
+                    ),
+                    payload: AssertionPayload::Protocol(ProtocolObservation::UndescribedFrame {
+                        origin: origin_name.clone(),
+                        channel: channel_name.clone(),
+                        of,
+                        place,
+                    }),
+                    occurrence_id: None,
+                    revises: None,
+                    arrival: None,
+                };
+                (
+                    vec![notice],
+                    Some((record_stream_id, origin_name, channel_name)),
+                )
+            }
+        };
         let clearance = (self.classify)(record);
 
         let newly_marked = match &record.what {
@@ -1026,7 +1108,7 @@ impl<
 
         let mut tentative_new_tracked = Vec::with_capacity(new_assertions.len());
         for a in new_assertions {
-            if a.view.stratum == ProvenanceStratum::QueryHyp {
+            if a.origin.stratum == ProvenanceStratum::QueryHyp {
                 return Err(DatasetError::ContractViolation {
                     detail: format!(
                         "evaluator emitted question-local QueryHyp assertion at record {} into public fold",
@@ -1618,7 +1700,10 @@ impl<
                             evidence_seqs: vec![ev_seq],
                         });
                     }
-                    AssertionPayload::Protocol(ProtocolObservation::TransportNotice { .. })
+                    AssertionPayload::Protocol(
+                        ProtocolObservation::TransportNotice { .. }
+                        | ProtocolObservation::UndescribedFrame { .. },
+                    )
                     | AssertionPayload::World(_)
                     | AssertionPayload::DeskReader(_) => {}
                 }
@@ -1692,6 +1777,10 @@ impl<
             }
         }
         self.coverage.take_record(record, self.cut);
+        if let Some((sid, orig, chan)) = undescribed_info {
+            self.coverage
+                .record_undescribed_frame(sid, orig, chan, record.seq);
+        }
         self.availability.observe_record(record);
         for (k, v) in &newly_released {
             self.released_conditions.entry(k.clone()).or_insert(*v);
