@@ -41,6 +41,7 @@ pub mod execution;
 pub mod growth;
 pub mod qmath;
 pub mod replication;
+pub mod semantic;
 pub mod simplex;
 
 pub use bracket::{
@@ -88,6 +89,12 @@ pub use replication::{
     DealershipParentSpec, FactorClique, FactorGraph, FocalCapElement, KnotSide,
     PBoxShortBasketValuation, PiecewiseAffinePayoff, PiecewiseQuotient, SeparatorMessage,
     TopKCvarSubBasketSolution,
+};
+pub use semantic::{
+    compile_semantic_factor_graph, compile_semantic_scope, enumerate_admissible_worlds,
+    evaluate_semantic_scope, linear_payoff_clique_costs, propose_semantic_reading_voi,
+    world_satisfies_constraint, CompiledSemanticScope, ConstraintAuthority, SemanticClause,
+    SemanticConstraint, SemanticReadingVoiRequest, SemanticScopeValuation, ThreeWayReading,
 };
 pub use simplex::{
     invert_matrix, solve_standard_form, try_reuse_basis, verify_lp_solution, CertifiedBasis,

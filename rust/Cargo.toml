@@ -17,6 +17,7 @@ exclude = [
     "xtask/controls/unmodeled_external",
     "xtask/controls/signed_rem_divergence",
     "xtask/controls/release_cfg_probe",
+    "xtask/controls/std_in_noos",
 ]
 
 [workspace.package]

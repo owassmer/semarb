@@ -9,30 +9,33 @@ use exact::num::{Mag, PosMag, PosQ, Q};
 use proposer::{
     adaptive_recourse_value, allocate_across_pools, build_and_verify_funding_witness,
     call_vertical_payoff, censoring_brier_bracket, certify_dated_calendar_arb,
-    clears_davis_norman_transfer_wedge, counterfactual_pool_shadow_price,
-    directional_ladder_margin, evaluate_fee_expr, evaluate_inventory_next_actions,
-    evaluate_pbox_short_basket, evaluate_separator_lower_bound, evalue_alarm_bound,
+    clears_davis_norman_transfer_wedge, compile_semantic_factor_graph, compile_semantic_scope,
+    counterfactual_pool_shadow_price, directional_ladder_margin, enumerate_admissible_worlds,
+    evaluate_fee_expr, evaluate_inventory_next_actions, evaluate_pbox_short_basket,
+    evaluate_semantic_scope, evaluate_separator_lower_bound, evalue_alarm_bound,
     exact_bss_stopping_upper_bound, exact_proper_subset_min, grow_floored_step,
-    joint_cash_inventory_min_pnl, mag_isqrt_ceil, marshall_olkin_renewal_rate, min_sum_ve,
-    model_free_put_strip_es_bound, mutually_exclusive_short_margin,
-    online_dual_mirror_descent_step, optimal_fragility_order, optimize_separator_messages,
-    order_polytope_handelman_bound, plan_originating_event_capacity, plan_self_financing_tranches,
-    propose_credal_transport, propose_desk_work_voi, propose_piecewise_replication_bracket,
-    propose_treasury_transfer, put_vertical_payoff, q_from_i64, q_from_u64, q_ln_bracket,
-    q_outward_pinsker_tv, q_ratio_i64, q_ratio_u64, rank_candidates_by_growth_rate,
-    run_cegis_bracket, shrunk_lr_evalue, solve_credal_kelly_log_growth_lp,
-    solve_dinkelbach_optimal_quote_set, solve_joint_dealership_packing_lp,
-    solve_semi_markov_log_growth, solve_standard_form, solve_tier1_bracket,
-    solve_topk_cvar_subbasket, solve_unified_fill_collateral_lp, try_reuse_basis,
-    universal_causal_mixture_wealth, verify_disjoint_rfq_exit_partition, verify_funding_witness,
-    verify_lp_solution, verify_phase2_prefix_release, verify_tier1_bracket, AsyncLegFundingSpec,
-    BookLevel, CandidateMove, CegisOutcome, CollateralFillLevel, CommonShockSpec,
-    CredalTransportRequest, DealershipClaimSpec, DealershipParentSpec, DeskWorkVoiRequest,
-    DiscreteLaw, FactorClique, FactorGraph, FeeInput, FocalCapElement, FundedTicketLedger,
-    FundingSpec, InstrumentBook, InventoryNextAction, LpSolution, OrderFeeEnv,
-    OriginatingEventSpec, OwnedLotContext, PendingOrderInterval, PiecewiseAffinePayoff,
-    PoolBalance, PoolKey, ProposalTier, ProposerError, PutStripQuote, RenewalOpportunity,
-    SemiMarkovAction, SequentialLegSpec, StandardFormLp, TreasuryState, TreasuryTransferRequest,
+    joint_cash_inventory_min_pnl, linear_payoff_clique_costs, mag_isqrt_ceil,
+    marshall_olkin_renewal_rate, min_sum_ve, model_free_put_strip_es_bound,
+    mutually_exclusive_short_margin, online_dual_mirror_descent_step, optimal_fragility_order,
+    optimize_separator_messages, order_polytope_handelman_bound, plan_originating_event_capacity,
+    plan_self_financing_tranches, propose_credal_transport, propose_desk_work_voi,
+    propose_piecewise_replication_bracket, propose_semantic_reading_voi, propose_treasury_transfer,
+    put_vertical_payoff, q_from_i64, q_from_u64, q_ln_bracket, q_outward_pinsker_tv, q_ratio_i64,
+    q_ratio_u64, rank_candidates_by_growth_rate, run_cegis_bracket, shrunk_lr_evalue,
+    solve_credal_kelly_log_growth_lp, solve_dinkelbach_optimal_quote_set,
+    solve_joint_dealership_packing_lp, solve_semi_markov_log_growth, solve_standard_form,
+    solve_tier1_bracket, solve_topk_cvar_subbasket, solve_unified_fill_collateral_lp,
+    try_reuse_basis, universal_causal_mixture_wealth, verify_disjoint_rfq_exit_partition,
+    verify_funding_witness, verify_lp_solution, verify_phase2_prefix_release, verify_tier1_bracket,
+    AsyncLegFundingSpec, BookLevel, CandidateMove, CegisOutcome, CollateralFillLevel,
+    CommonShockSpec, ConstraintAuthority, CredalTransportRequest, DealershipClaimSpec,
+    DealershipParentSpec, DeskWorkVoiRequest, DiscreteLaw, FactorClique, FactorGraph, FeeInput,
+    FocalCapElement, FundedTicketLedger, FundingSpec, InstrumentBook, InventoryNextAction,
+    LpSolution, OrderFeeEnv, OriginatingEventSpec, OwnedLotContext, PendingOrderInterval,
+    PiecewiseAffinePayoff, PoolBalance, PoolKey, ProposalTier, ProposerError, PutStripQuote,
+    RenewalOpportunity, SemanticClause, SemanticConstraint, SemanticReadingVoiRequest,
+    SemiMarkovAction, SequentialLegSpec, StandardFormLp, ThreeWayReading, TreasuryState,
+    TreasuryTransferRequest,
 };
 
 fn qr(n: i64, d: u64) -> Q {
@@ -1302,4 +1305,339 @@ fn pillars_2_3_4_5_8_growth_dinkelbach_semi_markov_fill_tilt_kelly_and_voi() {
         },
     )
     .is_err());
+}
+
+// =================================================================================================
+// Suite 7: clauses over claims to world sets, brackets and the value of a reading (constructed cases)
+// =================================================================================================
+
+#[test]
+fn suite_7_semantic_clauses_to_world_sets_brackets_and_reading_voi() {
+    // Every case here is constructed. No reading is taken from a record and no book from a tape:
+    // the clauses are built by hand and the books are made up.
+    //
+    // 1. An 8-leg basket that is not exhaustive. The exhaustiveness and void figures are the
+    //    recorded bison read of KXNEXTNATOSECGEN-99 (model/artifacts/bison_live_reads_20261207.json,
+    //    reply 50d82d0b), rounded by hand to 1/10000: p_exh = 56/10000 (p_all_no = 9347/10000,
+    //    unsettled = 597/10000), p_void = 19/10000 (unsettled = 330/10000). The eight books are
+    //    identical and made up, with the read's ask sum of 0.96. Mutual exclusivity is tagged
+    //    established here, which that read does not say (it gave 9465/10000).
+    //    Both tiers must refuse to buy the 0.96 basket.
+    let nat_books: Vec<InstrumentBook> = (0..8)
+        .map(|_| {
+            InstrumentBook::new(
+                vec![BookLevel::new(qu(12, 100), Q::one(), Q::zero()).expect("ask")],
+                vec![BookLevel::new(qu(8, 100), Q::one(), Q::zero()).expect("bid")],
+            )
+        })
+        .collect();
+    let all_idx: Vec<usize> = (0..8).collect();
+    let nat_clauses = vec![
+        SemanticClause {
+            constraint: SemanticConstraint::AtMostOne(all_idx.clone()),
+            authority: ConstraintAuthority::Established,
+        },
+        SemanticClause {
+            constraint: SemanticConstraint::AtLeastOne(all_idx.clone()),
+            authority: ConstraintAuthority::Probabilistic(Box::new(
+                ThreeWayReading::of(
+                    qu(56, 10_000),
+                    qu(9_347, 10_000),
+                    qu(597, 10_000),
+                    qu(188, 1_000_000),
+                    "bison:50d82d0b".to_owned(),
+                )
+                .expect("3-way"),
+            )),
+        },
+        SemanticClause {
+            constraint: SemanticConstraint::VoidOrDiscretionAdmitted {
+                indices: all_idx,
+                void_payoff: Q::zero(),
+            },
+            authority: ConstraintAuthority::Probabilistic(Box::new(
+                ThreeWayReading::of(
+                    qu(19, 10_000),
+                    qu(9_651, 10_000),
+                    qu(330, 10_000),
+                    qu(188, 1_000_000),
+                    "bison:50d82d0b:void".to_owned(),
+                )
+                .expect("3-way"),
+            )),
+        },
+    ];
+    let grid = PosMag::from_u64(10_000).expect("grid");
+    let nat_val = evaluate_semantic_scope(
+        &nat_books,
+        &nat_clauses,
+        qu(1, 10_000),
+        grid.clone(),
+        qu(5, 1),
+        1024,
+    )
+    .expect("eval nat");
+    assert!(nat_val.tier1_certified.primal.lower_bound == Q::zero());
+    assert!(nat_val.tier2_candidate.is_none());
+
+    // 2. A made-up 16-claim monotone ladder (no reading of a ladder is recorded anywhere):
+    //    2^16 = 65,536 naive worlds are exactly 17, and the same clause compiles to a 15-clique
+    //    FactorGraph whose min_sum_ve gives the same number.
+    let ladder_idx: Vec<usize> = (0..16).collect();
+    let ladder_clauses = vec![SemanticClause {
+        constraint: SemanticConstraint::MonotoneLadder {
+            ordered_claims: ladder_idx.clone(),
+        },
+        authority: ConstraintAuthority::Established,
+    }];
+    let compiled_ladder = compile_semantic_scope(16, &ladder_clauses, 64).expect("16-leg ladder");
+    assert_eq!(compiled_ladder.certified_worlds.len(), 17);
+    let fg_ladder = compile_semantic_factor_graph(16, &ladder_clauses).expect("fg ladder");
+    assert_eq!(fg_ladder.cliques.len(), 15);
+
+    // Monotone pricing: bids that sum past 1 are no arbitrage on a ladder.
+    let mut normal_ladder_books = Vec::with_capacity(16);
+    for k in 0..16u64 {
+        let mid = qu(70 - k * 4, 100);
+        normal_ladder_books.push(InstrumentBook::new(
+            vec![BookLevel::new(mid.add(&qu(2, 100)), Q::one(), Q::zero()).expect("ask")],
+            vec![BookLevel::new(mid.sub(&qu(2, 100)), Q::one(), Q::zero()).expect("bid")],
+        ));
+    }
+    let normal_val = evaluate_semantic_scope(
+        &normal_ladder_books,
+        &ladder_clauses,
+        Q::zero(),
+        grid.clone(),
+        qu(10, 1),
+        64,
+    )
+    .expect("eval normal ladder");
+    assert!(normal_val.tier1_certified.primal.lower_bound == Q::zero());
+
+    // Genuine ladder inversion on legs 5 (easier) & 6 (harder): ask(5)=0.42 < bid(6)=0.51!
+    let mut inverted_books = normal_ladder_books;
+    inverted_books[5] = InstrumentBook::new(
+        vec![BookLevel::new(qu(42, 100), Q::one(), Q::zero()).expect("ask5")],
+        vec![BookLevel::new(qu(40, 100), Q::one(), Q::zero()).expect("bid5")],
+    );
+    inverted_books[6] = InstrumentBook::new(
+        vec![BookLevel::new(qu(53, 100), Q::one(), Q::zero()).expect("ask6")],
+        vec![BookLevel::new(qu(51, 100), Q::one(), Q::zero()).expect("bid6")],
+    );
+    let inv_val = evaluate_semantic_scope(
+        &inverted_books,
+        &ladder_clauses,
+        Q::zero(),
+        grid.clone(),
+        qu(10, 1),
+        64,
+    )
+    .expect("eval inverted ladder");
+    assert!(inv_val.tier1_certified.primal.lower_bound == qu(9, 100));
+    let clq_costs = linear_payoff_clique_costs(&fg_ladder, &inv_val.tier1_certified.primal.weights)
+        .expect("clique costs");
+    let (_, ve_min) = min_sum_ve(&fg_ladder, &clq_costs)
+        .expect("min_sum_ve ok")
+        .expect("inhabited");
+    assert!(ve_min.sub(&inv_val.tier1_certified.primal.execution_cost) == qu(9, 100));
+
+    // 3. Cross-venue probabilistic equivalence (`law_never_shrinks_admitted` + Tier-2 Credal KR):
+    //    Two contracts quoted 0.40 ask vs 0.55 bid (15c dislocation), bison reads equivalence at
+    //    (995/1000 holds, 2/1000 violated, 3/1000 unsettled).
+    //    - Tier-1 MUST stay 0 (probabilistic reading NEVER shrinks Gamma_cert!).
+    //    - Tier-2 emits a verified credal KR certificate strictly accounting for 5/1000 adversarial
+    //      violation mass + KL radius.
+    let xv_books = vec![
+        InstrumentBook::new(
+            vec![BookLevel::new(qu(40, 100), Q::one(), Q::zero()).expect("a0")],
+            vec![BookLevel::new(qu(38, 100), Q::one(), Q::zero()).expect("b0")],
+        ),
+        InstrumentBook::new(
+            vec![BookLevel::new(qu(57, 100), Q::one(), Q::zero()).expect("a1")],
+            vec![BookLevel::new(qu(55, 100), Q::one(), Q::zero()).expect("b1")],
+        ),
+    ];
+    let xv_clauses = vec![SemanticClause {
+        constraint: SemanticConstraint::Equivalent { left: 0, right: 1 },
+        authority: ConstraintAuthority::Probabilistic(Box::new(
+            ThreeWayReading::of(
+                qu(995, 1000),
+                qu(2, 1000),
+                qu(3, 1000),
+                qu(2, 10_000),
+                "bison:xv-equiv".to_owned(),
+            )
+            .expect("3-way"),
+        )),
+    }];
+    let xv_val = evaluate_semantic_scope(
+        &xv_books,
+        &xv_clauses,
+        qu(1, 2000), // outward Pinsker d <= ~0.016
+        grid.clone(),
+        qu(2, 1), // max risk budget covers worst-case 0.85 mismatch downside
+        32,
+    )
+    .expect("eval xv");
+    assert!(xv_val.tier1_certified.primal.lower_bound == Q::zero());
+    assert!(xv_val.hypothesized_upper_bound == qu(15, 100));
+    let (_, t2_cert) = xv_val
+        .tier2_candidate
+        .as_ref()
+        .expect("verified Tier-2 credal candidate");
+    assert!(t2_cert.transported_pay_floor.is_positive());
+
+    // Negative control A: risk budget too tight (< worst-case mismatch downside) rejects Tier-2!
+    let xv_tight = evaluate_semantic_scope(
+        &xv_books,
+        &xv_clauses,
+        qu(1, 2000),
+        grid.clone(),
+        qu(50, 100), // below 0.85 downside
+        32,
+    )
+    .expect("eval tight");
+    assert!(xv_tight.tier2_candidate.is_none());
+
+    // Negative control B: wide `not_settled_by_text` (20%) routed adversarially kills Tier-2 EV!
+    let xv_ambiguous = vec![SemanticClause {
+        constraint: SemanticConstraint::Equivalent { left: 0, right: 1 },
+        authority: ConstraintAuthority::Probabilistic(Box::new(
+            ThreeWayReading::of(
+                qu(79, 100),
+                qu(1, 100),
+                qu(20, 100),
+                qu(2, 10_000),
+                "bison:xv-ambig".to_owned(),
+            )
+            .expect("3-way"),
+        )),
+    }];
+    let xv_amb_val = evaluate_semantic_scope(
+        &xv_books,
+        &xv_ambiguous,
+        qu(1, 2000),
+        grid.clone(),
+        qu(2, 1),
+        32,
+    )
+    .expect("eval ambig");
+    assert!(xv_amb_val.tier2_candidate.is_none());
+
+    // 4. Monotone void/discretion widening destroys phantom partition arbitrage:
+    let part_books = vec![
+        InstrumentBook::new(
+            vec![BookLevel::new(qu(45, 100), Q::one(), Q::zero()).expect("a")],
+            vec![],
+        ),
+        InstrumentBook::new(
+            vec![BookLevel::new(qu(45, 100), Q::one(), Q::zero()).expect("a")],
+            vec![],
+        ),
+    ];
+    let strict_clauses = vec![SemanticClause {
+        constraint: SemanticConstraint::ExactSum {
+            indices: vec![0, 1],
+            target: 1,
+        },
+        authority: ConstraintAuthority::Established,
+    }];
+    let strict_val = evaluate_semantic_scope(
+        &part_books,
+        &strict_clauses,
+        Q::zero(),
+        grid.clone(),
+        qu(2, 1),
+        32,
+    )
+    .expect("strict");
+    assert!(strict_val.tier1_certified.primal.lower_bound == qu(10, 100));
+
+    let mut void_clauses = strict_clauses;
+    void_clauses.push(SemanticClause {
+        constraint: SemanticConstraint::VoidOrDiscretionAdmitted {
+            indices: vec![0, 1],
+            void_payoff: Q::zero(),
+        },
+        authority: ConstraintAuthority::Probabilistic(Box::new(
+            ThreeWayReading::of(
+                qu(1, 100),
+                qu(99, 100),
+                Q::zero(),
+                Q::zero(),
+                "bison:void".to_owned(),
+            )
+            .expect("3-way"),
+        )),
+    });
+    let void_val =
+        evaluate_semantic_scope(&part_books, &void_clauses, Q::zero(), grid, qu(2, 1), 32)
+            .expect("void");
+    assert!(void_val.tier1_certified.primal.lower_bound == Q::zero());
+
+    // 5. Fail-closed enumeration guard: unconstrained 20-claim scope NEVER truncates Gamma!
+    assert!(enumerate_admissible_worlds(20, &[], 64).is_err());
+
+    // 6. Funded pre-read VoI filter (`propose_semantic_reading_voi`):
+    let api_pool = PoolKey::of(b"desk", b"api");
+    let pools = vec![PoolBalance {
+        pool: api_pool.clone(),
+        cash: qu(50, 1),
+        existing_encumbrance: Q::zero(),
+    }];
+    // Dead scope (ask_sum = 1.05): pruned at $0 API cost!
+    let dead_books = vec![
+        InstrumentBook::new(
+            vec![BookLevel::new(qu(55, 100), Q::one(), Q::zero()).expect("a")],
+            vec![],
+        ),
+        InstrumentBook::new(
+            vec![BookLevel::new(qu(50, 100), Q::one(), Q::zero()).expect("a")],
+            vec![],
+        ),
+    ];
+    let dead_voi = propose_semantic_reading_voi(
+        &pools,
+        &dead_books,
+        SemanticReadingVoiRequest {
+            id: "dead-read".to_owned(),
+            cost_pool: api_pool.clone(),
+            current_clauses: vec![],
+            candidate_constraints: vec![SemanticConstraint::ExactSum {
+                indices: vec![0, 1],
+                target: 1,
+            }],
+            prior_hold_prob: qu(1, 2),
+            reading_cost: qu(25, 100_000),
+            liquidity_decay_cost: Q::zero(),
+            expected_latency_secs: pos_q(1, 2),
+            max_worlds: 64,
+        },
+    )
+    .expect("dead voi");
+    assert!(dead_voi.is_none());
+
+    // Live dislocation candidate (ask_sum = 0.90, prior 1/5 => expected VoI = 2c >> 0.025c cost):
+    let live_voi = propose_semantic_reading_voi(
+        &pools,
+        &part_books,
+        SemanticReadingVoiRequest {
+            id: "live-read".to_owned(),
+            cost_pool: api_pool,
+            current_clauses: vec![],
+            candidate_constraints: vec![SemanticConstraint::ExactSum {
+                indices: vec![0, 1],
+                target: 1,
+            }],
+            prior_hold_prob: qu(1, 5),
+            reading_cost: qu(25, 100_000),
+            liquidity_decay_cost: qu(1, 1000),
+            expected_latency_secs: pos_q(1, 2),
+            max_worlds: 64,
+        },
+    )
+    .expect("live voi")
+    .expect("funded reading ticket");
+    assert!(live_voi.tier == ProposalTier::FundedDeskWork && live_voi.net_gain.is_positive());
 }
