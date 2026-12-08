@@ -287,6 +287,97 @@ fn default_plan_resolves_every_grammar_and_rejects_unknown_channel() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The plan the recorder is run on is the file `plans/default.json`, and it is byte for byte
+/// what `default_plan()` writes. It reads the Polymarket US account as its keeper states it:
+/// every account entry is read-only and signed, the balance read is ahead of the history, the
+/// history is a paged read, and the private stream's three subscriptions are the publisher's
+/// own subscription types. (With `CAPTURE_WRITE_DEFAULT_PLAN` set, the file is written first.)
+#[test]
+fn the_committed_plan_is_the_default_plan_and_reads_the_polymarket_us_account() {
+    let plan = default_plan();
+    validate_plan_grammars(&plan).expect("the default plan's grammars");
+    let (bytes, _digest) = plan.canonical_bytes_and_digest().expect("the default plan");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plans/default.json");
+    if std::env::var_os("CAPTURE_WRITE_DEFAULT_PLAN").is_some() {
+        fs::create_dir_all(path.parent().expect("the plan's directory")).expect("make plans/");
+        fs::write(&path, &bytes).expect("write plans/default.json");
+    }
+    let on_disk = fs::read(&path).expect("plans/default.json is in the tree");
+    assert!(
+        on_disk == bytes,
+        "plans/default.json is not what default_plan() writes"
+    );
+
+    let at = |id: &str| -> usize {
+        match plan.entries.iter().position(|e| e.id == id) {
+            Some(found) => found,
+            None => panic!("the default plan has no entry {id}"),
+        }
+    };
+    assert!(at("pmus_rest_account_balances") < at("pmus_rest_portfolio_activities"));
+    for (id, channel) in [
+        ("pmus_rest_account_balances", "pmus/v1/account/balances"),
+        (
+            "pmus_rest_portfolio_activities",
+            "pmus/v1/portfolio/activities",
+        ),
+        (
+            "pmus_rest_portfolio_positions",
+            "pmus/v1/portfolio/positions",
+        ),
+        ("pmus_rest_orders_open", "pmus/v1/orders/open"),
+        (
+            "pmus_ws_private_account_balance",
+            pmus_ws_retail::GRAMMAR_PRIVATE,
+        ),
+        ("pmus_ws_private_order", pmus_ws_retail::GRAMMAR_PRIVATE),
+        ("pmus_ws_private_position", pmus_ws_retail::GRAMMAR_PRIVATE),
+    ] {
+        let entry = &plan.entries[at(id)];
+        assert_eq!(entry.channel, channel, "{id}");
+        assert!(
+            matches!(entry.authority, EntryAuthority::ReadOnly { .. }),
+            "{id} is read-only"
+        );
+        assert!(entry.auth.is_some(), "{id} is signed");
+    }
+    let history = &plan.entries[at("pmus_rest_portfolio_activities")];
+    assert_eq!(history.form, StreamForm::PagedRead);
+    assert_eq!(
+        history.endpoint,
+        "https://api.polymarket.us/v1/portfolio/activities?limit=100"
+    );
+
+    for (id, subscription_type) in [
+        (
+            "pmus_ws_private_account_balance",
+            "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE",
+        ),
+        ("pmus_ws_private_order", "SUBSCRIPTION_TYPE_ORDER"),
+        ("pmus_ws_private_position", "SUBSCRIPTION_TYPE_POSITION"),
+    ] {
+        let entry = &plan.entries[at(id)];
+        let mut proj = projector_for_entry(entry).expect("pmus private ws");
+        let sent = proj
+            .encode_intent(&ActIntent::Subscribe {
+                entry_id: entry.id.clone(),
+                subjects: Vec::new(),
+            })
+            .expect("encode the subscription");
+        let Some(OutboundPayload::WsText(text)) = sent else {
+            panic!("{id} sends a text frame");
+        };
+        let frame: Value = serde_json::from_str(&text).expect("the frame is JSON");
+        let types: Vec<&str> = frame
+            .get("subscribe")
+            .and_then(|s| s.get("subscriptionType"))
+            .and_then(Value::as_str)
+            .into_iter()
+            .collect();
+        assert_eq!(types, vec![subscription_type], "{id}: {text}");
+    }
+}
+
 // =================================================================================================
 // 2. Every registered grammar adapter projects real archived venue fixtures cleanly
 // =================================================================================================
@@ -464,6 +555,37 @@ fn all_registered_grammars_project_real_archived_venue_fixtures() {
         let slug_doc = load_fixture_json("polymarket-us/rest_market_slug_resolved.json");
         let p = proj.project_bytes(&payload_bytes(&slug_doc));
         assert!(!p.graph_deltas.is_empty());
+
+        // A page of activities, as Polymarket US sent it: `eof` false and a `nextCursor`. The
+        // next read is the same target with that cursor as `cursor`, as the publisher's OpenAPI
+        // says. The page that says `eof` is followed by nothing; a page that says neither that
+        // it is the last nor how to read the next is not one the read can go on from.
+        let acts = load_fixture_json("polymarket-us/account/rest_portfolio_activities.json");
+        let stated = acts
+            .get("payload")
+            .and_then(|p| p.get("nextCursor"))
+            .and_then(Value::as_str)
+            .expect("the page states its next cursor");
+        let mut acts_proj = projector_for_entry(&entry).expect("pmus rest");
+        let first =
+            acts_proj.project_response("/v1/portfolio/activities?limit=2", &payload_bytes(&acts));
+        assert_eq!(first.seq, SeqField::Unsequenced);
+        assert_eq!(
+            first.next_cursor,
+            Some(format!("/v1/portfolio/activities?limit=2&cursor={stated}"))
+        );
+        let last = acts_proj.project_response(
+            "/v1/portfolio/activities?limit=2",
+            br#"{"activities":[],"eof":true,"nextCursor":""}"#,
+        );
+        assert_eq!(last.seq, SeqField::Unsequenced);
+        assert_eq!(last.next_cursor, None);
+        let lost = acts_proj.project_response(
+            "/v1/portfolio/activities?limit=2",
+            br#"{"activities":[],"eof":false,"nextCursor":""}"#,
+        );
+        assert_eq!(lost.seq, SeqField::Unreadable);
+        assert_eq!(lost.next_cursor, None);
     }
 
     // --- 6. IBKR TWS API (v228 protobuf + v187 text + ReqMktDepth encoding) ---

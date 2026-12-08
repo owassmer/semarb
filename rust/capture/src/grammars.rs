@@ -1068,6 +1068,37 @@ impl FrameProjector for PmusWsRetailProjector {
 
 // --- 5. Polymarket US Retail REST (`polymarket-us/v1/rest`) --------------------------------------
 
+/// What a Polymarket US activities page says follows it. The publisher's OpenAPI
+/// (`PortfolioService_GetActivities`, `GET /v1/portfolio/activities`): `eof` says whether
+/// this is the last page, and `nextCursor` is what a client sends as `cursor` to read the
+/// next one.
+enum ActivitiesFollowing {
+    End,
+    Cursor(String),
+    /// The page does not say it is the last, and gives no cursor to read the next by.
+    NoCursor,
+}
+
+/// What follows this page, where the body is a page of activities.
+fn pmus_activities_following(bytes: &[u8]) -> Option<ActivitiesFollowing> {
+    let page = match codec::json::parse_object(bytes) {
+        Ok(object) => object,
+        Err(_) => return None,
+    };
+    match page.opt_array("activities") {
+        Ok(Some(_)) => {}
+        Ok(None) | Err(_) => return None,
+    }
+    match page.req_bool("eof") {
+        Ok(true) => Some(ActivitiesFollowing::End),
+        Ok(false) => match page.opt_nonempty_str("nextCursor") {
+            Ok(Some(cursor)) => Some(ActivitiesFollowing::Cursor(cursor.to_owned())),
+            Ok(None) | Err(_) => Some(ActivitiesFollowing::NoCursor),
+        },
+        Err(_) => Some(ActivitiesFollowing::NoCursor),
+    }
+}
+
 #[derive(Default)]
 pub struct PmusRestRetailProjector {
     deduper: DeltaDeduper,
@@ -1088,7 +1119,24 @@ impl FrameProjector for PmusRestRetailProjector {
         let mut graph_deltas = Vec::new();
         let mut next_cursor = None;
         let mut seq = SeqField::Unsequenced;
-        if let Ok(page) = pmus_rest_retail::decode_markets_catalog_page(bytes) {
+        if let Some(following) = pmus_activities_following(bytes) {
+            // The read goes on from the cursor the reply states until the reply says `eof`,
+            // and holds nothing else from one page to the next.
+            match following {
+                ActivitiesFollowing::End => {}
+                ActivitiesFollowing::Cursor(cursor) => {
+                    if request_target.is_empty() {
+                        seq = SeqField::Unreadable;
+                    } else {
+                        match target_with_query_updates(request_target, &[("cursor", cursor)]) {
+                            Ok(next) => next_cursor = Some(next),
+                            Err(_) => seq = SeqField::Unreadable,
+                        }
+                    }
+                }
+                ActivitiesFollowing::NoCursor => seq = SeqField::Unreadable,
+            }
+        } else if let Ok(page) = pmus_rest_retail::decode_markets_catalog_page(bytes) {
             for mkt in &page.markets {
                 self.deduper.emit_subject_and_refs(
                     &mkt.subject_keys,

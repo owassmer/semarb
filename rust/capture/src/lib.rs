@@ -1544,8 +1544,15 @@ pub(crate) fn split_url_host_and_target(url: &str, fallback_host: &str) -> (Stri
 /// 3.10; `2026-12-07-chosen-leg-set.md`). Any additional lawful venue or source enters as plan
 /// entries on the same mechanism.
 ///
-/// Every hash modulus lies on ONE strict divisibility chain `[1, 20, 40, 200, 2000, 10000]`, and
-/// every entry's `channel` matches its exact `rust/codec` grammar identifier.
+/// Every hash modulus lies on ONE strict divisibility chain `[1, 20, 40, 200, 2000, 10000]`.
+/// A REST entry's `channel` is its endpoint (the venue and the path its replies come from), so
+/// each reply is recorded under the name of what was asked; a streaming entry's is its
+/// `rust/codec` grammar identifier.
+///
+/// The Polymarket US account is read as its keeper states it, read-only: the balance, the
+/// positions and the open orders each minute, the activities paged to the page that says `eof`
+/// each quarter hour (the balance entry comes first, so a balance read precedes each sweep of
+/// the history), and the private stream's balance, order and position updates as they happen.
 pub fn default_plan() -> CapturePlan {
     let kalshi_auth = Some(AuthSpec::TimestampMethodPath {
         key_id_env: "KALSHI_API_KEY_ID".to_owned(),
@@ -1563,6 +1570,57 @@ pub fn default_plan() -> CapturePlan {
         timestamp_header: "X-PM-Timestamp".to_owned(),
         signature_header: "X-PM-Signature".to_owned(),
     });
+    let pmus_account_read =
+        |id: &str, channel: &str, target: &str, form: StreamForm, refresh_secs: u64| PlanEntry {
+            id: id.to_owned(),
+            origin: "polymarket-us".to_owned(),
+            channel: channel.to_owned(),
+            form,
+            transport: TransportKind::Http1Tls,
+            endpoint: format!("https://api.polymarket.us{target}"),
+            connect_addr: "api.polymarket.us:443".to_owned(),
+            server_name: "api.polymarket.us".to_owned(),
+            allowance_key: "pmus_rest".to_owned(),
+            authority: EntryAuthority::ReadOnly {
+                account: "pmus-read".to_owned(),
+            },
+            root_rule: RootRule::Whole,
+            silence_timeout_ms: 30_000,
+            refresh_every_secs: Some(refresh_secs),
+            max_subjects_per_connection: None,
+            auth: pmus_auth.clone(),
+            feed: None,
+            initial_subjects: Vec::new(),
+            subscription_mode: SubscriptionMode::WholeChannel,
+            subprotocol: None,
+            request_headers: BTreeMap::new(),
+            grammar_params: BTreeMap::new(),
+        };
+    let pmus_account_stream = |id: &str, feed: &str| PlanEntry {
+        id: id.to_owned(),
+        origin: "polymarket-us".to_owned(),
+        channel: codec::pmus_ws_retail::GRAMMAR_PRIVATE.to_owned(),
+        form: StreamForm::Unnumbered,
+        transport: TransportKind::WebSocketTls,
+        endpoint: "wss://api.polymarket.us/v1/ws/private".to_owned(),
+        connect_addr: "api.polymarket.us:443".to_owned(),
+        server_name: "api.polymarket.us".to_owned(),
+        allowance_key: "pmus_ws".to_owned(),
+        authority: EntryAuthority::ReadOnly {
+            account: "pmus-read".to_owned(),
+        },
+        root_rule: RootRule::Whole,
+        silence_timeout_ms: 60_000,
+        refresh_every_secs: None,
+        max_subjects_per_connection: None,
+        auth: pmus_auth.clone(),
+        feed: Some(feed.to_owned()),
+        initial_subjects: Vec::new(),
+        subscription_mode: SubscriptionMode::WholeChannel,
+        subprotocol: None,
+        request_headers: BTreeMap::new(),
+        grammar_params: BTreeMap::new(),
+    };
     CapturePlan {
         plan_version: 1,
         rows_version: "2026-12-07-canonical-v4".to_owned(),
@@ -1785,7 +1843,7 @@ pub fn default_plan() -> CapturePlan {
             PlanEntry {
                 id: "kalshi_rest_catalog".to_owned(),
                 origin: "kalshi".to_owned(),
-                channel: codec::kalshi_rest_v2::GRAMMAR.to_owned(),
+                channel: "kalshi/trade-api/v2/markets".to_owned(),
                 form: StreamForm::PagedRead,
                 transport: TransportKind::Http1Tls,
                 endpoint: "https://api.elections.kalshi.com/trade-api/v2/markets?limit=1000"
@@ -1924,10 +1982,41 @@ pub fn default_plan() -> CapturePlan {
                     serde_json::json!(true),
                 )]),
             },
+            pmus_account_read(
+                "pmus_rest_account_balances",
+                "pmus/v1/account/balances",
+                "/v1/account/balances",
+                StreamForm::Document,
+                60,
+            ),
+            pmus_account_read(
+                "pmus_rest_portfolio_activities",
+                "pmus/v1/portfolio/activities",
+                "/v1/portfolio/activities?limit=100",
+                StreamForm::PagedRead,
+                900,
+            ),
+            pmus_account_read(
+                "pmus_rest_portfolio_positions",
+                "pmus/v1/portfolio/positions",
+                "/v1/portfolio/positions",
+                StreamForm::Document,
+                60,
+            ),
+            pmus_account_read(
+                "pmus_rest_orders_open",
+                "pmus/v1/orders/open",
+                "/v1/orders/open",
+                StreamForm::Document,
+                60,
+            ),
+            pmus_account_stream("pmus_ws_private_account_balance", "account_balance"),
+            pmus_account_stream("pmus_ws_private_order", "order"),
+            pmus_account_stream("pmus_ws_private_position", "position"),
             PlanEntry {
                 id: "pmus_rest_markets".to_owned(),
                 origin: "polymarket-us".to_owned(),
-                channel: codec::pmus_rest_retail::GRAMMAR.to_owned(),
+                channel: "pmus/v1/markets".to_owned(),
                 form: StreamForm::PagedRead,
                 transport: TransportKind::Http1Tls,
                 endpoint: "https://api.polymarket.us/v1/markets?closed=false&limit=100".to_owned(),
@@ -1941,7 +2030,7 @@ pub fn default_plan() -> CapturePlan {
                 silence_timeout_ms: 30_000,
                 refresh_every_secs: Some(21_600),
                 max_subjects_per_connection: None,
-                auth: pmus_auth,
+                auth: pmus_auth.clone(),
                 feed: None,
                 initial_subjects: Vec::new(),
                 subscription_mode: SubscriptionMode::WholeChannel,
@@ -2151,7 +2240,7 @@ pub fn default_plan() -> CapturePlan {
             PlanEntry {
                 id: "coinbase_rest_products".to_owned(),
                 origin: "coinbase".to_owned(),
-                channel: codec::coinbase_rest_v3::GRAMMAR.to_owned(),
+                channel: "coinbase/api/v3/brokerage/market/products".to_owned(),
                 form: StreamForm::PagedRead,
                 transport: TransportKind::Http1Tls,
                 endpoint: "https://api.coinbase.com/api/v3/brokerage/market/products?limit=1000"
@@ -2177,7 +2266,7 @@ pub fn default_plan() -> CapturePlan {
             PlanEntry {
                 id: "coinbase_rest_futures".to_owned(),
                 origin: "coinbase".to_owned(),
-                channel: codec::coinbase_rest_v3::GRAMMAR.to_owned(),
+                channel: "coinbase/api/v3/brokerage/market/products".to_owned(),
                 form: StreamForm::PagedRead,
                 transport: TransportKind::Http1Tls,
                 endpoint: "https://api.coinbase.com/api/v3/brokerage/market/products?product_type=FUTURE&limit=1000"
