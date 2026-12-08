@@ -164,10 +164,20 @@ const FORBIDDEN_STANDALONE_TOKENS: &[&str] = &[
 /// `latent -> reading`, by which a source's amendment reaches the subjects it invalidates. It
 /// gives `latent` nothing the row forbids. A crate that is not a member today has no edge to
 /// check; its row is what it is held to on the day it is one.
+///
+/// `capture` is the table's row for the one process that holds the keys and the sockets (the
+/// lead's ruling of 8 December): it depends on `codec`, `tape` and `wire`, and so names nothing
+/// that decides, nothing that makes a fact, and nothing of the search or the learned state. The
+/// check is of the edges a crate declares: what `capture` reaches through `codec` it reaches by
+/// `codec`'s own surface, which is `codec`'s row to keep.
 const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
+    ("capture", "codec"),
+    ("capture", "tape"),
+    ("capture", "wire"),
     ("codec", "exact"),
     ("dataset", "exact"),
     ("dataset", "tape"),
+    ("desk", "capture"),
     ("desk", "codec"),
     ("desk", "dataset"),
     ("desk", "exact"),
@@ -191,8 +201,16 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
     ("wire", "tape"),
 ];
 
-/// What the audit says of the control workspace, whose `tape` depends on its `codec`.
-const FORBIDDEN_EDGE_CONTROL: &str = "unauthorized workspace edge `tape -> codec`";
+/// What the audit says of the control workspace, once for each edge it must refuse: its `tape`
+/// depends on its `codec`, and its `capture` on everything a recorder cannot link.
+const FORBIDDEN_EDGE_CONTROLS: &[&str] = &[
+    "unauthorized workspace edge `tape -> codec`",
+    "unauthorized workspace edge `capture -> dataset`",
+    "unauthorized workspace edge `capture -> exact`",
+    "unauthorized workspace edge `capture -> latent`",
+    "unauthorized workspace edge `capture -> proposer`",
+    "unauthorized workspace edge `capture -> reading`",
+];
 
 const NO_OS_TARGET: &str = "aarch64-unknown-none";
 
@@ -792,7 +810,9 @@ fn audit_crate_graph(packages: &[Value]) -> Result<Value, String> {
 
 /// Gate, section 6.6: the workspace's own graph is the table's, and the control's is not. The
 /// control (`controls/forbidden_edge`) is a workspace whose `tape` depends on its `codec`, by
-/// which custody would read a frame's meaning. The audit has to refuse it, and for that edge.
+/// which custody would read a frame's meaning, and whose `capture` depends on `exact`,
+/// `proposer`, `latent`, `reading` and `dataset`. The audit has to refuse it, and name every one
+/// of those edges.
 fn verify_workspace_crate_graph(paths: &Paths) -> Result<Value, String> {
     let packages = workspace_packages(paths, &paths.rust_dir)?;
     let has_kernel = packages
@@ -817,14 +837,16 @@ fn verify_workspace_crate_graph(paths: &Paths) -> Result<Value, String> {
         }
         Err(msg) => msg,
     };
-    if !refusal.contains(FORBIDDEN_EDGE_CONTROL) {
-        return Err(format!(
-            "control failure: `forbidden_edge` was refused for another reason:\n{refusal}"
-        ));
+    for expected in FORBIDDEN_EDGE_CONTROLS {
+        if !refusal.contains(expected) {
+            return Err(format!(
+                "control failure: `forbidden_edge` was refused without `{expected}`:\n{refusal}"
+            ));
+        }
     }
     Ok(json!({
         "workspace": graph,
-        "forbidden_edge_refused": true
+        "forbidden_edges_refused": FORBIDDEN_EDGE_CONTROLS.len()
     }))
 }
 
@@ -1172,9 +1194,9 @@ mod tests {
     }
 
     /// The workspace's dependency edges are the table's, and a workspace whose `tape` depends on
-    /// its `codec` is refused for that edge.
+    /// its `codec`, and whose `capture` depends on what decides, is refused for each such edge.
     #[test]
-    fn the_crate_graph_is_the_table_s_and_a_forbidden_edge_is_refused() {
+    fn the_crate_graph_is_the_table_s_and_every_forbidden_edge_is_refused() {
         let result = verify_workspace_crate_graph(&paths());
         assert!(result.is_ok(), "{result:?}");
     }

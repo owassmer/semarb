@@ -1,5 +1,9 @@
-# A workspace the crate-graph audit must refuse (`2026-12-07-lcf-kernel-spec.md`, section 6.6):
-# its `tape` depends on its `codec`, by which custody would read a frame's meaning.
+# A workspace the crate-graph audit must refuse (`2026-12-07-lcf-kernel-spec.md`, section 6.6),
+# once for each thing a crate of the table cannot do:
+# - its `tape` depends on its `codec`, by which custody would read a frame's meaning;
+# - its `capture`, the process that holds the keys and the sockets, depends on `exact`,
+#   `proposer`, `latent`, `reading` and `dataset`, by which it would decide, make a fact, or
+#   link the search or the learned state.
 [workspace]
 resolver = "2"
-members = ["tape", "codec"]
+members = ["tape", "codec", "capture", "dataset", "exact", "latent", "proposer", "reading"]
