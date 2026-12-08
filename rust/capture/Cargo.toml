@@ -8,6 +8,9 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+exact = { path = "../exact" }
+intake = { path = "../intake" }
+tape = { path = "../tape" }
 
 [lints]
 workspace = true
