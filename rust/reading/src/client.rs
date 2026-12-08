@@ -11,9 +11,9 @@ use dataset::evaluator::{
 };
 use dataset::num_util::{hash_int, hash_precision, parse_q_ratio, q_gt, q_lt, q_to_ratio_string};
 use dataset::objects::{Dataset, EntityKey};
+use dataset::{Cut, Digest};
 use exact::num::Q;
 use sha2::{Digest as _, Sha256};
-use tape::record::{Cut, Digest};
 
 use crate::compose::{LeafJudgment, TextDisposition};
 use crate::passage::{Passage, PayloadStore, SourceBindingMap};

@@ -9,14 +9,16 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+# The crate graph (kernel spec, section 5): what this crate reads, it reads through `dataset`.
+# It does not depend on the tape, so it cannot read a record. The tests write a tape to read.
 [dependencies]
 dataset = { path = "../dataset" }
 exact = { path = "../exact" }
 sha2 = "0.10"
-tape = { path = "../tape" }
 
 [dev-dependencies]
 codec = { path = "../codec" }
+tape = { path = "../tape" }
 
 [lints]
 workspace = true

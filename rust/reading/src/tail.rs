@@ -6,8 +6,8 @@ use std::fmt;
 
 use dataset::num_util::{q_gt, q_lt, q_to_ratio_string};
 use dataset::objects::{Dataset, OpenPremise};
+use dataset::{Cut, Digest, Seq};
 use exact::num::Q;
-use tape::record::{Cut, Digest, Seq};
 
 use crate::ReadingError;
 

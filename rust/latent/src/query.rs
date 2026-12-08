@@ -12,11 +12,11 @@ use dataset::objects::{
 use dataset::scoring::{
     CertifiedBinaryKlEnclosure, LikelihoodKlBallCertificate, TrajectoryLawTransportCertificate,
 };
+use dataset::{Cut, Digest};
 use exact::num::Q;
 use reading::closure::ClosureResult;
 use reading::compose::CashCompletionCorrespondence;
 use reading::passage::{Passage, PayloadStore, SourceBindingMap, WriterScopedSourceId};
-use tape::record::{Cut, Digest};
 
 use crate::bridge::entity_qid;
 use crate::LatentError;

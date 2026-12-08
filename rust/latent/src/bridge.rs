@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use dataset::evaluator::{PermittedAssertion, ProvenanceStratum};
 use dataset::objects::{EntityKey, OpenPremise};
+use dataset::Digest;
 use exact::num::Q;
 use reading::client::RecordedModelReply;
 use reading::closure::{
@@ -12,7 +13,6 @@ use reading::closure::{
 };
 use reading::passage::{SourceVersionBinding, WriterScopedSourceId};
 use reading::tail::OmittedInfluenceCertificate;
-use tape::record::Digest;
 
 use crate::engine::{BoundSemanticBlocks, LatentEngine};
 use crate::state::{LatentState, WorkspaceFact};

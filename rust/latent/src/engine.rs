@@ -39,6 +39,7 @@ use dataset::num_util::{int_add, int_neg, int_sub, q_cmp, q_div, q_floor_on_grid
 use dataset::objects::{AnswerType, AnswerValue, Dataset, EntityKey, OpaqueScopedKey};
 use dataset::permission::InformationTerm;
 use dataset::scoring::certify_binary_kl_enclosure;
+use dataset::{Digest, Seq};
 use exact::history::{
     ExerciseEntry, FixBasis, IssuerEntry, KeeperEntry, LegDelivery, Occurrence, PartiesEntry,
     RailEntry, ReportEntry, Reported, Side, VenueEntry, Written,
@@ -52,7 +53,6 @@ use exact::unit::{Denominator, Dimension, UnitSpec};
 use reading::client::RecordedModelReply;
 use reading::passage::{SourceVersionBinding, WriterScopedSourceId};
 use sha2::{Digest as _, Sha256};
-use tape::record::{Digest, Seq};
 
 use crate::bridge::entity_qid;
 use crate::bundle::{AuthorizedActivation, WeightBundle};

@@ -6,14 +6,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use codec::json::{parse_value, JsonObject, JsonValue};
 use dataset::num_util::{hash_q, parse_q_ratio, q_to_ratio_string};
 use dataset::objects::Dataset;
 use dataset::permission::InformationTerm;
 use dataset::scoring::LikelihoodKlBallCertificate;
+use dataset::{Cut, Digest, Seq};
 use exact::num::Q;
+use serde_json::Value as JsonValue;
 use sha2::{Digest as _, Sha256};
-use tape::record::{Cut, Digest, Seq};
 
 use crate::math::{check_finite, usize_to_f32};
 use crate::LatentError;
@@ -708,10 +708,11 @@ impl WeightBundle {
             weights.push(f32::from_le_bytes(arr));
         }
 
-        let root =
-            parse_value(manifest_json_bytes).map_err(|err| LatentError::BundleIntegrity {
+        let root: JsonValue = serde_json::from_slice(manifest_json_bytes).map_err(|err| {
+            LatentError::BundleIntegrity {
                 detail: format!("manifest.json parse error: {err}"),
-            })?;
+            }
+        })?;
         let obj = as_object(&root, "manifest root")?;
         let architecture_version = req_str(obj, "architecture_version")?;
         let model_id = req_str(obj, "model_id")?;
@@ -1110,6 +1111,9 @@ fn opt_q_json(opt: Option<&Q>) -> String {
     }
 }
 
+/// A JSON object of the manifest: its keys, each with what it holds.
+type JsonObject = serde_json::Map<String, JsonValue>;
+
 fn as_object<'a>(v: &'a JsonValue, label: &str) -> Result<&'a JsonObject, LatentError> {
     match v {
         JsonValue::Object(m) => Ok(m),
@@ -1157,13 +1161,9 @@ fn req_str(obj: &JsonObject, key: &str) -> Result<String, LatentError> {
 
 fn parse_json_u64(v: &JsonValue, label: &str) -> Result<u64, LatentError> {
     match v {
-        JsonValue::Number(n) => {
-            n.raw_token()
-                .parse::<u64>()
-                .map_err(|_| LatentError::BundleIntegrity {
-                    detail: format!("invalid u64 `{}` for {label}", n.raw_token()),
-                })
-        }
+        JsonValue::Number(n) => n.as_u64().ok_or_else(|| LatentError::BundleIntegrity {
+            detail: format!("invalid u64 `{n}` for {label}"),
+        }),
         JsonValue::Null
         | JsonValue::Bool(_)
         | JsonValue::String(_)

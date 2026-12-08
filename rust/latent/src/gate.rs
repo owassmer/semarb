@@ -9,9 +9,9 @@ use dataset::evaluator::PermittedCoverageSummary;
 use dataset::num_util::{q_gt, q_le, q_lt, q_to_ratio_string};
 use dataset::objects::{AnswerValue, EntityKey};
 use dataset::permission::InformationTerm;
+use dataset::Digest;
 use exact::num::Q;
 use reading::passage::{SourceVersionBinding, WriterScopedSourceId};
-use tape::record::Digest;
 
 use crate::engine::{BoundSemanticBlocks, LatentEngine, TimelineEvent};
 use crate::query::{CheckedAnswerEnclosure, LatentAnswer, LatentQuery};

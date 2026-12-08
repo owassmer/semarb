@@ -20,12 +20,12 @@ use dataset::evaluator::{PermittedCoverageSummary, ProvenanceStratum};
 use dataset::num_util::{int_sub, q_div};
 use dataset::objects::{EntityKey, OpaqueScopedKey};
 use dataset::permission::InformationTerm;
+use dataset::Digest;
 use exact::num::{Int, Mag, Sign, Q};
 use reading::passage::{
     PayloadStore, SourceBindingMap, SourceStatus, SourceVersionBinding, WriterScopedSourceId,
 };
 use sha2::{Digest as _, Sha256};
-use tape::record::Digest;
 
 use crate::bundle::ArchSpec;
 use crate::math::{f32_to_exact_q, i128_to_f32, l2_distance};

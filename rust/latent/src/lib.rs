@@ -40,8 +40,8 @@ pub mod state;
 use std::fmt;
 
 use dataset::DatasetError;
+use dataset::Digest;
 use reading::ReadingError;
-use tape::record::Digest;
 
 /// Positive MECE refusals surfaced by `rust/latent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
