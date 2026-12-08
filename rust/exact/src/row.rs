@@ -17,6 +17,12 @@
 //!   its slots name is a place of the group it is given in or of one around that; a slot read
 //!   at each element of a list names places from the element's group. An expression reads only
 //!   the inputs its slot gathers.
+//! - **A number is of what its part of the entry takes.** A binding says what its field is in
+//!   (a price of the subject, a quantity of it, an amount of an asset, a named quantity), and
+//!   a slot takes the dimension of the part it fills (`table.rs`). Each slot's expression,
+//!   over what its inputs are in, has the dimension its slot takes: a quantity is not wired
+//!   into a price, one currency's amount into another's posting, or one term's number into
+//!   another term, and `1 - price` fills nothing. Zero alone is of every dimension.
 //!
 //! Compiling has two answers: this is a row, or it is not one. It keeps no account of the ways
 //! a description fails to be one (evidence statement, sections 0 and 6).
@@ -27,16 +33,18 @@
 
 use alloc::vec::Vec;
 
-use crate::amount::ScalarExpr;
+use crate::amount::{ScalarExpr, Shapes};
 use crate::description::{
-    AssetFrom, BasisAt, BasisSlot, Binding, Choice, CodeSlot, Condition, CountAt, CountSlot,
-    Description, DigestAt, DirectionAt, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant,
-    InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt, Legs, Levels, Made, NameSlot, NamedSlot,
+    BasisAt, BasisSlot, Binding, Choice, CodeSlot, Condition, CountAt, CountSlot, Description,
+    DigestAt, DirectionAt, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant, InstantAt,
+    IssuerTemplate, KeeperTemplate, Key, KeyAt, Legs, Levels, Made, Measure, NameSlot, NamedSlot,
     NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part, PartiesTemplate, Place,
     ProvisionSlot, ReportTemplate, Shape, SideAt, SideSlot, StatedDimension, TargetSlot, Template,
     TextAt, TextSlot, Token, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot,
 };
+use crate::name::{Asset, Scoped};
 use crate::opt::Opt;
+use crate::unit::{self, Base, Called};
 
 /// A description of which every place exists and every shape has one reading.
 pub struct Row {
@@ -582,12 +590,20 @@ fn shape_is_sound(shape: &Shape, env: &[Counts]) -> bool {
             read,
             also,
             unsaid: sentinels,
-        } => token_has_one_reading(read, also, sentinels),
+        } => {
+            let one_reading = token_has_one_reading(read, also, sentinels);
+            let placed = bindings_are_placed(read, also, env);
+            both(one_reading, placed)
+        }
         Shape::List { element } => group_is_sound(element, counts_of(element), env),
         Shape::Map { key, element } => {
             let keyed = binding_has_one_reading(key);
-            let within = group_is_sound(element, counts_of_member(key, element), env);
-            both(keyed, within)
+            // The key is a binding of the member's group, and its measure is read from there.
+            let member = counts_of_member(key, element);
+            let inner = enclosed(env, member);
+            let key_placed = binding_is_placed(key, &inner);
+            let within = group_is_sound(element, member, env);
+            both(both(keyed, key_placed), within)
         }
         Shape::Object {
             members,
@@ -605,10 +621,264 @@ fn shape_is_sound(shape: &Shape, env: &[Counts]) -> bool {
 // What an output reads. A group's counts are kept with those of the groups its lists hold, in
 // the lists' order, so that a chain of lists can be followed and an element's places checked.
 
-/// A group's counts, and those of the groups its lists and maps hold, in their order.
+/// A group's counts; what each of its number bindings is in, in their order; and the groups
+/// its lists and maps hold, in theirs.
 struct Counted {
     own: Counts,
+    numbers: Vec<Option<unit::Shape>>,
     lists: Vec<Counted>,
+}
+
+// What a number is in, as a description says it. A description is read before any frame, so a
+// name it takes from a key is known by the key's place: how many lists its group is from the
+// root along the chain being read, and which key of that group it is.
+
+/// What a name slot calls a thing by, read from the group `depth` lists from the root: the
+/// code it states, or the key binding at its place. There is no group further out than the
+/// root.
+fn called(slot: &NameSlot, depth: usize) -> Option<Called> {
+    match slot {
+        NameSlot::Stated { code } => Some(Called::Code {
+            id: Scoped::of(code.registry.bytes(), code.code.bytes()),
+        }),
+        NameSlot::At { key } => {
+            if key.out <= depth {
+                Some(Called::At {
+                    depth: depth - key.out,
+                    at: key.at,
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn asset_called(known: Called) -> Base {
+    match known {
+        Called::Code { id } => Base::Asset {
+            asset: Asset::of(id),
+        },
+        Called::At { depth, at } => Base::AssetAt { depth, at },
+    }
+}
+
+/// The asset a name slot gives, as a base dimension.
+fn asset_base(slot: &NameSlot, depth: usize) -> Option<Base> {
+    match called(slot, depth) {
+        Some(known) => Some(asset_called(known)),
+        None => None,
+    }
+}
+
+/// The quantity a name slot gives, of the entry's subject, as a base dimension.
+fn quantity_base(slot: &NameSlot, depth: usize) -> Option<Base> {
+    match called(slot, depth) {
+        Some(known) => Some(Base::Named { quantity: known }),
+        None => None,
+    }
+}
+
+/// The price of the instrument a name slot gives, as a base dimension.
+fn price_base(slot: &NameSlot, depth: usize) -> Option<Base> {
+    match called(slot, depth) {
+        Some(known) => Some(Base::PriceOf { instrument: known }),
+        None => None,
+    }
+}
+
+fn atom_of(base: Option<Base>) -> Option<unit::Shape> {
+    match base {
+        Some(base) => Some(unit::Shape::atom(&base)),
+        None => None,
+    }
+}
+
+fn by_asset(so_far: unit::Shape, base: Option<Base>, on_top: bool) -> Option<unit::Shape> {
+    match base {
+        Some(base) => Some(so_far.by_base(&base, on_top)),
+        None => None,
+    }
+}
+
+/// A shape times a stated dimension where `on_top`, and over it otherwise. A ratio and a count
+/// are pure numbers and leave it as it was.
+fn by_stated(
+    so_far: unit::Shape,
+    stated: &StatedDimension,
+    depth: usize,
+    on_top: bool,
+) -> Option<unit::Shape> {
+    match stated {
+        StatedDimension::Asset { asset } => by_asset(so_far, asset_base(asset, depth), on_top),
+        StatedDimension::Nanoseconds => Some(so_far.by_base(&Base::Nanoseconds, on_top)),
+        StatedDimension::Probability => Some(so_far.by_base(&Base::Probability, on_top)),
+        StatedDimension::Ratio | StatedDimension::Count => Some(so_far),
+    }
+}
+
+/// The shape of stated dimensions: the numerator's, over the denominator's where there is one.
+fn stated_shape(
+    numerator: &StatedDimension,
+    denominator: &Opt<StatedDimension>,
+    depth: usize,
+) -> Option<unit::Shape> {
+    match by_stated(unit::Shape::pure(), numerator, depth, true) {
+        None => None,
+        Some(over) => match denominator {
+            Opt::None => Some(over),
+            Opt::Some { value } => by_stated(over, value, depth, false),
+        },
+    }
+}
+
+/// What a number binding's number is in, for a binding of the group `depth` lists from the
+/// root.
+fn measure_shape(measure: &Measure, depth: usize) -> Option<unit::Shape> {
+    match measure {
+        Measure::SubjectPrice => Some(unit::Shape::atom(&Base::SubjectPrice)),
+        Measure::SubjectQuantity => Some(unit::Shape::atom(&Base::SubjectQuantity)),
+        Measure::SubjectNamed { quantity } => atom_of(quantity_base(quantity, depth)),
+        Measure::PriceOf { instrument } => atom_of(price_base(instrument, depth)),
+        Measure::Stated {
+            numerator,
+            denominator,
+        } => stated_shape(numerator, denominator, depth),
+    }
+}
+
+/// What the number bindings so far are in, and this binding's number where it is one.
+fn with_number(
+    so_far: Vec<Option<unit::Shape>>,
+    kind: &Binding,
+    depth: usize,
+) -> Vec<Option<unit::Shape>> {
+    match kind {
+        Binding::Number {
+            written: _,
+            exponents: _,
+            scale: _,
+            measure,
+        } => {
+            let mut held = so_far;
+            held.push(measure_shape(measure, depth));
+            held
+        }
+        Binding::Key {
+            registry: _,
+            written: _,
+        }
+        | Binding::KeyOf {
+            registry: _,
+            table: _,
+        }
+        | Binding::Count {
+            written: _,
+            exponents: _,
+        }
+        | Binding::CountOf { table: _ }
+        | Binding::Text
+        | Binding::Flag
+        | Binding::FlagOf { table: _ }
+        | Binding::Digest
+        | Binding::SideOf { table: _ }
+        | Binding::BasisOf { table: _ }
+        | Binding::DirectionOf { table: _ } => so_far,
+    }
+}
+
+fn with_numbers(
+    so_far: Vec<Option<unit::Shape>>,
+    kinds: &[Binding],
+    depth: usize,
+) -> Vec<Option<unit::Shape>> {
+    let mut held = so_far;
+    let mut i: usize = 0;
+    while i < kinds.len() {
+        held = with_number(held, &kinds[i], depth);
+        i += 1;
+    }
+    held
+}
+
+/// What each number binding of a shape's own group is in, after those found before it, in
+/// the order fitting binds them: the order `counted` counts them in.
+fn numbers_of(
+    shape: &Shape,
+    depth: usize,
+    so_far: Vec<Option<unit::Shape>>,
+) -> Vec<Option<unit::Shape>> {
+    match shape {
+        Shape::Token {
+            read,
+            also,
+            unsaid: _,
+        } => with_numbers(with_number(so_far, read, depth), also, depth),
+        Shape::Object {
+            members,
+            additional: _,
+        } => numbers_of_members(members, 0, depth, so_far),
+        Shape::Tuple { parts } => numbers_of_parts(parts, 0, depth, so_far),
+        Shape::List { element: _ }
+        | Shape::Map { key: _, element: _ }
+        | Shape::Telling
+        | Shape::NotHeld { form: _ } => so_far,
+    }
+}
+
+fn numbers_of_part(
+    part: &Part,
+    depth: usize,
+    so_far: Vec<Option<unit::Shape>>,
+) -> Vec<Option<unit::Shape>> {
+    match part {
+        Part::Of {
+            key: _,
+            presence: _,
+            shape,
+        } => numbers_of(shape, depth, so_far),
+        Part::ListOrNone {
+            key: _,
+            element: _,
+            by: _,
+        } => so_far,
+    }
+}
+
+fn numbers_of_members(
+    members: &[Part],
+    from: usize,
+    depth: usize,
+    so_far: Vec<Option<unit::Shape>>,
+) -> Vec<Option<unit::Shape>> {
+    if from < members.len() {
+        numbers_of_members(
+            members,
+            from + 1,
+            depth,
+            numbers_of_part(&members[from], depth, so_far),
+        )
+    } else {
+        so_far
+    }
+}
+
+fn numbers_of_parts(
+    parts: &[Shape],
+    from: usize,
+    depth: usize,
+    so_far: Vec<Option<unit::Shape>>,
+) -> Vec<Option<unit::Shape>> {
+    if from < parts.len() {
+        numbers_of_parts(
+            parts,
+            from + 1,
+            depth,
+            numbers_of(&parts[from], depth, so_far),
+        )
+    } else {
+        so_far
+    }
 }
 
 fn with_tree(so_far: Vec<Counted>, tree: Counted) -> Vec<Counted> {
@@ -617,25 +887,38 @@ fn with_tree(so_far: Vec<Counted>, tree: Counted) -> Vec<Counted> {
     so_far
 }
 
-fn tree_of(group: &Group, own: Counts) -> Counted {
+/// A group `depth` lists from the root, as counted: `keyed` is what a map's key adds before
+/// the numbers its shape binds, and is empty for any other group.
+fn tree_of(group: &Group, own: Counts, keyed: Vec<Option<unit::Shape>>, depth: usize) -> Counted {
     Counted {
         own,
-        lists: lists_of(&group.shape, Vec::new()),
+        numbers: numbers_of(&group.shape, depth, keyed),
+        lists: lists_of(&group.shape, depth + 1, Vec::new()),
     }
 }
 
-/// The groups a shape's lists and maps hold, after those found before it, in the shape's order.
-fn lists_of(shape: &Shape, so_far: Vec<Counted>) -> Vec<Counted> {
+/// The groups a shape's lists and maps hold, each `depth` lists from the root, after those
+/// found before it, in the shape's order.
+fn lists_of(shape: &Shape, depth: usize, so_far: Vec<Counted>) -> Vec<Counted> {
     match shape {
-        Shape::List { element } => with_tree(so_far, tree_of(element, counts_of(element))),
-        Shape::Map { key, element } => {
-            with_tree(so_far, tree_of(element, counts_of_member(key, element)))
-        }
+        Shape::List { element } => with_tree(
+            so_far,
+            tree_of(element, counts_of(element), Vec::new(), depth),
+        ),
+        Shape::Map { key, element } => with_tree(
+            so_far,
+            tree_of(
+                element,
+                counts_of_member(key, element),
+                with_number(Vec::new(), key, depth),
+                depth,
+            ),
+        ),
         Shape::Object {
             members,
             additional: _,
-        } => lists_of_members(members, 0, so_far),
-        Shape::Tuple { parts } => lists_of_parts(parts, 0, so_far),
+        } => lists_of_members(members, 0, depth, so_far),
+        Shape::Tuple { parts } => lists_of_parts(parts, 0, depth, so_far),
         Shape::Token {
             read: _,
             also: _,
@@ -646,32 +929,55 @@ fn lists_of(shape: &Shape, so_far: Vec<Counted>) -> Vec<Counted> {
     }
 }
 
-fn lists_of_part(part: &Part, so_far: Vec<Counted>) -> Vec<Counted> {
+fn lists_of_part(part: &Part, depth: usize, so_far: Vec<Counted>) -> Vec<Counted> {
     match part {
         Part::Of {
             key: _,
             presence: _,
             shape,
-        } => lists_of(shape, so_far),
+        } => lists_of(shape, depth, so_far),
         Part::ListOrNone {
             key: _,
             element,
             by: _,
-        } => with_tree(so_far, tree_of(element, counts_of(element))),
+        } => with_tree(
+            so_far,
+            tree_of(element, counts_of(element), Vec::new(), depth),
+        ),
     }
 }
 
-fn lists_of_members(members: &[Part], from: usize, so_far: Vec<Counted>) -> Vec<Counted> {
+fn lists_of_members(
+    members: &[Part],
+    from: usize,
+    depth: usize,
+    so_far: Vec<Counted>,
+) -> Vec<Counted> {
     if from < members.len() {
-        lists_of_members(members, from + 1, lists_of_part(&members[from], so_far))
+        lists_of_members(
+            members,
+            from + 1,
+            depth,
+            lists_of_part(&members[from], depth, so_far),
+        )
     } else {
         so_far
     }
 }
 
-fn lists_of_parts(parts: &[Shape], from: usize, so_far: Vec<Counted>) -> Vec<Counted> {
+fn lists_of_parts(
+    parts: &[Shape],
+    from: usize,
+    depth: usize,
+    so_far: Vec<Counted>,
+) -> Vec<Counted> {
     if from < parts.len() {
-        lists_of_parts(parts, from + 1, lists_of(&parts[from], so_far))
+        lists_of_parts(
+            parts,
+            from + 1,
+            depth,
+            lists_of(&parts[from], depth, so_far),
+        )
     } else {
         so_far
     }
@@ -956,10 +1262,7 @@ fn optional_text_is_placed(slot: &Opt<TextSlot>, env: &[Counts]) -> bool {
 /// A stated dimension names an asset by a key only where that key is a place.
 fn dimension_is_placed(stated: &StatedDimension, env: &[Counts]) -> bool {
     match stated {
-        StatedDimension::Asset { asset } => match asset {
-            AssetFrom::Stated { asset: _ } => true,
-            AssetFrom::Key { key } => is_key(env, *key),
-        },
+        StatedDimension::Asset { asset } => name_is_placed(asset, env),
         StatedDimension::Nanoseconds
         | StatedDimension::Ratio
         | StatedDimension::Probability
@@ -978,6 +1281,67 @@ fn unit_is_placed(slot: &UnitSlot, env: &[Counts]) -> bool {
     let over = dimension_is_placed(&slot.numerator, env);
     let under = optional_dimension_is_placed(&slot.denominator, env);
     both(over, under)
+}
+
+/// A measure names a thing by a key only where that key is a place of the binding's own group
+/// or of one around it.
+fn measure_is_placed(measure: &Measure, env: &[Counts]) -> bool {
+    match measure {
+        Measure::SubjectPrice | Measure::SubjectQuantity => true,
+        Measure::SubjectNamed { quantity } => name_is_placed(quantity, env),
+        Measure::PriceOf { instrument } => name_is_placed(instrument, env),
+        Measure::Stated {
+            numerator,
+            denominator,
+        } => {
+            let over = dimension_is_placed(numerator, env);
+            let under = optional_dimension_is_placed(denominator, env);
+            both(over, under)
+        }
+    }
+}
+
+fn binding_is_placed(kind: &Binding, env: &[Counts]) -> bool {
+    match kind {
+        Binding::Number {
+            written: _,
+            exponents: _,
+            scale: _,
+            measure,
+        } => measure_is_placed(measure, env),
+        Binding::Key {
+            registry: _,
+            written: _,
+        }
+        | Binding::KeyOf {
+            registry: _,
+            table: _,
+        }
+        | Binding::Count {
+            written: _,
+            exponents: _,
+        }
+        | Binding::CountOf { table: _ }
+        | Binding::Text
+        | Binding::Flag
+        | Binding::FlagOf { table: _ }
+        | Binding::Digest
+        | Binding::SideOf { table: _ }
+        | Binding::BasisOf { table: _ }
+        | Binding::DirectionOf { table: _ } => true,
+    }
+}
+
+/// Each binding of a token names, in its measure, only keys that are places.
+fn bindings_are_placed(read: &Binding, also: &[Binding], env: &[Counts]) -> bool {
+    let mut all = binding_is_placed(read, env);
+    let mut i: usize = 0;
+    while i < also.len() {
+        let placed = binding_is_placed(&also[i], env);
+        all = both(all, placed);
+        i += 1;
+    }
+    all
 }
 
 fn provision_is_placed(slot: &ProvisionSlot, env: &[Counts]) -> bool {
@@ -1124,14 +1488,280 @@ fn outputs_are_sound(outputs: &[Output], root: &Counted) -> bool {
     all
 }
 
+// What each number slot gives is of the dimension its part of the entry takes. A slot is read
+// from the group at the end of `path`, the chain of lists from the root; a place `out` groups
+// outward is that many lists back along it.
+
+fn copy_of(shape: &Option<unit::Shape>) -> Option<unit::Shape> {
+    match shape {
+        Some(shape) => Some(shape.clone()),
+        None => None,
+    }
+}
+
+/// What the number at place `at` is in, in the group `depth` lists along `path` from `here`,
+/// `from` of them already followed. A place that is not there is in nothing.
+fn number_along(
+    here: &Counted,
+    path: &[usize],
+    from: usize,
+    depth: usize,
+    at: usize,
+) -> Option<unit::Shape> {
+    if from < depth {
+        if from < path.len() {
+            let list = path[from];
+            if list < here.lists.len() {
+                number_along(&here.lists[list], path, from + 1, depth, at)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if at < here.numbers.len() {
+        copy_of(&here.numbers[at])
+    } else {
+        None
+    }
+}
+
+/// What the number at a place is in, read from the group at the end of `path`.
+fn input_shape(root: &Counted, path: &[usize], place: NumberAt) -> Option<unit::Shape> {
+    if place.out <= path.len() {
+        number_along(root, path, 0, path.len() - place.out, place.at)
+    } else {
+        None
+    }
+}
+
+/// What each number a slot gathers is in.
+struct Gathered {
+    shapes: Vec<Option<unit::Shape>>,
+}
+
+impl Shapes<usize> for Gathered {
+    fn shape(&self, input: &usize) -> Option<unit::Shape> {
+        if *input < self.shapes.len() {
+            copy_of(&self.shapes[*input])
+        } else {
+            None
+        }
+    }
+}
+
+fn gathered(slot: &NumberSlot, root: &Counted, path: &[usize]) -> Gathered {
+    let mut shapes: Vec<Option<unit::Shape>> = Vec::new();
+    let mut i: usize = 0;
+    while i < slot.inputs.len() {
+        let of_input = input_shape(root, path, slot.inputs[i]);
+        shapes.push(of_input);
+        i += 1;
+    }
+    Gathered { shapes }
+}
+
+/// A number slot's expression, over what its inputs are in, has the dimension its slot takes.
+fn number_is_in(
+    slot: &NumberSlot,
+    root: &Counted,
+    path: &[usize],
+    takes: Option<unit::Shape>,
+) -> bool {
+    let inputs = gathered(slot, root, path);
+    match takes {
+        None => false,
+        Some(expected) => match slot.expr.shape(&inputs) {
+            Some(dim) => dim.is(&expected),
+            None => false,
+        },
+    }
+}
+
+fn number_is_a_price(slot: &NumberSlot, root: &Counted, path: &[usize]) -> bool {
+    number_is_in(
+        slot,
+        root,
+        path,
+        Some(unit::Shape::atom(&Base::SubjectPrice)),
+    )
+}
+
+fn number_is_a_quantity(slot: &NumberSlot, root: &Counted, path: &[usize]) -> bool {
+    number_is_in(
+        slot,
+        root,
+        path,
+        Some(unit::Shape::atom(&Base::SubjectQuantity)),
+    )
+}
+
+/// The number is an amount of the asset the name slot beside it gives.
+fn amount_is_of(slot: &NumberSlot, of: &NameSlot, root: &Counted, path: &[usize]) -> bool {
+    number_is_in(slot, root, path, atom_of(asset_base(of, path.len())))
+}
+
+fn optional_amount_is_of(
+    slot: &Opt<NumberSlot>,
+    of: &NameSlot,
+    root: &Counted,
+    path: &[usize],
+) -> bool {
+    match slot {
+        Opt::None => true,
+        Opt::Some { value } => amount_is_of(value, of, root, path),
+    }
+}
+
+/// The number is in the unit the unit slot beside it states.
+fn number_is_in_unit(slot: &NumberSlot, of: &UnitSlot, root: &Counted, path: &[usize]) -> bool {
+    number_is_in(
+        slot,
+        root,
+        path,
+        stated_shape(&of.numerator, &of.denominator, path.len()),
+    )
+}
+
+/// The number is of the quantity the name slot beside it gives.
+fn number_is_of_quantity(slot: &NumberSlot, of: &NameSlot, root: &Counted, path: &[usize]) -> bool {
+    number_is_in(slot, root, path, atom_of(quantity_base(of, path.len())))
+}
+
+/// The chain of lists to a group, and one list more.
+fn extended(path: &[usize], list: usize) -> Vec<usize> {
+    let mut inner: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < path.len() {
+        inner.push(path[i]);
+        i += 1;
+    }
+    inner.push(list);
+    inner
+}
+
+/// A level's price and quantity are the subject's.
+fn levels_are_measured(levels: &Levels, root: &Counted, path: &[usize]) -> bool {
+    let inner = extended(path, levels.list);
+    let price = number_is_a_price(&levels.each.price, root, &inner);
+    let qty = number_is_a_quantity(&levels.each.qty, root, &inner);
+    both(price, qty)
+}
+
+/// The number is the price of the instrument the name slot beside it gives.
+fn optional_price_is_of(
+    slot: &Opt<NumberSlot>,
+    of: &NameSlot,
+    root: &Counted,
+    path: &[usize],
+) -> bool {
+    match slot {
+        Opt::None => true,
+        Opt::Some { value } => number_is_in(value, root, path, atom_of(price_base(of, path.len()))),
+    }
+}
+
+/// A leg's quantity is an amount of the leg's instrument, and its price the price of it.
+fn legs_are_measured(legs: &Legs, root: &Counted, path: &[usize]) -> bool {
+    let inner = extended(path, legs.list);
+    let signed_qty = amount_is_of(&legs.each.signed_qty, &legs.each.instrument, root, &inner);
+    let price = optional_price_is_of(&legs.each.price, &legs.each.instrument, root, &inner);
+    both(signed_qty, price)
+}
+
+fn optional_legs_are_measured(legs: &Opt<Legs>, root: &Counted, path: &[usize]) -> bool {
+    match legs {
+        Opt::None => true,
+        Opt::Some { value } => legs_are_measured(value, root, path),
+    }
+}
+
+/// Each named number is of the quantity it is named for.
+fn named_are_measured(named: &[NamedSlot], root: &Counted, path: &[usize]) -> bool {
+    let mut all = true;
+    let mut i: usize = 0;
+    while i < named.len() {
+        let of_its_name = number_is_of_quantity(&named[i].value, &named[i].quantity, root, path);
+        all = both(all, of_its_name);
+        i += 1;
+    }
+    all
+}
+
+/// A parameter's number is of the quantity the parameter is. What a parameter holds that is
+/// not a number has no dimension to hold to.
+fn value_is_measured(slot: &ValueSlot, of: &NameSlot, root: &Counted, path: &[usize]) -> bool {
+    match slot {
+        ValueSlot::Number { value } => number_is_of_quantity(value, of, root, path),
+        ValueSlot::Instant { at: _ }
+        | ValueSlot::Asset { asset: _ }
+        | ValueSlot::Quantity { quantity: _ }
+        | ValueSlot::Flag { flag: _ } => true,
+    }
+}
+
+fn params_are_measured(params: &[ParamSlot], root: &Counted, path: &[usize]) -> bool {
+    let mut all = true;
+    let mut i: usize = 0;
+    while i < params.len() {
+        let of_its_name = value_is_measured(&params[i].value, &params[i].quantity, root, path);
+        all = both(all, of_its_name);
+        i += 1;
+    }
+    all
+}
+
+// The second check of each entry's slots, generated from its table in `table.rs`.
+venue_entries!(measured_of);
+report_entries!(measured_of);
+exercise_entries!(measured_of);
+keeper_entries!(measured_of);
+issuer_entries!(measured_of);
+parties_entries!(measured_of);
+
+/// The mechanism's names give no number. The entry's slots do.
+fn template_is_measured(written: &Template, root: &Counted, path: &[usize]) -> bool {
+    match written {
+        Template::Publisher {
+            party: _,
+            quantity: _,
+            entry,
+        } => report_is_measured(entry, root, path),
+        Template::Power {
+            agreement: _,
+            provision: _,
+            entry,
+        } => exercise_is_measured(entry, root, path),
+        Template::Venue { listing: _, entry } => venue_entry_is_measured(entry, root, path),
+        Template::Keeper { account: _, entry } => keeper_entry_is_measured(entry, root, path),
+        Template::Issuer { source: _, entry } => issuer_entry_is_measured(entry, root, path),
+        Template::Parties {
+            agreement: _,
+            entry,
+        } => parties_entry_is_measured(entry, root, path),
+    }
+}
+
+fn outputs_are_measured(outputs: &[Output], root: &Counted) -> bool {
+    let mut all = true;
+    let mut i: usize = 0;
+    while i < outputs.len() {
+        let of_slots = template_is_measured(&outputs[i].written, root, &outputs[i].scope);
+        all = both(all, of_slots);
+        i += 1;
+    }
+    all
+}
+
 /// A description as a row, where it is one.
 pub fn compile(written: Description) -> Option<Row> {
     let around: Vec<Counts> = Vec::new();
     let own = counts_of(&written.message);
     let shaped = group_is_sound(&written.message, own, &around);
-    let root = tree_of(&written.message, own);
+    let root = tree_of(&written.message, own, Vec::new(), 0);
     let given = outputs_are_sound(&written.outputs, &root);
-    if both(shaped, given) {
+    let dimensioned = outputs_are_measured(&written.outputs, &root);
+    if both(shaped, both(given, dimensioned)) {
         Some(Row { written })
     } else {
         None
@@ -1143,15 +1773,19 @@ mod tests {
     //! Claims about which descriptions are rows.
 
     use super::compile;
+    use crate::amount::ScalarExpr;
     use crate::decimal::Exponents;
     use crate::description::{
-        Additional, Binding, Choice, Citation, Code, CountAt, Description, Group, Instant, Made,
-        NumberAt, OffsetFrom, Part, Presence, Shape, Token, Unsaid, Written,
+        Additional, Binding, Choice, Citation, Code, CodeSlot, Condition, CountAt, Description,
+        Group, Instant, KeeperTemplate, Key, KeyAt, LegSlots, Legs, LevelSlots, Levels, Made,
+        Measure, NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part,
+        Presence, ProvisionSlot, ReportTemplate, Shape, SideSlot, StatedDimension, TargetSlot,
+        Template, TextSlot, Token, UnitSlot, Unsaid, ValueSlot, VenueTemplate, Written,
     };
     use crate::fit::{fit, Fitted};
     use crate::history::Side;
     use crate::instant::{Offset, Precision};
-    use crate::num::{Mag, PosMag};
+    use crate::num::{Mag, PosMag, PosQ, Q};
     use crate::opt::Opt;
     use crate::schema::{ByteSpan, Digest};
     use crate::text::Text;
@@ -1411,5 +2045,550 @@ mod tests {
         );
         // `ts` is bound as a count, and the instant names a number: there is none.
         assert!(!is_a_row(by_count));
+    }
+
+    // What a number is in. Each description below is one group and the outputs named.
+
+    fn number(measure: Measure) -> Shape {
+        token(Binding::Number {
+            written: Written::Text,
+            exponents: Exponents::None,
+            scale: PosQ::one(),
+            measure,
+        })
+    }
+
+    fn a_key() -> Shape {
+        token(Binding::Key {
+            registry: held("a registry"),
+            written: Written::Text,
+        })
+    }
+
+    fn stated(name: &str) -> NameSlot {
+        NameSlot::Stated {
+            code: Code {
+                registry: held("a registry"),
+                code: held(name),
+            },
+        }
+    }
+
+    fn key_at(out: usize, at: usize) -> NameSlot {
+        NameSlot::At {
+            key: KeyAt { out, at },
+        }
+    }
+
+    /// The number at a place, as it is.
+    fn the_number(out: usize, at: usize) -> NumberSlot {
+        NumberSlot {
+            inputs: vec![NumberAt { out, at }],
+            expr: ScalarExpr::Input { name: 0 },
+        }
+    }
+
+    /// An amount of an asset: one the row states, or the one a key names.
+    fn amount_of(asset: NameSlot) -> Measure {
+        Measure::Stated {
+            numerator: StatedDimension::Asset { asset },
+            denominator: Opt::None,
+        }
+    }
+
+    /// An output keyed by the key at a place, given in the group a chain of lists leads to.
+    fn output(scope: Vec<usize>, first: KeyAt, written: Template) -> Output {
+        Output {
+            scope,
+            condition: Condition::Always,
+            key: Key {
+                registry: held("entries"),
+                first,
+                more: Vec::new(),
+                at: Opt::None,
+                seq: Opt::None,
+            },
+            valid: Opt::None,
+            written,
+        }
+    }
+
+    fn at_root(written: Template) -> Output {
+        output(Vec::new(), KeyAt { out: 0, at: 0 }, written)
+    }
+
+    fn gives(shape: Shape, outputs: Vec<Output>) -> bool {
+        is_a_row(Description {
+            message: Group {
+                shape,
+                instants: Vec::new(),
+            },
+            outputs,
+        })
+    }
+
+    fn level_now(listing: NameSlot, price: NumberSlot, qty: NumberSlot) -> Template {
+        Template::Venue {
+            listing,
+            entry: VenueTemplate::LevelNow {
+                protocol: stated("a book"),
+                side: SideSlot::Stated { side: Side::Buy },
+                price,
+                qty,
+            },
+        }
+    }
+
+    /// A level: a listing's key, a price and a quantity, entered by these slots.
+    fn level(price: NumberSlot, qty: NumberSlot) -> bool {
+        gives(
+            of(vec![
+                always("id", a_key()),
+                always("price", number(Measure::SubjectPrice)),
+                always("qty", number(Measure::SubjectQuantity)),
+            ]),
+            vec![at_root(level_now(key_at(0, 0), price, qty))],
+        )
+    }
+
+    /// A book of one side: its levels, each a price and a quantity read by these slots.
+    fn book(price: NumberSlot, qty: NumberSlot) -> bool {
+        let a_level = Group {
+            shape: Shape::Tuple {
+                parts: vec![
+                    number(Measure::SubjectPrice),
+                    number(Measure::SubjectQuantity),
+                ],
+            },
+            instants: Vec::new(),
+        };
+        let side = |price: NumberSlot, qty: NumberSlot| Levels {
+            list: 0,
+            when: Condition::Always,
+            each: LevelSlots { price, qty },
+        };
+        gives(
+            of(vec![
+                always("id", a_key()),
+                always(
+                    "bids",
+                    Shape::List {
+                        element: Box::new(a_level),
+                    },
+                ),
+            ]),
+            vec![at_root(Template::Venue {
+                listing: key_at(0, 0),
+                entry: VenueTemplate::BookSnapshot {
+                    protocol: stated("a book"),
+                    bids: side(price, qty),
+                    asks: side(the_number(0, 0), the_number(0, 1)),
+                },
+            })],
+        )
+    }
+
+    /// A price slot takes a price of the subject and a quantity slot a quantity of it, whether
+    /// a binding fills it or an expression does. Zero alone is of either.
+    #[test]
+    fn a_price_slot_takes_a_price_and_a_quantity_slot_a_quantity() {
+        assert!(level(the_number(0, 0), the_number(0, 1)));
+        // A quantity where a price is taken, and a price where a quantity is.
+        assert!(!level(the_number(0, 1), the_number(0, 1)));
+        assert!(!level(the_number(0, 0), the_number(0, 0)));
+
+        let over = |expr: ScalarExpr<usize>| NumberSlot {
+            inputs: vec![NumberAt { out: 0, at: 0 }, NumberAt { out: 0, at: 1 }],
+            expr,
+        };
+        let price = || Box::new(ScalarExpr::Input { name: 0 });
+        let qty = || Box::new(ScalarExpr::Input { name: 1 });
+        let constant = |value: Q| Box::new(ScalarExpr::Const { value });
+        // `1 - price` takes a price from a pure number, and fills nothing.
+        let one_less = over(ScalarExpr::Add {
+            a: constant(Q::one()),
+            b: Box::new(ScalarExpr::Neg { a: price() }),
+        });
+        assert!(!level(one_less, the_number(0, 1)));
+        // A price times a quantity is not a price. Twice a price is one.
+        let notional = over(ScalarExpr::Mul {
+            a: price(),
+            b: qty(),
+        });
+        assert!(!level(notional, the_number(0, 1)));
+        let doubled = over(ScalarExpr::Mul {
+            a: constant(Q::from_u64(2)),
+            b: price(),
+        });
+        assert!(level(doubled, the_number(0, 1)));
+        // The greater of a quantity and zero is a quantity. The greater of it and one is not.
+        let floored = |floor: Q| {
+            over(ScalarExpr::Greatest {
+                a: qty(),
+                b: constant(floor),
+            })
+        };
+        assert!(level(the_number(0, 0), floored(Q::zero())));
+        assert!(!level(the_number(0, 0), floored(Q::one())));
+
+        // A level of a book is held to the same, read from the level's own group.
+        assert!(book(the_number(0, 0), the_number(0, 1)));
+        assert!(!book(the_number(0, 1), the_number(0, 1)));
+        assert!(!book(the_number(0, 0), the_number(0, 0)));
+    }
+
+    /// A posting read from a frame that states two amounts, each with its own currency (what
+    /// was posted, and a fee), and a rebate in an asset the row states.
+    fn posting(asset: NameSlot, posted: NumberSlot, balance: Opt<NumberSlot>) -> bool {
+        let money = |currency: usize| {
+            of(vec![
+                always("value", number(amount_of(key_at(0, currency)))),
+                always("currency", a_key()),
+            ])
+        };
+        gives(
+            of(vec![
+                // The keys: the account, then each amount's currency. The numbers: what was
+                // posted, the fee, the rebate.
+                always("account", a_key()),
+                always("amount", money(1)),
+                always("fee", money(2)),
+                always("rebate", number(amount_of(stated("USD")))),
+            ]),
+            vec![at_root(Template::Keeper {
+                account: key_at(0, 0),
+                entry: KeeperTemplate::Posting {
+                    term: ProvisionSlot {
+                        source: stated("a fee schedule"),
+                        locator: TextSlot::Stated {
+                            stated: held("section 2"),
+                        },
+                    },
+                    cause: CodeSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    asset,
+                    target: TargetSlot::Balance,
+                    posted,
+                    resulting_balance: balance,
+                },
+            })],
+        )
+    }
+
+    /// A posting's amount is an amount of the asset the posting names: the same key of the
+    /// frame, or the same code of the row.
+    #[test]
+    fn an_amount_is_of_the_asset_its_entry_names() {
+        // What was posted, in the currency the frame states it in.
+        assert!(posting(key_at(0, 1), the_number(0, 0), Opt::None));
+        // The fee is an amount of the fee's currency, which another key names.
+        assert!(!posting(key_at(0, 1), the_number(0, 1), Opt::None));
+        assert!(posting(key_at(0, 2), the_number(0, 1), Opt::None));
+        // An asset the row states is itself and no other.
+        assert!(posting(stated("USD"), the_number(0, 2), Opt::None));
+        assert!(!posting(stated("BTC"), the_number(0, 2), Opt::None));
+        // What a key will name is not what the row states, whatever the frame says.
+        assert!(!posting(stated("USD"), the_number(0, 0), Opt::None));
+        // The balance a posting leaves is held to the asset as the amount is.
+        let balance = |at: usize| Opt::Some {
+            value: the_number(0, at),
+        };
+        assert!(posting(key_at(0, 1), the_number(0, 0), balance(0)));
+        assert!(!posting(key_at(0, 1), the_number(0, 0), balance(1)));
+    }
+
+    /// A publisher's report of a number, in the unit the row states for it.
+    fn report(
+        value: NumberSlot,
+        numerator: StatedDimension,
+        denominator: Opt<StatedDimension>,
+    ) -> bool {
+        let asset = |name: &str| StatedDimension::Asset {
+            asset: stated(name),
+        };
+        let in_unit = |numerator: StatedDimension, denominator: Opt<StatedDimension>| {
+            number(Measure::Stated {
+                numerator,
+                denominator,
+            })
+        };
+        gives(
+            of(vec![
+                always("id", a_key()),
+                always(
+                    "rate",
+                    in_unit(
+                        asset("USD"),
+                        Opt::Some {
+                            value: asset("BTC"),
+                        },
+                    ),
+                ),
+                always("dollars", in_unit(asset("USD"), Opt::None)),
+                always("coins", in_unit(asset("BTC"), Opt::None)),
+                always("n", in_unit(StatedDimension::Count, Opt::None)),
+            ]),
+            vec![at_root(Template::Publisher {
+                party: stated("a publisher"),
+                quantity: stated("an index"),
+                entry: ReportTemplate::Number {
+                    value,
+                    in_unit: UnitSlot {
+                        numerator,
+                        denominator,
+                    },
+                    revises: Opt::None,
+                },
+            })],
+        )
+    }
+
+    /// A number its entry carries a unit for is in that unit.
+    #[test]
+    fn a_number_is_in_the_unit_its_entry_states() {
+        let asset = |name: &str| StatedDimension::Asset {
+            asset: stated(name),
+        };
+        let per = |name: &str| Opt::Some { value: asset(name) };
+        assert!(report(the_number(0, 0), asset("USD"), per("BTC")));
+        // The other way up is another unit, and so is the numerator alone.
+        assert!(!report(the_number(0, 0), asset("BTC"), per("USD")));
+        assert!(!report(the_number(0, 0), asset("USD"), Opt::None));
+        // Dollars over coins are dollars for a coin.
+        let quotient = NumberSlot {
+            inputs: vec![NumberAt { out: 0, at: 1 }, NumberAt { out: 0, at: 2 }],
+            expr: ScalarExpr::DivOr {
+                a: Box::new(ScalarExpr::Input { name: 0 }),
+                b: Box::new(ScalarExpr::Input { name: 1 }),
+                otherwise: Box::new(ScalarExpr::Const { value: Q::zero() }),
+            },
+        };
+        assert!(report(quotient, asset("USD"), per("BTC")));
+        // A count is a pure number: it fills a ratio, and a unit over itself, and not dollars.
+        assert!(report(the_number(0, 3), StatedDimension::Ratio, Opt::None));
+        assert!(report(the_number(0, 3), asset("USD"), per("USD")));
+        assert!(!report(the_number(0, 3), asset("USD"), Opt::None));
+    }
+
+    /// A listing's tick as a term, a quantity the frame names by a key as its venue's
+    /// statement, and a step of two named numbers.
+    fn terms(tick: NumberSlot, projection: NameSlot, second_field: NumberSlot) -> bool {
+        let named = |quantity: NameSlot| number(Measure::SubjectNamed { quantity });
+        gives(
+            of(vec![
+                // The keys: the listing, then the name of the statistic. The numbers: the
+                // tick, the strike, the statistic's value.
+                always("id", a_key()),
+                always("tick", named(stated("tick"))),
+                always("strike", named(stated("strike"))),
+                always("field", a_key()),
+                always("value", named(key_at(0, 1))),
+            ]),
+            vec![
+                at_root(Template::Venue {
+                    listing: key_at(0, 0),
+                    entry: VenueTemplate::ListingTerms {
+                        params: vec![
+                            ParamSlot {
+                                quantity: stated("strike"),
+                                value: ValueSlot::Number {
+                                    value: the_number(0, 1),
+                                },
+                            },
+                            ParamSlot {
+                                quantity: stated("tick"),
+                                value: ValueSlot::Number { value: tick },
+                            },
+                        ],
+                        trading_state: Opt::None,
+                    },
+                }),
+                at_root(Template::Venue {
+                    listing: key_at(0, 0),
+                    entry: VenueTemplate::Attestation {
+                        projection,
+                        value: the_number(0, 2),
+                    },
+                }),
+                at_root(Template::Venue {
+                    listing: key_at(0, 0),
+                    entry: VenueTemplate::InterestStep {
+                        interest: stated("an order"),
+                        protocol: stated("a book"),
+                        step: stated("resting"),
+                        account: Opt::None,
+                        fields: vec![
+                            NamedSlot {
+                                quantity: stated("tick"),
+                                value: the_number(0, 0),
+                            },
+                            NamedSlot {
+                                quantity: stated("strike"),
+                                value: second_field,
+                            },
+                        ],
+                        deadline: Opt::None,
+                        causing_act: Opt::None,
+                        spawned_interest: Opt::None,
+                    },
+                }),
+            ],
+        )
+    }
+
+    /// A parameter's number, a step's named number and a venue's stated quantity are each of
+    /// the quantity they are named for: the same code of the row, or the same key of the frame.
+    #[test]
+    fn a_named_number_is_of_the_quantity_it_is_named_for() {
+        assert!(terms(the_number(0, 0), key_at(0, 1), the_number(0, 1)));
+        // The strike's number is not the tick, as a parameter or as a step's field.
+        assert!(!terms(the_number(0, 1), key_at(0, 1), the_number(0, 1)));
+        assert!(!terms(the_number(0, 0), key_at(0, 1), the_number(0, 0)));
+        // What one key names is not what another names, nor what the row states.
+        assert!(!terms(the_number(0, 0), key_at(0, 0), the_number(0, 1)));
+        assert!(!terms(the_number(0, 0), stated("tick"), the_number(0, 1)));
+    }
+
+    /// A trade whose legs each name an instrument, with the leg's quantity and price in these.
+    fn trade(leg_qty: Measure, leg_price: Measure) -> bool {
+        let leg = Group {
+            shape: of(vec![
+                always("instrument", a_key()),
+                always("qty", number(leg_qty)),
+                always("price", number(leg_price)),
+            ]),
+            instants: Vec::new(),
+        };
+        gives(
+            of(vec![
+                always("id", a_key()),
+                always("price", number(Measure::SubjectPrice)),
+                always("qty", number(Measure::SubjectQuantity)),
+                always(
+                    "legs",
+                    Shape::List {
+                        element: Box::new(leg),
+                    },
+                ),
+            ]),
+            vec![at_root(Template::Venue {
+                listing: key_at(0, 0),
+                entry: VenueTemplate::Trade {
+                    protocol: stated("a book"),
+                    trade_id: CodeSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    aggressor_side: SideSlot::Stated { side: Side::Buy },
+                    price: the_number(0, 0),
+                    qty: the_number(0, 1),
+                    legs: Opt::Some {
+                        value: Legs {
+                            list: 0,
+                            each: LegSlots {
+                                instrument: key_at(0, 0),
+                                signed_qty: the_number(0, 0),
+                                price: Opt::Some {
+                                    value: the_number(0, 1),
+                                },
+                            },
+                        },
+                    },
+                },
+            })],
+        )
+    }
+
+    /// A leg's quantity is an amount of the instrument the leg names, and its price is the
+    /// price of that instrument. Neither is the listing's, and a key is the key of its own
+    /// group: the leg's first key is not the trade's.
+    #[test]
+    fn a_leg_s_numbers_are_of_the_leg_s_instrument() {
+        let price_of_it = || Measure::PriceOf {
+            instrument: key_at(0, 0),
+        };
+        assert!(trade(amount_of(key_at(0, 0)), price_of_it()));
+        assert!(!trade(Measure::SubjectQuantity, price_of_it()));
+        assert!(!trade(amount_of(key_at(0, 0)), Measure::SubjectPrice));
+        // One group outward, the first key is the trade's listing.
+        assert!(!trade(amount_of(key_at(1, 0)), price_of_it()));
+    }
+
+    /// A measure names a thing by a key only where that key is a place, whether or not any
+    /// slot reads the number.
+    #[test]
+    fn a_measure_names_a_key_that_is_there() {
+        let priced_by = |instrument: NameSlot| {
+            gives(
+                of(vec![
+                    always("id", a_key()),
+                    always("price", number(Measure::PriceOf { instrument })),
+                ]),
+                Vec::new(),
+            )
+        };
+        assert!(priced_by(key_at(0, 0)));
+        assert!(priced_by(stated("an instrument")));
+        // The group binds one key, and there is no group around the root.
+        assert!(!priced_by(key_at(0, 1)));
+        assert!(!priced_by(key_at(1, 0)));
+    }
+
+    /// What a number is in goes by its place among its group's numbers, in the order fitting
+    /// binds them: a token's first reading before its others, and a map's key before what its
+    /// member holds.
+    #[test]
+    fn a_number_s_measure_is_at_its_place() {
+        let plain = |measure: Measure| Binding::Number {
+            written: Written::Text,
+            exponents: Exponents::None,
+            scale: PosQ::one(),
+            measure,
+        };
+        // One token read as a quantity and also as a price.
+        let twice_read = |price: NumberSlot, qty: NumberSlot| {
+            gives(
+                of(vec![
+                    always("id", a_key()),
+                    always(
+                        "both",
+                        Shape::Token {
+                            read: plain(Measure::SubjectQuantity),
+                            also: vec![plain(Measure::SubjectPrice)],
+                            unsaid: Opt::None,
+                        },
+                    ),
+                ]),
+                vec![at_root(level_now(key_at(0, 0), price, qty))],
+            )
+        };
+        assert!(twice_read(the_number(0, 1), the_number(0, 0)));
+        assert!(!twice_read(the_number(0, 0), the_number(0, 1)));
+
+        // A map from prices to quantities, a level given for each member.
+        let by_price = |price: NumberSlot, qty: NumberSlot| {
+            gives(
+                of(vec![
+                    always("id", a_key()),
+                    always(
+                        "levels",
+                        Shape::Map {
+                            key: plain(Measure::SubjectPrice),
+                            element: Box::new(Group {
+                                shape: number(Measure::SubjectQuantity),
+                                instants: Vec::new(),
+                            }),
+                        },
+                    ),
+                ]),
+                vec![output(
+                    vec![0],
+                    KeyAt { out: 1, at: 0 },
+                    level_now(key_at(1, 0), price, qty),
+                )],
+            )
+        };
+        assert!(by_price(the_number(0, 0), the_number(0, 1)));
+        assert!(!by_price(the_number(0, 1), the_number(0, 0)));
     }
 }
