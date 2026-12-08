@@ -39,6 +39,7 @@ pub mod evidence;
 pub mod fit;
 pub mod history;
 pub mod instant;
+pub mod instruct;
 pub mod name;
 pub mod num;
 pub mod opt;
