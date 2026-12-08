@@ -35,8 +35,9 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
 /// shape are both here.)
 #[test]
 fn an_exchange_tree_is_as_its_endpoint_s_row_describes() {
-    use exact::evidence::{Arrived, Establishes, Flow, Projected, Reading, Taken};
+    use exact::evidence::{Arrived, Establishes, Flow, Projected, Reading, Stamp, Taken};
     use exact::num::Mag;
+    use exact::opt::Opt;
     use exact::text::Text;
     use exact::tree::Node;
 
@@ -90,6 +91,12 @@ fn an_exchange_tree_is_as_its_endpoint_s_row_describes() {
                 channel: Text::from_bytes(channel.as_bytes()),
             },
             Taken::Imported,
+            // Nothing here reads when the record happened, and nobody signed it.
+            Stamp {
+                wall_ns: Mag::from_u64(0),
+                monotonic_ns: Mag::from_u64(0),
+            },
+            Opt::None,
             Projected::Tree { root: node },
         )
     };
@@ -101,6 +108,7 @@ fn an_exchange_tree_is_as_its_endpoint_s_row_describes() {
                     Reading::Codec => "codec".to_owned(),
                     Reading::Channel => "channel".to_owned(),
                     Reading::Row { index } => format!("row {index}"),
+                    Reading::Statement => "statement".to_owned(),
                 };
                 panic!(
                     "under {channel}: not as described, of {which}, at depth {}",
