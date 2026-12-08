@@ -37,4 +37,26 @@ disallowed-methods = [
     { path = "core::time::Duration::saturating_add", reason = "say what holds past the bound" },
     { path = "core::time::Duration::saturating_mul", reason = "say what holds past the bound" },
     { path = "std::time::Instant::saturating_duration_since", reason = "say what holds where the instant is later" },
+
+    # A name is its bytes, whole. What a thing is (its reader, its row, its writer, its kind) is
+    # stated and looked up by the whole name; it is never matched out of a prefix, a suffix or a
+    # piece of it. A grammar is cut at its separators and its tokens compared whole.
+    { path = "str::starts_with", reason = "a name is its bytes, whole: compare the whole token, or look the thing up by its whole name" },
+    { path = "str::ends_with", reason = "a name is its bytes, whole: compare the whole token, or look the thing up by its whole name" },
+    { path = "str::strip_prefix", reason = "a name is its bytes, whole: cut the grammar at its separator and compare the whole token" },
+    { path = "str::strip_suffix", reason = "a name is its bytes, whole: cut the grammar at its separator and compare the whole token" },
+    { path = "str::contains", reason = "what a text holds is read by its grammar, not found by a piece of it" },
+    { path = "str::find", reason = "what a text holds is read by its grammar, not found by a piece of it" },
+    { path = "str::rfind", reason = "what a text holds is read by its grammar, not found by a piece of it" },
+    { path = "str::matches", reason = "what a text holds is read by its grammar, not found by a pattern" },
+    { path = "str::rmatches", reason = "what a text holds is read by its grammar, not found by a pattern" },
+    { path = "str::match_indices", reason = "what a text holds is read by its grammar, not found by a pattern" },
+    { path = "str::rmatch_indices", reason = "what a text holds is read by its grammar, not found by a pattern" },
+    { path = "str::trim_start_matches", reason = "a name is its bytes, whole: cut the grammar at its separator and compare the whole token" },
+    { path = "str::trim_end_matches", reason = "a name is its bytes, whole: cut the grammar at its separator and compare the whole token" },
+    { path = "str::trim_matches", reason = "a name is its bytes, whole: cut the grammar at its separator and compare the whole token" },
+    { path = "slice::starts_with", reason = "a name is its bytes, whole: compare the whole token, or look the thing up by its whole name" },
+    { path = "slice::ends_with", reason = "a name is its bytes, whole: compare the whole token, or look the thing up by its whole name" },
+    { path = "slice::strip_prefix", reason = "a name is its bytes, whole: cut the grammar at its separator and compare the whole token" },
+    { path = "slice::strip_suffix", reason = "a name is its bytes, whole: cut the grammar at its separator and compare the whole token" },
 ]

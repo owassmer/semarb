@@ -10,6 +10,28 @@ disallowed-methods = [
     { path = "core::result::Result::unwrap_or_default", reason = "a default is a gap carried as a value" },
     { path = "core::result::Result::ok", reason = "it drops what the error says" },
 
+    # A name is its bytes, whole. What a thing is is stated and looked up by the whole name; it
+    # is never matched out of a prefix, a suffix or a piece of it. (The workspace's file has the
+    # same lines; this crate has its own file, so they are here too.)
+    { path = "str::starts_with", reason = "a name is its bytes, whole: compare the whole token, or look the thing up by its whole name" },
+    { path = "str::ends_with", reason = "a name is its bytes, whole: compare the whole token, or look the thing up by its whole name" },
+    { path = "str::strip_prefix", reason = "a name is its bytes, whole: cut the grammar at its separator and compare the whole token" },
+    { path = "str::strip_suffix", reason = "a name is its bytes, whole: cut the grammar at its separator and compare the whole token" },
+    { path = "str::contains", reason = "what a text holds is read by its grammar, not found by a piece of it" },
+    { path = "str::find", reason = "what a text holds is read by its grammar, not found by a piece of it" },
+    { path = "str::rfind", reason = "what a text holds is read by its grammar, not found by a piece of it" },
+    { path = "str::matches", reason = "what a text holds is read by its grammar, not found by a pattern" },
+    { path = "str::rmatches", reason = "what a text holds is read by its grammar, not found by a pattern" },
+    { path = "str::match_indices", reason = "what a text holds is read by its grammar, not found by a pattern" },
+    { path = "str::rmatch_indices", reason = "what a text holds is read by its grammar, not found by a pattern" },
+    { path = "str::trim_start_matches", reason = "a name is its bytes, whole: cut the grammar at its separator and compare the whole token" },
+    { path = "str::trim_end_matches", reason = "a name is its bytes, whole: cut the grammar at its separator and compare the whole token" },
+    { path = "str::trim_matches", reason = "a name is its bytes, whole: cut the grammar at its separator and compare the whole token" },
+    { path = "slice::starts_with", reason = "a name is its bytes, whole: compare the whole token, or look the thing up by its whole name" },
+    { path = "slice::ends_with", reason = "a name is its bytes, whole: compare the whole token, or look the thing up by its whole name" },
+    { path = "slice::strip_prefix", reason = "a name is its bytes, whole: cut the grammar at its separator and compare the whole token" },
+    { path = "slice::strip_suffix", reason = "a name is its bytes, whole: cut the grammar at its separator and compare the whole token" },
+
     # Aeneas's step lemma for a signed checked operation says nothing of its result
     # (nightly-2026.12.06-7d2dc39). `Q` is sign and magnitude over unsigned words.
     "i8::checked_add", "i8::checked_sub", "i8::checked_mul", "i8::checked_div", "i8::checked_rem",
