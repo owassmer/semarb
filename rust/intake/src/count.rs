@@ -1,14 +1,15 @@
-//! The count: every record of a tape through the door and the kernel's fold, filed under what it
-//! is.
+//! The count: every record of a tape through the fold, filed under what it is.
 //!
 //! Each record of a tape is counted once, under exactly one of: what the kernel's fold gave of a
-//! frame of a flow (each assertion by its force; a repair owed, by the description that was
-//! read; a statement, an instruction or a tie of the desk's own), a part of a unit, one of a
-//! transport's own frames, the fault a transport recorded, or the tape's own custody. A mark
-//! that matched is counted beside them.
+//! frame of a flow (each assertion by its force; a repair owed, by the description that was read;
+//! a statement, an instruction or a tie of the desk's own), a frame the view had already taken a
+//! record at or after, a part of a unit, one of a transport's own frames, the fault a transport
+//! recorded, or the tape's own custody. A mark that matched is counted beside them.
 //!
 //! A tape with a channel nobody reads is not counted. Its set-up is refused, naming every such
-//! channel once, and no record of it is folded: what the tape holds is read whole or not read.
+//! channel once, and no record of it is folded: what the tape holds is read whole or not read. A
+//! count kept while a tape is followed takes each record as the fold gives it, and it is the
+//! count of the tape read whole.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -18,11 +19,12 @@ use codec::rows_description::LoadedCatalog;
 use exact::evidence::{Flow, Reading};
 use exact::opt::Opt;
 use exact::text::Text;
-use exact::view::{Applied, Force, Gave, View};
+use exact::view::{Force, Gave, View};
 use tape::directory::{self, Delivery, Reader};
 use tape::record::{StreamId, Why};
 
-use crate::door::{Custody, Door, Passed, Refused, Way};
+use crate::door::{Carried, Custody, Door, Refused, Way};
+use crate::fold::{Fold, Took};
 
 /// Which way a flow goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -266,23 +268,44 @@ impl Count {
     /// channel on the tape has its reader. The catalog is the one the door reads streams by.
     pub fn of(tape: &Path, catalog: LoadedCatalog, view: View) -> Result<Count, NotCounted> {
         let door = set_up(tape, Door::new(catalog))?;
-        let mut door = Door::new(door.into_catalog());
+        let mut fold = Fold::new(Door::new(door.into_catalog()), view);
         let mut count = Count::default();
-        let mut view = view;
         let mut reader = Reader::open(tape);
         loop {
             match reader.next_delivered().map_err(NotCounted::Tape)? {
                 Delivery::Record(delivered) => {
-                    count.records += 1;
-                    let passed = door
+                    let took = fold
                         .take(&delivered)
                         .map_err(|refused| NotCounted::SetUp(vec![refused]))?;
-                    view = count.file(passed, view);
+                    count.took(&took);
                 }
-                Delivery::Marked { .. } => count.marks += 1,
+                Delivery::Marked { .. } => count.marked(),
                 Delivery::End(_) => return Ok(count),
             }
         }
+    }
+
+    /// A record, as the fold took it.
+    pub fn took(&mut self, took: &Took) {
+        self.records += 1;
+        match took {
+            Took::Gave {
+                flow,
+                gave,
+                not_of_its_grammar: _,
+            } => self.flows.entry(flow_name(flow)).or_default().gave(gave),
+            Took::NotAfter {
+                flow: _,
+                not_of_its_grammar: _,
+            } => self.not_after += 1,
+            Took::Carried(carried) => self.carried(carried),
+            Took::Custody(custody) => self.custody(custody),
+        }
+    }
+
+    /// A mark that matched.
+    pub fn marked(&mut self) {
+        self.marks += 1;
     }
 
     /// The records filed under every class: what the fold gave of each flow's frames, the frames
@@ -319,30 +342,12 @@ impl Count {
         }
     }
 
-    /// File what the door passed, applying a frame of a flow to the view, and give the view on.
-    fn file(&mut self, passed: Passed, view: View) -> View {
-        match passed {
-            Passed::Arrived {
-                arrived,
-                not_of_its_grammar: _,
-            } => {
-                let flow = flow_name(arrived.flow());
-                match view.apply(arrived) {
-                    Applied::After { now, gave } => {
-                        self.flows.entry(flow).or_default().gave(&gave);
-                        now
-                    }
-                    Applied::NotAfter { as_it_was } => {
-                        self.not_after += 1;
-                        as_it_was
-                    }
-                }
+    fn carried(&mut self, carried: &Carried) {
+        match carried {
+            Carried::Part { stream, way } => {
+                *self.parts.entry(self.on(*stream, *way)).or_insert(0) += 1;
             }
-            Passed::Part { stream, way } => {
-                *self.parts.entry(self.on(stream, way)).or_insert(0) += 1;
-                view
-            }
-            Passed::Transport {
+            Carried::Transport {
                 stream,
                 way,
                 kind,
@@ -350,37 +355,38 @@ impl Count {
             } => {
                 let of = self
                     .transport
-                    .entry((self.transport_of(stream), going(way), kind))
+                    .entry((self.transport_of(*stream), going(*way), *kind))
                     .or_default();
                 of.frames += 1;
                 if tree.is_err() {
                     of.not_of_its_form += 1;
                 }
-                view
             }
-            Passed::Malformed { stream, tree } => {
-                let of = self.malformed.entry(self.transport_of(stream)).or_default();
+            Carried::Malformed { stream, tree } => {
+                let of = self
+                    .malformed
+                    .entry(self.transport_of(*stream))
+                    .or_default();
                 of.frames += 1;
                 if tree.is_err() {
                     of.not_of_its_form += 1;
                 }
-                view
-            }
-            Passed::Custody(custody) => {
-                self.custody(custody);
-                view
             }
         }
     }
 
-    fn custody(&mut self, custody: Custody) {
+    fn custody(&mut self, custody: &Custody) {
         match custody {
             Custody::Began => self.custody.began += 1,
             Custody::Stopped => self.custody.stopped += 1,
             Custody::Opened { stream, opened } => {
                 self.custody.opened += 1;
-                self.streams
-                    .insert(stream, (opened.origin, opened.channel, opened.transport));
+                let names = (
+                    opened.origin.clone(),
+                    opened.channel.clone(),
+                    opened.transport.clone(),
+                );
+                self.streams.insert(*stream, names);
             }
             Custody::Ended { stream: _, why } => match why {
                 Why::Desk => self.custody.ended.desk += 1,

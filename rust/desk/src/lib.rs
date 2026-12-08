@@ -1,0 +1,130 @@
+//! The desk: the process that decides.
+//!
+//! It holds no venue key and no socket. It reads the tape the custodian writes, as the tape grows,
+//! each record once and in the tape's order, through intake's fold: the door, and the desk's own
+//! view of the world. On what each frame of a flow gave the view it steps its learned state,
+//! beside that view. So what the desk decides from is the tape, and a reading of the tape from its
+//! first record is the desk again: live and replay are one fold.
+//!
+//! It keeps the count of what it has taken, which is the count of the tape read whole.
+//!
+//! The desk reads a record once a mark of the tape covers it: the custodian's sync before an
+//! act's bytes leave, or its interval between marks.
+//!
+//! Its acts, the instructions it states to the custodian, come with the kernel's form of an act.
+
+use std::fmt;
+use std::path::Path;
+
+use exact::view::View;
+use intake::count::Count;
+use intake::door::Refused;
+use intake::fold::{Fold, Took};
+use latent::{Latent, LatentError, LatentState};
+use tape::directory::{self, Delivery, End, Reader};
+
+/// Why the desk stopped reading its tape.
+#[derive(Debug)]
+pub enum Stopped {
+    /// The tape could not be read on.
+    Tape(directory::Error),
+    /// The tape holds a record no reader reads: the desk folds no tape it cannot read whole.
+    Refused(Refused),
+    /// The learned state could not take what a record gave.
+    Latent(LatentError),
+    /// The desk stopped before this call, and reads no further.
+    Before,
+}
+
+impl fmt::Display for Stopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Stopped::Tape(error) => write!(f, "the tape could not be read on: {error}"),
+            Stopped::Refused(refused) => {
+                write!(f, "the tape holds what no reader reads: {refused:?}")
+            }
+            Stopped::Latent(error) => write!(f, "the learned state did not take a record: {error}"),
+            Stopped::Before => write!(f, "the desk stopped before, and reads no further"),
+        }
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// The desk, at the record of its tape it has reached.
+pub struct Desk {
+    reader: Reader,
+    fold: Fold,
+    latent: Latent,
+    state: LatentState,
+    count: Count,
+    /// How many times the learned state was stepped: once for each frame the view applied.
+    stepped: u64,
+    /// It stopped, and reads no further.
+    stopped: bool,
+}
+
+impl Desk {
+    /// The desk at the first record of a tape, with its fold and its learned state's model.
+    pub fn new(tape: &Path, fold: Fold, latent: Latent) -> Desk {
+        Desk {
+            reader: Reader::open(tape),
+            fold,
+            latent,
+            state: LatentState::new(),
+            count: Count::default(),
+            stepped: 0,
+            stopped: false,
+        }
+    }
+
+    /// Take every record the tape holds now, in its order, and say where the tape stands once
+    /// it gives no more for now. Asking again takes what has been written since.
+    pub fn catch_up(&mut self) -> Result<End, Stopped> {
+        if self.stopped {
+            return Err(Stopped::Before);
+        }
+        let reached = self.read_on();
+        self.stopped = reached.is_err();
+        reached
+    }
+
+    fn read_on(&mut self) -> Result<End, Stopped> {
+        loop {
+            match self.reader.next_delivered().map_err(Stopped::Tape)? {
+                Delivery::Record(delivered) => {
+                    let took = self.fold.take(&delivered).map_err(Stopped::Refused)?;
+                    if let Took::Gave { gave, .. } = &took {
+                        self.latent
+                            .step(&mut self.state, self.fold.view(), gave)
+                            .map_err(Stopped::Latent)?;
+                        self.stepped += 1;
+                    }
+                    self.count.took(&took);
+                }
+                Delivery::Marked { .. } => self.count.marked(),
+                Delivery::End(end) => return Ok(end),
+            }
+        }
+    }
+
+    /// The desk's view of the world, after every record taken.
+    pub fn view(&self) -> &View {
+        self.fold.view()
+    }
+
+    /// The learned state, after every record taken.
+    pub fn state(&self) -> &LatentState {
+        &self.state
+    }
+
+    /// Every record taken, filed under what it is.
+    pub fn count(&self) -> &Count {
+        &self.count
+    }
+
+    /// How many times the learned state was stepped.
+    pub fn stepped(&self) -> u64 {
+        self.stepped
+    }
+}

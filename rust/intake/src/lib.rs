@@ -11,9 +11,11 @@
 //!   called by.
 //! - `door`: each record passed as what it is, a tape with a channel nobody reads refused by
 //!   name.
-//! - `count`: every record of a tape through the door and the kernel's fold, filed under what it
-//!   is.
+//! - `fold`: each record through the door, and each frame of a flow into the view: the one way
+//!   both processes fold their tape.
+//! - `count`: every record of a tape through the fold, filed under what it is.
 
 pub mod count;
 pub mod door;
+pub mod fold;
 pub mod statement;

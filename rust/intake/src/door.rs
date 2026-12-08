@@ -70,6 +70,15 @@ pub enum Passed {
         arrived: Arrived,
         not_of_its_grammar: Option<NotOfItsGrammar>,
     },
+    /// What a stream carries beside its whole units.
+    Carried(Carried),
+    /// The tape's own custody.
+    Custody(Custody),
+}
+
+/// What a stream carries beside its whole units: a part of one, a frame of its transport's own,
+/// or a fault its transport recorded.
+pub enum Carried {
     /// A part of a unit on a stream, one way: the unit is whole at its end.
     Part { stream: StreamId, way: Way },
     /// One of a transport's own frames on a stream, one way, of a kind in that direction's
@@ -87,8 +96,6 @@ pub enum Passed {
         stream: StreamId,
         tree: Result<Node, Refusal>,
     },
-    /// The tape's own custody.
-    Custody(Custody),
 }
 
 /// The tape's own custody.
@@ -165,14 +172,14 @@ fn passed(
                 not_of_its_grammar: Some(NotOfItsGrammar::Codec(refusal)),
             },
         },
-        Read::Part => Passed::Part { stream, way },
-        Read::Transport { tree } => Passed::Transport {
+        Read::Part => Passed::Carried(Carried::Part { stream, way }),
+        Read::Transport { tree } => Passed::Carried(Carried::Transport {
             stream,
             way,
             kind,
             tree,
-        },
-        Read::Malformed { tree } => Passed::Malformed { stream, tree },
+        }),
+        Read::Malformed { tree } => Passed::Carried(Carried::Malformed { stream, tree }),
     }
 }
 

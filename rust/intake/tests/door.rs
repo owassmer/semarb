@@ -78,8 +78,9 @@ fn compiled() -> Vec<u8> {
 }
 
 /// The compiled catalog with what the desk sends on PMUS's balances described as what the origin
-/// sends there is: the channel's received description again, as sent, spoken by the desk. The
-/// compiled catalog describes no act of the desk's yet.
+/// sends there is: the channel's received description again, as sent, spoken by the desk under
+/// the code the catalog's sent flows give it. The compiled catalog describes no act of the desk's
+/// yet.
 fn with_balances_sent() -> Vec<u8> {
     let mut catalog: serde_json::Value = serde_json::from_slice(&compiled()).unwrap();
     let channels = catalog["channels"].as_array_mut().unwrap();
@@ -94,7 +95,7 @@ fn with_balances_sent() -> Vec<u8> {
         .clone();
     let mut sent = received;
     sent["flow"]["kind"] = serde_json::Value::from("sent");
-    sent["party"]["code"] = serde_json::Value::from("the desk");
+    sent["party"]["code"] = serde_json::Value::from("desk");
     channels.push(sent);
     serde_json::to_vec(&catalog).unwrap()
 }

@@ -2328,6 +2328,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "desk"
+version = "0.0.0"
+dependencies = [
+ "codec",
+ "exact",
+ "intake",
+ "latent",
+ "serde_json",
+ "tape",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
