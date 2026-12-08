@@ -20,7 +20,6 @@ pub mod plan;
 pub mod statements;
 pub mod stream_runner;
 pub mod supervisor;
-pub mod this_run;
 
 pub use stream_runner::{AcquisitionEffect, ProtocolWorkerPool};
 pub use supervisor::{SyncedActWitness, UnitSendToken};
@@ -36,6 +35,7 @@ use std::time::{Duration, Instant};
 
 use tape::receipt::{self, Clock, Feed, Receipt, Shut, Tape};
 use tape::record::{Digest, Seq, Stamp};
+use tape::this_run;
 use wire::tls::TrustStore;
 
 use crate::host_disk::check_disk_guard;

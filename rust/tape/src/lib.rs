@@ -9,15 +9,15 @@
 //! - `directory`: the tape as a directory of segments: its one appender, and its reader.
 //! - `receipt`: the one way a record enters the tape as it happens, from any thread, and the
 //!   feed of them.
-//! - `jsonl`: segments of JSON lines, the format `semarb/live/record_tape.py` writes.
-//! - `import`: what a recorder wrote as JSON lines, onto the tape as what those lines state.
+//! - `this_run`: what the process that writes the tape states of itself, and its clocks.
+//! - `blob`: bytes kept once under their digest beside the tape, each binding of a source to
+//!   them a statement on the tape.
 
 pub mod blob;
 mod compressed;
 pub mod directory;
 pub mod encoding;
-pub mod import;
-pub mod jsonl;
 pub mod receipt;
 pub mod record;
 pub mod segment;
+pub mod this_run;

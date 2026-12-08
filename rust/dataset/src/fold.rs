@@ -14,7 +14,7 @@ use std::path::Path;
 use exact::num::Q;
 use sha2::{Digest as _, Sha256};
 use tape::directory::{self, Reader};
-use tape::record::{Cut, Digest, Identity, Live, Record, RunId, Seq, StreamId, What};
+use tape::record::{Cut, Digest, Live, Record, RunId, Seq, StreamId, What};
 
 use crate::clock::{compare_instants, ClockBridge, ClockId, ClockInstant, TemporalOrder};
 use crate::coverage::{CoverageState, KeepClass, ProjectionSpec, TimeWindow, WriterCoverageBasis};
@@ -188,7 +188,7 @@ impl<
                     return Ok(Some(batch));
                 }
                 directory::Next::Marked { cut, written } => {
-                    let active = self.fold.live.at_receipt();
+                    let active: Vec<RunId> = self.fold.live.runs.keys().copied().collect();
                     self.fold.availability.observe_mark(cut, written, &active);
                 }
                 directory::Next::End(_) => return Ok(None),
@@ -1023,10 +1023,8 @@ impl<
                 (wid, r, s)
             }
         };
-        let writer_is_imported = matches!(
-            run_meta.as_ref().map(|r| &r.identity),
-            Some(Identity::Imported { .. })
-        );
+        // Every writer appends its records to the tape as they happen: none is imported.
+        let writer_is_imported = false;
 
         let record_stream_id = match &record.what {
             What::Opened(_) => Some(StreamId(record.seq)),
@@ -1093,18 +1091,8 @@ impl<
         };
         let clearance = (self.classify)(record);
 
-        let newly_marked = match &record.what {
-            What::Stated { run, channel, .. } if channel == tape::import::AVAILABLE => {
-                Some((*run, record.seq))
-            }
-            What::Began(_)
-            | What::Stopped { .. }
-            | What::Opened(_)
-            | What::Received { .. }
-            | What::Sent { .. }
-            | What::Ended { .. }
-            | What::Stated { .. } => None,
-        };
+        // No writer is imported, so no record is an imported writer's marker.
+        let newly_marked: Option<(RunId, Seq)> = None;
 
         let mut tentative_new_tracked = Vec::with_capacity(new_assertions.len());
         for a in new_assertions {
@@ -2000,7 +1988,7 @@ impl<
                     }
                 }
                 directory::Next::Marked { cut, written } => {
-                    let active = self.live.at_receipt();
+                    let active: Vec<RunId> = self.live.runs.keys().copied().collect();
                     self.availability.observe_mark(cut, written, &active);
                 }
                 directory::Next::End(_) => break,

@@ -72,9 +72,7 @@ use exact::opt::Opt;
 use exact::row::compile as compile_row;
 use sha2::{Digest as _, Sha256};
 use tape::directory::Appender;
-use tape::record::{
-    Carried, Cut, Digest, Frame, Identity, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What,
-};
+use tape::record::{Cut, Digest, Frame, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What};
 
 fn q(n: i128, d: u128) -> Q {
     q_ratio_i128(n, d).expect("valid Q")
@@ -100,11 +98,9 @@ fn at_receipt_run(pid: u64) -> Run {
     Run {
         process: pid,
         monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
-        identity: Identity::AtReceipt {
-            host: "desk-host".to_owned(),
-            boot: "boot-uuid-1".to_owned(),
-            binary: Digest::of(b"desk-binary-v5"),
-        },
+        host: "desk-host".to_owned(),
+        boot: "boot-uuid-1".to_owned(),
+        binary: Digest::of(b"desk-binary-v5"),
     }
 }
 
@@ -146,10 +142,8 @@ fn make_opened(seq: u64, wall_s: u64, run: RunId, origin: &str, channel: &str) -
             run,
             origin: origin.to_owned(),
             channel: channel.to_owned(),
-            carried: Carried::Connection {
-                transport: "wss".to_owned(),
-                endpoint: format!("wss://{origin}.test/{channel}"),
-            },
+            transport: "wss".to_owned(),
+            endpoint: format!("wss://{origin}.test/{channel}"),
         }),
     }
 }
@@ -1564,10 +1558,8 @@ fn entries_the_kernel_made_go_through_the_tape_the_fold_and_the_export() {
                 run: RunId(s0),
                 origin: "kalshi".to_owned(),
                 channel: "ws/v2:kernel".to_owned(),
-                carried: Carried::Connection {
-                    transport: "wss".to_owned(),
-                    endpoint: "wss://kalshi.test/v2".to_owned(),
-                },
+                transport: "wss".to_owned(),
+                endpoint: "wss://kalshi.test/v2".to_owned(),
             }),
         )
         .expect("opened");

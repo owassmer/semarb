@@ -10,7 +10,7 @@ use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
-use capture::this_run;
+use tape::this_run;
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = env::args().skip(1).collect();

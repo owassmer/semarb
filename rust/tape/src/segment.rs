@@ -12,7 +12,7 @@
 //! ```text
 //! segment  := magic layout header-length header body
 //! magic    := the 8 bytes "semtape\n"
-//! layout   := u32, the number 1
+//! layout   := u32, the number 2
 //! header-length := u32, the length of header in bytes, at most 2^24
 //! header   := next digest runs streams, and nothing after them
 //!   next       varint: the number of the segment's first record
@@ -43,10 +43,10 @@
 //!                 in the transport's words)
 //!   7 stated   := the run's name (varint), the channel (string), then the statement's bytes:
 //!                 the rest of the item, which may be none
-//! run      := process (varint), monotonic-clock (string), then a byte: 0 followed by host
-//!             (string), boot (string) and binary (digest); or 1 followed by format (string)
-//! stream   := the run's name (varint), origin (string), channel (string), then a byte: 0
-//!             followed by transport (string) and endpoint (string); or 1 followed by nothing
+//! run      := process (varint), monotonic-clock (string), host (string), boot (string),
+//!             binary (digest)
+//! stream   := the run's name (varint), origin (string), channel (string), transport (string),
+//!             endpoint (string)
 //! frame    := kind (byte), then the frame's bytes: the rest of the item, which may be none
 //! ```
 //!
@@ -129,7 +129,7 @@ use crate::record::{
 };
 
 const MAGIC: [u8; 8] = *b"semtape\n";
-const LAYOUT: u32 = 1;
+const LAYOUT: u32 = 2;
 const MARK: u8 = 0;
 
 /// The longest a header may be, in bytes.
@@ -770,7 +770,7 @@ impl<R: Read> Reader<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::record::{Carried, Identity, Opened, Run};
+    use crate::record::{Opened, Run};
 
     #[test]
     fn a_step_between_any_two_instants_is_read_back() {
@@ -1020,9 +1020,9 @@ mod tests {
             let run = Run {
                 process: name,
                 monotonic_clock: clock.clone(),
-                identity: Identity::Imported {
-                    format: String::new(),
-                },
+                host: String::new(),
+                boot: String::new(),
+                binary: Digest([0; 32]),
             };
             crowded.live.runs.insert(RunId(Seq(name)), run);
         }
@@ -1068,12 +1068,15 @@ mod tests {
             );
         }
         assert!(matches!(read(&whole[..]), Ok(Opening::Segment(_))));
+        // The magic, then the layout this writer writes.
+        assert_eq!(whole[..8], *b"semtape\n");
+        assert_eq!(whole[8..12], 2u32.to_le_bytes());
         assert!(matches!(read(&b"X"[..]), Err(Error::NotASegment)));
         assert!(matches!(read(&b"semtapeX"[..]), Err(Error::NotASegment)));
         assert!(matches!(read(&[0u8; 64][..]), Err(Error::NotASegment)));
         let mut other = whole.clone();
-        other[8] = 2;
-        assert!(matches!(read(&other[..12]), Err(Error::Layout(2))));
+        other[8] = 3;
+        assert!(matches!(read(&other[..12]), Err(Error::Layout(3))));
         // A header longer than the format allows is refused before it is read.
         let mut long = whole.clone();
         long[12..16].copy_from_slice(&(HEADER_BYTES + 1).to_le_bytes());
@@ -1085,15 +1088,16 @@ mod tests {
         let run = Run {
             process: 1,
             monotonic_clock: String::new(),
-            identity: Identity::Imported {
-                format: String::new(),
-            },
+            host: String::new(),
+            boot: String::new(),
+            binary: Digest([0; 32]),
         };
         let opened = |run: u64| Opened {
             run: RunId(Seq(run)),
             origin: String::new(),
             channel: String::new(),
-            carried: Carried::Unstated,
+            transport: String::new(),
+            endpoint: String::new(),
         };
         // The bytes of a header that continues from record 10 with the given runs and streams.
         let bytes = |runs: &[u64], streams: &[(u64, u64)]| {

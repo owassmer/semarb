@@ -70,9 +70,7 @@ use reading::closure::IncomingPushCoverage;
 use reading::passage::{SourceStatus, SourceVersionBinding, WriterScopedSourceId};
 use reading::tail::{OmittedInfluenceCertificate, OmittedInfluenceEvent, ProvenanceAtom};
 use tape::directory::Appender;
-use tape::record::{
-    Carried, Cut, Digest, Frame, Identity, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What,
-};
+use tape::record::{Cut, Digest, Frame, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What};
 
 fn q(n: i128, d: u128) -> Q {
     q_ratio_i128(n, d).expect("valid Q")
@@ -306,11 +304,9 @@ fn seal_assertions_via_fold(
         what: What::Began(Run {
             process: 42,
             monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
-            identity: Identity::AtReceipt {
-                host: "h".to_owned(),
-                boot: "b".to_owned(),
-                binary: Digest::of(b"bin"),
-            },
+            host: "h".to_owned(),
+            boot: "b".to_owned(),
+            binary: Digest::of(b"bin"),
         }),
     };
     let r1 = Record {
@@ -323,7 +319,8 @@ fn seal_assertions_via_fold(
             run: RunId(Seq(0)),
             origin: "kalshi".to_owned(),
             channel: "ws/v2".to_owned(),
-            carried: Carried::Unstated,
+            transport: "wss".to_owned(),
+            endpoint: "wss://kalshi.test/v2".to_owned(),
         }),
     };
     fold.step_record(&r0).expect("r0");
@@ -1487,11 +1484,9 @@ fn recurrent_reasoner_film_cegis_permutation_equivariance_and_governed_enclosure
         what: What::Began(Run {
             process: 1,
             monotonic_clock: "M".to_owned(),
-            identity: Identity::AtReceipt {
-                host: "h".to_owned(),
-                boot: "b".to_owned(),
-                binary: Digest::of(b"bin"),
-            },
+            host: "h".to_owned(),
+            boot: "b".to_owned(),
+            binary: Digest::of(b"bin"),
         }),
     })
     .expect("r0");
@@ -1505,7 +1500,8 @@ fn recurrent_reasoner_film_cegis_permutation_equivariance_and_governed_enclosure
             run: RunId(Seq(0)),
             origin: "kalshi".to_owned(),
             channel: "ws".to_owned(),
-            carried: Carried::Unstated,
+            transport: "wss".to_owned(),
+            endpoint: "wss://kalshi.test/ws".to_owned(),
         }),
     })
     .expect("r1");
@@ -1975,11 +1971,9 @@ fn run_given_sequence_through_tape_and_engine(
             &What::Began(Run {
                 process: 42,
                 monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
-                identity: Identity::AtReceipt {
-                    host: "h".to_owned(),
-                    boot: "b".to_owned(),
-                    binary: Digest::of(b"bin"),
-                },
+                host: "h".to_owned(),
+                boot: "b".to_owned(),
+                binary: Digest::of(b"bin"),
             }),
         )
         .expect("began");
@@ -1990,10 +1984,8 @@ fn run_given_sequence_through_tape_and_engine(
                 run: RunId(s0),
                 origin: "kalshi".to_owned(),
                 channel: "ws/v2:live".to_owned(),
-                carried: Carried::Connection {
-                    transport: "wss".to_owned(),
-                    endpoint: "wss://kalshi.test/v2".to_owned(),
-                },
+                transport: "wss".to_owned(),
+                endpoint: "wss://kalshi.test/v2".to_owned(),
             }),
         )
         .expect("opened");

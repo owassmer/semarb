@@ -6,13 +6,9 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-# Without its default SIMD engines the crate forbids unsafe code.
-base64 = { version = "0.23", default-features = false, features = ["std"] }
-# The plain fsync, which the standard library does not offer on macOS.
-rustix = { version = "1", features = ["fs"] }
-# A JSON object read with every key it was written with, so that a key written twice is seen.
-serde = "1"
-serde_json = "1"
+# The plain fsync, which the standard library does not offer on macOS, and the monotonic clock
+# by the name `clock_gettime` gives it.
+rustix = { version = "1", features = ["fs", "time"] }
 sha2 = "0.11"
 zstd = "0.14"
 

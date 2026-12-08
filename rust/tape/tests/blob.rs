@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tape::blob::{self, BlobCustody, BlobStore, BLOB_CUSTODY};
 use tape::directory;
 use tape::receipt::{self, Settings};
-use tape::record::{Digest, Frame, Identity, Run, Stamp, What, Why};
+use tape::record::{Digest, Run, Stamp, What};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -23,11 +23,9 @@ fn test_run() -> Run {
     Run {
         process: u64::from(std::process::id()),
         monotonic_clock: "test-monotonic".to_owned(),
-        identity: Identity::AtReceipt {
-            host: "test-host".to_owned(),
-            boot: "test-boot".to_owned(),
-            binary: Digest::of(b"test-binary"),
-        },
+        host: "test-host".to_owned(),
+        boot: "test-boot".to_owned(),
+        binary: Digest::of(b"test-binary"),
     }
 }
 
@@ -158,96 +156,5 @@ fn blob_cut_custody_separates_bindings_with_identical_bytes() {
         }
     }
     assert_eq!(disk_count, records.len());
-    let _ = fs::remove_dir_all(&tape_dir);
-}
-
-#[test]
-fn imported_writer_handover_through_receipt_feeds_live_and_disk_identically() {
-    let tape_dir = temp_dir("imported-handover");
-    let clock = Arc::new(|| Stamp {
-        wall_ns: 2_000,
-        monotonic_ns: 200,
-    });
-    let (tape, mut feeds) =
-        receipt::open(&tape_dir, &test_settings(1), test_run(), clock).expect("open tape");
-    let receipt = tape.receipt();
-    let feed = feeds.pop().expect("one feed");
-
-    let imported = receipt
-        .begin_imported(
-            99_001,
-            "imported-monotonic",
-            "record_tape 1",
-            Stamp {
-                wall_ns: 2_010,
-                monotonic_ns: 210,
-            },
-        )
-        .expect("begin imported");
-    let stream = imported
-        .open_unstated(
-            "kalshi",
-            "ws/v2:trade",
-            Stamp {
-                wall_ns: 2_020,
-                monotonic_ns: 220,
-            },
-        )
-        .expect("open unstated");
-    stream
-        .received(
-            Frame {
-                kind: 1,
-                bytes: b"{\"type\":\"trade\"}".to_vec(),
-            },
-            Stamp {
-                wall_ns: 2_030,
-                monotonic_ns: 230,
-            },
-        )
-        .expect("received");
-    imported
-        .state(
-            "jsonl/available",
-            Vec::new(),
-            Stamp {
-                wall_ns: 2_040,
-                monotonic_ns: 240,
-            },
-        )
-        .expect("state available");
-    stream
-        .end(
-            Why::Origin,
-            Stamp {
-                wall_ns: 2_050,
-                monotonic_ns: 250,
-            },
-        )
-        .expect("end stream");
-    imported
-        .stop(Stamp {
-            wall_ns: 2_060,
-            monotonic_ns: 260,
-        })
-        .expect("stop imported");
-    tape.close().expect("close tape");
-
-    let live: Vec<_> = feed.collect();
-    let mut reader = directory::Reader::open(&tape_dir);
-    let mut on_disk = Vec::new();
-    loop {
-        match reader.next_item().expect("read next") {
-            directory::Next::Record(rec) => on_disk.push(rec),
-            directory::Next::Marked { .. } => {}
-            directory::Next::End(_) => break,
-        }
-    }
-    assert_eq!(live.len(), on_disk.len());
-    for (a, b) in live.iter().zip(on_disk.iter()) {
-        assert_eq!(a.as_ref(), b);
-    }
-    // Native began, imported began, opened, received, stated, ended, imported stopped, native stopped = 8 records.
-    assert_eq!(on_disk.len(), 8);
     let _ = fs::remove_dir_all(&tape_dir);
 }

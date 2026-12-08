@@ -40,12 +40,12 @@ use capture::supervisor::{
     check_trace_against_state, replay_verify, AcquisitionPolicy, IssueOutcome, RecordingView,
     ReplayMismatch, StateView, Supervisor, SupervisorError, SyncMode, TraceValidity,
 };
-use capture::this_run;
 use capture::{default_plan, run_record_session, CaptureEngine, PlanPolicy, RecordRuntime};
 use rustls::ServerConnection;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tape::directory::{self, Next};
 use tape::encoding::Fault;
+use tape::this_run;
 use tape::receipt::{self, Clock, Settings};
 use tape::record::{Cut, Digest, Frame, Seq, Stamp, StreamId, What, Why};
 use wire::tls::TrustStore;

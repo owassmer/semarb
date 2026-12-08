@@ -1,15 +1,10 @@
 //! Segments written and read back, cut, followed, damaged, and stored in more ways than one.
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use tape::jsonl;
 use tape::record::{
-    Carried, Cut, Digest, Frame, Identity, Live, Opened, Record, Run, RunId, Seq, Stamp, StreamId,
-    What, Why,
+    Cut, Digest, Frame, Live, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why,
 };
 use tape::segment::{self, Error, First, Header, Next, Opening, Refusal, WriteError, Writer};
 
@@ -109,17 +104,9 @@ impl Dice {
         Run {
             process: self.below(100_000),
             monotonic_clock: self.text(),
-            identity: if self.below(2) == 0 {
-                Identity::Imported {
-                    format: self.text(),
-                }
-            } else {
-                Identity::AtReceipt {
-                    host: self.text(),
-                    boot: self.text(),
-                    binary: self.digest(),
-                }
-            },
+            host: self.text(),
+            boot: self.text(),
+            binary: self.digest(),
         }
     }
 
@@ -128,14 +115,8 @@ impl Dice {
             run,
             origin: self.text(),
             channel: self.text(),
-            carried: if self.below(3) == 0 {
-                Carried::Unstated
-            } else {
-                Carried::Connection {
-                    transport: self.text(),
-                    endpoint: self.text(),
-                }
-            },
+            transport: self.text(),
+            endpoint: self.text(),
         }
     }
 
@@ -577,9 +558,9 @@ fn a_header_changed_alone_gives_nothing() {
         Run {
             process: 77,
             monotonic_clock: "a clock".to_owned(),
-            identity: Identity::Imported {
-                format: "a format".to_owned(),
-            },
+            host: "a host".to_owned(),
+            boot: "a boot".to_owned(),
+            binary: Digest([5; 32]),
         },
     );
     let records = records(&mut dice, 30);
@@ -739,141 +720,3 @@ fn a_segment_continues_from_the_cut_the_one_before_it_closed_at() {
     assert_eq!(read(&bytes).unwrap().unwrap().records.len(), 1);
 }
 
-/// The bytes of a fixture of the JSON-lines reader's tests.
-fn fixture(name: &str) -> Vec<u8> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name);
-    fs::read(path).expect("the fixture is there")
-}
-
-const TEXT: u8 = 1;
-const BINARY: u8 = 2;
-
-/// A segment of JSON lines written as a segment of the tape: a stream for each origin and
-/// channel, each frame received on its stream at its own instants, and a mark at each
-/// availability marker. With it, the records the lines hold.
-fn from_json_lines(bytes: &[u8]) -> (Vec<u8>, Vec<jsonl::Record>) {
-    let jsonl::Opened::Segment(mut source) = jsonl::read(bytes).expect("the header reads") else {
-        panic!("the fixture has a header");
-    };
-    let header = Header {
-        start: Cut::empty(),
-        live: Live::default(),
-    };
-    let mut writer = Writer::create(Vec::new(), &header, 3).unwrap();
-    let mut streams: BTreeMap<(String, String), StreamId> = BTreeMap::new();
-    let mut lines = Vec::new();
-    let mut last = Stamp {
-        wall_ns: 0,
-        monotonic_ns: 0,
-    };
-    loop {
-        match source.next_line().expect("every line reads") {
-            jsonl::Next::Record(record) => {
-                let at = Stamp {
-                    wall_ns: record.received_wall_ns,
-                    monotonic_ns: record.received_monotonic_ns,
-                };
-                let key = (record.origin.clone(), record.channel.clone());
-                let stream = match streams.get(&key) {
-                    Some(stream) => *stream,
-                    None => {
-                        let opened = What::Opened(Opened {
-                            run: RunId(Seq(0)),
-                            origin: record.origin.clone(),
-                            channel: record.channel.clone(),
-                            carried: Carried::Unstated,
-                        });
-                        // A stream's name is the place of the record that opened it.
-                        let stream = StreamId(writer.append(at, &opened).unwrap());
-                        streams.insert(key, stream);
-                        stream
-                    }
-                };
-                let frame = match &record.frame {
-                    jsonl::Frame::Text(text) => Frame {
-                        kind: TEXT,
-                        bytes: text.clone().into_bytes(),
-                    },
-                    jsonl::Frame::Binary(bytes) => Frame {
-                        kind: BINARY,
-                        bytes: bytes.clone(),
-                    },
-                };
-                writer
-                    .append(at, &What::Received { stream, frame })
-                    .unwrap();
-                last = at;
-                lines.push(record);
-            }
-            jsonl::Next::Available(available) => {
-                let written = Stamp {
-                    wall_ns: available.wall_ns,
-                    monotonic_ns: available.monotonic_ns,
-                };
-                writer.mark(written).unwrap();
-            }
-            jsonl::Next::End(_) => break,
-        }
-    }
-    let (segment, _) = writer.close(last).unwrap();
-    (segment, lines)
-}
-
-#[test]
-fn real_frames_come_back_byte_for_byte_in_no_more_room() {
-    for name in ["closed.jsonl.zst", "open.jsonl.zst"] {
-        let lines = fixture(name);
-        let (segment, written) = from_json_lines(&lines);
-        let seen = read(&segment).unwrap().unwrap();
-        assert!(
-            matches!(seen.end, Ok(End::Closed(_))),
-            "{name}: {:?}",
-            seen.end
-        );
-        // Rebuild each line's record from the tape's records.
-        let mut opened: BTreeMap<StreamId, (String, String)> = BTreeMap::new();
-        let mut back = Vec::new();
-        for record in seen.records {
-            match record.what {
-                What::Opened(stream) => {
-                    opened.insert(StreamId(record.seq), (stream.origin, stream.channel));
-                }
-                What::Received { stream, frame } => {
-                    let (origin, channel) = opened[&stream].clone();
-                    back.push(jsonl::Record {
-                        received_wall_ns: record.at.wall_ns,
-                        received_monotonic_ns: record.at.monotonic_ns,
-                        origin,
-                        channel,
-                        frame: match frame.kind {
-                            TEXT => jsonl::Frame::Text(String::from_utf8(frame.bytes).unwrap()),
-                            BINARY => jsonl::Frame::Binary(frame.bytes),
-                            other => panic!("{name}: a frame of kind {other}"),
-                        },
-                    });
-                }
-                What::Began(_)
-                | What::Stopped { .. }
-                | What::Sent { .. }
-                | What::Ended { .. }
-                | What::Stated { .. } => panic!("{name}: a record that was not written"),
-            }
-        }
-        assert!(back == written, "{name}: the records came back otherwise");
-        // The same frames at the same zstd level take no more room than as JSON lines.
-        assert!(
-            segment.len() <= lines.len(),
-            "{name}: {} bytes as a segment, {} as JSON lines",
-            segment.len(),
-            lines.len()
-        );
-        println!(
-            "{name}: {} records, {} bytes as JSON lines, {} as a segment",
-            written.len(),
-            lines.len(),
-            segment.len()
-        );
-    }
-}

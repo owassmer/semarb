@@ -17,9 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use exact::num::{Int, Mag, Sign};
-use tape::record::{
-    Carried, Cut, Digest, Identity, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why,
-};
+use tape::record::{Cut, Digest, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why};
 
 use crate::clock::{ClockId, ClockInstant};
 use crate::num_util::{int_add, int_cmp, int_sub};
@@ -558,34 +556,11 @@ impl CoverageState {
 
     fn basis_for_opened(&self, opened: &Opened) -> WriterCoverageBasis {
         match self.runs.get(&opened.run) {
-            Some(Run {
-                identity: Identity::AtReceipt { host, boot, .. },
-                ..
-            }) => match &opened.carried {
-                Carried::Connection {
-                    transport,
-                    endpoint,
-                } => WriterCoverageBasis::NativeAtReceipt {
-                    host: host.clone(),
-                    boot: boot.clone(),
-                    transport: transport.clone(),
-                    endpoint: endpoint.clone(),
-                },
-                Carried::Unstated => WriterCoverageBasis::NativeAtReceipt {
-                    host: host.clone(),
-                    boot: boot.clone(),
-                    transport: "unstated".to_owned(),
-                    endpoint: "unstated".to_owned(),
-                },
-            },
-            Some(Run {
-                process,
-                identity: Identity::Imported { format },
-                ..
-            }) => WriterCoverageBasis::ImportedRequiresAttestation {
-                format: format.clone(),
-                host_pid: *process,
-                attestation_ref: self.imported_attestations.get(process).cloned(),
+            Some(Run { host, boot, .. }) => WriterCoverageBasis::NativeAtReceipt {
+                host: host.clone(),
+                boot: boot.clone(),
+                transport: opened.transport.clone(),
+                endpoint: opened.endpoint.clone(),
             },
             None => WriterCoverageBasis::ImportedRequiresAttestation {
                 format: "unknown_writer".to_owned(),

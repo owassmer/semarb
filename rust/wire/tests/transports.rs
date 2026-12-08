@@ -21,7 +21,7 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tape::directory::{Next, Reader};
 use tape::receipt::{self, Clock, Settings, Tape};
-use tape::record::{Digest, Identity, Record, Run, Seq, Stamp, What, Why};
+use tape::record::{Digest, Record, Run, Seq, Stamp, What, Why};
 use wire::auth::{Header, RedactedCredential};
 use wire::encoding::{
     BacklogInterval, Endpoints, PartialUnit, PeerOutcome, PeerVerification, BACKLOG_CHANNEL,
@@ -70,11 +70,9 @@ impl TestTape {
         let run = Run {
             process: u64::from(std::process::id()),
             monotonic_clock: "TEST_MONOTONIC".to_owned(),
-            identity: Identity::AtReceipt {
-                host: "test-host".to_owned(),
-                boot: "test-boot".to_owned(),
-                binary: Digest::of(b"wire-test"),
-            },
+            host: "test-host".to_owned(),
+            boot: "test-boot".to_owned(),
+            binary: Digest::of(b"wire-test"),
         };
         let (tape, _feeds) = receipt::open(&dir, &settings, run, clock.clone()).expect("open tape");
         Self {

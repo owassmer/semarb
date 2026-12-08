@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest as _, Sha256};
-use tape::record::{Cut, Digest, Identity, Live, Record, RunId, Seq, Stamp, StreamId, What};
+use tape::record::{Cut, Digest, Live, Record, RunId, Seq, Stamp, StreamId, What};
 
 use crate::DatasetError;
 
@@ -83,47 +83,14 @@ impl AvailabilityTracker {
             What::Began(run) => {
                 let id = RunId(record.seq);
                 self.run_pids.insert(id, run.process);
-                match &run.identity {
-                    Identity::AtReceipt { .. } => {
-                        self.by_writer.insert(
-                            id,
-                            AvailabilityBound::Unmarked {
-                                writer: id,
-                                acquisition_job: "await next tape mark covering AtReceipt writer"
-                                    .to_owned(),
-                            },
-                        );
-                    }
-                    Identity::Imported { format } => {
-                        self.distinct_imported_writers.insert(id);
-                        self.by_writer.insert(
-                            id,
-                            AvailabilityBound::Unmarked {
-                                writer: id,
-                                acquisition_job: format!(
-                                    "await jsonl/available marker for imported writer ({format})"
-                                ),
-                            },
-                        );
-                    }
-                }
-            }
-            What::Stated { run, channel, .. } if channel == tape::import::AVAILABLE => {
-                let lag = self
-                    .run_pids
-                    .get(run)
-                    .and_then(|pid| self.attested_lag_ns_by_pid.get(pid))
-                    .copied();
                 self.by_writer.insert(
-                    *run,
-                    AvailabilityBound::ImportedFlushRequestMarker {
-                        writer: *run,
-                        marker_seq: record.seq,
-                        marker_at: record.at,
-                        attested_max_stamp_lag_ns: lag,
+                    id,
+                    AvailabilityBound::Unmarked {
+                        writer: id,
+                        acquisition_job: "await next tape mark covering AtReceipt writer"
+                            .to_owned(),
                     },
                 );
-                self.usable_through_by_writer.insert(*run, record.seq);
             }
             What::Stopped { .. }
             | What::Opened(_)
@@ -405,9 +372,7 @@ where
     let mut availability = AvailabilityTracker::default();
     let mut computed_cut = Cut::empty();
     let mut stream_sources: BTreeMap<StreamId, (RunId, String, String)> = BTreeMap::new();
-    let mut imported_runs: BTreeSet<RunId> = BTreeSet::new();
 
-    let mut pending_imported_by_writer: BTreeMap<RunId, Vec<usize>> = BTreeMap::new();
     let mut pending_barred_by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut released_keys_at_cut: BTreeMap<String, Seq> = BTreeMap::new();
 
@@ -522,56 +487,22 @@ where
         availability.observe_record(rec);
 
         match &rec.what {
-            What::Began(run) => {
-                if matches!(run.identity, Identity::Imported { .. }) {
-                    imported_runs.insert(RunId(rec.seq));
-                }
-            }
             What::Opened(opened) => {
                 stream_sources.insert(
                     StreamId(rec.seq),
                     (opened.run, opened.origin.clone(), opened.channel.clone()),
                 );
             }
-            What::Stopped { .. }
+            What::Began(_)
+            | What::Stopped { .. }
             | What::Received { .. }
             | What::Sent { .. }
             | What::Ended { .. }
             | What::Stated { .. } => {}
         }
 
-        // Gather newly usable records at this step:
-        let mut newly_usable: Vec<usize> = Vec::new();
-        if let What::Stated { run, channel, .. } = &rec.what {
-            if channel == tape::import::AVAILABLE {
-                if let Some(waiting) = pending_imported_by_writer.remove(run) {
-                    newly_usable.extend(waiting);
-                }
-            }
-        }
-        let imported_payload_writer = match &rec.what {
-            What::Received { stream, .. } | What::Sent { stream, .. } => {
-                stream_sources.get(stream).map(|(run, _, _)| *run)
-            }
-            What::Stated { run, channel, .. } if channel != tape::import::AVAILABLE => Some(*run),
-            What::Began(_)
-            | What::Stopped { .. }
-            | What::Opened(_)
-            | What::Ended { .. }
-            | What::Stated { .. } => None,
-        };
-        if let Some(run) = imported_payload_writer {
-            if imported_runs.contains(&run) && !availability.is_record_usable(run, rec.seq) {
-                pending_imported_by_writer
-                    .entry(run)
-                    .or_default()
-                    .push(rec_idx);
-            } else {
-                newly_usable.push(rec_idx);
-            }
-        } else {
-            newly_usable.push(rec_idx);
-        }
+        // Every writer appends its records as they happen, so a record is usable at its own step.
+        let newly_usable = [rec_idx];
 
         // Unified 2-phase causal batch pass (BIT-IDENTICAL to `Fold::step_record` across ALL
         // simultaneous batch orderings, including `[release(B), B, A]` — `sierra-centre-c1ddd7d.md` §3!):
@@ -657,10 +588,8 @@ where
         });
     }
 
-    let unmarked_imported_redacted: u64 = pending_imported_by_writer
-        .values()
-        .map(|v| u64::try_from(v.len()).expect("len fits u64"))
-        .sum();
+    // No writer is imported, so no record waits on an imported writer's marker.
+    let unmarked_imported_redacted: u64 = 0;
     let barred_count_redacted: u64 = pending_barred_by_key
         .values()
         .map(|v| u64::try_from(v.len()).expect("len fits u64"))

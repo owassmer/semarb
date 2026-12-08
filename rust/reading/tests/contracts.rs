@@ -54,9 +54,7 @@ use reading::tail::{
     evaluate_tail_decisiveness, OmittedInfluenceCertificate, OmittedInfluenceEvent, OutcomeBracket,
     ProvenanceAtom, TailDecision,
 };
-use tape::record::{
-    Carried, Cut, Digest, Frame, Identity, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What,
-};
+use tape::record::{Cut, Digest, Frame, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What};
 
 fn q(n: i128, d: u128) -> Q {
     q_ratio_i128(n, d).expect("valid Q")
@@ -567,11 +565,9 @@ fn lcf_sealed_s1rply02_framing_conservativity_and_dataset_sealed_tail_bounds() {
     let run = Run {
         process: 1,
         monotonic_clock: "CLOCK_MONOTONIC".to_owned(),
-        identity: Identity::AtReceipt {
-            host: "desk".to_owned(),
-            boot: "b1".to_owned(),
-            binary: Digest::of(b"bin"),
-        },
+        host: "desk".to_owned(),
+        boot: "b1".to_owned(),
+        binary: Digest::of(b"bin"),
     };
     let r0 = Record {
         seq: Seq(0),
@@ -591,7 +587,8 @@ fn lcf_sealed_s1rply02_framing_conservativity_and_dataset_sealed_tail_bounds() {
             run: RunId(Seq(0)),
             origin: "s1".to_owned(),
             channel: "reader".to_owned(),
-            carried: Carried::Unstated,
+            transport: "https".to_owned(),
+            endpoint: "https://s1.test/reader".to_owned(),
         }),
     };
     let r2 = Record {

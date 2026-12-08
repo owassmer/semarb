@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 
 use tape::directory::{Appender, End, Error, Next, Reader};
 use tape::record::{
-    Carried, Cut, Digest, Frame, Identity, Live, Opened, Record, Run, RunId, Seq, Stamp, StreamId,
-    What, Why,
+    Cut, Digest, Frame, Live, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why,
 };
 use tape::segment::{self, First};
 
@@ -32,11 +31,9 @@ fn run(process: u64) -> Run {
     Run {
         process,
         monotonic_clock: "a test's clock".to_owned(),
-        identity: Identity::AtReceipt {
-            host: "host".to_owned(),
-            boot: "boot".to_owned(),
-            binary: Digest::of(b"a test"),
-        },
+        host: "host".to_owned(),
+        boot: "boot".to_owned(),
+        binary: Digest::of(b"a test"),
     }
 }
 
@@ -45,10 +42,8 @@ fn opened(run: RunId) -> Opened {
         run,
         origin: "kalshi".to_owned(),
         channel: "ws/v2".to_owned(),
-        carried: Carried::Connection {
-            transport: "a test's transport".to_owned(),
-            endpoint: "wss://example".to_owned(),
-        },
+        transport: "a test's transport".to_owned(),
+        endpoint: "wss://example".to_owned(),
     }
 }
 
@@ -224,7 +219,7 @@ fn records_appended_across_segments_read_back_as_one_tape() {
     );
     let second = begin(&mut appender, 2, stamp(400));
     assert_eq!(second, RunId(Seq(300)));
-    assert_eq!(appender.live().at_receipt(), [second]);
+    assert_eq!(appender.live().runs.keys().collect::<Vec<_>>(), [&second]);
     assert!(appender.live().streams.is_empty());
     // The second says it stops, and a third finds nobody to speak for.
     let stopped = What::Stopped {
@@ -511,7 +506,7 @@ fn a_writer_that_stopped_without_closing_is_continued_from_its_last_mark() {
     let mut reader = Reader::open(&image);
     while !matches!(reader.next_item().unwrap(), Next::End(_)) {}
     assert!(reader.live().streams.is_empty());
-    assert_eq!(reader.live().at_receipt(), [second]);
+    assert_eq!(reader.live().runs.keys().collect::<Vec<_>>(), [&second]);
 
     // A writer that stopped before any mark covered a record left a file that gives nothing:
     // the next writer's first segment takes its name.

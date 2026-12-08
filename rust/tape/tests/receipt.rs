@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tape::directory::{End, Next, Reader};
 use tape::receipt::{self, Clock, Polled, Settings, Shut, HELD};
-use tape::record::{Carried, Digest, Frame, Identity, Record, Run, RunId, Seq, Stamp, What, Why};
+use tape::record::{Digest, Frame, Record, Run, RunId, Seq, Stamp, What, Why};
 
 /// A directory of this test's own, empty.
 fn scratch(name: &str) -> PathBuf {
@@ -40,11 +40,9 @@ fn run() -> Run {
     Run {
         process: u64::from(std::process::id()),
         monotonic_clock: "std::time::Instant, nanoseconds since the test began".to_owned(),
-        identity: Identity::AtReceipt {
-            host: "host".to_owned(),
-            boot: "boot".to_owned(),
-            binary: Digest::of(b"a test"),
-        },
+        host: "host".to_owned(),
+        boot: "boot".to_owned(),
+        binary: Digest::of(b"a test"),
     }
 }
 
@@ -145,11 +143,8 @@ fn every_consumer_is_fed_the_tape_and_each_thread_s_order_is_kept() {
     for record in &records {
         match &record.what {
             What::Opened(opened) => assert_eq!(
-                opened.carried,
-                Carried::Connection {
-                    transport: "a test's transport".to_owned(),
-                    endpoint: "wss://example".to_owned(),
-                }
+                (opened.transport.as_str(), opened.endpoint.as_str()),
+                ("a test's transport", "wss://example")
             ),
             What::Received { frame, .. } | What::Sent { frame, .. } => {
                 let text = std::str::from_utf8(&frame.bytes).unwrap();

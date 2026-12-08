@@ -288,11 +288,11 @@ impl Appender {
     }
 
     /// What a writer that takes the tape appends first: its own beginning, whose place is its
-    /// name, and, of each writer at receipt before it that did not say it stopped, that it has.
+    /// name, and, of each writer before it that did not say it stopped, that it has.
     pub fn beginning(&self, run: Run) -> Vec<What> {
         let by = RunId(self.cut.next);
         let mut records = vec![What::Began(run)];
-        for run in self.live.at_receipt() {
+        for run in self.live.runs.keys().copied() {
             records.push(What::Stopped { run, by });
         }
         records

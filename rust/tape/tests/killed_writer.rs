@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tape::directory::{End, Next, Reader};
 use tape::receipt::{self, Clock, Settings};
-use tape::record::{Digest, Identity, Record, Run, RunId, Stamp, What};
+use tape::record::{Digest, Record, Run, RunId, Stamp, What};
 
 /// This test's name, by which it starts itself again.
 const NAME: &str = "a_killed_writer_has_on_its_tape_everything_it_said_was_synced";
@@ -57,11 +57,9 @@ fn write_until_killed(directory: &Path) -> ! {
     let run = Run {
         process: u64::from(std::process::id()),
         monotonic_clock: "std::time::Instant, nanoseconds since the writer began".to_owned(),
-        identity: Identity::AtReceipt {
-            host: "host".to_owned(),
-            boot: "boot".to_owned(),
-            binary: Digest::of(b"a test"),
-        },
+        host: "host".to_owned(),
+        boot: "boot".to_owned(),
+        binary: Digest::of(b"a test"),
     };
     let (tape, _) = receipt::open(directory, &settings, run, clock.clone()).unwrap();
     let receipt = tape.receipt();

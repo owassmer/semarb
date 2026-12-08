@@ -16,7 +16,7 @@ use std::fs;
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tape::record::{Digest, Identity, Run, Stamp};
+use crate::record::{Digest, Run, Stamp};
 
 /// The monotonic clock this process stamps with, by the name `clock_gettime` gives it.
 pub const MONOTONIC_CLOCK: &str = "CLOCK_MONOTONIC";
@@ -43,7 +43,9 @@ pub fn run() -> io::Result<Run> {
     Ok(Run {
         process: u64::from(std::process::id()),
         monotonic_clock: MONOTONIC_CLOCK.to_owned(),
-        identity: Identity::AtReceipt { host, boot, binary },
+        host,
+        boot,
+        binary,
     })
 }
 
@@ -114,4 +116,23 @@ fn host_and_boot() -> io::Result<(String, String)> {
         read("/etc/machine-id")?,
         read("/proc/sys/kernel/random/boot_id")?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The writer this process states is this process: its number, the digest of the executable
+    /// it runs, and one host and one boot, which are two identifiers and the same each time.
+    #[test]
+    fn this_process_states_its_number_its_binary_its_host_and_its_boot() {
+        let stated = run().unwrap();
+        assert_eq!(stated.process, u64::from(std::process::id()));
+        let executable = fs::read(env::current_exe().unwrap()).unwrap();
+        assert_eq!(stated.binary, Digest::of(&executable));
+        assert_eq!(stated.monotonic_clock, MONOTONIC_CLOCK);
+        assert!(!stated.host.is_empty() && !stated.boot.is_empty());
+        assert_ne!(stated.host, stated.boot);
+        assert_eq!(run().unwrap(), stated);
+    }
 }

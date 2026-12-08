@@ -32,7 +32,6 @@ use capture::statements::{
 };
 use capture::stream_runner::{OutboundPayload, SeqField};
 use capture::supervisor::{replay_verify, Supervisor};
-use capture::this_run;
 use capture::{default_plan, run_record_session, PlanPolicy, RecordRuntime};
 use codec::{
     catalog_sources, coinbase_rest_v3, coinbase_ws_advanced, ibkr_tws, kalshi_rest_v2,
@@ -43,6 +42,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::Value;
 use tape::directory::{self, Next};
 use tape::record::{Stamp, What};
+use tape::this_run;
 use wire::tls::TrustStore;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
