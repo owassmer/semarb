@@ -526,6 +526,24 @@ fn push_opt_leg_deliveries(out: &mut String, legs: &Opt<Vec<LegDelivery>>) {
     }
 }
 
+/// An agreement's legs, where its writer said them. Legs that are not said are `null`, which
+/// is not an agreement said to have none (`[]`).
+fn push_opt_legs(out: &mut String, legs: &Opt<Vec<Leg>>) {
+    match legs {
+        Opt::None => out.push_str("null"),
+        Opt::Some { value } => {
+            out.push('[');
+            for (i, l) in value.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_leg(out, l);
+            }
+            out.push(']');
+        }
+    }
+}
+
 fn push_book_level(out: &mut String, lv: &BookLevel) {
     out.push_str("{\"price\":");
     push_q(out, &lv.price);
@@ -722,14 +740,9 @@ fn push_occurrence(out: &mut String, occ: &Occurrence) {
                         }
                         push_param(out, p);
                     }
-                    out.push_str("],\"updated_legs\":[");
-                    for (i, l) in updated_legs.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        push_leg(out, l);
-                    }
-                    out.push_str("]}");
+                    out.push_str("],\"updated_legs\":");
+                    push_opt_legs(out, updated_legs);
+                    out.push('}');
                 }
                 ExerciseEntry::Terminate { effective_at } => {
                     out.push_str("{\"kind\":\"Terminate\",\"effective_at\":");
@@ -976,14 +989,9 @@ fn push_occurrence(out: &mut String, occ: &Occurrence) {
                         }
                         push_param(out, p);
                     }
-                    out.push_str("],\"legs\":[");
-                    for (i, l) in legs.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        push_leg(out, l);
-                    }
-                    out.push_str("],\"trading_state\":");
+                    out.push_str("],\"legs\":");
+                    push_opt_legs(out, legs);
+                    out.push_str(",\"trading_state\":");
                     match trading_state {
                         Opt::None => out.push_str("null"),
                         Opt::Some { value } => push_scoped(out, value.id()),

@@ -364,6 +364,24 @@ pub fn unit_shape_features(u: &UnitSpec) -> [f32; 5] {
     }
 }
 
+/// What encoding one assertion gives: its embedding, the mid it quoted where it quoted one, and
+/// the code it reported where it reported one.
+type Encoded = (Vec<f32>, Option<f32>, Option<OpaqueScopedKey>);
+
+/// The legs a message said, to give one token and one incidence for each.
+///
+/// A listing's terms and an amendment say their legs or do not (`Opt`). A message that did not
+/// speak of legs gives none here, and so does one that said there are none: the encoders have
+/// no token for either, and neither changes the incidence the state holds. `model/` reads the
+/// two the same way (`ent.get("legs") or []`), so the two runtimes agree. No description gives
+/// legs yet, so every entry the kernel makes today is the first case.
+fn said_legs(legs: &Opt<Vec<Leg>>) -> &[Leg] {
+    match legs {
+        Opt::Some { value } => value,
+        Opt::None => &[],
+    }
+}
+
 /// Convert `exact::schema::Leg` slices into kernel-native [`LegIncidence`] records.
 fn convert_exact_legs(legs: &[Leg]) -> Result<Vec<LegIncidence>, LatentError> {
     let mut out = Vec::with_capacity(legs.len());
@@ -680,7 +698,7 @@ impl LatentEngine {
         prev_quoted_mid: Option<f32>,
         prev_instant: Option<&ClockInstant>,
         prev_reported_code: Option<&OpaqueScopedKey>,
-    ) -> Result<(Vec<f32>, Option<f32>, Option<OpaqueScopedKey>), LatentError> {
+    ) -> Result<Encoded, LatentError> {
         let (u_payload, quoted_mid, next_code, disruption_flag) = match assertion.payload() {
             AssertionPayload::World(occ) => {
                 let (u, mid, code) = self.encode_world_occurrence(
@@ -739,7 +757,7 @@ impl LatentEngine {
         clock_bridges: &[ClockBridge],
         prev_quoted_mid: Option<f32>,
         prev_reported_code: Option<&OpaqueScopedKey>,
-    ) -> Result<(Vec<f32>, Option<f32>, Option<OpaqueScopedKey>), LatentError> {
+    ) -> Result<Encoded, LatentError> {
         match &occ.written {
             Written::Venue { entry, .. } => match entry {
                 VenueEntry::BookSnapshot { bids, asks, .. } => {
@@ -1105,6 +1123,7 @@ impl LatentEngine {
                         Opt::Some { .. } => 1.0,
                         Opt::None => 0.0,
                     };
+                    let legs = said_legs(legs);
                     let mut tokens: Vec<[f32; 8]> =
                         Vec::with_capacity((params.len() + legs.len()).max(1));
                     for p in params {
@@ -1256,6 +1275,7 @@ impl LatentEngine {
                     updated_params,
                     updated_legs,
                 } => {
+                    let updated_legs = said_legs(updated_legs);
                     let mut tokens =
                         Vec::with_capacity((updated_params.len() + updated_legs.len()).max(1));
                     for p in updated_params {
@@ -1478,10 +1498,9 @@ impl LatentEngine {
                 Ok((self.encode_keeper_rail_vec(&x)?, None, None))
             }
             Written::Rail {
-                entry:
-                    RailEntry {
-                        moved, causing_act, ..
-                    },
+                entry: RailEntry {
+                    moved, causing_act, ..
+                },
                 ..
             } => {
                 let mut x = [0.0f32; 16];
@@ -2092,6 +2111,7 @@ impl LatentEngine {
                     entry: VenueEntry::ListingTerms { legs, .. },
                     ..
                 } => {
+                    let legs = said_legs(legs);
                     if !legs.is_empty() {
                         incoming_legs = Some(convert_exact_legs(legs)?);
                     }
@@ -2100,6 +2120,7 @@ impl LatentEngine {
                     entry: ExerciseEntry::Amend { updated_legs, .. },
                     ..
                 } => {
+                    let updated_legs = said_legs(updated_legs);
                     if !updated_legs.is_empty() {
                         incoming_legs = Some(convert_exact_legs(updated_legs)?);
                     }
@@ -3418,8 +3439,7 @@ fn build_prov_features(
             .streams
             .iter()
             .filter(|s| {
-                s.undescribed_frames == 0
-                    && s.licensed_checkpoints.iter().any(|c| c.licenses_whole)
+                s.undescribed_frames == 0 && s.licensed_checkpoints.iter().any(|c| c.licenses_whole)
             })
             .count();
         p_vec[5] = usize_to_f32(attested) / usize_to_f32(n_streams);

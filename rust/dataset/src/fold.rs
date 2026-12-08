@@ -853,11 +853,11 @@ impl<
                         attestation_ref, ..
                     } => attestation_ref.is_some(),
                 };
-                let undescribed_frames = match self.coverage.undescribed_events_by_stream.get(&raw_sid)
-                {
-                    Some(v) => u64::try_from(v.len()).expect("len fits u64"),
-                    None => 0,
-                };
+                let undescribed_frames =
+                    match self.coverage.undescribed_events_by_stream.get(&raw_sid) {
+                        Some(v) => u64::try_from(v.len()).expect("len fits u64"),
+                        None => 0,
+                    };
                 streams.push(PermittedStreamCoverage {
                     projected_stream_id: psid,
                     origin: cov.origin.clone(),

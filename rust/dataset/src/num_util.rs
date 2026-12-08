@@ -562,6 +562,21 @@ fn hash_opt_leg_deliveries(h: &mut Sha256, legs: &Opt<Vec<LegDelivery>>) {
     }
 }
 
+/// An agreement's legs, where its writer said them. Legs not said, and legs said to be none,
+/// are two hashes.
+fn hash_opt_legs(h: &mut Sha256, legs: &Opt<Vec<Leg>>) {
+    match legs {
+        Opt::None => h.update([0u8]),
+        Opt::Some { value } => {
+            h.update([1u8]);
+            h.update(u64::try_from(value.len()).expect("len").to_le_bytes());
+            for l in value {
+                hash_leg(h, l);
+            }
+        }
+    }
+}
+
 fn hash_book_level(h: &mut Sha256, lv: &BookLevel) {
     hash_q(h, &lv.price);
     hash_q(h, &lv.qty);
@@ -725,14 +740,7 @@ pub fn hash_occurrence(h: &mut Sha256, occ: &Occurrence) {
                     for p in updated_params {
                         hash_param(h, p);
                     }
-                    h.update(
-                        u64::try_from(updated_legs.len())
-                            .expect("len")
-                            .to_le_bytes(),
-                    );
-                    for l in updated_legs {
-                        hash_leg(h, l);
-                    }
+                    hash_opt_legs(h, updated_legs);
                 }
                 ExerciseEntry::Terminate { effective_at } => {
                     h.update([6u8]);
@@ -931,10 +939,7 @@ pub fn hash_occurrence(h: &mut Sha256, occ: &Occurrence) {
                     for p in params {
                         hash_param(h, p);
                     }
-                    h.update(u64::try_from(legs.len()).expect("len").to_le_bytes());
-                    for l in legs {
-                        hash_leg(h, l);
-                    }
+                    hash_opt_legs(h, legs);
                     match trading_state {
                         Opt::None => h.update([0u8]),
                         Opt::Some { value } => {

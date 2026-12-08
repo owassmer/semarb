@@ -290,7 +290,10 @@ fn desk_dataset_export_counts_not_as_described_per_channel_and_emits_undescribed
         recv_batch["newly_visible"][0]["payload"]["observation"]["kind"],
         "UndescribedFrame"
     );
-    assert_eq!(recv_batch["coverage"]["streams"][0]["undescribed_frames"], 1);
+    assert_eq!(
+        recv_batch["coverage"]["streams"][0]["undescribed_frames"],
+        1
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
