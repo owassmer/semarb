@@ -719,4 +719,3 @@ fn a_segment_continues_from_the_cut_the_one_before_it_closed_at() {
     assert_eq!(stopped.next, Seq(u64::MAX));
     assert_eq!(read(&bytes).unwrap().unwrap().records.len(), 1);
 }
-

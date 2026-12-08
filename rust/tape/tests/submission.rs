@@ -15,8 +15,7 @@ use tape::submission::{NotWritten, Submitter, SOCKET};
 
 /// A directory of this test's own, empty.
 fn scratch(name: &str) -> PathBuf {
-    let directory =
-        std::env::temp_dir().join(format!("semarb-sub-{}-{name}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!("semarb-sub-{}-{name}", std::process::id()));
     if directory.try_exists().unwrap() {
         fs::remove_dir_all(&directory).unwrap();
     }
@@ -116,7 +115,9 @@ fn a_statement_submitted_is_the_appender_s_record_on_its_channel() {
 fn a_submission_on_a_channel_not_taken_is_refused_and_not_written() {
     let directory = scratch("refused");
     let (tape, _) = receipt::open(&directory, &settings(), run(), clock()).unwrap();
-    let submissions = tape.take_submissions(vec![INSTRUCTIONS.to_owned()]).unwrap();
+    let submissions = tape
+        .take_submissions(vec![INSTRUCTIONS.to_owned()])
+        .unwrap();
     let mut submitter = Submitter::connect(&directory).unwrap();
     for channel in ["tape/held", "custodian/tie", "desk/instructions "] {
         match submitter.submit(channel, b"forged") {
@@ -149,7 +150,9 @@ fn a_submission_on_a_channel_not_taken_is_refused_and_not_written() {
 fn each_submitter_s_statements_are_written_in_its_order() {
     let directory = scratch("order");
     let (tape, _) = receipt::open(&directory, &settings(), run(), clock()).unwrap();
-    let submissions = tape.take_submissions(vec![INSTRUCTIONS.to_owned()]).unwrap();
+    let submissions = tape
+        .take_submissions(vec![INSTRUCTIONS.to_owned()])
+        .unwrap();
     let threads: Vec<_> = (0..4u8)
         .map(|submitter_number| {
             let directory = directory.clone();
@@ -197,9 +200,14 @@ fn the_socket_is_the_appender_s_alone_and_goes_with_it() {
     // What a stopped appender left at the socket's place.
     fs::write(directory.join(SOCKET), b"left").unwrap();
     let (tape, _) = receipt::open(&directory, &settings(), run(), clock()).unwrap();
-    let submissions = tape.take_submissions(vec![INSTRUCTIONS.to_owned()]).unwrap();
+    let submissions = tape
+        .take_submissions(vec![INSTRUCTIONS.to_owned()])
+        .unwrap();
     assert_eq!(submissions.path(), directory.join(SOCKET));
-    let mode = fs::metadata(submissions.path()).unwrap().permissions().mode();
+    let mode = fs::metadata(submissions.path())
+        .unwrap()
+        .permissions()
+        .mode();
     assert_eq!(mode & 0o777, 0o600);
     let mut submitter = Submitter::connect(&directory).unwrap();
     assert!(submitter.submit(INSTRUCTIONS, b"x").is_ok());

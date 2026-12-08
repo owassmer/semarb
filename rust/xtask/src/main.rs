@@ -134,10 +134,7 @@ const AUDITED_EXTERNAL_ROOTS: &[&str] = &[
 const MODEL_FILES: [&str; 2] = ["Types.lean", "Funs.lean"];
 
 /// The files Aeneas writes beside a model for what it could not model, to be filled in by hand.
-const EXTERNAL_TEMPLATES: [&str; 2] = [
-    "TypesExternal_Template.lean",
-    "FunsExternal_Template.lean",
-];
+const EXTERNAL_TEMPLATES: [&str; 2] = ["TypesExternal_Template.lean", "FunsExternal_Template.lean"];
 
 /// The line a release binary built with overflow checks prints where a remainder overflows.
 const REMAINDER_OVERFLOW: &str = "attempt to calculate the remainder with overflow";
@@ -510,10 +507,7 @@ impl fmt::Display for ExtractionRefusal {
 /// 3. Every dotted reference into an audited library is one of `ALLOWED_EXTERNAL_SYMBOLS`.
 fn audit_extracted_lean(lean_out_dir: &Path) -> Result<ExtractionAudit, ExtractionRefusal> {
     let entries = fs::read_dir(lean_out_dir).map_err(|err| {
-        ExtractionRefusal::Unreadable(format!(
-            "failed to read {}: {err}",
-            lean_out_dir.display()
-        ))
+        ExtractionRefusal::Unreadable(format!("failed to read {}: {err}", lean_out_dir.display()))
     })?;
     let mut others = BTreeSet::new();
     for entry in entries {
@@ -698,7 +692,9 @@ fn release_units(paths: &Paths, dir: &Path, scratch: &Path) -> Result<Vec<Releas
             continue;
         };
         let Some(target) = unit.pointer("/target/name").and_then(Value::as_str) else {
-            return Err(format!("cargo's unit graph has a unit of `{package}` with no target"));
+            return Err(format!(
+                "cargo's unit graph has a unit of `{package}` with no target"
+            ));
         };
         found.push(ReleaseUnit {
             package: package.clone(),
