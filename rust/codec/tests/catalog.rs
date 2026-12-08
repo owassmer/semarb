@@ -240,44 +240,33 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     );
 }
 
-/// What a stream's own encoders write for a subscription is what the desk sends on its channel,
-/// read against the commands the venue's documents state: Kalshi's subscribe (`cmd`), PMUS's
-/// market-data subscribe (transcribed from its WebSocket page) and Coinbase's level2 subscribe.
-/// The control is Kalshi's subscribe with a member its documents do not state: not as
-/// described, at its row.
+/// What `codec::encode` writes for a subscription, its act stated as a tree, is what the desk sends
+/// on its channel, read against the commands the venue's documents state: Kalshi's subscribe
+/// (`cmd`), PMUS's market-data subscribe (transcribed from its WebSocket page) and Coinbase's level2
+/// subscribe. The control is Kalshi's subscribe with a member its documents do not state: written
+/// as it is, and not as described, at its row.
 #[test]
 fn a_stream_s_subscription_is_as_its_documents_state_it() {
-    use codec::coinbase_ws_advanced::{self, ChannelSpec as CbChannel};
-    use codec::kalshi_ws_v2::{self, ChannelSpec as KChannel, UpdateIntervalMs};
-    use codec::pmus_ws_retail::{self, MarketSlugScope, MarketsSubscription};
     let catalog = catalog();
-    let one = std::num::NonZeroU64::new(1).expect("one is not zero");
-    let kalshi = kalshi_ws_v2::Request::Subscribe {
-        id: one,
-        channel: KChannel::OrderbookDelta {
-            market_tickers: vec!["KXBTC15M-TEST".to_owned()],
-            update_interval_ms: UpdateIntervalMs::Ms0,
-            use_yes_price: true,
-        },
-    }
-    .to_json_bytes()
-    .expect("a subscribe");
-    let pmus = pmus_ws_retail::Request::SubscribeMarkets {
-        request_id: "md-sub-1".to_owned(),
-        subscription: MarketsSubscription::MarketData {
-            slugs: MarketSlugScope::Explicit(vec!["market-slug-1".to_owned()]),
-            responses_debounced: false,
-        },
-    }
-    .to_json_bytes()
-    .expect("a subscribe");
-    let coinbase = coinbase_ws_advanced::Request::Subscribe {
-        channel: CbChannel::Level2 {
-            product_ids: vec!["BTC-USD".to_owned()],
-        },
-    }
-    .to_json_bytes(None)
-    .expect("a subscribe");
+    let written = |grammar: &str, act: &[u8]| -> Vec<u8> {
+        let act = codec::tree::parse_json_node(act).expect("an act's tree");
+        match codec::encode::unit(codec::transport::ws::TRANSPORT, grammar, &act) {
+            Ok(codec::encode::Unit::Text(text)) => text.into_bytes(),
+            other => panic!("a subscribe is written as a text message: {other:?}"),
+        }
+    };
+    let kalshi = written(
+        codec::kalshi_ws_v2::GRAMMAR,
+        br#"{"id":1,"cmd":"subscribe","params":{"channels":["orderbook_delta"],"market_tickers":["KXBTC15M-TEST"],"use_yes_price":true}}"#,
+    );
+    let pmus = written(
+        codec::pmus_ws_retail::GRAMMAR_MARKETS,
+        br#"{"subscribe":{"requestId":"md-sub-1","subscriptionType":"SUBSCRIPTION_TYPE_MARKET_DATA","marketSlugs":["market-slug-1"],"responsesDebounced":false}}"#,
+    );
+    let coinbase = written(
+        codec::coinbase_ws_advanced::GRAMMAR_PUBLIC,
+        br#"{"type":"subscribe","product_ids":["BTC-USD"],"channel":"level2"}"#,
+    );
     for (origin, channel, bytes) in [
         (
             "kalshi",
@@ -294,13 +283,15 @@ fn a_stream_s_subscription_is_as_its_documents_state_it() {
             said(&result)
         );
     }
-    let mut extra: serde_json::Value = serde_json::from_slice(&kalshi).expect("JSON");
-    extra["undocumented"] = serde_json::Value::from(1);
+    let extra = written(
+        codec::kalshi_ws_v2::GRAMMAR,
+        br#"{"id":1,"cmd":"subscribe","params":{"channels":["orderbook_delta"],"market_tickers":["KXBTC15M-TEST"],"use_yes_price":true},"undocumented":1}"#,
+    );
     let result = sent_frame(
         &catalog,
         "kalshi",
         "kalshi/trade-api/ws/v2;use_yes_price=true",
-        &serde_json::to_vec(&extra).expect("JSON"),
+        &extra,
     );
     assert!(
         matches!(

@@ -1,17 +1,15 @@
-//! Origin-named session grammars: typed acquisition request forms and wire projections.
+//! Origin-named session grammars: each origin's wire read into [`exact::tree::Node`], and the
+//! desk's acts written as the bytes their transports carry.
 //!
-//! Each module corresponds to one session grammar as its origin names it and serves two roles
-//! at the desk's capture and decode boundary:
-//!
-//! 1. **Request forms:** ONE unified `Request` enum per origin covering every operation the
-//!    origin's protocol grammar admits (reads, subscriptions, margin previews, and log-writing
-//!    order/quote operations), carrying a closed [`NormalizedOperationKind`] and enforcing
-//!    documented structural bounds at construction. Authorization of log-writing operations belongs
-//!    strictly to the LCF move-consumed `(Handoff, Synced)` / `Authorized*` witness boundary.
-//! 2. **Wire projections:** project raw wire bytes directly into [`exact::tree::Node`] (the
-//!    desk's single canonical §2 tree type, zero duplicate representation, zero builder misuse)
-//!    alongside typed session grammar projections for transport routing, sequence continuity, and
-//!    pull edges.
+//! 1. **Readers:** each module projects one session grammar's raw wire bytes directly into
+//!    [`exact::tree::Node`] (the desk's single canonical §2 tree type), beside typed projections
+//!    for transport routing, sequence continuity, and pull edges. [`framing`] reads each
+//!    transport's frames into whole units, in both directions.
+//! 2. **Writers:** [`encode`] writes an act, a tree in the grammar of what the desk sends on its
+//!    channel, as the unit its transport carries, and reads it back as [`framing`] does. What an
+//!    act may be is what the catalog's rows describe, compiled from each publisher's documents.
+//!    A TWS session's requests are still formed by hand in [`ibkr_tws`], until its sent side has
+//!    rows.
 //!
 //! This crate depends solely on `exact` (for [`exact::tree::Node`]). It
 //! makes no claim about what a message establishes in the world: meaning belongs strictly to
@@ -196,162 +194,6 @@ impl NormalizedOperationKind {
     }
 }
 
-/// The single canonical HTTP/1.1 protocol request produced by every REST/catalog grammar.
-///
-/// Unifies read, margin-preview, and log-writing operations under one type carrying its closed
-/// [`NormalizedOperationKind`]; authorization for log-writing operations belongs to the LCF
-/// move-consumed `AuthorizedRequest` / `(Handoff, Synced)` boundary, never to duplicate enums.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EncodedHttpRequest {
-    pub op: NormalizedOperationKind,
-    /// True iff this request can write the counterparty's log (never auto-retried on indeterminate write).
-    pub writes_log: bool,
-    /// Whether a request whose outcome is indeterminate may be sent again: never one that writes
-    /// the counterparty's log.
-    pub retry_on_indeterminate_write: bool,
-    pub host: String,
-    pub method: String,
-    /// Path component without query string (exact string signed by TimestampMethodPath signers).
-    pub path: String,
-    /// Optional encoded query string without leading `?`.
-    pub query: Option<String>,
-    /// Extra content headers (e.g. `Content-Type: application/json`), excluding auth secrets.
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-    pub auth_required: bool,
-}
-
-impl EncodedHttpRequest {
-    /// Build a read-only GET request (idempotent, `writes_log = false`).
-    pub fn get(
-        host: impl Into<String>,
-        path: impl Into<String>,
-        query: Option<String>,
-        auth_required: bool,
-    ) -> Self {
-        EncodedHttpRequest {
-            op: NormalizedOperationKind::Read,
-            writes_log: false,
-            retry_on_indeterminate_write: true,
-            host: host.into(),
-            method: "GET".to_owned(),
-            path: path.into(),
-            query,
-            headers: Vec::new(),
-            body: Vec::new(),
-            auth_required,
-        }
-    }
-
-    /// Full HTTP/1.1 request-target (`path` or `path?query`).
-    pub fn target(&self) -> String {
-        match &self.query {
-            Some(q) if !q.is_empty() => format!("{}?{q}", self.path),
-            Some(_) | None => self.path.clone(),
-        }
-    }
-}
-
-/// Return the base grammar channel before any canonical `;name=value` parameters.
-pub fn channel_base(channel: &str) -> &str {
-    match channel.split_once(';') {
-        Some((base, _)) => base,
-        None => channel,
-    }
-}
-
-/// Strictly parse canonical `;name=value` parameters carried on a channel name
-/// (e.g., `kalshi/trade-api/ws/v2;use_yes_price=true;key=<id>`).
-///
-/// Refuses empty bases, empty names or values, segments lacking `=`, whitespace, or duplicate
-/// parameter names.
-pub fn channel_params(channel: &str) -> Result<Vec<(&str, &str)>, Refusal> {
-    let mut parts = channel.split(';');
-    let Some(base) = parts.next() else {
-        return Err(Refusal::BadFraming {
-            part: "channel_name",
-            detail: "empty channel".to_owned(),
-        });
-    };
-    if base.is_empty() || base.bytes().any(|b| b.is_ascii_whitespace() || b == b'=') {
-        return Err(Refusal::BadFraming {
-            part: "channel_name",
-            detail: format!("invalid channel base {base:?}"),
-        });
-    }
-    let mut out: Vec<(&str, &str)> = Vec::new();
-    for seg in parts {
-        let Some((name, value)) = seg.split_once('=') else {
-            return Err(Refusal::BadFraming {
-                part: "channel_param",
-                detail: format!("channel parameter segment {seg:?} missing '='"),
-            });
-        };
-        if name.is_empty()
-            || value.is_empty()
-            || name.bytes().any(|b| b.is_ascii_whitespace() || b == b'=')
-            || value.bytes().any(|b| b.is_ascii_whitespace() || b == b'=')
-        {
-            return Err(Refusal::BadFraming {
-                part: "channel_param",
-                detail: format!("invalid channel parameter {seg:?}"),
-            });
-        }
-        if out.iter().any(|(existing, _)| *existing == name) {
-            return Err(Refusal::BadFraming {
-                part: "channel_param",
-                detail: format!("duplicate channel parameter {name:?}"),
-            });
-        }
-        out.push((name, value));
-    }
-    Ok(out)
-}
-
-/// Build canonical channel bytes (`base` followed by `;name=value` in the grammar's declared order).
-pub fn canonical_channel(base: &str, params: &[(&str, &str)]) -> Result<String, Refusal> {
-    if base.is_empty()
-        || base
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b == b';' || b == b'=')
-    {
-        return Err(Refusal::BadFraming {
-            part: "channel_name",
-            detail: format!("invalid base channel {base:?}"),
-        });
-    }
-    let mut out = base.to_owned();
-    let mut seen: Vec<&str> = Vec::with_capacity(params.len());
-    for &(name, value) in params {
-        if name.is_empty()
-            || value.is_empty()
-            || name
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || b == b';' || b == b'=')
-            || value
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || b == b';' || b == b'=')
-        {
-            return Err(Refusal::BadFraming {
-                part: "channel_param",
-                detail: format!("invalid canonical channel param ({name:?}, {value:?})"),
-            });
-        }
-        if seen.contains(&name) {
-            return Err(Refusal::BadFraming {
-                part: "channel_param",
-                detail: format!("duplicate canonical channel param {name:?}"),
-            });
-        }
-        seen.push(name);
-        out.push(';');
-        out.push_str(name);
-        out.push('=');
-        out.push_str(value);
-    }
-    Ok(out)
-}
-
 /// The date-time strings a grammar's projection of an HTTP body slices into calendar field
 /// tokens, each by its path from the body's root, by the grammar's whole name; none for a grammar
 /// no HTTP body is read in. A row of a reply in that grammar describes those places as sliced,
@@ -508,35 +350,6 @@ pub fn parse_query(target_or_query: &str) -> Result<Vec<(String, String)>, Refus
     Ok(pairs)
 }
 
-/// Rebuild an HTTP request-target by preserving path + existing query parameters while setting
-/// or replacing `updates` (preserving parameter order and appending new keys at the end).
-pub fn target_with_query_updates(
-    target: &str,
-    updates: &[(&str, String)],
-) -> Result<String, Refusal> {
-    let (path, existing_query) = match target.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (target, None),
-    };
-    let mut pairs: Vec<(String, String)> = match existing_query {
-        Some(q) => parse_query(q)?,
-        None => Vec::new(),
-    };
-    for (k, v) in updates {
-        if let Some(slot) = pairs.iter_mut().find(|(ek, _)| ek == k) {
-            slot.1 = v.clone();
-        } else {
-            pairs.push(((*k).to_owned(), v.clone()));
-        }
-    }
-    let borrowed: Vec<(&str, String)> =
-        pairs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    match encode_query(&borrowed) {
-        Some(q) => Ok(format!("{path}?{q}")),
-        None => Ok(path.to_owned()),
-    }
-}
-
 /// Encode a percent-encoded HTTP query component (RFC 3986 unreserved characters kept verbatim).
 pub(crate) fn percent_encode(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -556,21 +369,4 @@ pub(crate) fn percent_encode(raw: &str) -> String {
         }
     }
     out
-}
-
-/// Build an encoded query string from ordered `(key, value)` pairs.
-pub(crate) fn encode_query(pairs: &[(&str, String)]) -> Option<String> {
-    if pairs.is_empty() {
-        return None;
-    }
-    let mut out = String::new();
-    for (idx, (k, v)) in pairs.iter().enumerate() {
-        if idx > 0 {
-            out.push('&');
-        }
-        out.push_str(&percent_encode(k));
-        out.push('=');
-        out.push_str(&percent_encode(v));
-    }
-    Some(out)
 }

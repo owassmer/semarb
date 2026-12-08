@@ -1,158 +1,16 @@
-//! Authoritative external catalog and primary-source document grammars:
-//! - ForecastEx public S3 (`forecastex-public-data.s3.amazonaws.com`)
-//! - CME Group anonymous FTP (`ftp.cmegroup.com/fprf/csv/`)
-//! - Primary issuer documentation / external agency HTTP GET fetches.
+//! External catalog and primary-source document grammars: the readers of ForecastEx's public S3
+//! files (`forecastex-public-data.s3.amazonaws.com`) and CME Group's anonymous FTP files
+//! (`ftp.cmegroup.com/fprf/csv/`). What the desk sends on a channel of theirs is described by the
+//! channel's rows and written by [`crate::encode`]; ForecastEx's CSV channels have no such rows
+//! yet.
 
 use std::collections::BTreeMap;
 
 use crate::tree::{member, node_text, Node};
-use crate::{EncodedHttpRequest, PullReference, Refusal, SourceInstant, SubjectKey};
+use crate::{PullReference, Refusal, SourceInstant, SubjectKey};
 
 pub const GRAMMAR_FORECASTEX_S3: &str = "forecastex/public-s3";
 pub const GRAMMAR_CME_FTP: &str = "cmegroup/fprf-ftp";
-
-pub const FORECASTEX_S3_HOST: &str = "forecastex-public-data.s3.amazonaws.com";
-pub const CME_FTP_HOST: &str = "ftp.cmegroup.com";
-
-fn validate_yyyymmdd(date: &str) -> Result<(), Refusal> {
-    if date.len() != 8 || !date.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Refusal::RequestBound {
-            parameter: "date_yyyymmdd",
-            detail: format!("expected 8 ASCII digits YYYYMMDD, got `{date}`"),
-        });
-    }
-    Ok(())
-}
-
-/// Typed read-only HTTP GET requests for ForecastEx public S3 artifacts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ForecastExRequest {
-    DailyPrices {
-        date_yyyymmdd: String,
-    },
-    DailySummary {
-        date_yyyymmdd: String,
-    },
-    Pairs {
-        date_yyyymmdd: String,
-    },
-    ProductFilingsIndex,
-    ListPrefix {
-        prefix: String,
-        continuation_token: Option<String>,
-    },
-    RulebookPdf,
-    ObjectPath {
-        key: String,
-    },
-}
-
-impl ForecastExRequest {
-    pub fn to_http(&self) -> Result<EncodedHttpRequest, Refusal> {
-        match self {
-            ForecastExRequest::DailyPrices { date_yyyymmdd } => {
-                validate_yyyymmdd(date_yyyymmdd)?;
-                Ok(EncodedHttpRequest::get(
-                    FORECASTEX_S3_HOST,
-                    format!("/prices/daily_prices_{date_yyyymmdd}.csv"),
-                    None,
-                    false,
-                ))
-            }
-            ForecastExRequest::DailySummary { date_yyyymmdd } => {
-                validate_yyyymmdd(date_yyyymmdd)?;
-                Ok(EncodedHttpRequest::get(
-                    FORECASTEX_S3_HOST,
-                    format!("/daily_summary/daily_summary_{date_yyyymmdd}.csv"),
-                    None,
-                    false,
-                ))
-            }
-            ForecastExRequest::Pairs { date_yyyymmdd } => {
-                validate_yyyymmdd(date_yyyymmdd)?;
-                Ok(EncodedHttpRequest::get(
-                    FORECASTEX_S3_HOST,
-                    format!("/pairs/pairs_{date_yyyymmdd}.csv"),
-                    None,
-                    false,
-                ))
-            }
-            ForecastExRequest::ProductFilingsIndex => Ok(EncodedHttpRequest::get(
-                FORECASTEX_S3_HOST,
-                "/",
-                Some("list-type=2&prefix=product_filings/".to_owned()),
-                false,
-            )),
-            ForecastExRequest::ListPrefix {
-                prefix,
-                continuation_token,
-            } => {
-                let mut pairs = vec![("list-type", "2".to_owned()), ("prefix", prefix.clone())];
-                if let Some(tok) = continuation_token {
-                    pairs.push(("continuation-token", tok.clone()));
-                }
-                Ok(EncodedHttpRequest::get(
-                    FORECASTEX_S3_HOST,
-                    "/",
-                    crate::encode_query(&pairs),
-                    false,
-                ))
-            }
-            ForecastExRequest::RulebookPdf => Ok(EncodedHttpRequest::get(
-                FORECASTEX_S3_HOST,
-                "/regulatory/ForecastEx_LLC_Rulebook.pdf",
-                None,
-                false,
-            )),
-            ForecastExRequest::ObjectPath { key } => {
-                // The key is cut at its separators. A segment `.` or `..` is one a server may
-                // resolve away, so the request would not be for this key; a key that begins with
-                // the separator is its own path.
-                let segments: Vec<&str> = key.split('/').collect();
-                if key.is_empty() || segments.iter().any(|s| *s == "." || *s == "..") {
-                    return Err(Refusal::RequestBound {
-                        parameter: "key",
-                        detail: format!("invalid S3 object key `{key}`"),
-                    });
-                }
-                let path = match segments.first() {
-                    Some(&"") => key.clone(),
-                    Some(_) | None => format!("/{key}"),
-                };
-                Ok(EncodedHttpRequest::get(
-                    FORECASTEX_S3_HOST,
-                    path,
-                    None,
-                    false,
-                ))
-            }
-        }
-    }
-}
-
-/// Typed read-only FTP requests for CME Group public product reference files.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CmeFtpRequest {
-    ListCsvDirectory,
-    EventContractsCsv { date_yyyymmdd: String },
-    FuturesPrfZip,
-    OptionsPrfZip,
-}
-
-impl CmeFtpRequest {
-    /// Target path on `ftp.cmegroup.com`.
-    pub fn remote_path(&self) -> Result<String, Refusal> {
-        match self {
-            CmeFtpRequest::ListCsvDirectory => Ok("/fprf/csv".to_owned()),
-            CmeFtpRequest::EventContractsCsv { date_yyyymmdd } => {
-                validate_yyyymmdd(date_yyyymmdd)?;
-                Ok(format!("/fprf/csv/CME.EventContracts.{date_yyyymmdd}.csv"))
-            }
-            CmeFtpRequest::FuturesPrfZip => Ok("/fprf/csv/cmeg.fut.prf.csv.zip".to_owned()),
-            CmeFtpRequest::OptionsPrfZip => Ok("/fprf/csv/cmeg.opt.prf.csv.zip".to_owned()),
-        }
-    }
-}
 
 /// ForecastEx `daily_prices_YYYYMMDD.csv` contract side (`YES` or `NO`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

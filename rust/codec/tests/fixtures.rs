@@ -3,14 +3,13 @@
 //!    description states in `rows/compiled/pure.json`, found by the channel's whole name, into
 //!    the canonical `exact::tree::Node` value type.
 //! 2. Every top-level venue fixture through its typed session grammar projection.
-//! 3. Unified `Request::to_http()` / `Request::to_v228_payload()` forms (reads, previews, and
-//!    log-writing order/quote encoders carrying `NormalizedOperationKind` & `writes_log`).
+//! 3. TWS's request forms (`Request::to_v228_payload()`), written by hand until a TWS session's
+//!    sent side has rows. Every other origin's acts are written by `codec::encode`.
 //! 4. The S3 bucket listing, the publishers' CSV files as archived, the CME FTP `NLST` selector,
 //!    HTTP response trees, and explicit failing controls (duplicate JSON keys, truncated
 //!    SBE/TWS/NTP frames, unknown closed variants).
 
 use std::fs;
-use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use base64::engine::general_purpose::STANDARD;
@@ -19,33 +18,19 @@ use exact::text::Text;
 use exact::tree::{held_under, Held, Node, Segment};
 use serde_json::Value;
 
-use codec::catalog_sources::{self, CmeFtpRequest, ForecastExRequest, ForecastExSide};
-use codec::coinbase_rest_v3::{
-    self, OrderConfiguration as CbOrderConfig, OrderSide as CbOrderSide, ProductType,
-};
-use codec::coinbase_ws_advanced::{
-    self, ChannelSpec as CbChannel, EventKind, MessageKind as CbKind,
-};
+use codec::catalog_sources::{self, ForecastExSide};
+use codec::coinbase_rest_v3::{self, ProductType};
+use codec::coinbase_ws_advanced::{self, EventKind, MessageKind as CbKind};
 use codec::ibkr_tws::{
     self, ContractSpec, InboundKind as TwsKind, MarketDataType, OrderAction as TwsOrderAction,
 };
 use codec::json::{parse_object, JsonFault};
-use codec::kalshi_rest_v2::{
-    self, OrderAction as KOrderAction, OrderSide as KOrderSide, StatusFilter,
-    TimeInForce as KTimeInForce,
-};
+use codec::kalshi_rest_v2;
 use codec::kalshi_ws_sbe_v1::{self, Template as SbeTemplate};
-use codec::kalshi_ws_v2::{
-    self, ChannelSpec as KChannel, LifecycleEventType, MessageKind as KKind, Shard, UpdateAction,
-    UpdateIntervalMs, UserFilter,
-};
-use codec::pmus_rest_retail::{
-    self, OrderIntent as PmusIntent, OrderType as PmusOrderType, RetailMarketStatus,
-    SettlementProjection, TimeInForce as PmusTif,
-};
+use codec::kalshi_ws_v2::{self, LifecycleEventType, MessageKind as KKind};
+use codec::pmus_rest_retail::{self, RetailMarketStatus, SettlementProjection};
 use codec::pmus_ws_retail::{
-    self, MarketSlugScope, MarketState, MarketsSubscription, MessageKind as PmusKind,
-    PrivateSubscription, RfqVariant, SettlementCalculationMethod,
+    self, MarketState, MessageKind as PmusKind, RfqVariant, SettlementCalculationMethod,
 };
 use codec::primary_sources;
 use codec::rows_description::LoadedCatalog;
@@ -54,8 +39,8 @@ use codec::tree::{
     slice_iso_date_node, slice_rfc3339_node,
 };
 use codec::{
-    aws_s3, parse_query, percent_decode, project_grammar_node, target_with_query_updates,
-    NormalizedOperationKind, Refusal, SourceInstant,
+    aws_s3, parse_query, percent_decode, project_grammar_node, NormalizedOperationKind, Refusal,
+    SourceInstant,
 };
 
 fn catalog() -> LoadedCatalog {
@@ -95,54 +80,6 @@ fn grammar_of(catalog: &LoadedCatalog, w: &Value) -> String {
         Some(meta) => meta.grammar.clone(),
         None => panic!("the catalog holds no channel {origin} | {channel}"),
     }
-}
-
-/// Every value a JSON document holds under a member of this name, at any depth.
-fn under_key<'a>(document: &'a Value, key: &str) -> Vec<&'a Value> {
-    fn walk<'a>(value: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
-        match value {
-            Value::Object(members) => {
-                for (name, held) in members {
-                    if name.as_str() == key {
-                        out.push(held);
-                    }
-                    walk(held, key, out);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    walk(item, key, out);
-                }
-            }
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
-        }
-    }
-    let mut out = Vec::new();
-    walk(document, key, &mut out);
-    out
-}
-
-/// Every text a JSON document holds as a value, at any depth.
-fn texts_in(document: &Value) -> Vec<&str> {
-    fn walk<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
-        match value {
-            Value::Object(members) => {
-                for held in members.values() {
-                    walk(held, out);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    walk(item, out);
-                }
-            }
-            Value::String(text) => out.push(text),
-            Value::Null | Value::Bool(_) | Value::Number(_) => {}
-        }
-    }
-    let mut out = Vec::new();
-    walk(document, &mut out);
-    out
 }
 
 fn fixtures_root() -> PathBuf {
@@ -1005,259 +942,11 @@ fn the_publishers_csv_files_read_row_by_row() {
     assert_eq!(contract.gbx_id, "42281364");
 }
 
+/// TWS's request forms, which are still written by hand until a TWS session's sent side has rows,
+/// and the readers of documents, queries and deep JSON. Every other origin's acts are written by
+/// `codec::encode`, tested in `tests/encode.rs`.
 #[test]
-fn unified_request_forms_encode_and_refuse_bound_violations() {
-    let one = NonZeroU64::new(1).expect("1 != 0");
-
-    // Kalshi communications shard modular invariants (no compile-time factor ceiling) + PythValue channel.
-    assert!(Shard::new(0, 0).is_err());
-    assert!(Shard::new(10, 10).is_err());
-    assert!(Shard::new(200, 0).is_ok());
-    let sh = Shard::new(100, 0).expect("valid shard");
-    let comm_bytes = kalshi_ws_v2::Request::Subscribe {
-        id: one,
-        channel: KChannel::Communications {
-            shard: Some(sh),
-            user_filter: UserFilter::AllUsers,
-        },
-    }
-    .to_json_bytes()
-    .expect("valid comm subscribe");
-    let comm_obj = parse_object(&comm_bytes).expect("valid json");
-    let params = comm_obj.req_obj("params").expect("params");
-    assert_eq!(params.req_u64("shard_factor"), Ok(100));
-    assert_eq!(params.req_u64("shard_key"), Ok(0));
-
-    let pyth_bytes = kalshi_ws_v2::Request::Subscribe {
-        id: one,
-        channel: KChannel::PythValue {
-            underlying_tickers: Some(vec!["all".to_owned()]),
-        },
-    }
-    .to_json_bytes()
-    .expect("pyth_value subscribe");
-    let pyth: Value = serde_json::from_slice(&pyth_bytes).expect("json");
-    assert_eq!(
-        under_key(&pyth, "channels"),
-        [&serde_json::json!(["pyth_value"])]
-    );
-    assert_eq!(
-        under_key(&pyth, "underlying_tickers"),
-        [&serde_json::json!(["all"])]
-    );
-
-    assert!(kalshi_ws_v2::Request::Subscribe {
-        id: one,
-        channel: KChannel::OrderbookDelta {
-            market_tickers: Vec::new(),
-            update_interval_ms: UpdateIntervalMs::Ms100,
-            use_yes_price: true,
-        },
-    }
-    .to_json_bytes()
-    .is_err());
-
-    let ob_yes = kalshi_ws_v2::Request::Subscribe {
-        id: one,
-        channel: KChannel::OrderbookDelta {
-            market_tickers: vec!["KXBTC15M-TEST".to_owned()],
-            update_interval_ms: UpdateIntervalMs::Ms0,
-            use_yes_price: true,
-        },
-    }
-    .to_json_bytes()
-    .expect("orderbook_delta subscribe");
-    assert_eq!(
-        parse_object(&ob_yes)
-            .expect("json")
-            .req_obj("params")
-            .expect("params")
-            .req_bool("use_yes_price"),
-        Ok(true)
-    );
-
-    let upd_bytes = kalshi_ws_v2::Request::UpdateSubscription {
-        id: one,
-        sid: 7,
-        action: UpdateAction::IndexList,
-    }
-    .to_json_bytes()
-    .expect("indexlist");
-    assert_eq!(
-        parse_object(&upd_bytes)
-            .expect("json")
-            .req_obj("params")
-            .expect("params")
-            .req_str("action"),
-        Ok("indexlist")
-    );
-
-    // Kalshi unified REST v2: reads + V2 /portfolio/events/orders* writes.
-    let k_get = kalshi_rest_v2::Request::Markets {
-        status: Some(StatusFilter::Open),
-        tickers: Some(vec!["KXBTC15M-1".to_owned(), "KXBTC15M-2".to_owned()]),
-        event_ticker: None,
-        series_ticker: None,
-        limit: 100,
-        cursor: None,
-    }
-    .to_http()
-    .expect("valid kalshi rest");
-    assert_eq!(k_get.op, NormalizedOperationKind::Read);
-    assert!(!k_get.writes_log);
-    assert_eq!(k_get.path, "/trade-api/v2/markets");
-    let k_query = parse_query(&k_get.target()).expect("the target's query");
-    assert!(k_query.contains(&("tickers".to_owned(), "KXBTC15M-1,KXBTC15M-2".to_owned())));
-
-    let k_create = kalshi_rest_v2::Request::CreateOrderV2 {
-        ticker: "KXBTC15M-TEST".to_owned(),
-        client_order_id: "cid-1".to_owned(),
-        side: KOrderSide::Yes,
-        action: KOrderAction::Buy,
-        count_fp: "5.00".to_owned(),
-        price_dollars: "0.5300".to_owned(),
-        time_in_force: KTimeInForce::GoodTillCanceled,
-        post_only: true,
-        reduce_only: false,
-        expiration_ts: None,
-    }
-    .to_http()
-    .expect("valid kalshi V2 create");
-    assert_eq!(k_create.op, NormalizedOperationKind::CreateOrder);
-    assert!(k_create.writes_log);
-    assert!(!k_create.retry_on_indeterminate_write);
-    assert_eq!(k_create.method, "POST");
-    assert_eq!(k_create.path, "/trade-api/v2/portfolio/events/orders");
-
-    let k_cancel = kalshi_rest_v2::Request::CancelOrderV2 {
-        order_id: "ord-9".to_owned(),
-    }
-    .to_http()
-    .expect("valid kalshi V2 cancel");
-    assert_eq!(k_cancel.op, NormalizedOperationKind::CancelOrder);
-    assert!(k_cancel.writes_log);
-    assert!(!k_cancel.retry_on_indeterminate_write);
-    assert_eq!(k_cancel.method, "DELETE");
-    assert_eq!(k_cancel.path, "/trade-api/v2/portfolio/events/orders/ord-9");
-
-    // PMUS unified REST: corrected /v1/account/balances & /v1/orders/open + PreviewOrder vs CreateOrder.
-    let pmus_bal = pmus_rest_retail::Request::AccountBalances
-        .to_http()
-        .expect("pmus balances");
-    assert_eq!(pmus_bal.path, "/v1/account/balances");
-    assert!(!pmus_bal.writes_log);
-
-    let pmus_open = pmus_rest_retail::Request::OrdersOpen
-        .to_http()
-        .expect("pmus orders open");
-    assert_eq!(pmus_open.path, "/v1/orders/open");
-
-    let pmus_preview = pmus_rest_retail::Request::PreviewOrder {
-        market_slug: "cpc-btc-updown-15m".to_owned(),
-        intent: PmusIntent::BuyLong,
-        order_type: PmusOrderType::Limit,
-        price_dollars: "0.49".to_owned(),
-        quantity: "5".to_owned(),
-        tif: PmusTif::GoodTillCancel,
-        post_only: true,
-        reduce_only: false,
-    }
-    .to_http()
-    .expect("pmus preview");
-    assert_eq!(pmus_preview.op, NormalizedOperationKind::PreviewMargin);
-    assert!(!pmus_preview.writes_log);
-    assert_eq!(pmus_preview.path, "/v1/orders/preview");
-
-    let pmus_create = pmus_rest_retail::Request::CreateOrder {
-        market_slug: "cpc-btc-updown-15m".to_owned(),
-        intent: PmusIntent::BuyLong,
-        order_type: PmusOrderType::Limit,
-        price_dollars: "0.49".to_owned(),
-        quantity: "5".to_owned(),
-        tif: PmusTif::GoodTillCancel,
-        post_only: true,
-        reduce_only: true,
-    }
-    .to_http()
-    .expect("pmus create");
-    assert_eq!(pmus_create.op, NormalizedOperationKind::CreateOrder);
-    assert!(pmus_create.writes_log);
-    assert!(!pmus_create.retry_on_indeterminate_write);
-    assert_eq!(pmus_create.path, "/v1/orders");
-    let pmus_body: Value = serde_json::from_slice(&pmus_create.body).expect("json");
-    assert_eq!(under_key(&pmus_body, "reduceOnly"), [&Value::Bool(true)]);
-
-    // PMUS WS data-driven bounds: wire encoder accepts >100 when unbounded, refuses when plan cap set.
-    let too_many: Vec<String> = (0..101).map(|i| format!("slug-{i}")).collect();
-    let pmus_sub = pmus_ws_retail::Request::SubscribeMarkets {
-        request_id: "sub-1".to_owned(),
-        subscription: MarketsSubscription::MarketData {
-            slugs: MarketSlugScope::Explicit(too_many),
-            responses_debounced: true,
-        },
-    };
-    assert!(pmus_sub.to_json_bytes().is_ok());
-    assert!(pmus_sub
-        .to_json_bytes_bounded(Some(pmus_ws_retail::MAX_SLUGS_PER_SUB))
-        .is_err());
-
-    let pmus_priv = pmus_ws_retail::Request::SubscribePrivate {
-        request_id: "rfq-1".to_owned(),
-        subscription: PrivateSubscription::Rfq,
-    }
-    .to_json_bytes()
-    .expect("valid pmus private");
-    let pmus_priv: Value = serde_json::from_slice(&pmus_priv).expect("json");
-    assert!(texts_in(&pmus_priv).contains(&"SUBSCRIPTION_TYPE_RFQ"));
-
-    // Coinbase unified REST + WS bounds.
-    let cb_create = coinbase_rest_v3::Request::CreateOrder {
-        client_order_id: "cb-1".to_owned(),
-        product_id: "BIP-20DEC30-CDE".to_owned(),
-        side: CbOrderSide::Buy,
-        configuration: CbOrderConfig::LimitGtc {
-            base_size: "1".to_owned(),
-            limit_price: "50000.00".to_owned(),
-            post_only: true,
-        },
-    }
-    .to_http()
-    .expect("cb create");
-    assert_eq!(cb_create.op, NormalizedOperationKind::CreateOrder);
-    assert!(cb_create.writes_log);
-    assert!(!cb_create.retry_on_indeterminate_write);
-
-    let cb_preview = coinbase_rest_v3::Request::PreviewOrder {
-        product_id: "BIP-20DEC30-CDE".to_owned(),
-        side: CbOrderSide::Buy,
-        configuration: CbOrderConfig::LimitGtc {
-            base_size: "1".to_owned(),
-            limit_price: "50000.00".to_owned(),
-            post_only: true,
-        },
-    }
-    .to_http()
-    .expect("cb preview");
-    assert_eq!(cb_preview.op, NormalizedOperationKind::PreviewMargin);
-    assert!(!cb_preview.writes_log);
-
-    let cb_26: Vec<String> = (0..26).map(|i| format!("P{i}-USD")).collect();
-    let cb_sub = coinbase_ws_advanced::Request::Subscribe {
-        channel: CbChannel::Level2 { product_ids: cb_26 },
-    };
-    assert!(cb_sub.to_json_bytes(None).is_ok());
-    assert!(cb_sub
-        .to_json_bytes_bounded(
-            None,
-            Some(coinbase_ws_advanced::MAX_LEVEL2_PRODUCTS_PER_SESSION)
-        )
-        .is_err());
-    assert!(coinbase_ws_advanced::Request::Subscribe {
-        channel: CbChannel::FuturesBalanceSummary,
-    }
-    .to_json_bytes(None)
-    .is_err());
-
+fn tws_requests_and_document_readers_hold_their_bounds() {
     // IBKR unified TWS requests: whatIf vs live order + exact decimal strike validation.
     let hs = ibkr_tws::encode_handshake(226, 228, true).expect("handshake");
     assert_eq!(&hs[..4], b"API\0");
@@ -1336,11 +1025,6 @@ fn unified_request_forms_encode_and_refuse_bound_violations() {
     assert_eq!(&start_api[..4], &271u32.to_be_bytes());
 
     // The S3 bucket listing and the CME FTP NLST selector.
-    assert!(ForecastExRequest::DailyPrices {
-        date_yyyymmdd: "2026-12-06".to_owned()
-    }
-    .to_http()
-    .is_err());
     let s3_xml = br#"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok-2</NextContinuationToken><Contents><Key>daily_pairs/20261207.csv</Key></Contents><Contents><Key>product_filings/COMCO.pdf</Key></Contents></ListBucketResult>"#;
     let s3_list = aws_s3::listing(s3_xml).expect("a listing");
     assert!(s3_list.is_truncated);
@@ -1359,14 +1043,6 @@ fn unified_request_forms_encode_and_refuse_bound_violations() {
     assert_eq!(
         catalog_sources::select_latest_cme_event_contracts(&entries).as_deref(),
         Some("CME.EventContracts.20261207.csv")
-    );
-    assert_eq!(
-        CmeFtpRequest::EventContractsCsv {
-            date_yyyymmdd: "20261204".to_owned()
-        }
-        .remote_path()
-        .expect("cme path"),
-        "/fprf/csv/CME.EventContracts.20261204.csv"
     );
 
     // HTTP response tree & CSV row tree build exact::tree::Node directly.
@@ -1404,24 +1080,15 @@ fn unified_request_forms_encode_and_refuse_bound_violations() {
     .expect("csv row node");
     assert_eq!(read_str(&csv_tree, &["pair_id"]), "P1");
 
-    // Each document reader, the URL query updater, and JSON nested past 300 levels.
+    // Each document reader, the query parser, and JSON nested past 300 levels.
     let _csv_doc_tree = catalog_sources::project_csv_node(b"a,b\n1,2\n3,4\n").expect("csv doc");
     let _xml_doc_tree = aws_s3::project_list_objects_v2_node(s3_xml).expect("s3 listing");
     let _nlst_doc_tree = catalog_sources::project_ftp_nlst_node(nlst).expect("ftp nlst doc");
     let opaque_tree = primary_sources::project_opaque_bytes_node(b"\xff\xfe\x00pdf");
     assert_eq!(read_str(&opaque_tree, &["byteLength"]), "6");
 
-    let updated = target_with_query_updates(
-        "/v3/products?product_type=FUTURE&limit=250&offset=500",
-        &[("offset", "750".to_owned())],
-    )
-    .expect("valid query update");
     assert_eq!(
-        updated,
-        "/v3/products?product_type=FUTURE&limit=250&offset=750"
-    );
-    assert_eq!(
-        parse_query(&updated).expect("valid query"),
+        parse_query("/v3/products?product_type=FUTURE&limit=250&offset=750").expect("a query"),
         vec![
             ("product_type".to_owned(), "FUTURE".to_owned()),
             ("limit".to_owned(), "250".to_owned()),
@@ -1500,10 +1167,6 @@ fn negative_controls_fail_for_their_stated_reasons() {
     ));
     assert_eq!(
         parse_query("/v1/markets?cursor=%FF%FE"),
-        Err(Refusal::InvalidUtf8)
-    );
-    assert_eq!(
-        target_with_query_updates("/v1/markets?cursor=%FF%FE", &[("limit", "10".to_owned())]),
         Err(Refusal::InvalidUtf8)
     );
 
