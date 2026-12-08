@@ -1,0 +1,19 @@
+# The one door into the kernel. Every record the tape's reader delivers passes through here once
+# and comes out as what it is: a frame of a flow the kernel reads, a part of a unit, one of a
+# transport's own frames, a fault a transport recorded, or the tape's own custody.
+#
+# The crate graph: it reads the tape and the codec's trees and makes the kernel's inputs, so it
+# may depend on `tape`, `codec` and `exact`. It holds no socket and decides nothing.
+[package]
+name = "intake"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+exact = { path = "../exact" }
+sha2 = "0.11"
+tape = { path = "../tape" }
+
+[lints]
+workspace = true

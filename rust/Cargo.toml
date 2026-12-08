@@ -3,7 +3,8 @@
 #
 # `latent` is the desk's learned state, one Burn model that trains and runs in Rust, on the
 # kernel here alone. `capture` is the recorder, a crate and a binary of its own: the one process
-# that holds the keys and the sockets links nothing that decides.
+# that holds the keys and the sockets links nothing that decides. `intake` is the one door into
+# the kernel, which both processes read their tape through.
 [workspace]
 resolver = "2"
 members = [
@@ -12,6 +13,7 @@ members = [
     "wire",
     "codec",
     "capture",
+    "intake",
     "latent",
     "proposer",
     "xtask",
