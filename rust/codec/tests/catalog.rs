@@ -32,6 +32,17 @@ fn catalog() -> LoadedCatalog {
     }
 }
 
+/// The catalog the desk reads: the publishers' schemas with the departures their own captured
+/// messages prove (`rows/compile_schemas.py --mode full`).
+fn full_catalog() -> LoadedCatalog {
+    let path = root().join("rows/compiled/full.json");
+    let bytes = fs::read(&path).expect("rows/compiled/full.json is in the tree");
+    match LoadedCatalog::from_json_bytes(&bytes) {
+        Ok(loaded) => loaded,
+        Err(err) => panic!("{} is not in force: {err}", path.display()),
+    }
+}
+
 /// The bytes of a publisher's document as archived, found by its key in the sources manifest.
 fn source_document(doc_key: &str) -> Vec<u8> {
     let sources = root().join("rows/evidence/sources");
@@ -431,6 +442,41 @@ fn an_exchange_tree_is_as_its_endpoint_s_row_describes() {
             ..
         }
     ));
+}
+
+/// PMUS's reply of its balances as captured carries eight members its published schema does not
+/// state and writes null for `lastUpdated`, which the schema states as a date-time string. Under
+/// the catalog compiled from the schemas alone it is not as described, at the row: that is the
+/// departure, and the control. Under the catalog the desk reads, with the departures the capture
+/// proves (`rows/schema_departures.json`), it is as described.
+#[test]
+fn pmus_s_balances_depart_from_its_schema_as_its_capture_proves() {
+    let fx = fs::read(
+        root().join("rows/evidence/fixtures/polymarket-us/account/rest_account_balances.json"),
+    )
+    .expect("fixture");
+    let w: serde_json::Value = serde_json::from_slice(&fx).expect("json");
+    let payload = serde_json::to_vec(&w["payload"]).expect("payload");
+    let channel = "api.polymarket.us/v1/account/balances";
+    let target = "/v1/account/balances";
+    let pure = catalog();
+    let body = body_of(&pure, "polymarket-us", channel, &payload);
+    let departs = reply(&pure, "polymarket-us", channel, target, &[], body, true);
+    assert!(
+        matches!(
+            departs,
+            Establishes::NotAsDescribed {
+                of: Reading::Row { .. },
+                ..
+            }
+        ),
+        "{}",
+        said(&departs)
+    );
+    let full = full_catalog();
+    let body = body_of(&full, "polymarket-us", channel, &payload);
+    let fits = reply(&full, "polymarket-us", channel, target, &[], body, true);
+    assert!(matches!(fits, Establishes::What { .. }), "{}", said(&fits));
 }
 
 /// The sample reply of Amazon's ListObjectsV2 reference ("Using a continuation token"), as the

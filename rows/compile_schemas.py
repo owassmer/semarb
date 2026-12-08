@@ -843,11 +843,12 @@ def apply_departures(schema: dict[str, Any], departures: list[dict[str, Any]]) -
                 else:
                     raise KeyError(f"cannot traverse '*' in {cur.keys()}")
             else:
-                if "properties" not in cur or not isinstance(cur["properties"], dict):
-                    cur["properties"] = {}
-                if seg not in cur["properties"]:
-                    cur["properties"][seg] = {"type": "object", "properties": {}, "required": []}
-                cur = cur["properties"][seg]
+                # A departure is of a place the schema states: a path through a member the
+                # schema does not have is refused, never made.
+                props = cur.get("properties")
+                if not isinstance(props, dict) or seg not in props:
+                    raise KeyError(f"a departure's path names {seg!r}, which the schema does not state")
+                cur = props[seg]
         return cur
 
     for dep in departures:
