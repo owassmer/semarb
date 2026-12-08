@@ -29,7 +29,7 @@ use codec::transport::ws::{
 use codec::transport::{Endpoints, PeerVerification};
 use rustls::{ClientConnection, StreamOwned};
 use tape::gate::Gate;
-use tape::receipt::{Clock, Receipt, Shut};
+use tape::receipt::{Receipt, Shut};
 use tape::record::{Seq, StreamId, Why};
 
 use crate::auth::Header;
@@ -303,8 +303,12 @@ fn upgraded(head: &ResponseHead, accept: &str, offered: &[&str]) -> Result<Optio
     if !field_values(head, "sec-websocket-accept").any(|value| value == accept) {
         return Err("no Sec-WebSocket-Accept field is the key's".to_owned());
     }
-    if let Some(extensions) = field_values(head, "sec-websocket-extensions").find(|value| !value.is_empty()) {
-        return Err(format!("the origin chose an extension none was offered: {extensions:?}"));
+    if let Some(extensions) =
+        field_values(head, "sec-websocket-extensions").find(|value| !value.is_empty())
+    {
+        return Err(format!(
+            "the origin chose an extension none was offered: {extensions:?}"
+        ));
     }
     let mut chosen = field_values(head, "sec-websocket-protocol");
     let protocol = chosen.next();
@@ -349,9 +353,8 @@ impl Connection {
         opening: &Opening<'_>,
         peer: &Peer<'_>,
         upgrade: &Upgrade<'_>,
-        clock: Clock,
     ) -> Result<Self, Error> {
-        let mut recording = Recording::open(receipt, opening, TRANSPORT, clock)?;
+        let mut recording = Recording::open(receipt, opening, TRANSPORT)?;
         let mut tls = match connect_tls(peer) {
             Ok(tls) => tls,
             Err(failed) => {
@@ -376,7 +379,11 @@ impl Connection {
         }
         let key = base64::engine::general_purpose::STANDARD.encode(key);
         let (wire, tape) = upgrade_request(upgrade, &key);
-        if let Err(error) = tls.stream.write_all(&wire).and_then(|()| tls.stream.flush()) {
+        if let Err(error) = tls
+            .stream
+            .write_all(&wire)
+            .and_then(|()| tls.stream.flush())
+        {
             let reason = format!("writing the upgrade request: {error}");
             recording.end(Why::Failed(reason.clone()))?;
             return Err(Error::Connect(reason));
@@ -398,9 +405,10 @@ impl Connection {
                 "the connection closed before the upgrade response's head ended".to_owned(),
                 observed,
             ),
-            Err(HeadFault::Io { error, observed }) => {
-                (format!("reading the upgrade response's head: {error}"), observed)
-            }
+            Err(HeadFault::Io { error, observed }) => (
+                format!("reading the upgrade response's head: {error}"),
+                observed,
+            ),
             Ok(raw) => match response_head(&raw) {
                 Err(refusal) => (
                     format!("the upgrade response's head is not of HTTP/1.1: {refusal}"),
@@ -511,7 +519,9 @@ impl Connection {
     /// Send a ping, the transport's own.
     pub fn ping(&mut self, payload: &[u8]) -> Result<Seq, Error> {
         if payload.len() > 125 {
-            return Err(Error::Request("a ping's payload is at most 125 bytes".to_owned()));
+            return Err(Error::Request(
+                "a ping's payload is at most 125 bytes".to_owned(),
+            ));
         }
         self.control(0x9, PING, payload)
     }
@@ -520,12 +530,16 @@ impl Connection {
     /// origin's close, and its closing of the connection, are then read as they come.
     pub fn close(&mut self, code: u16, reason: &str) -> Result<Seq, Error> {
         if !is_close_code(code) {
-            return Err(Error::Request(format!("{code} is no close frame's status code")));
+            return Err(Error::Request(format!(
+                "{code} is no close frame's status code"
+            )));
         }
         let mut payload = code.to_be_bytes().to_vec();
         payload.extend_from_slice(reason.as_bytes());
         if payload.len() > 125 {
-            return Err(Error::Request("a close frame's payload is at most 125 bytes".to_owned()));
+            return Err(Error::Request(
+                "a close frame's payload is at most 125 bytes".to_owned(),
+            ));
         }
         let seq = self.control(0x8, CLOSE, &payload)?;
         self.closed_here = true;
@@ -550,9 +564,15 @@ impl Connection {
         let mask = masking_key().map_err(Error::Request)?;
         let frame = client_frame(opcode, payload, mask);
         if let Err(error) = self.tls.write_all(&frame).and_then(|()| self.tls.flush()) {
-            return Err(self.fail(None, format!("writing a control frame: {error}"), Vec::new()));
+            return Err(self.fail(
+                None,
+                format!("writing a control frame: {error}"),
+                Vec::new(),
+            ));
         }
-        Ok(self.recording.sent(kind, payload.to_vec(), self.recording.now())?)
+        Ok(self
+            .recording
+            .sent(kind, payload.to_vec(), self.recording.now())?)
     }
 
     /// A fault, recorded at its extent; the desk's side's close with `code` where the connection
@@ -560,7 +580,10 @@ impl Connection {
     fn fail(&mut self, code: Option<u16>, reason: String, observed: Vec<u8>) -> Error {
         self.frame = None;
         self.message = None;
-        if let Err(shut) = self.recording.fault(PARTIAL_OR_MALFORMED, &reason, observed) {
+        if let Err(shut) = self
+            .recording
+            .fault(PARTIAL_OR_MALFORMED, &reason, observed)
+        {
             return Error::Tape(shut);
         }
         if let (Some(code), false) = (code, self.closed_here) {
@@ -568,8 +591,16 @@ impl Connection {
             if let Ok(mask) = masking_key() {
                 let payload = code.to_be_bytes();
                 let frame = client_frame(0x8, &payload, mask);
-                if self.tls.write_all(&frame).and_then(|()| self.tls.flush()).is_ok() {
-                    if let Err(shut) = self.recording.sent(CLOSE, payload.to_vec(), self.recording.now()) {
+                if self
+                    .tls
+                    .write_all(&frame)
+                    .and_then(|()| self.tls.flush())
+                    .is_ok()
+                {
+                    if let Err(shut) =
+                        self.recording
+                            .sent(CLOSE, payload.to_vec(), self.recording.now())
+                    {
                         return Error::Tape(shut);
                     }
                 }
@@ -588,8 +619,12 @@ impl Connection {
     fn observe_backlog(&mut self) -> Result<(), Shut> {
         let at = self.recording.now();
         let buffered = u64::try_from(self.buffer.available().len()).expect("a length fits 64 bits");
-        self.backlog
-            .observe(buffered, socket_pending_bytes(&self.tls.sock), at, &self.recording)
+        self.backlog.observe(
+            buffered,
+            socket_pending_bytes(&self.tls.sock),
+            at,
+            &self.recording,
+        )
     }
 
     /// Wait until `count` bytes are available: within a frame, where the connection's close is
@@ -625,8 +660,8 @@ impl Connection {
             if let Some(DataFrame { remaining, fin }) = self.frame {
                 if remaining > 0 {
                     self.await_bytes(1, "a frame's payload")?;
-                    let available =
-                        u64::try_from(self.buffer.available().len()).expect("a length fits 64 bits");
+                    let available = u64::try_from(self.buffer.available().len())
+                        .expect("a length fits 64 bits");
                     let count = usize::try_from(remaining.min(available))
                         .expect("no more than is in memory");
                     let bytes = self.buffer.take(count);
@@ -755,12 +790,19 @@ impl Connection {
                         head,
                     ));
                 }
-                let opcode = if opcode == 0x1 { Opcode::Text } else { Opcode::Binary };
+                let opcode = if opcode == 0x1 {
+                    Opcode::Text
+                } else {
+                    Opcode::Binary
+                };
                 self.message = Some(Reading {
                     opcode,
                     carry: Vec::new(),
                 });
-                self.frame = Some(DataFrame { remaining: length, fin });
+                self.frame = Some(DataFrame {
+                    remaining: length,
+                    fin,
+                });
                 Ok(None)
             }
             0x0 => {
@@ -771,7 +813,10 @@ impl Connection {
                         head,
                     ));
                 }
-                self.frame = Some(DataFrame { remaining: length, fin });
+                self.frame = Some(DataFrame {
+                    remaining: length,
+                    fin,
+                });
                 Ok(None)
             }
             other => Err(self.fail(
@@ -783,7 +828,13 @@ impl Connection {
     }
 
     /// A control frame, whole: recorded, and answered where it asks for an answer.
-    fn control_frame(&mut self, opcode: u8, fin: bool, length: u64, head: Vec<u8>) -> Result<Event, Error> {
+    fn control_frame(
+        &mut self,
+        opcode: u8,
+        fin: bool,
+        length: u64,
+        head: Vec<u8>,
+    ) -> Result<Event, Error> {
         if !fin {
             return Err(self.fail(
                 Some(PROTOCOL_ERROR),

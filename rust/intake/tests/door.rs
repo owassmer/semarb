@@ -81,7 +81,7 @@ fn settings() -> Settings {
 }
 
 const PMUS: &str = "polymarket-us";
-const BALANCES: &str = "pmus/v1/account/balances";
+const BALANCES: &str = "api.polymarket.us/v1/account/balances";
 const ENDPOINT: &str = "https://api.polymarket.us";
 
 /// The compiled catalog's bytes, as committed.
@@ -90,26 +90,23 @@ fn compiled() -> Vec<u8> {
     fs::read(path).unwrap()
 }
 
-/// The compiled catalog with what the desk sends on PMUS's balances described as what the origin
-/// sends there is: the channel's received description again, as sent, spoken by the desk under
-/// the code the catalog's sent flows give it. The compiled catalog describes no act of the desk's
-/// yet.
-fn with_balances_sent() -> Vec<u8> {
+/// The compiled catalog with what the desk sends on PMUS's balances described under another
+/// channel's name, every row still reached: a catalog under which a balances stream has no
+/// reader of what the desk sent.
+fn without_balances_sent() -> Vec<u8> {
     let mut catalog: serde_json::Value = serde_json::from_slice(&compiled()).unwrap();
-    let channels = catalog["channels"].as_array_mut().unwrap();
-    let received = channels
-        .iter()
-        .find(|channel| {
-            channel["flow"]["kind"] == "received"
-                && channel["flow"]["origin"] == PMUS
-                && channel["flow"]["channel"] == BALANCES
-        })
-        .unwrap()
-        .clone();
-    let mut sent = received;
-    sent["flow"]["kind"] = serde_json::Value::from("sent");
-    sent["party"]["code"] = serde_json::Value::from("desk");
-    channels.push(sent);
+    let mut moved = 0;
+    for channel in catalog["channels"].as_array_mut().unwrap() {
+        let flow = &mut channel["flow"];
+        if flow["kind"] == "sent" && flow["origin"] == PMUS && flow["channel"] == BALANCES {
+            flow["channel"] = serde_json::Value::from(format!("{BALANCES}, under another name"));
+            moved += 1;
+        }
+    }
+    assert_eq!(
+        moved, 1,
+        "the compiled catalog describes what the desk sends on the balances"
+    );
     serde_json::to_vec(&catalog).unwrap()
 }
 
@@ -172,7 +169,7 @@ fn passed(directory: &Path, catalog: LoadedCatalog) -> Vec<Result<Passed, Refuse
 
 /// A tape with a channel nobody reads is not counted. Its set-up is refused, naming each such
 /// channel once, however many streams of it the tape holds and whatever is on them. Here the
-/// compiled catalog, which describes what origins send and no act of the desk's, so two streams
+/// compiled catalog with the balances' sent description moved to another name, so two streams
 /// on PMUS's balances are one refusal of its sent flow; a channel the catalog does not hold; a
 /// transport that is none of the codec's; and a statement on a channel that is neither the
 /// desk's, the custodian's nor the tape's own.
@@ -209,7 +206,7 @@ fn a_tape_with_a_channel_nobody_reads_is_refused_naming_each_channel_once() {
         stream.end(Why::Desk, clock()).unwrap();
     }
     tape.close().unwrap();
-    let compiled = compiled();
+    let compiled = without_balances_sent();
     let refused = match Count::of(&directory, catalog(&compiled), view(&compiled)) {
         Err(NotCounted::SetUp(refused)) => refused,
         Err(NotCounted::Tape(error)) => panic!("the tape could not be read: {error}"),
@@ -250,9 +247,8 @@ fn a_tape_with_a_channel_nobody_reads_is_refused_naming_each_channel_once() {
 /// the response that answers it completes the exchange. Each reaches the view as a frame of its
 /// own flow, a tree its codec read, and the response is read against a row: its channel's
 /// telling reaches the row from the response's status. Every record is filed once. The reply is
-/// PMUS's own, of its balances, as archived. (The request is told by the received channel's
-/// telling here, which reads a status a request has not; the request side's own rows are
-/// compiled from the publishers' documents.)
+/// PMUS's own, of its balances, as archived. The request is read against its own row, the
+/// request the operation states in PMUS's portfolio document.
 #[test]
 fn an_exchange_reaches_the_view_as_its_two_flows_and_every_record_is_filed_once() {
     let directory = scratch("exchange");
@@ -300,8 +296,8 @@ fn an_exchange_reaches_the_view_as_its_two_flows_and_every_record_is_filed_once(
         .unwrap();
     stream.end(Why::Origin, clock()).unwrap();
     tape.close().unwrap();
-    let with_sent = with_balances_sent();
-    let count = Count::of(&directory, catalog(&with_sent), view(&with_sent)).unwrap();
+    let compiled = compiled();
+    let count = Count::of(&directory, catalog(&compiled), view(&compiled)).unwrap();
     // The writer's beginning, the opening, eight frames, the end and the writer's stop.
     assert_eq!(count.records, 12);
     assert_eq!(count.filed(), count.records);

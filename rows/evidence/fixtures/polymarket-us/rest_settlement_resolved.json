@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T03:21:06.772928+00:00",
-  "channel": "pmus/v1/markets/{slug}/settlement",
+  "channel": "gateway.polymarket.us/v1/markets/{slug}/settlement",
   "coordinate_basis": "Authoritative retail settlement value response (HTTP 200 decimal)",
   "encoding": "json",
   "fixture_id": "polymarket-us/rest_settlement_resolved",

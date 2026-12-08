@@ -6,7 +6,10 @@
 //! [`EncodedHttpRequest`].
 
 use crate::json::{parse_object, JsonObject};
-use crate::tree::{parse_json_node, validate_exact_decimal, Node};
+use crate::tree::{
+    parse_json_node, slice_datetime_fields, validate_exact_decimal, DateTimeGrammar, Node,
+    SliceStep,
+};
 use crate::{
     encode_query, percent_encode, EncodedHttpRequest, NormalizedOperationKind, PullReference,
     Refusal, SubjectKey,
@@ -548,19 +551,22 @@ pub fn decode_products_page(bytes: &[u8]) -> Result<ProductsPage, Refusal> {
     })
 }
 
-/// Project one Coinbase Advanced Trade REST v3 JSON body directly into [`Node`], slicing
-/// Coinbase's RFC 3339 timestamps (`accounts[*].updated_at`) into verbatim calendar field tokens (§3.3).
+/// The date-time strings this grammar's projection slices into verbatim calendar field tokens
+/// (§3.3), each by its path from a body's root. This is their one statement: the row compiler's
+/// copy (`rows/schema_sources.json`, `apis`) is held to it by `codec`'s catalog test.
+pub const DATE_TIME_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[(
+    &[
+        SliceStep::Key(b"accounts"),
+        SliceStep::EachElement,
+        SliceStep::Key(b"updated_at"),
+    ],
+    DateTimeGrammar::Rfc3339,
+)];
+
+/// Project one Coinbase Advanced Trade REST v3 JSON body directly into [`Node`], with
+/// [`DATE_TIME_PATHS`] sliced.
 pub fn project_node(bytes: &[u8]) -> Result<Node, Refusal> {
-    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
-    const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[(
-        &[
-            SliceStep::Key(b"accounts"),
-            SliceStep::EachElement,
-            SliceStep::Key(b"updated_at"),
-        ],
-        DateTimeGrammar::Rfc3339,
-    )];
     let mut node = parse_json_node(bytes)?;
-    slice_datetime_fields(&mut node, DT_PATHS)?;
+    slice_datetime_fields(&mut node, DATE_TIME_PATHS)?;
     Ok(node)
 }

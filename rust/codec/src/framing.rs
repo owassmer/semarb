@@ -240,7 +240,11 @@ fn backlog(bytes: &[u8]) -> Read {
 
 fn malformed(bytes: &[u8]) -> Read {
     Read::Malformed {
-        tree: form_node("partial_unit", PartialUnit::decode(bytes), PartialUnit::node),
+        tree: form_node(
+            "partial_unit",
+            PartialUnit::decode(bytes),
+            PartialUnit::node,
+        ),
     }
 }
 
@@ -426,7 +430,12 @@ impl Http1 {
             }
         };
         let decoded = http1::decoded_body(http1::content_coding(&head.headers)?, body)?;
-        let body_node = crate::project_grammar_node(grammar, &decoded)?;
+        // A response with no content has no body to read (RFC 9110 section 6.4).
+        let body_node = if decoded.is_empty() {
+            None
+        } else {
+            Some(crate::project_grammar_node(grammar, &decoded)?)
+        };
         crate::tree::http_exchange_node(
             asked.record,
             &asked.method,
@@ -488,11 +497,7 @@ impl Ws {
                     tree: end_of_unit(bytes)
                         .and_then(|()| http1::response_head(&head))
                         .map(|head| {
-                            crate::tree::http_response_node(
-                                head.status,
-                                &head.headers,
-                                Node::Null,
-                            )
+                            crate::tree::http_response_node(head.status, &head.headers, Node::Null)
                         }),
                 }
             }
@@ -692,13 +697,13 @@ impl Ftp {
                 let line = whole_unit(&mut self.command);
                 self.transfer = None;
                 Read::Whole {
-                    tree: end_of_unit(bytes).and_then(|()| command_of(&line)).map(
-                        |command| {
+                    tree: end_of_unit(bytes)
+                        .and_then(|()| command_of(&line))
+                        .map(|command| {
                             let node = command.node();
                             self.transfer = Some(command);
                             node
-                        },
-                    ),
+                        }),
                 }
             }
             other => unknown_kind(ftp::TRANSPORT, "sent", other),

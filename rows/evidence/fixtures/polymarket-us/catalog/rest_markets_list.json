@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "channel": "pmus/v1/markets",
+  "channel": "api.polymarket.us/v1/markets",
   "coordinate_basis": "Live PMUS markets catalog carrying marketType, description, and governing terms metadata",
   "encoding": "json",
   "fixture_id": "polymarket-us/catalog/rest_markets_list",

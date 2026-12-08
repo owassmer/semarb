@@ -351,6 +351,27 @@ pub fn canonical_channel(base: &str, params: &[(&str, &str)]) -> Result<String, 
     Ok(out)
 }
 
+/// The date-time strings a grammar's projection of an HTTP body slices into calendar field
+/// tokens, each by its path from the body's root, by the grammar's whole name; none for a grammar
+/// no HTTP body is read in. A row of a reply in that grammar describes those places as sliced,
+/// and the row compiler states the same paths (`rows/schema_sources.json`, `apis`): `codec`'s
+/// catalog test holds the two equal.
+pub fn http_body_date_time_paths(
+    grammar: &str,
+) -> Option<&'static [(&'static [tree::SliceStep], tree::DateTimeGrammar)]> {
+    match grammar {
+        kalshi_rest_v2::GRAMMAR => Some(kalshi_rest_v2::DATE_TIME_PATHS),
+        pmus_rest_retail::GRAMMAR => Some(pmus_rest_retail::DATE_TIME_PATHS),
+        coinbase_rest_v3::GRAMMAR => Some(coinbase_rest_v3::DATE_TIME_PATHS),
+        primary_sources::GRAMMAR_NWS_API => Some(primary_sources::NWS_DATE_TIME_PATHS),
+        primary_sources::GRAMMAR_SEC_EDGAR
+        | primary_sources::GRAMMAR_BLS_API_V2
+        | primary_sources::GRAMMAR_PYTH_HERMES
+        | primary_sources::GRAMMAR_CHAINLINK_STREAMS => Some(&[]),
+        _ => None,
+    }
+}
+
 /// The tree of one unit written in a grammar, by the grammar's whole name, or how the unit is
 /// not of that grammar.
 ///

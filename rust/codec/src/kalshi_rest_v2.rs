@@ -6,7 +6,10 @@
 //! all encoding to [`EncodedHttpRequest`] carrying its closed [`NormalizedOperationKind`].
 
 use crate::json::{parse_object, JsonObject};
-use crate::tree::{parse_json_node, validate_exact_decimal, Node};
+use crate::tree::{
+    parse_json_node, slice_datetime_fields, validate_exact_decimal, DateTimeGrammar, Node,
+    SliceStep,
+};
 use crate::{
     encode_query, percent_encode, EncodedHttpRequest, NormalizedOperationKind, PullReference,
     Refusal, SubjectKey,
@@ -761,71 +764,74 @@ pub fn decode_events_page(bytes: &[u8]) -> Result<EventsPage, Refusal> {
     })
 }
 
-/// Project one Kalshi Trade API v2 REST JSON body directly into [`Node`], slicing Kalshi's
-/// RFC 3339 timestamps into verbatim calendar field tokens (§3.3).
+/// The date-time strings this grammar's projection slices into verbatim calendar field tokens
+/// (§3.3), each by its path from a body's root. This is their one statement: the row compiler's
+/// copy (`rows/schema_sources.json`, `apis`) is held to it by `codec`'s catalog test.
+pub const DATE_TIME_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
+    (&[SliceStep::Key(b"created_time")], DateTimeGrammar::Rfc3339),
+    (&[SliceStep::Key(b"close_time")], DateTimeGrammar::Rfc3339),
+    (
+        &[
+            SliceStep::Key(b"markets"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"created_time"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
+            SliceStep::Key(b"markets"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"close_time"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
+            SliceStep::Key(b"orders"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"last_update_time"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
+            SliceStep::Key(b"fills"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"created_time"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
+            SliceStep::Key(b"settlements"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"settled_time"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
+            SliceStep::Key(b"series"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"last_updated_ts"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
+            SliceStep::Key(b"events"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"last_updated_ts"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+];
+
+/// Project one Kalshi Trade API v2 REST JSON body directly into [`Node`], with
+/// [`DATE_TIME_PATHS`] sliced.
 pub fn project_node(bytes: &[u8]) -> Result<Node, Refusal> {
-    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
-    const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
-        (&[SliceStep::Key(b"created_time")], DateTimeGrammar::Rfc3339),
-        (&[SliceStep::Key(b"close_time")], DateTimeGrammar::Rfc3339),
-        (
-            &[
-                SliceStep::Key(b"markets"),
-                SliceStep::EachElement,
-                SliceStep::Key(b"created_time"),
-            ],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[
-                SliceStep::Key(b"markets"),
-                SliceStep::EachElement,
-                SliceStep::Key(b"close_time"),
-            ],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[
-                SliceStep::Key(b"orders"),
-                SliceStep::EachElement,
-                SliceStep::Key(b"last_update_time"),
-            ],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[
-                SliceStep::Key(b"fills"),
-                SliceStep::EachElement,
-                SliceStep::Key(b"created_time"),
-            ],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[
-                SliceStep::Key(b"settlements"),
-                SliceStep::EachElement,
-                SliceStep::Key(b"settled_time"),
-            ],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[
-                SliceStep::Key(b"series"),
-                SliceStep::EachElement,
-                SliceStep::Key(b"last_updated_ts"),
-            ],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[
-                SliceStep::Key(b"events"),
-                SliceStep::EachElement,
-                SliceStep::Key(b"last_updated_ts"),
-            ],
-            DateTimeGrammar::Rfc3339,
-        ),
-    ];
     let mut node = parse_json_node(bytes)?;
-    slice_datetime_fields(&mut node, DT_PATHS)?;
+    slice_datetime_fields(&mut node, DATE_TIME_PATHS)?;
     Ok(node)
 }

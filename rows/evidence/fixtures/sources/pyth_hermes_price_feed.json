@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "channel": "pyth/hermes/v2/price_feeds",
+  "channel": "hermes.pyth.network/v2/price_feeds",
   "coordinate_basis": "Live Pyth Hermes v2 price feed catalog metadata",
   "encoding": "json",
   "fixture_id": "sources/pyth_hermes_price_feed",

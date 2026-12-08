@@ -23,7 +23,7 @@ use codec::transport::tws::{
 };
 use codec::transport::Endpoints;
 use tape::gate::Gate;
-use tape::receipt::{Clock, Receipt, Shut};
+use tape::receipt::{Receipt, Shut};
 use tape::record::{StreamId, Why};
 
 use crate::backlog::{socket_pending_bytes, Backlog};
@@ -130,12 +130,11 @@ impl Connection {
         connect_addr: &str,
         connect_timeout: Duration,
         start: Start<'_, F>,
-        clock: Clock,
     ) -> Result<Self, Error>
     where
         F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
     {
-        let mut recording = Recording::open(receipt, opening, TRANSPORT, clock)?;
+        let mut recording = Recording::open(receipt, opening, TRANSPORT)?;
         let sock = match connect_tcp_with_timeout(connect_addr, connect_timeout) {
             Ok(sock) => sock,
             Err(error) => {
@@ -283,7 +282,10 @@ impl Connection {
     /// A fault recorded at its extent, and the stream's end for it.
     fn fault(&mut self, reason: String, observed: Vec<u8>) -> Error {
         self.unit = None;
-        if let Err(shut) = self.recording.fault(PARTIAL_OR_MALFORMED, &reason, observed) {
+        if let Err(shut) = self
+            .recording
+            .fault(PARTIAL_OR_MALFORMED, &reason, observed)
+        {
             return Error::Tape(shut);
         }
         let at = self.recording.now();
@@ -299,8 +301,12 @@ impl Connection {
     fn observe_backlog(&mut self) -> Result<(), Shut> {
         let at = self.recording.now();
         let buffered = u64::try_from(self.buffer.available().len()).expect("a length fits 64 bits");
-        self.backlog
-            .observe(buffered, socket_pending_bytes(&self.sock), at, &self.recording)
+        self.backlog.observe(
+            buffered,
+            socket_pending_bytes(&self.sock),
+            at,
+            &self.recording,
+        )
     }
 
     /// Read until a part of a unit or a unit's end is on the tape, keeping the unit's bytes in
@@ -353,7 +359,9 @@ impl Connection {
                     Ok(_) => {}
                     Err(error) => {
                         let observed = self.buffer.take_all();
-                        return Err(self.fault(format!("reading a unit's length: {error}"), observed));
+                        return Err(
+                            self.fault(format!("reading a unit's length: {error}"), observed)
+                        );
                     }
                 }
             }

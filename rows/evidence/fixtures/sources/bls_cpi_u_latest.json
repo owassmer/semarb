@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "channel": "bls/api_v2/timeseries/data/{series_id}",
+  "channel": "api.bls.gov/publicAPI/v2/timeseries/data/{series_id}",
   "coordinate_basis": "Live U.S. Bureau of Labor Statistics CPI-U release",
   "encoding": "json",
   "fixture_id": "sources/bls_cpi_u_latest",

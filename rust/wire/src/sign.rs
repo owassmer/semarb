@@ -78,7 +78,9 @@ impl fmt::Debug for PrivateKey {
     }
 }
 
-fn spki_of(key: &impl AsDer<PublicKeyX509Der<'static>>) -> Result<PublicKeyX509Der<'static>, Unspecified> {
+fn spki_of(
+    key: &impl AsDer<PublicKeyX509Der<'static>>,
+) -> Result<PublicKeyX509Der<'static>, Unspecified> {
     key.as_der()
 }
 
@@ -207,7 +209,9 @@ fn pem(text: &str) -> Result<(String, Vec<u8>), SignError> {
         }
     }
     if let Some(after) = lines.next() {
-        return Err(SignError::Pem(format!("text follows its end line: {after:?}")));
+        return Err(SignError::Pem(format!(
+            "text follows its end line: {after:?}"
+        )));
     }
     let der = base64::engine::general_purpose::STANDARD
         .decode(body.as_bytes())
@@ -378,7 +382,9 @@ impl TimestampMethodPathSigner {
     ) -> Result<Self, SignError> {
         let key_id = key_id.into();
         if key_id.is_empty() {
-            return Err(SignError::InvalidInput("the key's identifier is empty".to_owned()));
+            return Err(SignError::InvalidInput(
+                "the key's identifier is empty".to_owned(),
+            ));
         }
         let spki_sha256 = key.spki_sha256()?;
         let key = match key {
@@ -431,11 +437,18 @@ impl TimestampMethodPathSigner {
         let (algorithm, signature) = match &self.key {
             MethodPathKey::Rsa(key) => {
                 let mut signature = vec![0u8; key.public_modulus_len()];
-                key.sign(&RSA_PSS_SHA256, &self.rng, message.as_bytes(), &mut signature)
-                    .map_err(|error| SignError::Crypto(format!("RSA-PSS: {error}")))?;
+                key.sign(
+                    &RSA_PSS_SHA256,
+                    &self.rng,
+                    message.as_bytes(),
+                    &mut signature,
+                )
+                .map_err(|error| SignError::Crypto(format!("RSA-PSS: {error}")))?;
                 ("RSA-PSS", signature)
             }
-            MethodPathKey::Ed25519(key) => ("ED25519", key.sign(message.as_bytes()).as_ref().to_vec()),
+            MethodPathKey::Ed25519(key) => {
+                ("ED25519", key.sign(message.as_bytes()).as_ref().to_vec())
+            }
         };
         let signature = base64::engine::general_purpose::STANDARD.encode(&signature);
         Ok(vec![
@@ -567,7 +580,9 @@ impl JwtBearerSigner {
     ) -> Result<Self, SignError> {
         let key_name = key_name.into();
         if key_name.is_empty() {
-            return Err(SignError::InvalidInput("the key's name is empty".to_owned()));
+            return Err(SignError::InvalidInput(
+                "the key's name is empty".to_owned(),
+            ));
         }
         let spki_sha256 = key.spki_sha256()?;
         let key = match key {
@@ -601,7 +616,13 @@ impl JwtBearerSigner {
     }
 
     fn credential(&self, scheme: String, token: String) -> RedactedCredential {
-        RedactedCredential::signed(scheme, &self.credential_version, true, self.spki_sha256, token)
+        RedactedCredential::signed(
+            scheme,
+            &self.credential_version,
+            true,
+            self.spki_sha256,
+            token,
+        )
     }
 
     /// `Authorization: Bearer <jwt>` for one REST request, the JWT bound to its method, host and
@@ -622,7 +643,10 @@ impl JwtBearerSigner {
         let jwt = self.jwt(Some(&uri), now_secs, ttl_secs)?;
         Ok(Header::secret(
             "Authorization",
-            self.credential(format!("Bearer-{}", self.algorithm()), format!("Bearer {jwt}")),
+            self.credential(
+                format!("Bearer-{}", self.algorithm()),
+                format!("Bearer {jwt}"),
+            ),
         ))
     }
 
@@ -678,16 +702,17 @@ impl JwtBearerSigner {
 
     fn jwt(&self, uri: Option<&str>, now_secs: u64, ttl_secs: u64) -> Result<String, SignError> {
         let mut nonce = [0u8; 16];
-        getrandom::fill(&mut nonce).map_err(|error| SignError::Crypto(format!("a nonce: {error}")))?;
+        getrandom::fill(&mut nonce)
+            .map_err(|error| SignError::Crypto(format!("a nonce: {error}")))?;
         let kid = escape_json(&self.key_name);
         let header = format!(
             r#"{{"alg":"{}","typ":"JWT","kid":"{kid}","nonce":"{}"}}"#,
             self.algorithm(),
             hex(&nonce)
         );
-        let expires = now_secs
-            .checked_add(ttl_secs)
-            .ok_or_else(|| SignError::InvalidInput("the JWT's expiry is past 64 bits".to_owned()))?;
+        let expires = now_secs.checked_add(ttl_secs).ok_or_else(|| {
+            SignError::InvalidInput("the JWT's expiry is past 64 bits".to_owned())
+        })?;
         let payload = match uri {
             Some(uri) => format!(
                 r#"{{"sub":"{kid}","iss":"cdp","nbf":{now_secs},"exp":{expires},"uri":"{}"}}"#,
@@ -773,7 +798,13 @@ mod tests {
             format!("TimestampMethodPathSigner(Ed25519 pmus-v1 spki_sha256={spki_hex})")
         );
         let headers = signer
-            .sign_custom_headers(&names(), "PMUS", "GET", "/v1/ws/markets?foo=bar", 1_796_620_000_123)
+            .sign_custom_headers(
+                &names(),
+                "PMUS",
+                "GET",
+                "/v1/ws/markets?foo=bar",
+                1_796_620_000_123,
+            )
             .unwrap();
         assert_eq!(headers.len(), 3);
         assert_eq!(
@@ -845,7 +876,13 @@ mod tests {
         };
         let signer = JwtBearerSigner::new("organizations/o/apiKeys/k", key, "cdp-v1").unwrap();
         let header = signer
-            .sign_rest_header("GET", "api.coinbase.com", "/api/v3/brokerage/accounts?x=1", 1_796_620_000, 120)
+            .sign_rest_header(
+                "GET",
+                "api.coinbase.com",
+                "/api/v3/brokerage/accounts?x=1",
+                1_796_620_000,
+                120,
+            )
             .unwrap();
         let (scheme, jwt) = wire_of(&header).split_once(' ').unwrap();
         assert_eq!(scheme, "Bearer");
@@ -899,16 +936,28 @@ mod tests {
         // A PEM document whose end names another label is refused.
         let generated = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
         let body = base64::engine::general_purpose::STANDARD.encode(generated.as_ref());
-        let crossed = format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\n");
-        assert!(matches!(PrivateKey::read(KeyText::Pem(&crossed)), Err(SignError::Pem(_))));
+        let crossed =
+            format!("-----BEGIN PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\n");
+        assert!(matches!(
+            PrivateKey::read(KeyText::Pem(&crossed)),
+            Err(SignError::Pem(_))
+        ));
         // Text after the end line is refused.
         let trailing = format!("{}x\n", to_pem("PRIVATE KEY", generated.as_ref()));
-        assert!(matches!(PrivateKey::read(KeyText::Pem(&trailing)), Err(SignError::Pem(_))));
+        assert!(matches!(
+            PrivateKey::read(KeyText::Pem(&trailing)),
+            Err(SignError::Pem(_))
+        ));
         // The same document, whole, is an Ed25519 key by its algorithm identifier.
         let whole = to_pem("PRIVATE KEY", generated.as_ref());
-        assert_eq!(PrivateKey::read(KeyText::Pem(&whole)).unwrap().algorithm(), "Ed25519");
+        assert_eq!(
+            PrivateKey::read(KeyText::Pem(&whole)).unwrap().algorithm(),
+            "Ed25519"
+        );
         // A PKCS #8 key of an algorithm no signer holds (X25519, 1.3.101.110) is refused by it.
-        let mut x25519 = vec![0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e];
+        let mut x25519 = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e,
+        ];
         x25519.extend_from_slice(&[0x04, 0x22, 0x04, 0x20]);
         x25519.extend_from_slice(&[7u8; 32]);
         let pem = to_pem("PRIVATE KEY", &x25519);
@@ -953,7 +1002,10 @@ mod tests {
             Some("SemArb-Research/1.0".to_owned()),
         )
         .unwrap();
-        assert_eq!(format!("{signer:?}"), "ApiKeyHeaderSigner(X-API-Key FRED-API-KEY fred-v1)");
+        assert_eq!(
+            format!("{signer:?}"),
+            "ApiKeyHeaderSigner(X-API-Key FRED-API-KEY fred-v1)"
+        );
         let headers = signer.headers();
         assert_eq!(headers.len(), 2);
         assert_eq!(wire_of(&headers[0]), "super-secret-fred-token");

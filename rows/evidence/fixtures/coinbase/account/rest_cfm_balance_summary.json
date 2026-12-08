@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "channel": "coinbase/api/v3/brokerage/cfm/balance_summary",
+  "channel": "api.coinbase.com/api/v3/brokerage/cfm/balance_summary",
   "coordinate_basis": "Coinbase CFM/CDE US derivatives balance_summary attestation (populated account; unfunded returns null)",
   "encoding": "json",
   "fixture_id": "coinbase/account/rest_cfm_balance_summary",

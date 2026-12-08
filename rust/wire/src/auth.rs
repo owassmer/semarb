@@ -276,7 +276,10 @@ mod tests {
     #[test]
     fn a_sensitive_field_and_its_continuation_reach_the_tape_as_markers() {
         let mut lines = ResponseLines::head();
-        assert_eq!(lines.on_tape(b"HTTP/1.1 200 OK\r\n"), b"HTTP/1.1 200 OK\r\n");
+        assert_eq!(
+            lines.on_tape(b"HTTP/1.1 200 OK\r\n"),
+            b"HTTP/1.1 200 OK\r\n"
+        );
         assert_eq!(
             lines.on_tape(b"Set-Cookie:  sid=abc\r\n"),
             b"Set-Cookie: <redacted-response-credential wire_len=7>\r\n"
@@ -285,11 +288,17 @@ mod tests {
             lines.on_tape(b" more\n"),
             b" <redacted-response-credential wire_len=4>\n"
         );
-        assert_eq!(lines.on_tape(b"Content-Length: 2\r\n"), b"Content-Length: 2\r\n");
+        assert_eq!(
+            lines.on_tape(b"Content-Length: 2\r\n"),
+            b"Content-Length: 2\r\n"
+        );
         assert_eq!(lines.on_tape(b"\r\n"), b"\r\n");
         // A name is compared whole: a field whose name only begins like a sensitive one is not.
         let mut trailers = ResponseLines::trailers();
-        assert_eq!(trailers.on_tape(b"Set-Cookies: x\r\n"), b"Set-Cookies: x\r\n");
+        assert_eq!(
+            trailers.on_tape(b"Set-Cookies: x\r\n"),
+            b"Set-Cookies: x\r\n"
+        );
     }
 
     #[test]

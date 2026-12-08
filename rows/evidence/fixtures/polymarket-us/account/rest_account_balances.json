@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "channel": "pmus/v1/account/balances",
+  "channel": "api.polymarket.us/v1/account/balances",
   "coordinate_basis": "Live PMUS account balances attestation",
   "encoding": "json",
   "fixture_id": "polymarket-us/account/rest_account_balances",

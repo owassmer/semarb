@@ -14,20 +14,22 @@ pub struct Opening<'a> {
     pub endpoint: &'a str,
 }
 
-/// The tape's stream, held open by the transport that writes it, and the clock it stamps with.
+/// The tape's stream, held open by the transport that writes it, and the tape's own clock, which
+/// every stamp the transport writes is a reading of: the opening, each part at its read's return,
+/// a sent unit's parts at the reading that permitted it and its end after the write returned.
 pub(crate) struct Recording {
     stream: Option<Stream>,
     clock: Clock,
 }
 
 impl Recording {
-    /// Open the stream, over `transport`, at a reading of the clock.
+    /// Open the stream, over `transport`, at a reading of the tape's clock.
     pub(crate) fn open(
         receipt: &Receipt,
         opening: &Opening<'_>,
         transport: &str,
-        clock: Clock,
     ) -> Result<Self, Shut> {
+        let clock = receipt.clock();
         let stream = receipt.open(
             opening.origin,
             opening.channel,
@@ -79,7 +81,12 @@ impl Recording {
 
     /// A unit's bytes the transport sent, as frames of `kind` no larger than a part, all at
     /// `at`: the record of the first, where the unit has any bytes.
-    pub(crate) fn sent_parts(&self, kind: u8, bytes: &[u8], at: Stamp) -> Result<Option<Seq>, Shut> {
+    pub(crate) fn sent_parts(
+        &self,
+        kind: u8,
+        bytes: &[u8],
+        at: Stamp,
+    ) -> Result<Option<Seq>, Shut> {
         let mut first = None;
         for part in bytes.chunks(PART_BYTES) {
             let seq = self.sent(kind, part.to_vec(), at)?;

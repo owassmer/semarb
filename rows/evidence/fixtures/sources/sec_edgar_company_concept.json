@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "channel": "sec/edgar/xbrl/companyconcept/{cik}/{taxonomy}/{tag}",
+  "channel": "data.sec.gov/api/xbrl/companyconcept/{cik}/{taxonomy}/{tag}",
   "coordinate_basis": "Live SEC EDGAR XBRL company concept fact (10-Q / 10-K)",
   "encoding": "json",
   "fixture_id": "sources/sec_edgar_company_concept",

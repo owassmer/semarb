@@ -30,7 +30,7 @@ use codec::transport::http1::{
 use codec::transport::{BodyEnd, Endpoints, PeerVerification};
 use rustls::{ClientConnection, StreamOwned};
 use tape::gate::Gate;
-use tape::receipt::{Clock, Receipt, Shut};
+use tape::receipt::{Receipt, Shut};
 use tape::record::{Seq, StreamId, Why};
 
 use crate::auth::{line_ending, Header, ResponseLines};
@@ -59,7 +59,12 @@ pub struct Prepared {
 }
 
 /// The fields the transport states of every request, which a request does not state itself.
-const TRANSPORT_FIELDS: [&str; 4] = ["host", "accept-encoding", "content-length", "transfer-encoding"];
+const TRANSPORT_FIELDS: [&str; 4] = [
+    "host",
+    "accept-encoding",
+    "content-length",
+    "transfer-encoding",
+];
 
 /// The methods that give an enclosed body a meaning (RFC 9110 sections 9.3.3 to 9.3.4, RFC
 /// 5789), whose requests state their length even when it is zero (RFC 9110 section 8.6).
@@ -135,9 +140,8 @@ impl Connection {
         peer: &Peer<'_>,
         host: &str,
         io_timeout: Option<Duration>,
-        clock: Clock,
     ) -> Result<Self, Error> {
-        let mut recording = Recording::open(receipt, opening, TRANSPORT, clock)?;
+        let mut recording = Recording::open(receipt, opening, TRANSPORT)?;
         let tls = match connect_tls(peer) {
             Ok(tls) => tls,
             Err(failed) => {
@@ -214,11 +218,18 @@ impl Connection {
             wire.extend_from_slice(line.as_bytes());
             tape.extend_from_slice(line.as_bytes());
         };
-        both(&format!("{} {} HTTP/1.1\r\n", request.method, request.target));
+        both(&format!(
+            "{} {} HTTP/1.1\r\n",
+            request.method, request.target
+        ));
         both(&format!("Host: {}\r\n", self.host));
         for header in &request.headers {
-            wire.extend_from_slice(format!("{}: {}\r\n", header.name, header.wire_value()).as_bytes());
-            tape.extend_from_slice(format!("{}: {}\r\n", header.name, header.tape_value()).as_bytes());
+            wire.extend_from_slice(
+                format!("{}: {}\r\n", header.name, header.wire_value()).as_bytes(),
+            );
+            tape.extend_from_slice(
+                format!("{}: {}\r\n", header.name, header.tape_value()).as_bytes(),
+            );
         }
         let mut both = |line: &str| {
             wire.extend_from_slice(line.as_bytes());
@@ -382,14 +393,16 @@ impl Connection {
                 let observed = self.buffer.take_all();
                 self.unsolicited(observed)
             }
-            Err(error) => match self.fail(format!("probing the idle connection: {error}"), Vec::new()) {
-                Error::Tape(shut) => Err(Error::Tape(shut)),
-                Error::Fault(_)
-                | Error::Connect(_)
-                | Error::Request(_)
-                | Error::NotAsked
-                | Error::Io(_) => Ok(false),
-            },
+            Err(error) => {
+                match self.fail(format!("probing the idle connection: {error}"), Vec::new()) {
+                    Error::Tape(shut) => Err(Error::Tape(shut)),
+                    Error::Fault(_)
+                    | Error::Connect(_)
+                    | Error::Request(_)
+                    | Error::NotAsked
+                    | Error::Io(_) => Ok(false),
+                }
+            }
         }
     }
 
@@ -399,9 +412,11 @@ impl Connection {
             observed,
         ) {
             Error::Tape(shut) => Err(Error::Tape(shut)),
-            Error::Fault(_) | Error::Connect(_) | Error::Request(_) | Error::NotAsked | Error::Io(_) => {
-                Ok(false)
-            }
+            Error::Fault(_)
+            | Error::Connect(_)
+            | Error::Request(_)
+            | Error::NotAsked
+            | Error::Io(_) => Ok(false),
         }
     }
 
@@ -416,7 +431,10 @@ impl Connection {
     /// A fault, recorded at its extent, and the stream's end for it.
     fn fail(&mut self, reason: String, observed: Vec<u8>) -> Error {
         self.asked = None;
-        if let Err(shut) = self.recording.fault(PARTIAL_OR_MALFORMED, &reason, observed) {
+        if let Err(shut) = self
+            .recording
+            .fault(PARTIAL_OR_MALFORMED, &reason, observed)
+        {
             return Error::Tape(shut);
         }
         if let Err(shut) = self.recording.end(Why::Failed(reason.clone())) {
@@ -442,8 +460,10 @@ impl Connection {
         let mut remaining = length;
         while remaining > 0 {
             self.await_bytes(what)?;
-            let available = u64::try_from(self.buffer.available().len()).expect("a length fits 64 bits");
-            let count = usize::try_from(remaining.min(available)).expect("no more than is in memory");
+            let available =
+                u64::try_from(self.buffer.available().len()).expect("a length fits 64 bits");
+            let count =
+                usize::try_from(remaining.min(available)).expect("no more than is in memory");
             let part = self.buffer.take(count);
             self.recording.received_now(BODY_PART, part)?;
             remaining -= u64::try_from(count).expect("a length fits 64 bits");
@@ -454,7 +474,12 @@ impl Connection {
     /// One line, through its ending, held whole: a chunk's size line, or a trailer field.
     fn read_line(&mut self, what: &str) -> Result<Vec<u8>, Error> {
         loop {
-            if let Some(at) = self.buffer.available().iter().position(|byte| *byte == b'\n') {
+            if let Some(at) = self
+                .buffer
+                .available()
+                .iter()
+                .position(|byte| *byte == b'\n')
+            {
                 return Ok(self.buffer.take(at + 1));
             }
             match self.buffer.fill(&mut self.tls) {
@@ -501,10 +526,9 @@ impl Connection {
             total = match total.checked_add(size) {
                 Some(total) => total,
                 None => {
-                    return Err(self.fail(
-                        "the body's chunks sum past 64 bits".to_owned(),
-                        Vec::new(),
-                    ))
+                    return Err(
+                        self.fail("the body's chunks sum past 64 bits".to_owned(), Vec::new())
+                    )
                 }
             };
             let ending = self.read_line("the line end after a chunk")?;
@@ -615,7 +639,12 @@ impl Pool {
 
     /// The connections idle for `key`.
     pub fn idle_count(&self, key: &PoolKey) -> usize {
-        match self.idle.lock().expect("no thread panics holding the pool").get(key) {
+        match self
+            .idle
+            .lock()
+            .expect("no thread panics holding the pool")
+            .get(key)
+        {
             Some(connections) => connections.len(),
             None => 0,
         }
@@ -623,7 +652,8 @@ impl Pool {
 
     /// End every idle connection by the desk's rule.
     pub fn close_all(&self) -> Result<(), Shut> {
-        let idle = std::mem::take(&mut *self.idle.lock().expect("no thread panics holding the pool"));
+        let idle =
+            std::mem::take(&mut *self.idle.lock().expect("no thread panics holding the pool"));
         for connection in idle.into_values().flatten() {
             connection.close()?;
         }

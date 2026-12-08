@@ -154,12 +154,14 @@ pub fn validate_exact_decimal(raw: &str, field: &'static str) -> Result<(), Refu
 
 /// Build the tree of an HTTP request, the act a sent request is and the `request` of the
 /// exchange its reply completes:
-/// `{ record: Number, method: Text, path: Array<Text>, query: Object<Text>, body?: Node }`.
+/// `{ record: Number, method: Text, path: Array<Text>, query: Object<Array<Text>>, body?: Node }`.
 /// `record` is the tape's record number of the request's first sent part, as a decimal numeral
 /// with no padding (a reply that states no identifier of its own is keyed by the request it
-/// answers); `path` holds each percent-decoded non-empty path segment; `query` holds every
-/// parameter as written, so a repeated query key is held twice and detected by `exact::tree`;
-/// `body` is there iff the request has a body, read by its channel's sent description.
+/// answers); `path` holds each percent-decoded non-empty path segment; `query` holds each key
+/// once, with every value it was given in the order they came, since a parameter a document
+/// states as a list is written as its key repeated (OpenAPI's form style, exploded) and a key held
+/// twice is no message a row describes; `body` is there iff the request has a body, read by its
+/// channel's sent description.
 pub fn http_request_node(
     record: u64,
     method: &str,
@@ -178,12 +180,20 @@ pub fn http_request_node(
         let decoded = crate::percent_decode(seg)?;
         path_items.push(node_text(decoded.as_bytes()));
     }
-    let mut query_members = Vec::new();
+    let mut grouped: Vec<(String, Vec<Node>)> = Vec::new();
     if let Some(q) = raw_query {
         for (k, v) in crate::parse_query(q)? {
-            query_members.push(member(k.as_bytes(), node_text(v.as_bytes())));
+            let value = node_text(v.as_bytes());
+            match grouped.iter_mut().find(|(key, _)| *key == k) {
+                Some((_, values)) => values.push(value),
+                None => grouped.push((k, vec![value])),
+            }
         }
     }
+    let query_members: Vec<Member> = grouped
+        .into_iter()
+        .map(|(k, values)| member(k.as_bytes(), Node::Array { items: values }))
+        .collect();
     let mut req_members = vec![
         member(b"record", node_num(record)),
         member(b"method", node_text(method.as_bytes())),
@@ -209,7 +219,8 @@ pub fn http_request_node(
 /// - `request`: [`http_request_node`].
 /// - `status`: numeric HTTP status code.
 /// - `headers`: lowercased response headers object.
-/// - `body`: projected response body tree.
+/// - `body`: projected response body tree, there iff the response has content: a response
+///   whose body is empty has none (RFC 9110 section 6.4), and no grammar is asked to read it.
 pub fn http_exchange_node(
     record: u64,
     method: &str,
@@ -217,7 +228,7 @@ pub fn http_exchange_node(
     request_body: Option<Node>,
     status: u16,
     headers: &[(String, String)],
-    body: Node,
+    body: Option<Node>,
 ) -> Result<Node, Refusal> {
     let request = http_request_node(record, method, target, request_body)?;
     let mut grouped: Vec<(String, Vec<&str>)> = Vec::new();
@@ -240,19 +251,20 @@ pub fn http_exchange_node(
         header_members.push(member(k.as_bytes(), value));
     }
 
-    Ok(Node::Object {
-        members: vec![
-            member(b"request", request),
-            member(b"status", node_num(status)),
-            member(
-                b"headers",
-                Node::Object {
-                    members: header_members,
-                },
-            ),
-            member(b"body", body),
-        ],
-    })
+    let mut members = vec![
+        member(b"request", request),
+        member(b"status", node_num(status)),
+        member(
+            b"headers",
+            Node::Object {
+                members: header_members,
+            },
+        ),
+    ];
+    if let Some(body) = body {
+        members.push(member(b"body", body));
+    }
+    Ok(Node::Object { members })
 }
 
 /// Build an owned [`Node`] representing an HTTP response (`status`, `headers`, `body`).
@@ -310,7 +322,10 @@ pub(crate) enum JsonEvent {
     Text(String),
     /// A number token as written, and whether it is an integer: the grammar's `int` with no
     /// `frac` and no `exp` part.
-    Number { raw: String, integer: bool },
+    Number {
+        raw: String,
+        integer: bool,
+    },
     Flag(bool),
     Null,
     Close,

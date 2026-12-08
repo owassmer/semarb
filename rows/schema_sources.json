@@ -1008,336 +1008,6 @@
       }
     },
     {
-      "grammar": "kalshi/trade-api/v2",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "kalshi.rest.market_catalog"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "kalshi",
-        "channel": "kalshi/trade-api/v2/markets"
-      },
-      "party": {
-        "registry": "party",
-        "code": "kalshi"
-      }
-    },
-    {
-      "grammar": "kalshi/trade-api/v2",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "kalshi.rest.events_catalog"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "kalshi",
-        "channel": "kalshi/trade-api/v2/events"
-      },
-      "party": {
-        "registry": "party",
-        "code": "kalshi"
-      }
-    },
-    {
-      "grammar": "kalshi/trade-api/v2",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "kalshi.rest.series_catalog"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "kalshi",
-        "channel": "kalshi/trade-api/v2/series"
-      },
-      "party": {
-        "registry": "party",
-        "code": "kalshi"
-      }
-    },
-    {
-      "grammar": "kalshi/trade-api/v2",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "kalshi.rest.portfolio_balance"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "kalshi",
-        "channel": "kalshi/trade-api/v2/portfolio/balance"
-      },
-      "party": {
-        "registry": "party",
-        "code": "kalshi"
-      }
-    },
-    {
-      "grammar": "kalshi/trade-api/v2",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "kalshi.rest.portfolio_orders"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "kalshi",
-        "channel": "kalshi/trade-api/v2/portfolio/orders"
-      },
-      "party": {
-        "registry": "party",
-        "code": "kalshi"
-      }
-    },
-    {
-      "grammar": "kalshi/trade-api/v2",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "kalshi.rest.portfolio_fills"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "kalshi",
-        "channel": "kalshi/trade-api/v2/portfolio/fills"
-      },
-      "party": {
-        "registry": "party",
-        "code": "kalshi"
-      }
-    },
-    {
-      "grammar": "kalshi/trade-api/v2",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "kalshi.rest.portfolio_positions"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "kalshi",
-        "channel": "kalshi/trade-api/v2/portfolio/positions"
-      },
-      "party": {
-        "registry": "party",
-        "code": "kalshi"
-      }
-    },
-    {
-      "grammar": "kalshi/trade-api/v2",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "kalshi.rest.portfolio_settlements"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "kalshi",
-        "channel": "kalshi/trade-api/v2/portfolio/settlements"
-      },
-      "party": {
-        "registry": "party",
-        "code": "kalshi"
-      }
-    },
-    {
-      "grammar": "kalshi/trade-api/v2",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "201"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "kalshi.rest.create_order_v2_ack"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "kalshi",
-        "channel": "kalshi/trade-api/v2/portfolio/events/orders"
-      },
-      "party": {
-        "registry": "party",
-        "code": "kalshi"
-      }
-    },
-    {
-      "grammar": "kalshi/trade-api/v2",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "kalshi.rest.cancel_order_v2_ack"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "kalshi",
-        "channel": "kalshi/trade-api/v2/portfolio/events/orders/{order_id}"
-      },
-      "party": {
-        "registry": "party",
-        "code": "kalshi"
-      }
-    },
-    {
       "grammar": "polymarket-us/v1/ws/markets",
       "httpExchange": false,
       "telling": {
@@ -1459,280 +1129,6 @@
         "kind": "received",
         "origin": "polymarket-us",
         "channel": "polymarket-us/v1/ws/private"
-      },
-      "party": {
-        "registry": "party",
-        "code": "polymarket-us"
-      }
-    },
-    {
-      "grammar": "polymarket-us/v1/rest",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "pmus.rest.markets_catalog"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "polymarket-us",
-        "channel": "pmus/v1/markets"
-      },
-      "party": {
-        "registry": "party",
-        "code": "polymarket-us"
-      }
-    },
-    {
-      "grammar": "polymarket-us/v1/rest",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "pmus.rest.market_slug_lifecycle"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "polymarket-us",
-        "channel": "pmus/v1/market/slug/{slug}"
-      },
-      "party": {
-        "registry": "party",
-        "code": "polymarket-us"
-      }
-    },
-    {
-      "grammar": "polymarket-us/v1/rest",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "pmus.rest.market_settlement_published"
-            }
-          },
-          {
-            "token": {
-              "kind": "number",
-              "value": "404"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "pmus.rest.market_settlement_absent"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "polymarket-us",
-        "channel": "pmus/v1/markets/{slug}/settlement"
-      },
-      "party": {
-        "registry": "party",
-        "code": "polymarket-us"
-      }
-    },
-    {
-      "grammar": "polymarket-us/v1/rest",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "pmus.rest.account_balances"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "polymarket-us",
-        "channel": "pmus/v1/account/balances"
-      },
-      "party": {
-        "registry": "party",
-        "code": "polymarket-us"
-      }
-    },
-    {
-      "grammar": "polymarket-us/v1/rest",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "pmus.rest.orders_open"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "polymarket-us",
-        "channel": "pmus/v1/orders/open"
-      },
-      "party": {
-        "registry": "party",
-        "code": "polymarket-us"
-      }
-    },
-    {
-      "grammar": "polymarket-us/v1/rest",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "pmus.rest.create_order_ack"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "polymarket-us",
-        "channel": "pmus/v1/orders"
-      },
-      "party": {
-        "registry": "party",
-        "code": "polymarket-us"
-      }
-    },
-    {
-      "grammar": "polymarket-us/v1/rest",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "pmus.rest.portfolio_positions"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "polymarket-us",
-        "channel": "pmus/v1/portfolio/positions"
-      },
-      "party": {
-        "registry": "party",
-        "code": "polymarket-us"
-      }
-    },
-    {
-      "grammar": "polymarket-us/v1/rest",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "pmus.rest.portfolio_activities"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "polymarket-us",
-        "channel": "pmus/v1/portfolio/activities"
       },
       "party": {
         "registry": "party",
@@ -1869,200 +1265,6 @@
         "kind": "received",
         "origin": "coinbase",
         "channel": "coinbase/advanced-trade/ws/user"
-      },
-      "party": {
-        "registry": "party",
-        "code": "coinbase"
-      }
-    },
-    {
-      "grammar": "coinbase/api/v3/brokerage",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "byToken",
-              "path": [
-                {
-                  "key": "body"
-                },
-                {
-                  "key": "product_type"
-                }
-              ],
-              "kinds": [
-                {
-                  "token": {
-                    "kind": "text",
-                    "value": "SPOT"
-                  },
-                  "telling": {
-                    "kind": "row",
-                    "row": "coinbase.rest.product_spot"
-                  }
-                },
-                {
-                  "token": {
-                    "kind": "text",
-                    "value": "FUTURE"
-                  },
-                  "telling": {
-                    "kind": "row",
-                    "row": "coinbase.rest.product_cde_future"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "coinbase",
-        "channel": "coinbase/api/v3/brokerage/market/products/{product_id}"
-      },
-      "party": {
-        "registry": "party",
-        "code": "coinbase"
-      }
-    },
-    {
-      "grammar": "coinbase/api/v3/brokerage",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "coinbase.rest.accounts"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "coinbase",
-        "channel": "coinbase/api/v3/brokerage/accounts"
-      },
-      "party": {
-        "registry": "party",
-        "code": "coinbase"
-      }
-    },
-    {
-      "grammar": "coinbase/api/v3/brokerage",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "coinbase.rest.transaction_summary"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "coinbase",
-        "channel": "coinbase/api/v3/brokerage/transaction_summary"
-      },
-      "party": {
-        "registry": "party",
-        "code": "coinbase"
-      }
-    },
-    {
-      "grammar": "coinbase/api/v3/brokerage",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "coinbase.rest.cfm_balance_summary"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "coinbase",
-        "channel": "coinbase/api/v3/brokerage/cfm/balance_summary"
-      },
-      "party": {
-        "registry": "party",
-        "code": "coinbase"
-      }
-    },
-    {
-      "grammar": "coinbase/api/v3/brokerage",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "coinbase.rest.cfm_positions"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "coinbase",
-        "channel": "coinbase/api/v3/brokerage/cfm/positions"
       },
       "party": {
         "registry": "party",
@@ -2422,39 +1624,6 @@
       }
     },
     {
-      "grammar": "nws/api",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "nws.api.station_observation"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "nws",
-        "channel": "nws/api/stations/{station_id}/observations/latest"
-      },
-      "party": {
-        "registry": "party",
-        "code": "nws"
-      }
-    },
-    {
       "grammar": "sec/edgar",
       "httpExchange": true,
       "telling": {
@@ -2480,7 +1649,7 @@
       "flow": {
         "kind": "received",
         "origin": "sec_edgar",
-        "channel": "sec/edgar/xbrl/companyconcept/{cik}/{taxonomy}/{tag}"
+        "channel": "data.sec.gov/api/xbrl/companyconcept/{cik}/{taxonomy}/{tag}"
       },
       "party": {
         "registry": "party",
@@ -2532,7 +1701,7 @@
       "flow": {
         "kind": "received",
         "origin": "bls",
-        "channel": "bls/api_v2/timeseries/data/{series_id}"
+        "channel": "api.bls.gov/publicAPI/v2/timeseries/data/{series_id}"
       },
       "party": {
         "registry": "party",
@@ -2565,7 +1734,7 @@
       "flow": {
         "kind": "received",
         "origin": "pyth",
-        "channel": "pyth/hermes/v2/price_feeds"
+        "channel": "hermes.pyth.network/v2/price_feeds"
       },
       "party": {
         "registry": "party",
@@ -2598,44 +1767,11 @@
       "flow": {
         "kind": "received",
         "origin": "chainlink",
-        "channel": "chainlink/streams/v3/reports"
+        "channel": "api.dataengine.chain.link/api/v1/reports"
       },
       "party": {
         "registry": "party",
         "code": "chainlink"
-      }
-    },
-    {
-      "grammar": "coinbase/api/v3/brokerage",
-      "httpExchange": true,
-      "telling": {
-        "kind": "byToken",
-        "path": [
-          {
-            "key": "status"
-          }
-        ],
-        "kinds": [
-          {
-            "token": {
-              "kind": "number",
-              "value": "200"
-            },
-            "telling": {
-              "kind": "row",
-              "row": "coinbase.rest.public_products"
-            }
-          }
-        ]
-      },
-      "flow": {
-        "kind": "received",
-        "origin": "coinbase",
-        "channel": "coinbase/api/v3/brokerage/market/products"
-      },
-      "party": {
-        "registry": "party",
-        "code": "coinbase"
       }
     },
     {
@@ -2664,7 +1800,7 @@
       "flow": {
         "kind": "received",
         "origin": "forecastex",
-        "channel": "forecastex/public-s3"
+        "channel": "forecastex-public-data.s3.amazonaws.com"
       },
       "party": {
         "registry": "party",
@@ -3907,543 +3043,6 @@
       ]
     },
     {
-      "rowId": "kalshi.rest.market_catalog",
-      "origin": "kalshi",
-      "channels": [
-        "kalshi/trade-api/v2/markets"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "kalshi_rest_get_markets",
-        "openapi_path": "/markets",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {
-        "body.markets.*.created_time": "rfc3339",
-        "body.markets.*.close_time": "rfc3339"
-      },
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_rest_get_markets"
-            },
-            "digest": "64c9f1b97bf8783b93dd4d18c9709236c6ab4c8ea2c505a65c15115bf54bb6f9"
-          },
-          "span": {
-            "start": 178,
-            "stop": 816
-          }
-        },
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_fee_rounding"
-            },
-            "digest": "de3dc0453cfe2ff17b4694211464fa98b7d1f00ec64e4f1797c3ee05f0ea87ce"
-          },
-          "span": {
-            "start": 178,
-            "stop": 870
-          }
-        }
-      ],
-      "fixtures": [
-        "kalshi/rest_market_catalog",
-        "kalshi/catalog/rest_market_binary_strike"
-      ]
-    },
-    {
-      "rowId": "kalshi.rest.events_catalog",
-      "origin": "kalshi",
-      "channels": [
-        "kalshi/trade-api/v2/events"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "kalshi_rest_get_events",
-        "openapi_path": "/events",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {
-        "body.events.*.last_updated_ts": "rfc3339"
-      },
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_rest_get_events"
-            },
-            "digest": "ae2e5c48aa60ea58fcbc0f1cf588d1492737df8ae7560b950e331f5184d0d091"
-          },
-          "span": {
-            "start": 180,
-            "stop": 680
-          }
-        }
-      ],
-      "fixtures": [
-        "kalshi/catalog/rest_events_list"
-      ]
-    },
-    {
-      "rowId": "kalshi.rest.series_catalog",
-      "origin": "kalshi",
-      "channels": [
-        "kalshi/trade-api/v2/series"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "kalshi_rest_get_series",
-        "openapi_path": "/series",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {
-        "body.series.*.last_updated_ts": "rfc3339"
-      },
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_rest_get_series"
-            },
-            "digest": "cd8519bdfab27cb5f653a696c635ebf7f040340d8e104c1bba16bbed95fc9ce6"
-          },
-          "span": {
-            "start": 180,
-            "stop": 680
-          }
-        }
-      ],
-      "fixtures": [
-        "kalshi/catalog/rest_series_list"
-      ]
-    },
-    {
-      "rowId": "kalshi.rest.portfolio_balance",
-      "origin": "kalshi",
-      "channels": [
-        "kalshi/trade-api/v2/portfolio/balance"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "kalshi_rest_get_balance",
-        "openapi_path": "/portfolio/balance",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {},
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_rest_get_balance"
-            },
-            "digest": "fa02669178986e2d3769c0c597db2ccb8dc497cc70b82b92952ab63f6b3ed9bb"
-          },
-          "span": {
-            "start": 180,
-            "stop": 680
-          }
-        }
-      ],
-      "fixtures": [
-        "kalshi/account/rest_portfolio_balance"
-      ]
-    },
-    {
-      "rowId": "kalshi.rest.portfolio_orders",
-      "origin": "kalshi",
-      "channels": [
-        "kalshi/trade-api/v2/portfolio/orders"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "kalshi_rest_get_orders",
-        "openapi_path": "/portfolio/orders",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {
-        "body.orders.*.last_update_time": "rfc3339"
-      },
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_rest_get_orders"
-            },
-            "digest": "bc261ab283cd5a4da91ee447667d5c4c12f61a1dac67b42e1ab0c80fa80354ba"
-          },
-          "span": {
-            "start": 180,
-            "stop": 680
-          }
-        }
-      ],
-      "fixtures": [
-        "kalshi/account/rest_portfolio_orders"
-      ]
-    },
-    {
-      "rowId": "kalshi.rest.portfolio_fills",
-      "origin": "kalshi",
-      "channels": [
-        "kalshi/trade-api/v2/portfolio/fills"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "kalshi_rest_get_fills",
-        "openapi_path": "/portfolio/fills",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {
-        "body.fills.*.created_time": "rfc3339"
-      },
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_rest_get_fills"
-            },
-            "digest": "fa4e329ec098d8fbd73b3f475cece2cb533113c8b2d5e93625bd4d77ac1516e3"
-          },
-          "span": {
-            "start": 180,
-            "stop": 680
-          }
-        }
-      ],
-      "fixtures": [
-        "kalshi/account/rest_portfolio_fills"
-      ]
-    },
-    {
-      "rowId": "kalshi.rest.portfolio_positions",
-      "origin": "kalshi",
-      "channels": [
-        "kalshi/trade-api/v2/portfolio/positions"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "kalshi_rest_get_positions",
-        "openapi_path": "/portfolio/positions",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {},
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_rest_get_positions"
-            },
-            "digest": "9fa83d9804c2d3255965c98ea3e0f53c4ba8a7755f80925e712588054fe30c8a"
-          },
-          "span": {
-            "start": 180,
-            "stop": 680
-          }
-        }
-      ],
-      "fixtures": [
-        "kalshi/account/rest_portfolio_positions"
-      ]
-    },
-    {
-      "rowId": "kalshi.rest.portfolio_settlements",
-      "origin": "kalshi",
-      "channels": [
-        "kalshi/trade-api/v2/portfolio/settlements"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "kalshi_rest_get_settlements",
-        "openapi_path": "/portfolio/settlements",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {
-        "body.settlements.*.settled_time": "rfc3339"
-      },
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_rest_get_settlements"
-            },
-            "digest": "8140d947572931a06bb430e02655a5b6bed85af65f2ae48553ba6090931b7cd0"
-          },
-          "span": {
-            "start": 180,
-            "stop": 680
-          }
-        }
-      ],
-      "fixtures": [
-        "kalshi/account/rest_portfolio_settlements"
-      ]
-    },
-    {
-      "rowId": "kalshi.rest.create_order_v2_ack",
-      "origin": "kalshi",
-      "channels": [
-        "kalshi/trade-api/v2/portfolio/events/orders"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "kalshi_rest_create_order_v2",
-        "openapi_path": "/portfolio/events/orders",
-        "method": "post",
-        "status": 201,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {},
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_rest_create_order_v2"
-            },
-            "digest": "5971c797b0ffaf00ac4a9e3d678d2bb19d1b8202e89a8050b99ab9e8c461f514"
-          },
-          "span": {
-            "start": 8727,
-            "stop": 9277
-          }
-        }
-      ],
-      "fixtures": [
-        "kalshi/account/rest_create_order_v2_ack"
-      ]
-    },
-    {
-      "rowId": "kalshi.rest.cancel_order_v2_ack",
-      "origin": "kalshi",
-      "channels": [
-        "kalshi/trade-api/v2/portfolio/events/orders/{order_id}"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "kalshi_rest_cancel_order_v2",
-        "openapi_path": "/portfolio/events/orders/{order_id}",
-        "method": "delete",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {},
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "kalshi_rest_cancel_order_v2"
-            },
-            "digest": "292e394b904de173215c2cefee407f3606c3e7d9072cdddf073a990dd56415c1"
-          },
-          "span": {
-            "start": 5418,
-            "stop": 5968
-          }
-        }
-      ],
-      "fixtures": [
-        "kalshi/account/rest_cancel_order_v2_ack"
-      ]
-    },
-    {
       "rowId": "pmus.ws_markets.book_and_stats",
       "origin": "polymarket-us",
       "channels": [
@@ -4866,463 +3465,6 @@
       ]
     },
     {
-      "rowId": "pmus.rest.markets_catalog",
-      "origin": "polymarket-us",
-      "channels": [
-        "pmus/v1/markets"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "pmus_markets_openapi",
-        "openapi_path": "/v1/markets",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {
-        "body.markets.*.createdAt": "rfc3339"
-      },
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_markets_openapi"
-            },
-            "digest": "20b06223b277d5cd5b88e6d63aec4848a747bfde5fd35d2d3556b33c39891c54"
-          },
-          "span": {
-            "start": 2867,
-            "stop": 3367
-          }
-        }
-      ],
-      "fixtures": [
-        "polymarket-us/catalog/rest_markets_list"
-      ]
-    },
-    {
-      "rowId": "pmus.rest.market_slug_lifecycle",
-      "origin": "polymarket-us",
-      "channels": [
-        "pmus/v1/market/slug/{slug}"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "pmus_markets_openapi",
-        "openapi_path": "/v1/market/slug/{slug}",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {
-        "body.market.updatedAt": "rfc3339"
-      },
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_markets_openapi"
-            },
-            "digest": "20b06223b277d5cd5b88e6d63aec4848a747bfde5fd35d2d3556b33c39891c54"
-          },
-          "span": {
-            "start": 37766,
-            "stop": 38536
-          }
-        }
-      ],
-      "fixtures": [
-        "polymarket-us/rest_market_slug_open",
-        "polymarket-us/rest_market_slug_resolved"
-      ]
-    },
-    {
-      "rowId": "pmus.rest.market_settlement_published",
-      "origin": "polymarket-us",
-      "channels": [
-        "pmus/v1/markets/{slug}/settlement"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "pmus_markets_openapi",
-        "openapi_path": "/v1/markets/{slug}/settlement",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {},
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_markets_openapi"
-            },
-            "digest": "20b06223b277d5cd5b88e6d63aec4848a747bfde5fd35d2d3556b33c39891c54"
-          },
-          "span": {
-            "start": 24715,
-            "stop": 25148
-          }
-        },
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_get_settlement"
-            },
-            "digest": "8cce0465acabdb04117957441e46f2a57c846751a425c6e955c4d5c91bfa03cd"
-          },
-          "span": {
-            "start": 198,
-            "stop": 675
-          }
-        }
-      ],
-      "fixtures": [
-        "polymarket-us/rest_settlement_fractional",
-        "polymarket-us/rest_settlement_resolved"
-      ]
-    },
-    {
-      "rowId": "pmus.rest.market_settlement_absent",
-      "origin": "polymarket-us",
-      "channels": [
-        "pmus/v1/markets/{slug}/settlement"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "pmus_markets_openapi",
-        "openapi_path": "/v1/markets/{slug}/settlement",
-        "method": "get",
-        "status": 404,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {},
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_markets_openapi"
-            },
-            "digest": "20b06223b277d5cd5b88e6d63aec4848a747bfde5fd35d2d3556b33c39891c54"
-          },
-          "span": {
-            "start": 24715,
-            "stop": 25148
-          }
-        }
-      ],
-      "fixtures": [
-        "polymarket-us/rest_settlement_unsettled_404"
-      ]
-    },
-    {
-      "rowId": "pmus.rest.account_balances",
-      "origin": "polymarket-us",
-      "channels": [
-        "pmus/v1/account/balances"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "pmus_portfolio_openapi",
-        "openapi_path": "/v1/account/balances",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {},
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_portfolio_openapi"
-            },
-            "digest": "b4589054a412dfd634a31b3ba2a6f347c5eef8b18ec28787735f795e1de50baa"
-          },
-          "span": {
-            "start": 5827,
-            "stop": 6327
-          }
-        }
-      ],
-      "fixtures": [
-        "polymarket-us/account/rest_account_balances"
-      ]
-    },
-    {
-      "rowId": "pmus.rest.orders_open",
-      "origin": "polymarket-us",
-      "channels": [
-        "pmus/v1/orders/open"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "pmus_orders_openapi",
-        "openapi_path": "/v1/orders/open",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {},
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_orders_openapi"
-            },
-            "digest": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007"
-          },
-          "span": {
-            "start": 1659,
-            "stop": 2159
-          }
-        }
-      ],
-      "fixtures": [
-        "polymarket-us/account/rest_orders_open"
-      ]
-    },
-    {
-      "rowId": "pmus.rest.create_order_ack",
-      "origin": "polymarket-us",
-      "channels": [
-        "pmus/v1/orders"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "pmus_orders_openapi",
-        "openapi_path": "/v1/orders",
-        "method": "post",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {},
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_orders_openapi"
-            },
-            "digest": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007"
-          },
-          "span": {
-            "start": 35877,
-            "stop": 36377
-          }
-        }
-      ],
-      "fixtures": [
-        "polymarket-us/account/rest_create_order_ack"
-      ]
-    },
-    {
-      "rowId": "pmus.rest.portfolio_positions",
-      "origin": "polymarket-us",
-      "channels": [
-        "pmus/v1/portfolio/positions"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "pmus_portfolio_openapi",
-        "openapi_path": "/v1/portfolio/positions",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {},
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_portfolio_openapi"
-            },
-            "digest": "b4589054a412dfd634a31b3ba2a6f347c5eef8b18ec28787735f795e1de50baa"
-          },
-          "span": {
-            "start": 549,
-            "stop": 1049
-          }
-        }
-      ],
-      "fixtures": [
-        "polymarket-us/account/rest_portfolio_positions"
-      ]
-    },
-    {
-      "rowId": "pmus.rest.portfolio_activities",
-      "origin": "polymarket-us",
-      "channels": [
-        "pmus/v1/portfolio/activities"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "pmus_portfolio_openapi",
-        "openapi_path": "/v1/portfolio/activities",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {
-        "body.activities.*.accountBalanceChange.updateTime": "rfc3339",
-        "body.activities.*.trade.aggressorExecution.transactTime": "rfc3339"
-      },
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "pmus_portfolio_openapi"
-            },
-            "digest": "b4589054a412dfd634a31b3ba2a6f347c5eef8b18ec28787735f795e1de50baa"
-          },
-          "span": {
-            "start": 2458,
-            "stop": 2958
-          }
-        }
-      ],
-      "fixtures": [
-        "polymarket-us/account/rest_portfolio_activities"
-      ]
-    },
-    {
       "rowId": "coinbase.ws.subscriptions_ack",
       "origin": "coinbase",
       "channels": [
@@ -5647,332 +3789,6 @@
       ],
       "fixtures": [
         "coinbase/account/ws_futures_balance_summary"
-      ]
-    },
-    {
-      "rowId": "coinbase.rest.product_spot",
-      "origin": "coinbase",
-      "channels": [
-        "coinbase/api/v3/brokerage/market/products/{product_id}"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "coinbase_rest_get_public_product",
-        "openapi_path": "/api/v3/brokerage/market/products/{product_id}",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {},
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "coinbase_rest_spot_products_sample"
-            },
-            "digest": "194a8989b2cdc475fdab44ce71348cec27bd30c661de8363fb4ca570b59d2fd5"
-          },
-          "span": {
-            "start": 558,
-            "stop": 1058
-          }
-        }
-      ],
-      "fixtures": [
-        "coinbase/rest_product_spot"
-      ]
-    },
-    {
-      "rowId": "coinbase.rest.product_cde_future",
-      "origin": "coinbase",
-      "channels": [
-        "coinbase/api/v3/brokerage/market/products/{product_id}"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "coinbase_rest_get_public_product",
-        "openapi_path": "/api/v3/brokerage/market/products/{product_id}",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {},
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "coinbase_rest_future_products"
-            },
-            "digest": "0d01c7258d9488bb038e88ec2e5fa33787e2275f024509fd6212117b578a0ae2"
-          },
-          "span": {
-            "start": 1471,
-            "stop": 2171
-          }
-        }
-      ],
-      "fixtures": [
-        "coinbase/rest_product_cde_future"
-      ]
-    },
-    {
-      "rowId": "coinbase.rest.accounts",
-      "origin": "coinbase",
-      "channels": [
-        "coinbase/api/v3/brokerage/accounts"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "coinbase_rest_accounts",
-        "openapi_path": "/api/v3/brokerage/accounts",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {
-        "body.accounts.*.updated_at": "rfc3339"
-      },
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "coinbase_rest_accounts"
-            },
-            "digest": "b201f4c66a86b4760d900cb72c03bbe9ff4a047719214d13f5425f661e249539"
-          },
-          "span": {
-            "start": 186,
-            "stop": 686
-          }
-        }
-      ],
-      "fixtures": [
-        "coinbase/account/rest_accounts"
-      ]
-    },
-    {
-      "rowId": "coinbase.rest.transaction_summary",
-      "origin": "coinbase",
-      "channels": [
-        "coinbase/api/v3/brokerage/transaction_summary"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "coinbase_rest_tx_summary",
-        "openapi_path": "/api/v3/brokerage/transaction_summary",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {},
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "coinbase_rest_tx_summary"
-            },
-            "digest": "2c819c6cecfa52e983e7ca968e0682129f1261de17526bd7e0d80db3322f1cd7"
-          },
-          "span": {
-            "start": 186,
-            "stop": 686
-          }
-        }
-      ],
-      "fixtures": [
-        "coinbase/account/rest_transaction_summary"
-      ]
-    },
-    {
-      "rowId": "coinbase.rest.cfm_balance_summary",
-      "origin": "coinbase",
-      "channels": [
-        "coinbase/api/v3/brokerage/cfm/balance_summary"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "coinbase_rest_cfm_balance",
-        "openapi_path": "/api/v3/brokerage/cfm/balance_summary",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {},
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "coinbase_rest_cfm_balance"
-            },
-            "digest": "884bd8d99ae4c3e48e7bade2d5881545aa6dd440d5d729866c688a1cd12a049f"
-          },
-          "span": {
-            "start": 2278,
-            "stop": 2828
-          }
-        }
-      ],
-      "fixtures": [
-        "coinbase/account/rest_cfm_balance_summary"
-      ]
-    },
-    {
-      "rowId": "coinbase.rest.cfm_positions",
-      "origin": "coinbase",
-      "channels": [
-        "coinbase/api/v3/brokerage/cfm/positions"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "coinbase_rest_cfm_positions",
-        "openapi_path": "/api/v3/brokerage/cfm/positions",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {},
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "coinbase_rest_cfm_positions"
-            },
-            "digest": "7d32640578b840fe36954987aebdd12dd27f60a043be2fb846d4980e7e692c77"
-          },
-          "span": {
-            "start": 574,
-            "stop": 1074
-          }
-        }
-      ],
-      "fixtures": [
-        "coinbase/account/rest_cfm_positions"
       ]
     },
     {
@@ -6751,89 +4567,16 @@
       ]
     },
     {
-      "rowId": "nws.api.station_observation",
-      "origin": "nws",
-      "channels": [
-        "nws/api/stations/{station_id}/observations/latest"
-      ],
-      "schema": {
-        "source": "openapi",
-        "doc_key": "nws_api_openapi",
-        "openapi_path": "/stations/{stationId}/observations/latest",
-        "method": "get",
-        "status": 200,
-        "wrap_http_exchange": true,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
-      },
-      "additional": {
-        "kind": "absent"
-      },
-      "slicedDateTimes": {
-        "body.properties.timestamp": "rfc3339"
-      },
-      "passages": [
-        {
-          "version": {
-            "source": {
-              "registry": "source",
-              "code": "nws_api_openapi"
-            },
-            "digest": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35"
-          },
-          "span": {
-            "start": 17702,
-            "stop": 18202
-          }
-        }
-      ],
-      "fixtures": [
-        "sources/nws_knyc_observation"
-      ]
-    },
-    {
       "rowId": "sec.edgar.company_concept",
       "origin": "sec_edgar",
       "channels": [
-        "sec/edgar/xbrl/companyconcept/{cik}/{taxonomy}/{tag}"
+        "data.sec.gov/api/xbrl/companyconcept/{cik}/{taxonomy}/{tag}"
       ],
       "schema": {
         "source": "wire_schema",
         "wire_key": "sec_edgar_company_concept",
         "wrap_http_exchange": true,
-        "status": 200,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "status": 200
       },
       "additional": {
         "kind": "absent"
@@ -6862,30 +4605,13 @@
       "rowId": "bls.api_v2.timeseries_data",
       "origin": "bls",
       "channels": [
-        "bls/api_v2/timeseries/data/{series_id}"
+        "api.bls.gov/publicAPI/v2/timeseries/data/{series_id}"
       ],
       "schema": {
         "source": "wire_schema",
         "wire_key": "bls_api_v2_timeseries_data",
         "wrap_http_exchange": true,
-        "status": 200,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "status": 200
       },
       "additional": {
         "kind": "absent"
@@ -6914,21 +4640,13 @@
       "rowId": "pyth.hermes_v2.price_feed_meta",
       "origin": "pyth",
       "channels": [
-        "pyth/hermes/v2/price_feeds"
+        "hermes.pyth.network/v2/price_feeds"
       ],
       "schema": {
         "source": "wire_schema",
         "wire_key": "pyth_hermes_price_feed_meta",
         "wrap_http_exchange": true,
-        "status": 200,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "status": 200
       },
       "additional": {
         "kind": "absent"
@@ -6957,24 +4675,13 @@
       "rowId": "chainlink.streams_v3.report",
       "origin": "chainlink",
       "channels": [
-        "chainlink/streams/v3/reports"
+        "api.dataengine.chain.link/api/v1/reports"
       ],
       "schema": {
         "source": "wire_schema",
         "wire_key": "chainlink_streams_v3_report",
         "wrap_http_exchange": true,
-        "status": 200,
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ]
+        "status": 200
       },
       "additional": {
         "kind": "absent"
@@ -7004,44 +4711,7 @@
         "kind": "absent"
       },
       "channels": [
-        "coinbase/api/v3/brokerage/market/products"
-      ],
-      "fixtures": [],
-      "origin": "coinbase",
-      "rowId": "coinbase.rest.public_products",
-      "schema": {
-        "doc_key": "coinbase_rest_list_public_products",
-        "http_path_segments": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          },
-          {
-            "type": "string"
-          }
-        ],
-        "method": "get",
-        "openapi_path": "/api/v3/brokerage/market/products",
-        "source": "openapi",
-        "status": 200,
-        "wrap_http_exchange": true
-      },
-      "slicedDateTimes": {}
-    },
-    {
-      "additional": {
-        "kind": "absent"
-      },
-      "channels": [
-        "forecastex/public-s3"
+        "forecastex-public-data.s3.amazonaws.com"
       ],
       "fixtures": [],
       "origin": "aws",
@@ -7050,10 +4720,311 @@
         "source": "wire_schema",
         "wire_key": "aws_s3_list_objects_v2",
         "wrap_http_exchange": true,
-        "http_path_segments": [],
         "status": 200
       },
       "slicedDateTimes": {}
+    }
+  ],
+  "apis": [
+    {
+      "origin": "kalshi",
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "accept": [
+        "application/json"
+      ],
+      "slicedDateTimes": [
+        {
+          "path": "created_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "close_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "markets.*.created_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "markets.*.close_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "orders.*.last_update_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "fills.*.created_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "settlements.*.settled_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "series.*.last_updated_ts",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "events.*.last_updated_ts",
+          "grammar": "rfc3339"
+        }
+      ],
+      "documents": [
+        "kalshi_rest_get_markets",
+        "kalshi_rest_get_events",
+        "kalshi_rest_get_series",
+        "kalshi_rest_get_balance",
+        "kalshi_rest_get_orders",
+        "kalshi_rest_get_fills",
+        "kalshi_rest_get_positions",
+        "kalshi_rest_get_settlements",
+        "kalshi_rest_create_order_v2",
+        "kalshi_rest_cancel_order_v2",
+        "kalshi_rest_amend_order_v2"
+      ]
+    },
+    {
+      "origin": "polymarket-us",
+      "party": {
+        "registry": "party",
+        "code": "polymarket-us"
+      },
+      "grammar": "polymarket-us/v1/rest",
+      "accept": [
+        "application/json"
+      ],
+      "slicedDateTimes": [
+        {
+          "path": "market.updatedAt",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "activities.*.accountBalanceChange.updateTime",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "activities.*.trade.aggressorExecution.transactTime",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "markets.*.createdAt",
+          "grammar": "rfc3339"
+        }
+      ],
+      "documents": [
+        "pmus_markets_openapi",
+        "pmus_portfolio_openapi",
+        "pmus_orders_openapi",
+        "pmus_orders_v2_openapi",
+        "pmus_accounts_openapi",
+        "pmus_settlement_openapi",
+        "pmus_get_settlement",
+        "pmus_rfqs_openapi",
+        "pmus_inst_rfqs_openapi"
+      ],
+      "superseded": [
+        {
+          "document": "pmus_market_slug_openapi",
+          "by": "pmus_markets_openapi",
+          "evidence": "The fixture polymarket-us/rest_market_slug_open, a reply of GET https://gateway.polymarket.us/v1/market/slug/{slug} captured 2026-12-07T03:21:06Z, carries status (MARKET_STATUS_OPEN) and bestBidQuote, which only pmus_markets_openapi (markets-schema.json) states, and no bestBid, which only pmus_market_slug_openapi (market-schema.json) states as a number. PMUS still served market-schema.json unchanged on 2026-12-08."
+        }
+      ],
+      "alsoServedAt": [
+        {
+          "document": "pmus_markets_openapi",
+          "server": "https://api.polymarket.us",
+          "operations": [
+            [
+              "get",
+              "/v1/markets"
+            ]
+          ],
+          "evidence": "The fixture polymarket-us/catalog/rest_markets_list: GET https://api.polymarket.us/v1/markets?limit=2, a live read-only capture of 2026-12-07T17:10:00Z, answered 200 with a page of markets, where pmus_markets_openapi (markets-schema.json) states gateway.polymarket.us as its only server."
+        }
+      ]
+    },
+    {
+      "origin": "coinbase",
+      "party": {
+        "registry": "party",
+        "code": "coinbase"
+      },
+      "grammar": "coinbase/api/v3/brokerage",
+      "accept": [
+        "application/json"
+      ],
+      "slicedDateTimes": [
+        {
+          "path": "accounts.*.updated_at",
+          "grammar": "rfc3339"
+        }
+      ],
+      "documents": [
+        "coinbase_rest_list_public_products",
+        "coinbase_rest_get_public_product",
+        "coinbase_rest_accounts",
+        "coinbase_rest_tx_summary",
+        "coinbase_rest_cfm_balance",
+        "coinbase_rest_cfm_positions",
+        "coinbase_rest_list_fills",
+        "coinbase_rest_margin_window",
+        "coinbase_rest_create_order",
+        "coinbase_rest_cancel_order",
+        "coinbase_rest_edit_order",
+        "coinbase_rest_preview_orders"
+      ]
+    },
+    {
+      "origin": "nws",
+      "party": {
+        "registry": "party",
+        "code": "nws"
+      },
+      "grammar": "nws/api",
+      "accept": [
+        "application/geo+json",
+        "application/problem+json"
+      ],
+      "slicedDateTimes": [
+        {
+          "path": "properties.timestamp",
+          "grammar": "rfc3339"
+        }
+      ],
+      "documents": [
+        "nws_api_openapi"
+      ]
+    },
+    {
+      "origin": "pyth",
+      "party": {
+        "registry": "party",
+        "code": "pyth"
+      },
+      "grammar": "pyth/hermes",
+      "accept": [
+        "application/json"
+      ],
+      "slicedDateTimes": [],
+      "documents": [
+        "pyth_hermes_openapi"
+      ]
+    }
+  ],
+  "sent": [
+    {
+      "rowPrefix": "kalshi.ws_v2.command",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true",
+        "kalshi.predictions.sbe.v1",
+        "kalshi.predictions.sbe.v1;use_yes_price=true"
+      ],
+      "grammar": "kalshi/trade-api/ws/v2",
+      "asyncapi": {
+        "documents": [
+          "kalshi_ws_connection"
+        ],
+        "tellBy": [
+          "cmd"
+        ]
+      }
+    },
+    {
+      "rowPrefix": "coinbase.ws.subscribe",
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "grammar": "coinbase/advanced-trade/ws/public",
+      "asyncapi": {
+        "documents": [
+          "coinbase_ws_heartbeats",
+          "coinbase_ws_status",
+          "coinbase_ws_ticker",
+          "coinbase_ws_ticker_batch",
+          "coinbase_ws_level2",
+          "coinbase_ws_market_trades"
+        ],
+        "tellBy": []
+      }
+    },
+    {
+      "rowPrefix": "coinbase.ws_user.subscribe",
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/user"
+      ],
+      "grammar": "coinbase/advanced-trade/ws/user",
+      "asyncapi": {
+        "documents": [
+          "coinbase_ws_user",
+          "coinbase_ws_futures_balance"
+        ],
+        "tellBy": []
+      }
+    },
+    {
+      "rowPrefix": "pmus.ws_markets.request",
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/markets"
+      ],
+      "grammar": "polymarket-us/v1/ws/markets",
+      "wire": {
+        "keys": [
+          "pmus_ws_markets_subscribe"
+        ],
+        "tellBy": []
+      }
+    },
+    {
+      "rowPrefix": "pmus.ws_private.request",
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/private"
+      ],
+      "grammar": "polymarket-us/v1/ws/private",
+      "wire": {
+        "keys": [
+          "pmus_ws_private_subscribe"
+        ],
+        "tellBy": []
+      }
+    },
+    {
+      "rowPrefix": "ntp.v4.client",
+      "origin": "cloudflare_ntp",
+      "channels": [
+        "ntp/v4"
+      ],
+      "grammar": "ntp/v4",
+      "wire": {
+        "keys": [
+          "ntp_v4_client_datagram"
+        ],
+        "tellBy": []
+      }
+    },
+    {
+      "rowPrefix": "cme.ftp",
+      "origin": "cme",
+      "channels": [
+        "cmegroup/fprf-ftp"
+      ],
+      "grammar": "cmegroup/fprf-ftp",
+      "wire": {
+        "keys": [
+          "ftp_transfer_command"
+        ],
+        "tellBy": []
+      }
     }
   ]
 }

@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "channel": "coinbase/api/v3/brokerage/cfm/positions",
+  "channel": "api.coinbase.com/api/v3/brokerage/cfm/positions",
   "coordinate_basis": "Live Coinbase CFM/CDE US derivatives positions read-back",
   "encoding": "json",
   "fixture_id": "coinbase/account/rest_cfm_positions",

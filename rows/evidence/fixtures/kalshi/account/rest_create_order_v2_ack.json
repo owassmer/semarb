@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "channel": "kalshi/trade-api/v2/portfolio/events/orders",
+  "channel": "api.elections.kalshi.com/trade-api/v2/portfolio/events/orders",
   "coordinate_basis": "Kalshi V2 order create 201 ack carrying fill_count and remaining_count",
   "encoding": "json",
   "fixture_id": "kalshi/account/rest_create_order_v2_ack",

@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 115,
-  "total_bytes": 13220729,
+  "document_count": 118,
+  "total_bytes": 13790446,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -1384,6 +1384,42 @@
       "http_or_ftp_status": 200,
       "content_type": "text/markdown; charset=utf-8",
       "bytes": 30582
+    },
+    {
+      "doc_key": "chainlink_streams_interface_api",
+      "sha256": "1d98eb58e95cabbea1fc00e04199af1dda482921b10de92b5cbb569b8740bc93",
+      "file": "1d98eb58e95cabbea1fc00e04199af1dda482921b10de92b5cbb569b8740bc93.html",
+      "origin": "chainlink",
+      "issuer": "Chainlink Labs",
+      "url": "https://docs.chain.link/data-streams/reference/data-streams-api/interface-api",
+      "fetched_utc": "2026-12-08T18:23:16.918168+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html; charset=utf-8",
+      "bytes": 377396
+    },
+    {
+      "doc_key": "pyth_hermes_openapi",
+      "sha256": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+      "file": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481.json",
+      "origin": "pyth",
+      "issuer": "Douro Labs",
+      "url": "https://pyth.dourolabs.app/docs/hermes/openapi.json",
+      "fetched_utc": "2026-12-08T18:23:25.352646+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/json",
+      "bytes": 45005
+    },
+    {
+      "doc_key": "ietf_rfc959_ftp",
+      "sha256": "e2eb01566e64c12ed75a0c4bd02231e62f91eebb86f596abc40999d5e8bc5a91",
+      "file": "e2eb01566e64c12ed75a0c4bd02231e62f91eebb86f596abc40999d5e8bc5a91.txt",
+      "origin": "cme",
+      "issuer": "IETF (RFC 959)",
+      "url": "https://www.rfc-editor.org/rfc/rfc959.txt",
+      "fetched_utc": "2026-12-08T18:55:36.335265+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/plain;charset=utf-8",
+      "bytes": 147316
     }
   ]
 }

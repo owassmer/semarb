@@ -67,28 +67,13 @@ fn settings() -> Settings {
 }
 
 const PMUS: &str = "polymarket-us";
-const BALANCES: &str = "pmus/v1/account/balances";
+const BALANCES: &str = "api.polymarket.us/v1/account/balances";
 
-/// The compiled catalog with what the desk sends on PMUS's balances described as what the origin
-/// sends there is, spoken by the desk.
+/// The compiled catalog as committed: it describes what the desk sends on PMUS's balances as
+/// the operation in PMUS's portfolio document states the request.
 fn catalog() -> Vec<u8> {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../rows/compiled/pure.json");
-    let mut catalog: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    let channels = catalog["channels"].as_array_mut().unwrap();
-    let received = channels
-        .iter()
-        .find(|channel| {
-            channel["flow"]["kind"] == "received"
-                && channel["flow"]["origin"] == PMUS
-                && channel["flow"]["channel"] == BALANCES
-        })
-        .unwrap()
-        .clone();
-    let mut sent = received;
-    sent["flow"]["kind"] = serde_json::Value::from("sent");
-    sent["party"]["code"] = serde_json::Value::from("desk");
-    channels.push(sent);
-    serde_json::to_vec(&catalog).unwrap()
+    fs::read(path).unwrap()
 }
 
 /// The view of the empty prefix of a desk whose channels are the door's, under a catalog's

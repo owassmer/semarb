@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "channel": "nws/api/stations/{station_id}/observations/latest",
+  "channel": "api.weather.gov/stations/{stationId}/observations/latest",
   "coordinate_basis": "Live NOAA/NWS Central Park (KNYC) GeoJSON weather observation",
   "encoding": "json",
   "fixture_id": "sources/nws_knyc_observation",
