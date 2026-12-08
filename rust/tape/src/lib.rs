@@ -10,6 +10,8 @@
 //!   delivers each record with the stream it is on (`Delivered`).
 //! - `receipt`: the one way a record enters the tape as it happens, from any thread; the feed of
 //!   them; and a statement that is with the drive before an act's bytes leave (`Synced`).
+//! - `gate`: the right to put an act's bytes on the wire, which the transport that writes spends
+//!   in one of its two uses, an attempt or a withhold.
 //! - `submission`: the statements other processes on the host hand the tape's one appender.
 //! - `this_run`: what the process that writes the tape states of itself, and its clocks.
 //! - `blob`: bytes kept once under their digest beside the tape, each binding of a source to
@@ -19,6 +21,7 @@ pub mod blob;
 mod compressed;
 pub mod directory;
 pub mod encoding;
+pub mod gate;
 pub mod receipt;
 pub mod record;
 pub mod segment;
