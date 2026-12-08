@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "channel": "chainlink/streams/v3/reports",
+  "channel": "api.dataengine.chain.link/api/v1/reports",
   "coordinate_basis": "Chainlink Data Streams V3 verified quote report (price, bid, ask, observationsTimestamp)",
   "encoding": "json",
   "fixture_id": "sources/chainlink_streams_v3_report",

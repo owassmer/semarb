@@ -68,7 +68,7 @@ fn settings() -> Settings {
 }
 
 const PMUS: &str = "polymarket-us";
-const BALANCES: &str = "pmus/v1/account/balances";
+const BALANCES: &str = "api.polymarket.us/v1/account/balances";
 const ENDPOINT: &str = "https://api.polymarket.us";
 
 /// The compiled catalog's bytes, as committed.

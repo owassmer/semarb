@@ -57,8 +57,9 @@ fn reply(
     body: Node,
     with_record: bool,
 ) -> Establishes {
-    let mut node = codec::tree::http_exchange_node(41, "GET", target, None, 200, headers, body)
-        .expect("an exchange");
+    let mut node =
+        codec::tree::http_exchange_node(41, "GET", target, None, 200, headers, Some(body))
+            .expect("an exchange");
     if !with_record {
         if let Node::Object { members } = &mut node {
             for m in members.iter_mut() {
@@ -143,8 +144,9 @@ fn said(result: &Establishes) -> String {
 fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     let catalog = catalog();
     // The counts are of the tree as committed, so that a catalog that lost a channel or a row
-    // is seen: what 44 channels' origins send, what the desk sends on the 30 of them whose units
-    // are HTTP exchanges (each request as its operation states it), and 133 rows.
+    // is seen: what 167 channels' origins send; what the desk sends on the 153 of them whose
+    // units are HTTP exchanges, each request as its operation states it, every operation of the
+    // archived API documents at every server they state; and 425 rows.
     let flows = |kind: &str| {
         catalog
             .channels
@@ -152,9 +154,61 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
             .filter(|meta| meta.flow_kind == kind)
             .count()
     };
-    assert_eq!((flows("received"), flows("sent")), (44, 30));
-    assert_eq!(catalog.channels.len(), 74);
-    assert_eq!(catalog.rows.len(), 133);
+    assert_eq!((flows("received"), flows("sent")), (167, 153));
+    assert_eq!(catalog.channels.len(), 320);
+    assert_eq!(catalog.rows.len(), 425);
+}
+
+/// The date-time strings a grammar's projection slices are stated once, in `codec`, and the row
+/// compiler's copy of them for each API (`rows/schema_sources.json`, `apis`), from which every
+/// generated reply row's sliced places are computed, is that statement: equal path for path and
+/// grammar for grammar, in order.
+#[test]
+fn the_compiler_slices_what_the_codec_slices() {
+    let sources: serde_json::Value = serde_json::from_slice(
+        &fs::read(root().join("rows/schema_sources.json")).expect("the sources"),
+    )
+    .expect("the sources are JSON");
+    let apis = sources["apis"].as_array().expect("apis");
+    assert!(!apis.is_empty());
+    for api in apis {
+        let grammar = api["grammar"].as_str().expect("a grammar");
+        let Some(table) = codec::http_body_date_time_paths(grammar) else {
+            panic!("{grammar} is no grammar an HTTP body is read in");
+        };
+        let codec_paths: Vec<(String, &str)> = table
+            .iter()
+            .map(|(steps, dt)| {
+                let path: Vec<String> = steps
+                    .iter()
+                    .map(|step| match step {
+                        codec::tree::SliceStep::Key(key) => {
+                            String::from_utf8(key.to_vec()).expect("a key is UTF-8")
+                        }
+                        codec::tree::SliceStep::EachElement => "*".to_owned(),
+                    })
+                    .collect();
+                let named = match dt {
+                    codec::tree::DateTimeGrammar::Rfc3339 => "rfc3339",
+                    codec::tree::DateTimeGrammar::IsoDate => "iso_date",
+                    codec::tree::DateTimeGrammar::IbkrDateTime => "ibkr_datetime",
+                };
+                (path.join("."), named)
+            })
+            .collect();
+        let stated: Vec<(String, &str)> = api["slicedDateTimes"]
+            .as_array()
+            .expect("slicedDateTimes")
+            .iter()
+            .map(|entry| {
+                (
+                    entry["path"].as_str().expect("a path").to_owned(),
+                    entry["grammar"].as_str().expect("a grammar"),
+                )
+            })
+            .collect();
+        assert_eq!(stated, codec_paths, "{grammar}");
+    }
 }
 
 /// What the desk sends is read against the request its operation states, and against nothing
@@ -165,7 +219,7 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
 #[test]
 fn a_request_is_as_its_operation_states_it_and_no_more() {
     let catalog = catalog();
-    let channel = "kalshi/trade-api/v2/markets";
+    let channel = "api.elections.kalshi.com/trade-api/v2/markets";
     let stated = sent(
         &catalog,
         "kalshi",
@@ -222,7 +276,7 @@ fn an_exchange_tree_is_as_its_endpoint_s_row_describes() {
         })
         .collect();
     let target = ex["target"].as_str().expect("target");
-    let channel = "kalshi/trade-api/v2/markets";
+    let channel = "api.elections.kalshi.com/trade-api/v2/markets";
     let body = || body_of(&catalog, "kalshi", channel, &payload);
     let fits = reply(&catalog, "kalshi", channel, target, &headers, body(), true);
     assert!(matches!(fits, Establishes::What { .. }), "{}", said(&fits));
@@ -261,7 +315,7 @@ fn an_exchange_tree_is_as_its_endpoint_s_row_describes() {
 fn the_bucket_listing_is_as_its_row_describes() {
     let catalog = catalog();
     let sample: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bucket</Name><Prefix></Prefix><NextContinuationToken>1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=</NextContinuationToken><KeyCount>1000</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>true</IsTruncated><Contents><Key>happyface.jpg</Key><LastModified>2014-11-21T19:40:05.000Z</LastModified><ETag>&quot;70ee1738b6b21e2c8a43f3a5ab0eee71&quot;</ETag><Size>11</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>";
-    let channel = "forecastex/public-s3";
+    let channel = "forecastex-public-data.s3.amazonaws.com";
     let target = "/?list-type=2&prefix=prices/";
     let fits = reply(
         &catalog,
@@ -300,7 +354,7 @@ fn the_bucket_listing_is_as_its_row_describes() {
 #[test]
 fn coinbase_s_product_list_departs_from_its_published_schema() {
     let catalog = catalog();
-    let channel = "coinbase/api/v3/brokerage/market/products";
+    let channel = "api.coinbase.com/api/v3/brokerage/market/products";
     for (doc_key, target, departs_at) in [
         (
             "coinbase_rest_spot_products_sample",
@@ -316,7 +370,9 @@ fn coinbase_s_product_list_departs_from_its_published_schema() {
         let body = body_of(&catalog, "coinbase", channel, &source_document(doc_key));
         let result = reply(&catalog, "coinbase", channel, target, &[], body, true);
         let row = catalog
-            .row_index("coinbase.rest.public_products")
+            .row_index(
+                "coinbase_rest_list_public_products.RetailBrokerageApi_GetPublicProducts.200",
+            )
             .expect("the product list's row");
         assert_eq!(
             said(&result),

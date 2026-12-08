@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "channel": "pmus/v1/orders/open",
+  "channel": "api.polymarket.us/v1/orders/open",
   "coordinate_basis": "Live PMUS open working orders read-back",
   "encoding": "json",
   "fixture_id": "polymarket-us/account/rest_orders_open",

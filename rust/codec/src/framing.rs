@@ -430,7 +430,12 @@ impl Http1 {
             }
         };
         let decoded = http1::decoded_body(http1::content_coding(&head.headers)?, body)?;
-        let body_node = crate::project_grammar_node(grammar, &decoded)?;
+        // A response with no content has no body to read (RFC 9110 section 6.4).
+        let body_node = if decoded.is_empty() {
+            None
+        } else {
+            Some(crate::project_grammar_node(grammar, &decoded)?)
+        };
         crate::tree::http_exchange_node(
             asked.record,
             &asked.method,

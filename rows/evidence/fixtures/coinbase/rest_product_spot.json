@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T03:20:39.683873+00:00",
-  "channel": "coinbase/api/v3/brokerage/market/products/{product_id}",
+  "channel": "api.coinbase.com/api/v3/brokerage/market/products/{product_id}",
   "coordinate_basis": "Coinbase public REST spot product catalog specification",
   "encoding": "json",
   "fixture_id": "coinbase/rest_product_spot",

@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "channel": "kalshi/trade-api/v2/portfolio/events/orders/{order_id}",
+  "channel": "api.elections.kalshi.com/trade-api/v2/portfolio/events/orders/{order_id}",
   "coordinate_basis": "Kalshi V2 order cancel ack carrying reduced_by and ts_ms",
   "encoding": "json",
   "fixture_id": "kalshi/account/rest_cancel_order_v2_ack",

@@ -1725,9 +1725,9 @@ fn negative_controls_fail_for_their_stated_reasons() {
         None,
         200,
         &[("Content-Type".to_owned(), "application/json".to_owned())],
-        Node::Object {
+        Some(Node::Object {
             members: Vec::new(),
-        },
+        }),
     )
     .expect("valid exchange node");
     let Some(Node::Object {

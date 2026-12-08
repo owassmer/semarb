@@ -219,7 +219,8 @@ pub fn http_request_node(
 /// - `request`: [`http_request_node`].
 /// - `status`: numeric HTTP status code.
 /// - `headers`: lowercased response headers object.
-/// - `body`: projected response body tree.
+/// - `body`: projected response body tree, there iff the response has content: a response
+///   whose body is empty has none (RFC 9110 section 6.4), and no grammar is asked to read it.
 pub fn http_exchange_node(
     record: u64,
     method: &str,
@@ -227,7 +228,7 @@ pub fn http_exchange_node(
     request_body: Option<Node>,
     status: u16,
     headers: &[(String, String)],
-    body: Node,
+    body: Option<Node>,
 ) -> Result<Node, Refusal> {
     let request = http_request_node(record, method, target, request_body)?;
     let mut grouped: Vec<(String, Vec<&str>)> = Vec::new();
@@ -250,19 +251,20 @@ pub fn http_exchange_node(
         header_members.push(member(k.as_bytes(), value));
     }
 
-    Ok(Node::Object {
-        members: vec![
-            member(b"request", request),
-            member(b"status", node_num(status)),
-            member(
-                b"headers",
-                Node::Object {
-                    members: header_members,
-                },
-            ),
-            member(b"body", body),
-        ],
-    })
+    let mut members = vec![
+        member(b"request", request),
+        member(b"status", node_num(status)),
+        member(
+            b"headers",
+            Node::Object {
+                members: header_members,
+            },
+        ),
+    ];
+    if let Some(body) = body {
+        members.push(member(b"body", body));
+    }
+    Ok(Node::Object { members })
 }
 
 /// Build an owned [`Node`] representing an HTTP response (`status`, `headers`, `body`).

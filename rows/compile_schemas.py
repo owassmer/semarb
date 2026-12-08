@@ -329,18 +329,27 @@ class SchemaStore:
                 resp = self.resolve_pointer(doc, resp["$ref"])
             content = resp.get("content") or {}
             media = spec.get("media_type")
-            if media is None:
-                # The row names the media type, or the response states exactly one.
-                if len(content) != 1:
-                    raise ValueError(
-                        f"{dk} {method.upper()} {path_tpl} {status}: the response states "
-                        f"{sorted(content)} and the row names none"
-                    )
-                (media,) = content.keys()
-            body_schema = self.expand_schema(content[media]["schema"], doc)
+            body_schema: dict[str, Any] | None = None
+            if content:
+                if media is None:
+                    # The row names the media type, or the response states exactly one.
+                    if len(content) != 1:
+                        raise ValueError(
+                            f"{dk} {method.upper()} {path_tpl} {status}: the response states "
+                            f"{sorted(content)} and the row names none"
+                        )
+                    (media,) = content.keys()
+                body_schema = self.expand_schema(content[media]["schema"], doc)
+            elif media is not None:
+                raise ValueError(
+                    f"{dk} {method.upper()} {path_tpl} {status}: the row names {media} and the "
+                    "response states no content"
+                )
             if spec.get("wrap_http_exchange", False):
                 request = self.request_of_operation(dk, path_tpl, method)
                 return build_http_exchange_schema(request, int(status), body_schema), dk, span
+            if body_schema is None:
+                raise ValueError(f"{dk} {method.upper()} {path_tpl} {status}: no content to describe")
             return body_schema, dk, span
 
         if kind == "openapi_request":
@@ -427,10 +436,19 @@ class SchemaStore:
         for seg in path_tpl.split("/"):
             if seg == "":
                 continue
-            name = template_parameter(seg)
-            if name is None:
+            names = template_expressions(seg)
+            if not names:
                 segments.append({"literal": seg})
                 continue
+            if not (len(names) == 1 and seg == "{" + names[0] + "}"):
+                # Expressions beside other text (`{x},{y}`): the segment's value is one text,
+                # whose parameters no row reads apart.
+                for part in names:
+                    if ("path", part) not in params:
+                        raise KeyError(f"{doc_key} {path_tpl}: no parameter states the path's {{{part}}}")
+                segments.append({"param": seg, "schema": {"type": "string"}})
+                continue
+            (name,) = names
             if ("path", name) not in params:
                 raise KeyError(f"{doc_key} {path_tpl}: no parameter states the path's {{{name}}}")
             segments.append({"param": name, "schema": self.expand_schema(params[("path", name)]["schema"], doc)})
@@ -484,16 +502,39 @@ class SchemaStore:
         return build_http_request_schema(req["method"], segments, query, body, "body" in req)
 
 
+def template_expressions(segment: str) -> list[str]:
+    """The names of the template expressions `{name}` a path segment holds, in order (RFC 6570
+    level 1), read character by character; braces that do not pair are refused."""
+    names: list[str] = []
+    current: list[str] | None = None
+    for ch in segment:
+        if ch == "{":
+            if current is not None:
+                raise ValueError(f"a path segment {segment!r} opens an expression inside one")
+            current = []
+        elif ch == "}":
+            if not current:
+                raise ValueError(f"a path segment {segment!r} closes no expression or an empty one")
+            names.append("".join(current))
+            current = None
+        elif current is not None:
+            current.append(ch)
+    if current is not None:
+        raise ValueError(f"a path segment {segment!r} leaves an expression open")
+    return names
+
+
 def template_parameter(segment: str) -> str | None:
     """The parameter a path segment is, where the whole segment is one template expression
-    `{name}` (RFC 6570 level 1)."""
-    if len(segment) >= 2 and segment[0] == "{" and segment[-1] == "}":
-        inner = segment[1:-1]
-        if inner and all(ch not in "{}" for ch in inner):
-            return inner
-    if any(ch in "{}" for ch in segment):
-        raise ValueError(f"a path segment {segment!r} mixes text and a template expression")
-    return None
+    `{name}` (RFC 6570 level 1); none where it holds no expression. A segment that holds
+    expressions beside other text, or several, is refused here: its value is one text, which
+    `request_of_operation` describes as such."""
+    names = template_expressions(segment)
+    if not names:
+        return None
+    if len(names) == 1 and segment == "{" + names[0] + "}":
+        return names[0]
+    raise ValueError(f"a path segment {segment!r} is more than one template expression")
 
 
 def server_base_segments(doc: Any, doc_key: str) -> list[str]:
@@ -511,8 +552,14 @@ def server_base_segments(doc: Any, doc_key: str) -> list[str]:
 
 def as_text(schema: dict[str, Any]) -> dict[str, Any]:
     """A parameter's value as a request holds it: text (a path segment, or a query value),
-    written as its schema states it."""
+    written as its schema states it. A parameter's null (OpenAPI 3.1's `[T, "null"]`) is written
+    by leaving the parameter out, since text has no null, so the one other type stands."""
     t = schema.get("type")
+    if isinstance(t, list):
+        stated = [one for one in t if one != "null"]
+        if len(stated) != 1:
+            raise ValueError(f"a parameter of types {t!r} is no one text")
+        (t,) = stated
     if isinstance(schema.get("enum"), list):
         values = [v if isinstance(v, str) else json.dumps(v) for v in schema["enum"]]
         return {"type": "string", "enum": values, "x-enum-name": schema.get("x-enum-name")}
@@ -550,9 +597,16 @@ def build_http_request_schema(
     query_req: list[str] = []
     for q in query:
         sc = q["schema"]
-        if sc.get("type") == "array":
-            if not q["explode"]:
-                raise ValueError(f"the query parameter {q['name']!r} is a list not exploded")
+        if sc.get("type") == "array" and not q["explode"]:
+            # A list written in one value (form style, not exploded: its items joined by commas,
+            # OpenAPI 3 section 4.8.12.4) is that one value's text, whose items no row reads apart.
+            query_props[q["name"]] = {
+                "type": "array",
+                "prefixItems": [{"type": "string"}],
+                "minItems": 1,
+                "maxItems": 1,
+            }
+        elif sc.get("type") == "array":
             query_props[q["name"]] = {"type": "array", "items": as_text(sc.get("items") or {})}
         else:
             query_props[q["name"]] = {
@@ -623,20 +677,21 @@ def merge_variants(schemas: list[dict[str, Any]]) -> dict[str, Any]:
 def build_http_exchange_schema(
     request: dict[str, Any],
     status: int,
-    body_schema: dict[str, Any],
+    body_schema: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Canonical HTTP exchange envelope schema matching `codec::tree::http_exchange_node`: the
-    request, the one its operation states, then the response."""
-    return {
-        "type": "object",
-        "properties": {
-            "request": request,
-            "status": {"type": "integer", "const": status},
-            "headers": {"_opaque_headers": True},
-            "body": body_schema,
-        },
-        "required": ["request", "status", "headers", "body"],
+    request, the one its operation states, then the response, whose body is there exactly where
+    the response states content (RFC 9110 section 6.4: a response with no content has none)."""
+    properties: dict[str, Any] = {
+        "request": request,
+        "status": {"type": "integer", "const": status},
+        "headers": {"_opaque_headers": True},
     }
+    required = ["request", "status", "headers"]
+    if body_schema is not None:
+        properties["body"] = body_schema
+        required.append("body")
+    return {"type": "object", "properties": properties, "required": required, "_closed": True}
 
 
 def compile_sbe_xml_message_to_json_schema(root: ET.Element, template_id: int) -> dict[str, Any]:
@@ -1587,6 +1642,255 @@ def generated_sent(sources_cfg: dict[str, Any], store: SchemaStore) -> tuple[lis
     return channels, rows
 
 
+METHODS = ("get", "put", "post", "delete", "patch", "head", "options", "trace")
+
+
+def segments_of(path: str) -> list[str]:
+    """The non-empty segments of a URL path, in order (RFC 3986 section 3.3)."""
+    return [seg for seg in path.split("/") if seg != ""]
+
+
+def server_places(doc: Any, doc_key: str, manifest: dict[str, dict[str, Any]]) -> list[tuple[str, list[str]]]:
+    """Where a document's operations are sent: for each server it states (OpenAPI 3, section
+    4.8.5), the host and the segments of its base path, a relative URL resolved against the
+    document's own (RFC 3986 section 5.2)."""
+    servers = doc.get("servers") or []
+    if not servers:
+        raise ValueError(f"{doc_key} states no server")
+    places: list[tuple[str, list[str]]] = []
+    for server in servers:
+        url = urllib.parse.urlsplit(urllib.parse.urljoin(manifest[doc_key]["url"], server["url"]))
+        if url.netloc == "":
+            raise ValueError(f"{doc_key}: the server {server['url']!r} names no host")
+        place = (url.netloc, segments_of(url.path))
+        if place not in places:
+            places.append(place)
+    return places
+
+
+def channel_name(host: str, base: list[str], path_tpl: str) -> str:
+    """An HTTP channel's name: the host its requests go to, then the base path's segments and the
+    operation's path template's, each after a `/`."""
+    return host + "".join("/" + seg for seg in base + segments_of(path_tpl))
+
+
+def step_path(path: str) -> list[str]:
+    """A path of keys written with `.` between them, `*` for each element of a list."""
+    return path.split(".")
+
+
+def schema_has_path(schema: Any, steps: list[str]) -> bool:
+    """Whether a schema states a place at a path: each key a property of an object, each `*` the
+    items of a list."""
+    cur = schema
+    for step in steps:
+        if not isinstance(cur, dict):
+            return False
+        if step == "*":
+            cur = cur.get("items")
+        else:
+            props = cur.get("properties")
+            if not isinstance(props, dict) or step not in props:
+                return False
+            cur = props[step]
+    return cur is not None
+
+
+def without_prose(value: Any) -> Any:
+    """A schema with its words for readers (`description`, `title`, `example`, `examples`) taken
+    out, so that two documents' statements of one operation are compared by what they admit."""
+    if isinstance(value, dict):
+        return {k: without_prose(v) for k, v in value.items() if k not in ("description", "title", "example", "examples")}
+    if isinstance(value, list):
+        return [without_prose(v) for v in value]
+    return value
+
+
+def generated_apis(
+    sources_cfg: dict[str, Any], store: SchemaStore
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Every operation each API's documents state (`schema_sources.json`'s `apis`), in both
+    directions. A channel is a place a request goes: the host and path of one of a document's
+    servers and one path template. Its sent flow is the request each of its methods' operation
+    states, told by method where it has several; its received flow is every response those
+    operations document, told by the request's method and then by status. An operation two
+    documents state at one place is generated once, from the first, and only where the two admit
+    the same requests and the same replies.
+
+    A response's body is read in the channel's grammar, in the media type of those the desk
+    accepts (its Accept, RFC 9110 section 12.5.1) that the response offers. A response offered in
+    none of them, or documented under a key that is no one status (`default`, `2XX`), which a
+    telling of tokens cannot reach, is described by no row: each is returned by name with why.
+
+    Where a publisher serves two documents that state one operation at one place differently,
+    the venue's own replies decide which describes its wire: the API names the other as
+    `superseded`, by the document that does, with that evidence. A superseded document is not
+    generated, and every place and operation it states must be stated by its superseder.
+
+    Where the venue serves an operation at a place its document does not state, the API names it
+    `alsoServedAt`, that operation at that server alone, with the reply that shows it."""
+    channels: list[dict[str, Any]] = []
+    rows: dict[str, dict[str, Any]] = {}
+    undescribed: list[str] = []
+    for api in sources_cfg.get("apis", []):
+        origin = api["origin"]
+        grammar = api["grammar"]
+        accept = api["accept"]
+        sliced = [(step_path(entry["path"]), entry["grammar"]) for entry in api["slicedDateTimes"]]
+        for superseded in api.get("superseded", []):
+            old, new = superseded["document"], superseded["by"]
+            if old in api["documents"] or new not in api["documents"]:
+                raise ValueError(f"{old} is superseded by {new}: only the superseder is generated")
+            old_doc, _ = store.load_doc(old)
+            new_doc, _ = store.load_doc(new)
+            new_places = server_places(new_doc, new, store.manifest)
+            for place in server_places(old_doc, old, store.manifest):
+                if place not in new_places:
+                    raise ValueError(f"{old} states a server {place} that {new}, which supersedes it, does not")
+            for path_tpl, item in old_doc["paths"].items():
+                for method in METHODS:
+                    if method in item and method not in (new_doc["paths"].get(path_tpl) or {}):
+                        raise ValueError(
+                            f"{old} states {method.upper()} {path_tpl}, which {new}, which supersedes it, does not"
+                        )
+        also: dict[tuple[str, str, str], list[tuple[str, list[str]]]] = {}
+        for served in api.get("alsoServedAt", []):
+            dk = served["document"]
+            doc, _ = store.load_doc(dk)
+            url = urllib.parse.urlsplit(served["server"])
+            for method, path_tpl in served["operations"]:
+                if method not in (doc["paths"].get(path_tpl) or {}):
+                    raise ValueError(f"{dk} states no {method.upper()} {path_tpl} to be served elsewhere")
+                also.setdefault((dk, method, path_tpl), []).append((url.netloc, segments_of(url.path)))
+        # channel -> method -> the operation stated there
+        stated: dict[str, dict[str, dict[str, Any]]] = {}
+        for dk in api["documents"]:
+            doc, _ = store.load_doc(dk)
+            places = server_places(doc, dk, store.manifest)
+            for path_tpl, item in doc["paths"].items():
+                for method in METHODS:
+                    if method not in item:
+                        continue
+                    op = item[method]
+                    where = f"{dk} {method.upper()} {path_tpl}"
+                    request = store.request_of_operation(dk, path_tpl, method)
+                    replies: dict[str, Any] = {}
+                    for status, response in (op.get("responses") or {}).items():
+                        code = str(status)
+                        if not (len(code) == 3 and code.isdigit()):
+                            undescribed.append(f"{where} {code}: documented under no one status")
+                            continue
+                        resp = store.parameter(doc, response)
+                        content = resp.get("content") or {}
+                        offered = [media for media in accept if media in content]
+                        if content and not offered:
+                            undescribed.append(f"{where} {code}: offered as {sorted(content)}, none the desk accepts")
+                            continue
+                        if len(offered) > 1:
+                            raise ValueError(f"{where} {code}: offered as {offered}, more than one the desk accepts")
+                        media = offered[0] if offered else None
+                        body = None if media is None else store.expand_schema(content[media]["schema"], doc)
+                        replies[code] = {"media": media, "body": body}
+                    if not replies:
+                        # The desk could send it and read nothing that answers it.
+                        undescribed.append(f"{where}: no response described, so no request either")
+                        continue
+                    entry = {
+                        "doc_key": dk,
+                        "path": path_tpl,
+                        "method": method,
+                        "operation_id": op["operationId"],
+                        "request": request,
+                        "replies": replies,
+                    }
+                    for host, base in places + also.get((dk, method, path_tpl), []):
+                        by_method = stated.setdefault(channel_name(host, base, path_tpl), {})
+                        first = by_method.get(method)
+                        if first is None:
+                            by_method[method] = entry
+                        elif first is not entry:
+                            same = without_prose(first["request"]) == without_prose(entry["request"]) and {
+                                c: without_prose(r) for c, r in first["replies"].items()
+                            } == {c: without_prose(r) for c, r in entry["replies"].items()}
+                            if not same:
+                                raise ValueError(
+                                    f"{where}: {first['doc_key']} states the same operation at the same "
+                                    "place, and the two admit different messages"
+                                )
+        for name, by_method in stated.items():
+            sent_kinds = []
+            received_kinds = []
+            for method, entry in by_method.items():
+                dk, op_id = entry["doc_key"], entry["operation_id"]
+                request_row = f"{dk}.{op_id}.request"
+                if request_row not in rows:
+                    rows[request_row] = {
+                        "rowId": request_row,
+                        "origin": origin,
+                        "channels": [],
+                        "schema": {"source": "openapi_request", "doc_key": dk, "openapi_path": entry["path"], "method": method},
+                        "additional": {"kind": "absent"},
+                        "fixtures": [],
+                    }
+                rows[request_row]["channels"].append(name)
+                sent_kinds.append({"token": {"kind": "text", "value": method.upper()}, "telling": {"kind": "row", "row": request_row}})
+                status_kinds = []
+                for code, reply in entry["replies"].items():
+                    reply_row = f"{dk}.{op_id}.{code}"
+                    if reply_row not in rows:
+                        sliced_here = {}
+                        if reply["body"] is not None:
+                            for steps, dt_grammar in sliced:
+                                if schema_has_path(reply["body"], steps):
+                                    sliced_here[".".join(["body"] + steps)] = dt_grammar
+                        rows[reply_row] = {
+                            "rowId": reply_row,
+                            "origin": origin,
+                            "channels": [],
+                            "schema": {
+                                "source": "openapi",
+                                "doc_key": dk,
+                                "openapi_path": entry["path"],
+                                "method": method,
+                                "status": int(code),
+                                "wrap_http_exchange": True,
+                                "media_type": reply["media"],
+                            },
+                            "additional": {"kind": "absent"},
+                            "fixtures": [],
+                            "slicedDateTimes": sliced_here,
+                        }
+                    rows[reply_row]["channels"].append(name)
+                    status_kinds.append({"token": {"kind": "number", "value": code}, "telling": {"kind": "row", "row": reply_row}})
+                received_kinds.append(
+                    {
+                        "token": {"kind": "text", "value": method.upper()},
+                        "telling": {"kind": "byToken", "path": [{"key": "status"}], "kinds": status_kinds},
+                    }
+                )
+            if len(by_method) == 1:
+                sent_telling = sent_kinds[0]["telling"]
+                received_telling = received_kinds[0]["telling"]
+            else:
+                sent_telling = {"kind": "byToken", "path": [{"key": "method"}], "kinds": sent_kinds}
+                received_telling = {
+                    "kind": "byToken",
+                    "path": [{"key": "request"}, {"key": "method"}],
+                    "kinds": received_kinds,
+                }
+            channels.append(
+                {
+                    "flow": {"kind": "received", "origin": origin, "channel": name},
+                    "party": copy.deepcopy(api["party"]),
+                    "grammar": grammar,
+                    "httpExchange": True,
+                    "telling": received_telling,
+                }
+            )
+            channels.append(sent_flow(origin, name, grammar, sent_telling))
+    return channels, list(rows.values()), undescribed
+
+
 def compile_catalog(
     mode: str,
     sources_path: pathlib.Path,
@@ -1607,9 +1911,12 @@ def compile_catalog(
     store = SchemaStore(manifest, wire_schemas)
     http_channels, http_rows = derived_http_sent(sources_cfg, store)
     stream_channels, stream_rows = generated_sent(sources_cfg, store)
+    api_channels, api_rows, undescribed = generated_apis(sources_cfg, store)
+    for line in undescribed:
+        print(f"undescribed: {line}", file=sys.stderr)
     sources_cfg = dict(sources_cfg)
-    sources_cfg["channels"] = list(sources_cfg["channels"]) + http_channels + stream_channels
-    sources_cfg["rows"] = list(sources_cfg["rows"]) + http_rows + stream_rows
+    sources_cfg["channels"] = list(sources_cfg["channels"]) + http_channels + stream_channels + api_channels
+    sources_cfg["rows"] = list(sources_cfg["rows"]) + http_rows + stream_rows + api_rows
     channels_out = []
     for ch in sources_cfg["channels"]:
         flow = copy.deepcopy(ch["flow"])

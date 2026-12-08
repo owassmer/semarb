@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "channel": "kalshi/trade-api/v2/series",
+  "channel": "api.elections.kalshi.com/trade-api/v2/series",
   "coordinate_basis": "Live Kalshi series catalog declaring governing fee_type, fee_multiplier, contract_terms_url, and settlement_sources",
   "encoding": "json",
   "fixture_id": "kalshi/catalog/rest_series_list",

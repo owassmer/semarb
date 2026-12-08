@@ -12,7 +12,10 @@
 //! - `chainlink/streams`: Chainlink Data Streams V3 verified reports JSON
 //! - `http/document-sha256`: arbitrary primary-source HTTP response bytes (PDF, HTML, CSV, XML, etc.)
 
-use crate::tree::{http_response_node, member, node_num, node_text, parse_json_node, Node};
+use crate::tree::{
+    http_response_node, member, node_num, node_text, parse_json_node, slice_datetime_fields,
+    DateTimeGrammar, Node, SliceStep,
+};
 use crate::Refusal;
 
 pub const GRAMMAR_NTP_V4: &str = "ntp/v4";
@@ -117,16 +120,19 @@ pub fn project_json_source_node(bytes: &[u8]) -> Result<Node, Refusal> {
     parse_json_node(bytes)
 }
 
-/// Project an NOAA NWS API observation payload directly into a whole [`Node`], slicing
-/// `properties.timestamp` (RFC 3339) into verbatim calendar field tokens (§3.3).
+/// The date-time strings the NWS API grammar's projection slices into verbatim calendar field
+/// tokens (§3.3), each by its path from a body's root. This is their one statement: the row
+/// compiler's copy (`rows/schema_sources.json`, `apis`) is held to it by `codec`'s catalog test.
+pub const NWS_DATE_TIME_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[(
+    &[SliceStep::Key(b"properties"), SliceStep::Key(b"timestamp")],
+    DateTimeGrammar::Rfc3339,
+)];
+
+/// Project an NOAA NWS API body directly into a whole [`Node`], with [`NWS_DATE_TIME_PATHS`]
+/// sliced.
 pub fn project_nws_node(bytes: &[u8]) -> Result<Node, Refusal> {
-    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
-    const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[(
-        &[SliceStep::Key(b"properties"), SliceStep::Key(b"timestamp")],
-        DateTimeGrammar::Rfc3339,
-    )];
     let mut node = parse_json_node(bytes)?;
-    slice_datetime_fields(&mut node, DT_PATHS)?;
+    slice_datetime_fields(&mut node, NWS_DATE_TIME_PATHS)?;
     Ok(node)
 }
 

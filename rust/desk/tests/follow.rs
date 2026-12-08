@@ -66,7 +66,7 @@ fn settings() -> Settings {
 }
 
 const PMUS: &str = "polymarket-us";
-const BALANCES: &str = "pmus/v1/account/balances";
+const BALANCES: &str = "api.polymarket.us/v1/account/balances";
 
 /// The compiled catalog as committed: it describes what the desk sends on PMUS's balances as
 /// the operation in PMUS's portfolio document states the request.
