@@ -15,16 +15,16 @@ use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::Ed25519KeyPair;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use desk::capture::graph::{
+use capture::graph::{
     hash_key_u64, in_hash_class, ChosenLegSetTracker, EdgeKey, GraphDelta, GraphDiscrepancy,
     GraphSnapshot, ObservationEvidence, ReleasedObservation, SlotRotator, VersionedGraph,
 };
-use desk::capture::host_disk::{available_bytes, check_disk_guard};
-use desk::capture::plan::{
+use capture::host_disk::{available_bytes, check_disk_guard};
+use capture::plan::{
     AllowanceSpec, AuthSpec, CapturePlan, ChosenSetSignal, DiskGuard, EntryAuthority, PlanEntry,
     PlanTapeSettings, RootRule, StreamForm, SubscriptionMode, TransportConfig, TransportKind,
 };
-use desk::capture::statements::{
+use capture::statements::{
     ActIntent, ActStatement, CursorStatement, EncodedGraphDelta, FrontierStatement,
     GovernanceRuleStatement, GraphDeltaStatement, HandoffResult, HandoffStatement,
     HostDiskDecision, HostReadingStatement, IssuedAuthority, MissingDependency, OutcomeKind,
@@ -32,16 +32,16 @@ use desk::capture::statements::{
     TraceReply, Trigger, CHANNEL_ACT, CHANNEL_GRAPH_DELTA, CHANNEL_HANDOFF, CHANNEL_HOST,
     CHANNEL_OUTCOME, CHANNEL_PASSED_OVER, CHANNEL_PLAN,
 };
-use desk::capture::stream_runner::{
+use capture::stream_runner::{
     run_http1_read_pooled, FrameProjection, FrameProjector, OutboundPayload, PreFilterTracker,
     SeqField,
 };
-use desk::capture::supervisor::{
+use capture::supervisor::{
     check_trace_against_state, replay_verify, AcquisitionPolicy, IssueOutcome, RecordingView,
     ReplayMismatch, StateView, Supervisor, SupervisorError, SyncMode, TraceValidity,
 };
-use desk::capture::{default_plan, run_record_session, CaptureEngine, PlanPolicy, RecordRuntime};
-use desk::this_run;
+use capture::this_run;
+use capture::{default_plan, run_record_session, CaptureEngine, PlanPolicy, RecordRuntime};
 use rustls::ServerConnection;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tape::directory::{self, Next};
@@ -3025,7 +3025,7 @@ fn sierra_44d_ntp_after_send_timeout_preserves_unresolved_effect() {
                 decision: HostDiskDecision::Continue,
             })
         }),
-        projector_factory: Box::new(desk::capture::grammars::projector_for_entry),
+        projector_factory: Box::new(capture::grammars::projector_for_entry),
     };
 
     let _ = run_record_session(plan.clone(), plan_bytes, plan_digest, &dir, runtime).expect("run");
@@ -3244,12 +3244,12 @@ fn sierra_a66_bounded_seq_index_caps_memory_and_zero_clone_graph_validates() {
             .expect("sent");
     }
     assert!(
-        sup.known_received_len() <= desk::capture::supervisor::MAX_SEQ_INDEX_WINDOW + 4,
+        sup.known_received_len() <= capture::supervisor::MAX_SEQ_INDEX_WINDOW + 4,
         "known_received_len grew unbounded: {}",
         sup.known_received_len()
     );
     assert!(
-        sup.known_sent_len() <= desk::capture::supervisor::MAX_SEQ_INDEX_WINDOW + 4,
+        sup.known_sent_len() <= capture::supervisor::MAX_SEQ_INDEX_WINDOW + 4,
         "known_sent_len grew unbounded: {}",
         sup.known_sent_len()
     );
@@ -3469,9 +3469,7 @@ fn sierra_a66_startup_recovers_prior_tape_prefix_and_preserves_state() {
             })
         }),
         projector_factory: Box::new(|_| {
-            Ok(Box::new(
-                desk::capture::stream_runner::WholePassThroughProjector,
-            ))
+            Ok(Box::new(capture::stream_runner::WholePassThroughProjector))
         }),
     };
 
@@ -3496,7 +3494,7 @@ fn sierra_a66_startup_recovers_prior_tape_prefix_and_preserves_state() {
 
     let recovered = Supervisor::recover_from_tape(&dir).expect("recover combined tape");
     assert_eq!(recovered.attempts().len(), s2.acts_issued);
-    let report = desk::capture::supervisor::replay_verify_with_policy_factory(&dir, &|p| {
+    let report = capture::supervisor::replay_verify_with_policy_factory(&dir, &|p| {
         Box::new(PlanPolicy::new(p.clone()))
     })
     .expect("replay verify across both restarted runs");
@@ -3702,10 +3700,10 @@ fn sierra_384_restart_recovers_unhanded_open_stream_under_writer_lock() {
         // Evaluate `PlanPolicy` on the exact marked prefix to emit the genuine `OpenStream` act.
         let sup1 = Supervisor::recover_from_tape(&dir).expect("recover prefix before open act");
         let act_clock = clock();
-        let state_ref: &dyn desk::capture::supervisor::StateView = &sup1;
-        let mut rec_view = desk::capture::supervisor::RecordingView::new(state_ref);
+        let state_ref: &dyn capture::supervisor::StateView = &sup1;
+        let mut rec_view = capture::supervisor::RecordingView::new(state_ref);
         let policy1 = PlanPolicy::new(plan.clone());
-        let proposed = desk::capture::supervisor::AcquisitionPolicy::decide(
+        let proposed = capture::supervisor::AcquisitionPolicy::decide(
             &policy1,
             &Trigger::Startup,
             Seq(host_seq.0 + 1),
@@ -3772,7 +3770,7 @@ fn sierra_384_restart_recovers_unhanded_open_stream_under_writer_lock() {
         summary.acts_issued
     );
 
-    let report = desk::capture::supervisor::replay_verify_with_policy_factory(&dir, &|p| {
+    let report = capture::supervisor::replay_verify_with_policy_factory(&dir, &|p| {
         Box::new(PlanPolicy::new(p.clone()))
     })
     .expect("replay across crashed prefix and restarted run");
@@ -4250,9 +4248,9 @@ fn sierra_384_timer_launches_allowance_deferred_entry_and_cursor_survives_refusa
         recovered.on_new_run_began();
         assert_eq!(recovered.pending_cursor("cat_paged"), Some("/page2"));
         let policy = PlanPolicy::new(plan);
-        let state_ref: &dyn desk::capture::supervisor::StateView = &recovered;
-        let mut rv = desk::capture::supervisor::RecordingView::new(state_ref);
-        let startup_prop = desk::capture::supervisor::AcquisitionPolicy::decide(
+        let state_ref: &dyn capture::supervisor::StateView = &recovered;
+        let mut rv = capture::supervisor::RecordingView::new(state_ref);
+        let startup_prop = capture::supervisor::AcquisitionPolicy::decide(
             &policy,
             &Trigger::Startup,
             recovered.applied_cut(),
@@ -4367,7 +4365,7 @@ fn sierra_384_evicted_received_cursor_survives_cold_recovery_and_replay() {
         )
         .expect("open s2");
     let s2_id = s2.name();
-    for _ in 0..(desk::capture::supervisor::MAX_SEQ_INDEX_WINDOW + 4) {
+    for _ in 0..(capture::supervisor::MAX_SEQ_INDEX_WINDOW + 4) {
         let seq = s2
             .received(
                 Frame {
@@ -4385,7 +4383,7 @@ fn sierra_384_evicted_received_cursor_survives_cold_recovery_and_replay() {
     // cite `old_reply_seq` in `capture/graph_delta` AND `capture/cursor` AFTER cache eviction!
     receipt.sync().expect("sync before cold lookup");
     assert!(
-        sup.known_received_len() <= desk::capture::supervisor::MAX_SEQ_INDEX_WINDOW + 4,
+        sup.known_received_len() <= capture::supervisor::MAX_SEQ_INDEX_WINDOW + 4,
         "live known_received_len must stay bounded"
     );
 
@@ -4423,7 +4421,7 @@ fn sierra_384_evicted_received_cursor_survives_cold_recovery_and_replay() {
     let recovered = Supervisor::recover_from_tape(&dir).expect("cold recovery across eviction gap");
     assert!(recovered.graph().has_node("EVICTED_REF_NODE"));
     assert!(
-        recovered.known_received_len() <= desk::capture::supervisor::MAX_SEQ_INDEX_WINDOW + 4,
+        recovered.known_received_len() <= capture::supervisor::MAX_SEQ_INDEX_WINDOW + 4,
         "recovered known_received_len grew unbounded: {}",
         recovered.known_received_len()
     );
@@ -4507,9 +4505,9 @@ fn sierra_384_replay_rejects_pre_ended_cut_and_rejects_send_preceding_act() {
         let trigger = Trigger::Timer {
             deadline_mono_ns: t_clock.monotonic_ns,
         };
-        let state_ref: &dyn desk::capture::supervisor::StateView = &sup;
-        let mut rv = desk::capture::supervisor::RecordingView::new(state_ref);
-        let proposed = desk::capture::supervisor::AcquisitionPolicy::decide(
+        let state_ref: &dyn capture::supervisor::StateView = &sup;
+        let mut rv = capture::supervisor::RecordingView::new(state_ref);
+        let proposed = capture::supervisor::AcquisitionPolicy::decide(
             &policy, &trigger, ended_seq, t_clock, &mut rv,
         )
         .expect("reconnect proposed");
@@ -5427,7 +5425,7 @@ fn meta_philosophy_warm_pool_entry_timeout_subscription_mode_and_gate_at_signing
             grammar_params: BTreeMap::new(),
         }];
         assert!(plan.validate().is_ok());
-        assert!(desk::capture::grammars::validate_plan_grammars(&plan).is_ok());
+        assert!(capture::grammars::validate_plan_grammars(&plan).is_ok());
 
         // Malformed headers (CR/LF injection) AND credential-bearing plain headers (`Authorization`,
         // `Cookie`, `X-Api-Key`) MUST be refused directly inside `CapturePlan::validate()`.

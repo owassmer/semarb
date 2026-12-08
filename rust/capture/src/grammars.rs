@@ -25,10 +25,10 @@ use codec::primary_sources;
 use codec::{parse_query, target_with_query_updates, PullReference, Refusal, SubjectKey};
 use tape::record::Stamp;
 
-use crate::capture::graph::{hash_key_u64, GraphDelta, ReleasedObservation};
-use crate::capture::plan::{AuthSpec, CapturePlan, PlanEntry, RootRule};
-use crate::capture::statements::ActIntent;
-use crate::capture::stream_runner::{
+use crate::graph::{hash_key_u64, GraphDelta, ReleasedObservation};
+use crate::plan::{AuthSpec, CapturePlan, PlanEntry, RootRule};
+use crate::statements::ActIntent;
+use crate::stream_runner::{
     FrameProjection, FrameProjector, OutboundPayload, SeqField, WholePassThroughProjector,
 };
 

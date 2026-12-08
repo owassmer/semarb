@@ -4,8 +4,8 @@
 use std::io;
 use std::path::Path;
 
-use crate::capture::plan::DiskGuard;
-use crate::capture::statements::{HostDiskDecision, HostReadingStatement};
+use crate::plan::DiskGuard;
+use crate::statements::{HostDiskDecision, HostReadingStatement};
 
 /// Read available free bytes for unprivileged writers on the volume containing `path`.
 pub fn available_bytes(path: &Path) -> io::Result<u64> {

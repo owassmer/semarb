@@ -11,6 +11,7 @@ members = [
     "tape",
     "wire",
     "codec",
+    "capture",
     "proposer",
     "xtask",
 ]

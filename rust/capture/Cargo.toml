@@ -1,0 +1,31 @@
+# The recorder: the process that holds the keys and the sockets. It records every byte the
+# desk decides from, and it is the only thing that sends.
+#
+# Depends on `wire` (the transports), `tape` (custody) and `codec` (a source's grammar), and on
+# nothing of the kernel or of the learned state: what this process cannot do is a fact about
+# what it links.
+[package]
+name = "capture"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+codec = { path = "../codec" }
+# The host's monotonic clock as a number, and volume free-byte checks (`statvfs`).
+rustix = { version = "1", features = ["fs", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tape = { path = "../tape" }
+wire = { path = "../wire" }
+
+[dev-dependencies]
+aws-lc-rs = "1"
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = "1"
+
+[lints]
+workspace = true

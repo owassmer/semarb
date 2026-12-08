@@ -20,6 +20,7 @@ pub mod plan;
 pub mod statements;
 pub mod stream_runner;
 pub mod supervisor;
+pub mod this_run;
 
 pub use stream_runner::{AcquisitionEffect, ProtocolWorkerPool};
 pub use supervisor::{SyncedActWitness, UnitSendToken};
@@ -37,20 +38,19 @@ use tape::receipt::{self, Clock, Feed, Receipt, Shut, Tape};
 use tape::record::{Digest, Seq, Stamp};
 use wire::tls::TrustStore;
 
-use crate::capture::host_disk::check_disk_guard;
-use crate::capture::plan::{
+use crate::host_disk::check_disk_guard;
+use crate::plan::{
     AllowanceSpec, AuthSpec, CapturePlan, ChosenSetSignal, DiskGuard, EntryAuthority, PlanEntry,
     PlanTapeSettings, RootRule, StreamForm, SubscriptionMode, TransportConfig, TransportKind,
 };
-use crate::capture::statements::{
+use crate::statements::{
     ActIntent, HostDiskDecision, HostReadingStatement, IssuedAuthority, OutcomeKind, Trigger,
 };
-use crate::capture::stream_runner::{FrameProjector, StreamEvent};
-use crate::capture::supervisor::{
+use crate::stream_runner::{FrameProjector, StreamEvent};
+use crate::supervisor::{
     replay_verify_with_policy_factory, AcquisitionPolicy, IssueOutcome, ProposedAct, RecordingView,
     StateView, Supervisor, SupervisorError,
 };
-use crate::this_run;
 
 /// Canonical deterministic policy used by both live `desk record` and `desk capture verify-replay`.
 ///
