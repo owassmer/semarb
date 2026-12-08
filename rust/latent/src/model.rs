@@ -1,9 +1,11 @@
 //! The weights, and what they compute: a record's encoding, the sum of a record's sets, a
-//! subject's step, and a subject's contribution to the universe.
+//! subject's step, a subject's contribution to the universe, and the law a read gives.
 //!
 //! The weights are one Burn module. The same module steps on Flex and trains on any device with
 //! autodiff, so what was trained is what runs. Their identity is the SHA-256 of their shapes and
-//! their bits, in the order they are declared, and a reading carries it.
+//! their bits, in the order they are declared, and a reading carries it. Their bytes are exactly
+//! what that digest is of, followed by the cut they were fitted through, so the weights a desk
+//! saves are the weights its readings name.
 //!
 //! Two sums are exact, and the rest follows from that. A set's members and the universe's
 //! subjects are put on a grid of 2^-12 before they are summed; a sum of grid values that stays
@@ -14,10 +16,12 @@
 use burn::module::{Module, Param};
 use burn::prelude::*;
 use burn::tensor::{Int, TensorData};
+use exact::num::Mag;
 use sha2::{Digest as _, Sha256};
 
 use crate::encode::{KINDS, MEMBER, SETS, WIDTH};
-use crate::number::float_of_usize;
+use crate::number::{float_of_usize, NUMBER};
+use crate::read::{CASES, PAYOUT_ROW};
 
 /// The width of an encoded record.
 pub(crate) const X: usize = 64;
@@ -27,11 +31,15 @@ pub(crate) const D: usize = 128;
 pub(crate) const S: usize = 16;
 /// The width of a subject's contribution to the universe.
 pub(crate) const U: usize = 64;
+/// The width of the read's hidden layers.
+pub(crate) const R: usize = 128;
 /// Steps of the grid to one: sums are taken of multiples of 1/GRID.
 pub(crate) const GRID: f32 = 4096.0;
+/// The same, as the whole number it is.
+pub(crate) const GRID_STEPS: u64 = 4096;
 
-/// What went wrong in a step, each of which is a defect or a failure of the device, and none a
-/// fact about the world.
+/// What went wrong in a step or a read, each of which is a defect or a failure of the device,
+/// and none a fact about the world; or bytes that are not weights of this model.
 #[derive(Debug)]
 pub enum LatentError {
     /// A tensor could not be read back from its device.
@@ -40,6 +48,8 @@ pub enum LatentError {
     Encoding { kind: usize },
     /// A value outside the range its type holds: a defect of the model.
     Range(&'static str),
+    /// Bytes that are not the weights of this model, and why.
+    Weights(&'static str),
 }
 
 impl std::fmt::Display for LatentError {
@@ -53,14 +63,25 @@ impl std::fmt::Display for LatentError {
                 )
             }
             LatentError::Range(what) => write!(f, "{what} is outside its range"),
+            LatentError::Weights(why) => write!(f, "these bytes are not the weights: {why}"),
         }
     }
 }
 
 impl std::error::Error for LatentError {}
 
-/// The shapes of the weights, in the order they are declared and digested.
-const SHAPES: [&[usize]; 16] = [
+/// How many tensors the weights are.
+const TENSORS: usize = 30;
+
+/// How many inputs the read's first layer takes, which sets the size each of its weights starts
+/// at: the question's row, the sums of the terms and of the related subjects, the listing's state
+/// and the universe.
+const FIRST: usize = PAYOUT_ROW + 2 * S + D + NUMBER * U;
+
+/// The shapes of the weights, in the order they are declared and digested: the step's sixteen,
+/// then the read's fourteen.
+const SHAPES: [&[usize]; TENSORS] = [
+    // The step.
     &[KINDS, WIDTH, X],
     &[KINDS, X],
     &[SETS, MEMBER, S],
@@ -77,11 +98,26 @@ const SHAPES: [&[usize]; 16] = [
     &[1, D],
     &[1, D],
     &[D, U],
+    // The read.
+    &[MEMBER, S],
+    &[1, S],
+    &[S, R],
+    &[D, S],
+    &[1, S],
+    &[S, R],
+    &[PAYOUT_ROW, R],
+    &[D, R],
+    &[NUMBER * U, R],
+    &[1, R],
+    &[R, R],
+    &[1, R],
+    &[R, CASES],
+    &[1, CASES],
 ];
 
 /// How many inputs each weight reads, which sets the size it starts at; a bias and the state
 /// before a subject's first record start at zero.
-const FAN_IN: [usize; 16] = [
+const FAN_IN: [usize; TENSORS] = [
     WIDTH,
     0,
     MEMBER,
@@ -98,7 +134,30 @@ const FAN_IN: [usize; 16] = [
     0,
     0,
     D,
+    MEMBER,
+    0,
+    FIRST,
+    D,
+    0,
+    FIRST,
+    FIRST,
+    FIRST,
+    FIRST,
+    0,
+    R,
+    0,
+    R,
+    0,
 ];
+
+/// Where the state before a subject's first record is among the weights.
+const INITIAL: usize = 14;
+
+/// What the weights' bytes begin with, and what the digest of their shapes and bits begins with.
+const HEADER: &[u8] = b"semarb latent weights\n";
+
+/// What the cut the weights were fitted through follows in their bytes.
+const LINEAGE: &[u8] = b"fitted through\n";
 
 /// The weights as numbers on the host, in the order of `SHAPES`.
 #[derive(Clone)]
@@ -107,10 +166,15 @@ pub(crate) struct HostWeights {
 }
 
 /// A fixed stream of numbers in [-1, 1), so that a seed gives one set of weights everywhere.
-struct Stream(u64);
+pub(crate) struct Stream(u64);
 
 impl Stream {
-    fn next(&mut self) -> f32 {
+    /// The stream a seed starts.
+    pub(crate) fn of(seed: u64) -> Stream {
+        Stream(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    pub(crate) fn next(&mut self) -> f32 {
         let mut x = self.0;
         x ^= x >> 12;
         x ^= x << 25;
@@ -126,7 +190,7 @@ impl Stream {
 impl HostWeights {
     /// The weights a seed gives: each weight uniform in ±1/√(its inputs), each bias zero.
     pub(crate) fn seeded(seed: u64) -> HostWeights {
-        let mut stream = Stream(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut stream = Stream::of(seed);
         let values = SHAPES
             .iter()
             .zip(FAN_IN)
@@ -143,26 +207,98 @@ impl HostWeights {
         HostWeights { values }
     }
 
-    /// The SHA-256 of the weights' shapes and bits.
-    pub(crate) fn digest(&self) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(b"semarb latent weights\n");
+    /// The weights' shapes and bits, in the order they are declared: what their digest is of.
+    pub(crate) fn preimage(&self) -> Vec<u8> {
+        let mut out = HEADER.to_vec();
         for (shape, values) in SHAPES.iter().zip(&self.values) {
-            h.update(shape.len().to_le_bytes());
+            out.extend_from_slice(&shape.len().to_le_bytes());
             for d in shape.iter() {
-                h.update(d.to_le_bytes());
+                out.extend_from_slice(&d.to_le_bytes());
             }
             for v in values {
-                h.update(v.to_le_bytes());
+                out.extend_from_slice(&v.to_le_bytes());
             }
         }
-        h.finalize().into()
+        out
+    }
+
+    /// The SHA-256 of the weights' shapes and bits.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        Sha256::digest(self.preimage()).into()
+    }
+}
+
+/// Bytes read from the front.
+struct Bytes<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Bytes<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], LatentError> {
+        let end = self
+            .at
+            .checked_add(n)
+            .ok_or(LatentError::Weights("a length past any bytes"))?;
+        let part = self
+            .bytes
+            .get(self.at..end)
+            .ok_or(LatentError::Weights("the bytes end before the weights do"))?;
+        self.at = end;
+        Ok(part)
+    }
+
+    fn word(&mut self) -> Result<u64, LatentError> {
+        let part: [u8; 8] = self
+            .take(8)?
+            .try_into()
+            .map_err(|_| LatentError::Weights("a word"))?;
+        Ok(u64::from_le_bytes(part))
+    }
+
+    fn count(&mut self) -> Result<usize, LatentError> {
+        usize::try_from(self.word()?).map_err(|_| LatentError::Weights("a count"))
+    }
+
+    fn float(&mut self) -> Result<f32, LatentError> {
+        let part: [u8; 4] = self
+            .take(4)?
+            .try_into()
+            .map_err(|_| LatentError::Weights("a number"))?;
+        let value = f32::from_le_bytes(part);
+        if value.is_finite() {
+            Ok(value)
+        } else {
+            Err(LatentError::Weights("a weight that is not a finite number"))
+        }
+    }
+
+    fn expect(&mut self, text: &[u8]) -> Result<(), LatentError> {
+        if self.take(text.len())? == text {
+            Ok(())
+        } else {
+            Err(LatentError::Weights("a heading that is not the weights'"))
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.at == self.bytes.len()
+    }
+}
+
+/// A cut as the weights' bytes hold it: a record's place, which is below 2^64.
+fn cut_word(cut: &Mag) -> Result<u64, LatentError> {
+    match cut.limb_len() {
+        0 => Ok(0),
+        1 => Ok(cut.limb_at(0)),
+        _ => Err(LatentError::Range("a cut past 2^64 records")),
     }
 }
 
 /// The weights, as one module.
 #[derive(Module, Debug)]
 pub(crate) struct Weights {
+    // The step.
     kind_w: Param<Tensor<3>>,
     kind_b: Param<Tensor<2>>,
     member_w: Param<Tensor<3>>,
@@ -179,6 +315,21 @@ pub(crate) struct Weights {
     bn: Param<Tensor<2>>,
     initial: Param<Tensor<2>>,
     contribution_w: Param<Tensor<2>>,
+    // The read.
+    terms_member_w: Param<Tensor<2>>,
+    terms_member_b: Param<Tensor<2>>,
+    terms_w: Param<Tensor<2>>,
+    related_member_w: Param<Tensor<2>>,
+    related_member_b: Param<Tensor<2>>,
+    related_w: Param<Tensor<2>>,
+    question_w: Param<Tensor<2>>,
+    listing_w: Param<Tensor<2>>,
+    universe_w: Param<Tensor<2>>,
+    hidden_b: Param<Tensor<2>>,
+    second_w: Param<Tensor<2>>,
+    second_b: Param<Tensor<2>>,
+    payout_w: Param<Tensor<2>>,
+    payout_b: Param<Tensor<2>>,
 }
 
 fn param2(values: &[f32], shape: &[usize], device: &Device) -> Param<Tensor<2>> {
@@ -206,6 +357,28 @@ pub(crate) fn on_grid(x: Tensor<2>) -> Tensor<2> {
     at.add(x.clone().sub(x.detach()))
 }
 
+/// The exact sum, for each row of a batch, of the members of one kind of set: each member read
+/// with the set's weights, put on the grid, and added into its row's place. `assignment` has a
+/// one where a member belongs to a row.
+fn summed(members: Tensor<2>, w: Tensor<2>, b: Tensor<2>, assignment: Tensor<2>) -> Tensor<2> {
+    let read = members.matmul(w).add(b).tanh();
+    assignment.matmul(on_grid(read))
+}
+
+/// What a payout read's law is computed from, for each row of a batch.
+pub(crate) struct PayoutInput {
+    /// The question and what the state holds of its listing, as numbers: `[rows, PAYOUT_ROW]`.
+    pub(crate) question: Tensor<2>,
+    /// The sum of the listing's terms, each parameter a member: `[rows, S]`.
+    pub(crate) terms: Tensor<2>,
+    /// The sum of the states of the reports of what the terms name: `[rows, S]`.
+    pub(crate) related: Tensor<2>,
+    /// The listing's state: `[rows, D]`.
+    pub(crate) listing: Tensor<2>,
+    /// The universe, each coordinate the mean contribution as a number enters: `[rows, NUMBER · U]`.
+    pub(crate) universe: Tensor<2>,
+}
+
 impl Weights {
     pub(crate) fn of(host: &HostWeights, device: &Device) -> Weights {
         let v = &host.values;
@@ -224,14 +397,66 @@ impl Weights {
             wn: param2(&v[11], SHAPES[11], device),
             un: param2(&v[12], SHAPES[12], device),
             bn: param2(&v[13], SHAPES[13], device),
-            initial: param2(&v[14], SHAPES[14], device),
+            initial: param2(&v[INITIAL], SHAPES[INITIAL], device),
             contribution_w: param2(&v[15], SHAPES[15], device),
+            terms_member_w: param2(&v[16], SHAPES[16], device),
+            terms_member_b: param2(&v[17], SHAPES[17], device),
+            terms_w: param2(&v[18], SHAPES[18], device),
+            related_member_w: param2(&v[19], SHAPES[19], device),
+            related_member_b: param2(&v[20], SHAPES[20], device),
+            related_w: param2(&v[21], SHAPES[21], device),
+            question_w: param2(&v[22], SHAPES[22], device),
+            listing_w: param2(&v[23], SHAPES[23], device),
+            universe_w: param2(&v[24], SHAPES[24], device),
+            hidden_b: param2(&v[25], SHAPES[25], device),
+            second_w: param2(&v[26], SHAPES[26], device),
+            second_b: param2(&v[27], SHAPES[27], device),
+            payout_w: param2(&v[28], SHAPES[28], device),
+            payout_b: param2(&v[29], SHAPES[29], device),
         }
     }
 
-    /// The sums of a batch's sets: each member read with its set's weights, put on the grid, and
-    /// added exactly into its record's place for its set. `assignment` has a one where a member
-    /// belongs to a record's set, and zeros elsewhere.
+    /// The weights as numbers on the host, read back from their device, in the order of
+    /// `SHAPES`: what runs, as it runs.
+    pub(crate) fn host(&self) -> Result<HostWeights, LatentError> {
+        let values = vec![
+            read_back(self.kind_w.val())?,
+            read_back(self.kind_b.val())?,
+            read_back(self.member_w.val())?,
+            read_back(self.member_b.val())?,
+            read_back(self.sets_w.val())?,
+            read_back(self.wz.val())?,
+            read_back(self.uz.val())?,
+            read_back(self.bz.val())?,
+            read_back(self.wr.val())?,
+            read_back(self.ur.val())?,
+            read_back(self.br.val())?,
+            read_back(self.wn.val())?,
+            read_back(self.un.val())?,
+            read_back(self.bn.val())?,
+            read_back(self.initial.val())?,
+            read_back(self.contribution_w.val())?,
+            read_back(self.terms_member_w.val())?,
+            read_back(self.terms_member_b.val())?,
+            read_back(self.terms_w.val())?,
+            read_back(self.related_member_w.val())?,
+            read_back(self.related_member_b.val())?,
+            read_back(self.related_w.val())?,
+            read_back(self.question_w.val())?,
+            read_back(self.listing_w.val())?,
+            read_back(self.universe_w.val())?,
+            read_back(self.hidden_b.val())?,
+            read_back(self.second_w.val())?,
+            read_back(self.second_b.val())?,
+            read_back(self.payout_w.val())?,
+            read_back(self.payout_b.val())?,
+        ];
+        Ok(HostWeights { values })
+    }
+
+    /// The sums of a batch of records' sets: each member read with its set's weights, put on the
+    /// grid, and added exactly into its record's place for its set. `assignment` has a one where
+    /// a member belongs to a record's set, and zeros elsewhere.
     pub(crate) fn sets(
         &self,
         members: Tensor<2>,
@@ -296,6 +521,45 @@ impl Weights {
     pub(crate) fn contribution(&self, h: Tensor<2>) -> Tensor<2> {
         h.matmul(self.contribution_w.val()).tanh()
     }
+
+    /// The sum, for each read, of its listing's terms, each parameter a member.
+    pub(crate) fn terms(&self, members: Tensor<2>, assignment: Tensor<2>) -> Tensor<2> {
+        summed(
+            members,
+            self.terms_member_w.val(),
+            self.terms_member_b.val(),
+            assignment,
+        )
+    }
+
+    /// The sum, for each read, of the states of the reports of what its listing's terms name.
+    pub(crate) fn related(&self, states: Tensor<2>, assignment: Tensor<2>) -> Tensor<2> {
+        summed(
+            states,
+            self.related_member_w.val(),
+            self.related_member_b.val(),
+            assignment,
+        )
+    }
+
+    /// The law of each payout read, as scores, one for each basis and what is paid
+    /// (`[rows, CASES]`); the law is their softmax.
+    pub(crate) fn payout(&self, input: PayoutInput) -> Tensor<2> {
+        let first = input
+            .question
+            .matmul(self.question_w.val())
+            .add(input.terms.matmul(self.terms_w.val()))
+            .add(input.related.matmul(self.related_w.val()))
+            .add(input.listing.matmul(self.listing_w.val()))
+            .add(input.universe.matmul(self.universe_w.val()))
+            .add(self.hidden_b.val())
+            .tanh();
+        let second = first
+            .matmul(self.second_w.val())
+            .add(self.second_b.val())
+            .tanh();
+        second.matmul(self.payout_w.val()).add(self.payout_b.val())
+    }
 }
 
 /// The desk's learned state's weights, on the device they run on.
@@ -304,31 +568,97 @@ pub struct Latent {
     pub(crate) device: Device,
     pub(crate) initial: Vec<f32>,
     digest: [u8; 32],
+    fitted_through: Option<Mag>,
 }
 
 impl Latent {
     /// The weights a seed gives, on Flex, Burn's pure-Rust CPU device.
     pub fn new(seed: u64) -> Latent {
-        Latent::of(&HostWeights::seeded(seed), Device::flex())
+        Latent::of(&HostWeights::seeded(seed), Device::flex(), None)
     }
 
     /// The weights a seed gives, on a device of the caller's.
     pub fn on(seed: u64, device: Device) -> Latent {
-        Latent::of(&HostWeights::seeded(seed), device)
+        Latent::of(&HostWeights::seeded(seed), device, None)
     }
 
-    pub(crate) fn of(host: &HostWeights, device: Device) -> Latent {
+    pub(crate) fn of(host: &HostWeights, device: Device, fitted_through: Option<Mag>) -> Latent {
         Latent {
             weights: Weights::of(host, &device),
             device,
-            initial: host.values[14].clone(),
+            initial: host.values[INITIAL].clone(),
             digest: host.digest(),
+            fitted_through,
         }
     }
 
     /// The weights' identity: the SHA-256 of their shapes and bits.
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest
+    }
+
+    /// The cut the weights were fitted through: every record they learned from is before it.
+    /// None for weights a seed gave, which learned from nothing.
+    pub fn fitted_through(&self) -> Option<&Mag> {
+        self.fitted_through.as_ref()
+    }
+
+    /// The weights as bytes: their shapes and bits, which their digest is of, then the cut they
+    /// were fitted through.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, LatentError> {
+        let mut out = self.weights.host()?.preimage();
+        out.extend_from_slice(LINEAGE);
+        match &self.fitted_through {
+            None => out.push(0),
+            Some(cut) => {
+                out.push(1);
+                out.extend_from_slice(&cut_word(cut)?.to_le_bytes());
+            }
+        }
+        Ok(out)
+    }
+
+    /// The weights these bytes are, on Flex: every tensor of this model's shapes, every number
+    /// finite, the cut they were fitted through, and nothing after.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Latent, LatentError> {
+        Latent::from_bytes_on(bytes, Device::flex())
+    }
+
+    /// The weights these bytes are, on a device of the caller's.
+    pub fn from_bytes_on(bytes: &[u8], device: Device) -> Result<Latent, LatentError> {
+        let mut read = Bytes { bytes, at: 0 };
+        read.expect(HEADER)?;
+        let mut values: Vec<Vec<f32>> = Vec::with_capacity(TENSORS);
+        for shape in SHAPES.iter() {
+            if read.count()? != shape.len() {
+                return Err(LatentError::Weights("a tensor of another rank"));
+            }
+            for d in shape.iter() {
+                if read.count()? != *d {
+                    return Err(LatentError::Weights("a tensor of another shape"));
+                }
+            }
+            let n: usize = shape.iter().product();
+            let mut tensor = Vec::with_capacity(n);
+            for _ in 0..n {
+                tensor.push(read.float()?);
+            }
+            values.push(tensor);
+        }
+        read.expect(LINEAGE)?;
+        let fitted_through = match read.take(1)? {
+            [0] => None,
+            [1] => Some(Mag::from_u64(read.word()?)),
+            _ => {
+                return Err(LatentError::Weights(
+                    "a lineage that is neither none nor a cut",
+                ))
+            }
+        };
+        if !read.done() {
+            return Err(LatentError::Weights("bytes after the weights"));
+        }
+        Ok(Latent::of(&HostWeights { values }, device, fitted_through))
     }
 }
 
@@ -344,7 +674,7 @@ pub(crate) fn read_back_ints<const N: usize>(t: Tensor<N, Int>) -> Result<Vec<i6
 
 #[cfg(test)]
 mod tests {
-    //! Two facts about the weights' arithmetic that the step rests on.
+    //! Facts about the weights' arithmetic that the step rests on, and their bytes.
 
     use burn::prelude::*;
     use burn::tensor::TensorData;
@@ -352,7 +682,7 @@ mod tests {
     use super::{read_back, HostWeights, Stream, Weights, D, X};
 
     fn inputs(seed: u64, n: usize) -> Vec<f32> {
-        let mut stream = Stream(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut stream = Stream::of(seed);
         (0..n).map(|_| stream.next() * 0.5).collect()
     }
 
@@ -436,5 +766,20 @@ mod tests {
         // The control: one entry's gradient against another entry's difference.
         let error = relative(difference(3 * D + 6), 3 * D + 5);
         assert!(error > 5e-2, "two entries were not told apart: {error}");
+    }
+
+    /// The weights read back from their device are the weights they were made from, bit for
+    /// bit, so the digest of what runs is the digest of what was made.
+    #[test]
+    fn the_weights_read_back_are_the_weights_put_in() {
+        let host = HostWeights::seeded(9);
+        let weights = Weights::of(&host, &Device::flex());
+        let back = weights.host().expect("the weights read back");
+        assert_eq!(back.values.len(), host.values.len());
+        for (put, got) in host.values.iter().zip(&back.values) {
+            assert_eq!(put.len(), got.len());
+            assert!(put.iter().zip(got).all(|(p, g)| p.to_bits() == g.to_bits()));
+        }
+        assert_eq!(back.digest(), host.digest());
     }
 }

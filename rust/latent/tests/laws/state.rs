@@ -1,80 +1,21 @@
-//! The state's laws, on entries the kernel made.
-//!
-//! Each test states one law the state is held to, and could fail: the subject a record moves;
-//! bits that do not depend on how records were batched or interleaved, or on where a replay was
-//! cut; names that enter by their relations alone; unsaid that is not zero; a set that is one set
-//! in any order; an owed record that reaches exactly the subjects of its flow; a universe that is
-//! the exact sum of its subjects; and the bytes a subject holds. Where a law is that something
-//! does not change, a control beside it changes the input in a way that matters and sees the
-//! state move.
+//! The state's laws: the subject a record moves; bits that do not depend on how records were
+//! batched or interleaved, or on where a replay was cut; names that enter by their relations
+//! alone; unsaid that is not zero; a set that is one set in any order; an owed record that reaches
+//! exactly the subjects of its flow; a universe that is the exact sum of its subjects; the bytes a
+//! subject holds; and a record that gives nothing moving only the cut.
 
-#[path = "support/entries.rs"]
-mod entries;
-
-use exact::evidence::{in_force, Flow, Reading, Stamp};
-use exact::history::{BookLevel, KeeperEntry, Occurrence, PartiesEntry, VenueEntry, Written};
-use exact::instant::UtcInstant;
+use exact::evidence::Reading;
+use exact::history::{BookLevel, KeeperEntry, PartiesEntry, VenueEntry, Written};
 use exact::name::Party;
-use exact::num::{Mag, PosMag, Sign, Q};
+use exact::num::Q;
 use exact::opt::Opt;
-use exact::view::{writers, Force, View};
 use latent::{Latent, LatentState, Record, Subject, What};
 
-/// An entry the kernel made, with the stamp of the record that carried it.
-#[derive(Clone)]
-struct Entry {
-    occurrence: Occurrence,
-    valid: Opt<UtcInstant>,
-    stamp: Stamp,
-}
-
-fn stamp(ns: u64) -> Stamp {
-    Stamp {
-        wall_ns: Mag::from_u64(ns),
-        monotonic_ns: Mag::from_u64(ns),
-    }
-}
-
-fn received(channel: &str) -> Flow {
-    Flow::Received {
-        origin: entries::text("venue"),
-        channel: entries::text(channel),
-    }
-}
-
-fn price(cents: u64) -> Q {
-    Q::from_ratio(
-        Sign::Pos,
-        Mag::from_u64(cents),
-        PosMag::from_u64(100).expect("a hundred is not zero"),
-    )
-}
-
-/// Entries the kernel made, a second apart.
-fn stamped(given: Vec<exact::establish::Given>) -> Vec<Entry> {
-    let mut ns: u64 = 1_798_070_400_000_000_000;
-    given
-        .into_iter()
-        .map(|g| {
-            ns += 1_000_000_000;
-            Entry {
-                occurrence: g.occurrence,
-                valid: g.valid,
-                stamp: stamp(ns),
-            }
-        })
-        .collect()
-}
-
-/// Every entry of the kernel's tables.
-fn every_entry() -> Vec<Entry> {
-    stamped(
-        entries::six_mechanisms()
-            .into_iter()
-            .map(|(_, given)| given)
-            .collect(),
-    )
-}
+use crate::common::{
+    a_view, assignee, bits, every_entry, price, received, records, stamped, stepped, subject_of,
+    Entry,
+};
+use crate::entries;
 
 fn is_role_assigned(written: &Written) -> bool {
     matches!(
@@ -84,25 +25,6 @@ fn is_role_assigned(written: &Written) -> bool {
             entry: PartiesEntry::RoleAssigned { .. }
         }
     )
-}
-
-/// A party the kernel named: the one a role is assigned to.
-fn assignee(items: &[Entry]) -> Party {
-    for item in items {
-        if let Written::Parties {
-            agreement: _,
-            entry:
-                PartiesEntry::RoleAssigned {
-                    role: _,
-                    party,
-                    effective_at: _,
-                },
-        } = &item.occurrence.written
-        {
-            return party.clone();
-        }
-    }
-    panic!("the parties' entries assign a role to a party")
 }
 
 /// Another party the kernel named: the publisher of the first report.
@@ -120,31 +42,6 @@ fn a_publisher(items: &[Entry]) -> Party {
     panic!("the entries include a publisher's")
 }
 
-fn records<'a>(items: &'a [Entry], flow: &'a Flow, party: &'a Party) -> Vec<Record<'a>> {
-    items
-        .iter()
-        .map(|item| Record {
-            occurrence: &item.occurrence,
-            valid: &item.valid,
-            flow,
-            stamp: &item.stamp,
-            party,
-            force: Force::Reportive,
-        })
-        .collect()
-}
-
-/// Every subject's state and contribution, and the universe, as bits.
-fn bits(state: &LatentState) -> (Vec<u32>, Vec<i16>, Vec<i64>) {
-    let mut values = Vec::new();
-    let mut contributions = Vec::new();
-    for kept in state.subjects() {
-        values.extend(kept.state().iter().map(|v| v.to_bits()));
-        contributions.extend_from_slice(kept.contribution());
-    }
-    (values, contributions, state.universe().to_vec())
-}
-
 fn state_bits(state: &LatentState, subject: &Subject) -> Vec<u32> {
     state
         .subject(subject)
@@ -153,19 +50,6 @@ fn state_bits(state: &LatentState, subject: &Subject) -> Vec<u32> {
         .iter()
         .map(|v| v.to_bits())
         .collect()
-}
-
-fn subject_of(item: &Entry) -> Subject {
-    Subject::of(&item.occurrence.written)
-}
-
-/// Steps entries on one flow, spoken by one party, into a new state.
-fn stepped(latent: &Latent, items: &[Entry], flow: &Flow, party: &Party) -> LatentState {
-    let mut state = LatentState::new();
-    latent
-        .advance(&mut state, &records(items, flow, party))
-        .expect("the entries step");
-    state
 }
 
 #[test]
@@ -187,6 +71,10 @@ fn every_entry_moves_the_subject_its_log_is_about() {
     assert_eq!(state.subject(&market).expect("kept").records(), 5 + 12);
     let total: u64 = state.subjects().map(|kept| kept.records()).sum();
     assert_eq!(total, 26);
+    assert!(
+        state.now() == Some(&items[25].stamp.wall_ns),
+        "the state's now is not its last record's stamp"
+    );
 }
 
 /// Stepping a record alone and stepping it among others give the same bits, and so does any
@@ -477,7 +365,8 @@ fn the_universe_is_the_exact_sum_of_its_subjects() {
     assert!(state.universe().iter().any(|v| *v != 0));
 }
 
-/// What a subject holds is bounded by the subject, measured here from the state's contents.
+/// What a subject holds is bounded by the subject, measured here from the state's contents,
+/// which hold each agreement's terms and each last report of a number besides the filters.
 #[test]
 fn a_subject_holds_no_more_than_a_kilobyte_and_a_half() {
     let latent = Latent::new(1);
@@ -501,10 +390,7 @@ fn a_record_that_gives_nothing_moves_only_the_cut() {
     let party = assignee(&items);
     let mut state = stepped(&latent, &items, &received("ws"), &party);
     let before = bits(&state);
-    let view = View::under(
-        in_force(Vec::new(), Vec::new()).expect("a catalog of nothing is in force"),
-        writers(Vec::new()).expect("no writers is a statement of writers"),
-    );
+    let view = a_view();
     assert!(state.cut().is_none());
     state.pass(&view);
     assert!(

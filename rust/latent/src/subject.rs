@@ -13,6 +13,14 @@
 use exact::history::Written;
 use exact::name::{Agreement, Party, Quantity, Scoped, Source};
 
+/// The bytes a quantity is kept under, where the state relates an agreement's terms to the
+/// reports of what they name. Storage alone: no value the state computes depends on their order.
+pub(crate) fn quantity_key(quantity: &Quantity) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    put_scoped(&mut out, quantity.id());
+    out
+}
+
 /// The thing a mechanism's log is about.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Subject {
@@ -95,7 +103,7 @@ pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-fn put_scoped(out: &mut Vec<u8>, scoped: &Scoped) {
+pub(crate) fn put_scoped(out: &mut Vec<u8>, scoped: &Scoped) {
     put_bytes(out, scoped.registry());
     put_bytes(out, scoped.code());
 }

@@ -98,6 +98,11 @@ pub(crate) fn count(m: &Mag) -> f32 {
     log2_mag(&m.add(&Mag::one())) * LOG_SCALE
 }
 
+/// An index as the model's integers hold it, on a host whose `usize` is 64 bits.
+pub(crate) fn index_of(i: usize) -> i64 {
+    i64::from_le_bytes(i.to_le_bytes())
+}
+
 /// A count of things held in memory, as a count is.
 pub(crate) fn count_of(n: usize) -> f32 {
     count(&Mag::from_u64(u64::from_le_bytes(n.to_le_bytes())))

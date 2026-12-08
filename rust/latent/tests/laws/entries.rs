@@ -14,7 +14,10 @@
 //! hold an agreement's terms have no line there yet, so no frame establishes one.
 //!
 //! `venue_entries` gives a venue's entries with the listing and the trade under codes of the
-//! caller's, so a test can rename them and nothing else.
+//! caller's, so a test can rename them and nothing else. `terms` gives a listing's terms, naming
+//! the quantity it settles on and the instant it fixes, and `report_at` a publisher's report of a
+//! quantity at a time, each with the names given, so a test can relate a listing to a report or
+//! not.
 
 use exact::amount::ScalarExpr;
 use exact::decimal::Exponents;
@@ -746,6 +749,96 @@ fn venue_with(market: &str, trade: &str) -> (Description, Node) {
 /// codes given.
 pub fn venue_entries(market: &str, trade: &str) -> Vec<Given> {
     let (described, frame) = venue_with(market, trade);
+    as_described(described, &frame)
+}
+
+/// A listing's terms, as its venue states them: `underlying`, the quantity the listing settles
+/// on, and `expiry`, the instant it fixes, to the second, from a count of seconds; the two in the
+/// order asked for, which a statement of terms means nothing by.
+pub fn terms(market: &str, quantity: &str, expiry: &str, expiry_first: bool) -> Vec<Given> {
+    let underlying = ParamSlot {
+        quantity: stated("term", "underlying"),
+        value: ValueSlot::Quantity {
+            quantity: stated("quantity", quantity),
+        },
+    };
+    let fixes_at = ParamSlot {
+        quantity: stated("term", "expiry"),
+        value: ValueSlot::Instant {
+            at: InstantAt { out: 0, at: 0 },
+        },
+    };
+    let params = if expiry_first {
+        vec![fixes_at, underlying]
+    } else {
+        vec![underlying, fixes_at]
+    };
+    let described = Description {
+        message: Group {
+            shape: object(vec![
+                always("mkt", key("kalshi.mkt")),
+                always("expiry", epoch_seconds()),
+            ]),
+            instants: vec![seconds_at("venue", 0)],
+        },
+        outputs: vec![output(
+            "v.terms",
+            0,
+            Opt::None,
+            Template::Venue {
+                listing: key_at(0, 0),
+                entry: VenueTemplate::ListingTerms {
+                    params,
+                    trading_state: Opt::None,
+                },
+            },
+        )],
+    };
+    let frame = n_object(vec![("mkt", n_text(market)), ("expiry", n_number(expiry))]);
+    as_described(described, &frame)
+}
+
+/// One publisher's report of a quantity, in dollars per coin, valid at the message's own time, a
+/// count of seconds.
+pub fn report_at(party: &str, quantity: &str, value: &str, seconds: &str) -> Vec<Given> {
+    let described = Description {
+        message: Group {
+            shape: object(vec![
+                always("id", key("pub.id")),
+                always(
+                    "px",
+                    number(Measure::Stated {
+                        numerator: dollars(),
+                        denominator: per_coin(),
+                    }),
+                ),
+                always("ts", epoch_seconds()),
+            ]),
+            instants: vec![seconds_at("publisher", 1)],
+        },
+        outputs: vec![output(
+            "pub.number",
+            0,
+            at_instant(0),
+            Template::Publisher {
+                party: stated("party", party),
+                quantity: stated("quantity", quantity),
+                entry: ReportTemplate::Number {
+                    value: the_number(0, 0),
+                    in_unit: UnitSlot {
+                        numerator: dollars(),
+                        denominator: per_coin(),
+                    },
+                    revises: Opt::None,
+                },
+            },
+        )],
+    };
+    let frame = n_object(vec![
+        ("id", n_text("p1")),
+        ("px", n_text(value)),
+        ("ts", n_number(seconds)),
+    ]);
     as_described(described, &frame)
 }
 

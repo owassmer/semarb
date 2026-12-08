@@ -13,10 +13,15 @@
 //! - **The desk's own acts**, as the fold judged each (the desk's instruction, and the
 //!   custodian's tie, attempt and withhold of it), are counted, and move no subject: the model has
 //!   no input for them yet. Of these, an attempt is the one whose bytes may have reached a venue,
-//!   so it is the act the state will take first; what the act was is the instruction's, which the
-//!   view keeps under the identity the attempt names.
+//!   so it is the act the state will take first; what the act asks is the instruction's, which
+//!   the view keeps under the identity the attempt names.
+//!
+//! A statement of an agreement's terms, or a publisher's report, also says what a read takes
+//! exactly: the parameters of the terms, who reports each quantity, and each report as the record
+//! that carried it. Those are kept as the kernel stated them, in record order.
 //!
 //! A step reads no clock: time is each record's stamp, so a replay gives what the live loop gave.
+//! The state's now is the stamp of the last statement of the world it took.
 
 use std::collections::BTreeMap;
 
@@ -24,7 +29,7 @@ use burn::prelude::*;
 use burn::tensor::{Int, TensorData};
 
 use exact::evidence::{Flow, Reading, Stamp};
-use exact::history::Occurrence;
+use exact::history::{ExerciseEntry, Occurrence, PartiesEntry, VenueEntry, Written};
 use exact::instant::UtcInstant;
 use exact::name::Party;
 use exact::num::Mag;
@@ -33,6 +38,7 @@ use exact::view::{Force, Gave, Held, View};
 
 use crate::encode::{self, Around, Encoded, Envelope, MEMBER, SETS, WIDTH};
 use crate::model::{read_back, read_back_ints, Latent, LatentError, D, GRID, S, U};
+use crate::number::{index_of, since};
 use crate::state::{flow_key, LatentState, SubjectState};
 use crate::subject::Subject;
 
@@ -107,9 +113,69 @@ struct Row {
     owed: bool,
 }
 
-/// An index as the model's integers hold it, on a host whose `usize` is 64 bits.
-fn index_of(i: usize) -> i64 {
-    i64::from_le_bytes(i.to_le_bytes())
+/// What the cell gives each row of a round: the next state of the row's subject, and its
+/// contribution to the universe in steps of the grid, row by row.
+pub(crate) struct Computed {
+    pub(crate) next: Vec<f32>,
+    pub(crate) contributions: Vec<i64>,
+}
+
+/// What a record says that a read takes exactly, kept under the key of the subject it moves: the
+/// parameters an agreement's terms state, its whole specification where it begins, or a
+/// publisher's report of a quantity.
+fn note(state: &mut LatentState, record: &Record, key: &[u8]) {
+    match &record.occurrence.written {
+        Written::Publisher {
+            party: _,
+            quantity,
+            entry: _,
+        } => state.note_report(quantity, key, record),
+        Written::Venue { listing: _, entry } => match entry {
+            VenueEntry::ListingTerms {
+                params,
+                legs: _,
+                trading_state: _,
+            } => state.state_params(key, params),
+            VenueEntry::BookSnapshot { .. }
+            | VenueEntry::LevelNow { .. }
+            | VenueEntry::LevelChange { .. }
+            | VenueEntry::RowInserted { .. }
+            | VenueEntry::RowUpdated { .. }
+            | VenueEntry::RowDeleted { .. }
+            | VenueEntry::Trade { .. }
+            | VenueEntry::Fill { .. }
+            | VenueEntry::InterestStep { .. }
+            | VenueEntry::Refusal { .. }
+            | VenueEntry::Attestation { .. } => {}
+        },
+        Written::Power {
+            agreement: _,
+            provision: _,
+            entry,
+        } => match entry {
+            ExerciseEntry::Amend {
+                updated_params,
+                updated_legs: _,
+            } => state.state_params(key, updated_params),
+            ExerciseEntry::Fix { .. }
+            | ExerciseEntry::Convert { .. }
+            | ExerciseEntry::Halt { .. }
+            | ExerciseEntry::Bust { .. }
+            | ExerciseEntry::Liquidate { .. }
+            | ExerciseEntry::Terminate { .. } => {}
+        },
+        Written::Parties {
+            agreement: _,
+            entry,
+        } => match entry {
+            PartiesEntry::Begun {
+                spec,
+                effective_at: _,
+            } => state.specify(key, &spec.params),
+            PartiesEntry::RoleAssigned { .. } | PartiesEntry::Ended { .. } => {}
+        },
+        Written::Rail { .. } | Written::Keeper { .. } | Written::Issuer { .. } => {}
+    }
 }
 
 impl Latent {
@@ -159,6 +225,7 @@ impl Latent {
         for (i, record) in records.iter().enumerate() {
             let subject = Subject::of(&record.occurrence.written);
             let key = subject.key();
+            note(state, record, &key);
             let round = match last_round.get(&key) {
                 Some(previous) => previous + 1,
                 None => 0,
@@ -188,7 +255,7 @@ impl Latent {
                     force: Some(record.force),
                     flow: record.flow,
                     stamp: Some(record.stamp),
-                    previous,
+                    since: previous.map(|p| since(&record.stamp.wall_ns, p)),
                     valid: record.valid,
                     key: Some(&record.occurrence.key),
                 };
@@ -208,6 +275,9 @@ impl Latent {
                 });
             }
             self.run(state, batch, &mut moved)?;
+        }
+        if let Some(last) = records.last() {
+            state.now = Some(last.stamp.wall_ns.clone());
         }
         Ok(Stepped {
             what: What::World,
@@ -244,7 +314,7 @@ impl Latent {
                 force: None,
                 flow,
                 stamp: None,
-                previous: kept.last_wall_ns.as_ref(),
+                since: None,
                 valid: &unsaid,
                 key: None,
             };
@@ -274,62 +344,55 @@ impl Latent {
         })
     }
 
-    /// One round: each row's subject stepped together, and the universe moved by the difference
-    /// of each subject's contributions. A lone row is stepped beside a padding row, whose result
-    /// is not kept, since a product of one row takes another path than a product of two.
-    fn run(
-        &self,
-        state: &mut LatentState,
-        batch: Vec<Row>,
-        moved: &mut BTreeMap<Vec<u8>, Subject>,
-    ) -> Result<(), LatentError> {
-        let n = batch.len();
-        let rows = n.max(2);
+    /// Each row's record taken by the state the row gives, all together, and nothing kept: the
+    /// next state of each row and its contribution on the grid. A lone row is stepped beside a
+    /// padding row, whose result is not given, since a product of one row takes another path
+    /// than a product of two.
+    pub(crate) fn compute(&self, rows: &[(&Encoded, &[f32])]) -> Result<Computed, LatentError> {
+        let n = rows.len();
+        let padded = n.max(2);
         let device = &self.device;
-        let mut kinds: Vec<i64> = Vec::with_capacity(rows);
-        let mut coordinates: Vec<f32> = Vec::with_capacity(rows * WIDTH);
-        let mut states: Vec<f32> = Vec::with_capacity(rows * D);
+        let mut kinds: Vec<i64> = Vec::with_capacity(padded);
+        let mut coordinates: Vec<f32> = Vec::with_capacity(padded * WIDTH);
+        let mut states: Vec<f32> = Vec::with_capacity(padded * D);
         let mut members: Vec<f32> = Vec::new();
         let mut member_sets: Vec<i64> = Vec::new();
         let mut owners: Vec<usize> = Vec::new();
-        for (i, row) in batch.iter().enumerate() {
-            kinds.push(index_of(row.encoded.kind.index()));
-            coordinates.extend_from_slice(&row.encoded.row);
-            match state.subjects.get(&row.key) {
-                Some(kept) => states.extend_from_slice(&kept.state),
-                None => states.extend_from_slice(&self.initial),
-            }
-            for member in &row.encoded.members {
+        for (i, (encoded, prior)) in rows.iter().enumerate() {
+            kinds.push(index_of(encoded.kind.index()));
+            coordinates.extend_from_slice(&encoded.row);
+            states.extend_from_slice(prior);
+            for member in &encoded.members {
                 members.extend_from_slice(&member.at);
                 member_sets.push(index_of(member.set.index()));
                 owners.push(i * SETS + member.set.index());
             }
         }
-        let padding = rows - n;
+        let padding = padded - n;
         kinds.extend(std::iter::repeat_n(0, padding));
         coordinates.extend(std::iter::repeat_n(0.0, padding * WIDTH));
         for _ in 0..padding {
             states.extend_from_slice(&self.initial);
         }
         let sets = if owners.is_empty() {
-            Tensor::<2>::zeros([rows, SETS * S], device)
+            Tensor::<2>::zeros([padded, SETS * S], device)
         } else {
             let count = owners.len();
-            let mut assignment = vec![0.0f32; rows * SETS * count];
+            let mut assignment = vec![0.0f32; padded * SETS * count];
             for (j, owner) in owners.iter().enumerate() {
                 assignment[owner * count + j] = 1.0;
             }
             self.weights.sets(
                 Tensor::from_data(TensorData::new(members, [count, MEMBER]), device),
                 Tensor::<1, Int>::from_data(TensorData::new(member_sets, [count]), device),
-                Tensor::from_data(TensorData::new(assignment, [rows * SETS, count]), device),
-                rows,
+                Tensor::from_data(TensorData::new(assignment, [padded * SETS, count]), device),
+                padded,
             )
         };
-        let kinds = Tensor::<1, Int>::from_data(TensorData::new(kinds, [rows]), device);
-        let rows_in = Tensor::from_data(TensorData::new(coordinates, [rows, WIDTH]), device);
+        let kinds = Tensor::<1, Int>::from_data(TensorData::new(kinds, [padded]), device);
+        let rows_in = Tensor::from_data(TensorData::new(coordinates, [padded, WIDTH]), device);
         let x = self.weights.encode(kinds, rows_in, sets);
-        let h = Tensor::<2>::from_data(TensorData::new(states, [rows, D]), device);
+        let h = Tensor::<2>::from_data(TensorData::new(states, [padded, D]), device);
         let next = self.weights.cell(h, x);
         let contributions = read_back_ints(
             self.weights
@@ -339,12 +402,35 @@ impl Latent {
                 .int(),
         )?;
         let next = read_back(next)?;
-        for (i, row) in batch.into_iter().enumerate() {
-            let contribution: Vec<i16> = contributions[i * U..(i + 1) * U]
+        Ok(Computed {
+            next,
+            contributions,
+        })
+    }
+
+    /// One round: each row's subject stepped together, and the universe moved by the difference
+    /// of each subject's contributions.
+    fn run(
+        &self,
+        state: &mut LatentState,
+        batch: Vec<Row>,
+        moved: &mut BTreeMap<Vec<u8>, Subject>,
+    ) -> Result<(), LatentError> {
+        let computed = {
+            let rows: Vec<(&Encoded, &[f32])> = batch
                 .iter()
-                .map(|v| i16::try_from(*v))
-                .collect::<Result<Vec<i16>, _>>()
-                .map_err(|_| LatentError::Range("a contribution on the grid"))?;
+                .map(|row| {
+                    let prior: &[f32] = match state.subjects.get(&row.key) {
+                        Some(kept) => &kept.state,
+                        None => &self.initial,
+                    };
+                    (&row.encoded, prior)
+                })
+                .collect();
+            self.compute(&rows)?
+        };
+        for (i, row) in batch.into_iter().enumerate() {
+            let contribution = on_grid_row(&computed.contributions, i)?;
             let kept = state
                 .subjects
                 .entry(row.key.clone())
@@ -353,7 +439,7 @@ impl Latent {
                 state.universe[j] += i64::from(*new) - i64::from(*old);
             }
             kept.contribution = contribution;
-            kept.state = next[i * D..(i + 1) * D].to_vec();
+            kept.state = computed.next[i * D..(i + 1) * D].to_vec();
             if row.owed {
                 kept.owed += 1;
             } else {
@@ -369,4 +455,14 @@ impl Latent {
         }
         Ok(())
     }
+}
+
+/// Row `i`'s contribution to the universe, each coordinate a whole number of steps of the grid
+/// that an `i16` holds.
+pub(crate) fn on_grid_row(contributions: &[i64], i: usize) -> Result<Vec<i16>, LatentError> {
+    contributions[i * U..(i + 1) * U]
+        .iter()
+        .map(|v| i16::try_from(*v))
+        .collect::<Result<Vec<i16>, _>>()
+        .map_err(|_| LatentError::Range("a contribution on the grid"))
 }

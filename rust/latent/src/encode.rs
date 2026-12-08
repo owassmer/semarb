@@ -34,7 +34,7 @@ use exact::history::{
 };
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Party, Quantity, Source};
-use exact::num::{Mag, Q};
+use exact::num::{Int, Mag, Q};
 use exact::opt::Opt;
 use exact::schema::{
     AccountEntitlement, Leg, NettingMode, Param, ParamValue, PostingTarget, ProvisionId,
@@ -44,7 +44,7 @@ use exact::text::Text;
 use exact::unit::{Denominator, Dimension, UnitSpec};
 use exact::view::Force;
 
-use crate::number::{count, count_of, integer, offset, positive, rational, since, NUMBER};
+use crate::number::{count, count_of, integer, offset, positive, rational, NUMBER};
 use crate::subject::Subject;
 
 /// How many kinds of entry the model reads, each with its own weights.
@@ -182,8 +182,8 @@ pub(crate) struct Envelope<'a> {
     pub(crate) flow: &'a Flow,
     /// When its record happened, where the record says.
     pub(crate) stamp: Option<&'a Stamp>,
-    /// When the subject's previous record happened, where it has one.
-    pub(crate) previous: Option<&'a Mag>,
+    /// How long after the subject's previous record this one came, where it has one.
+    pub(crate) since: Option<Int>,
     /// The instant the entry is valid at, where the message says one.
     pub(crate) valid: &'a Opt<UtcInstant>,
     /// The key its writer filed it under, where it is an entry.
@@ -628,16 +628,16 @@ impl<'a> Builder<'a> {
         self.extend(&one_hot(flow, 3));
         match e.stamp {
             None => self.zeros(2 + NUMBER),
-            Some(stamp) => {
+            Some(_) => {
                 self.flag(true);
-                match e.previous {
+                match &e.since {
                     None => {
                         self.flag(true);
                         self.zeros(NUMBER);
                     }
-                    Some(previous) => {
+                    Some(gap) => {
                         self.flag(false);
-                        self.extend(&integer(&since(&stamp.wall_ns, previous)));
+                        self.extend(&integer(gap));
                     }
                 }
             }
@@ -708,6 +708,30 @@ pub(crate) fn entry(
         } => parties(&mut b, entry),
     };
     b.finish(kind)
+}
+
+/// A parameter of an agreement's terms as a read takes it: a member of the read's set of the
+/// terms, each instant it holds measured from the read's now, where the read has one.
+pub(crate) fn term(
+    param: &Param,
+    subject: &Subject,
+    now: Option<&Stamp>,
+) -> Result<[f32; MEMBER], Overflow> {
+    let around = Around {
+        subject,
+        speaker: None,
+    };
+    let values = Builder::new(&around, now).param(param);
+    if values.len() > MEMBER {
+        return Err(Overflow {
+            kind: Kind::ListingTerms,
+        });
+    }
+    let mut at = [0.0f32; MEMBER];
+    for (slot, value) in at.iter_mut().zip(values) {
+        *slot = value;
+    }
+    Ok(at)
 }
 
 /// A record whose frame was not as described, as it reaches a subject that was seen on its flow:
