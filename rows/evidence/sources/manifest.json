@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 118,
-  "total_bytes": 13790446,
+  "document_count": 121,
+  "total_bytes": 14138768,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -1420,6 +1420,42 @@
       "http_or_ftp_status": 200,
       "content_type": "text/plain;charset=utf-8",
       "bytes": 147316
+    },
+    {
+      "doc_key": "oas_3_0_3",
+      "sha256": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+      "file": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29.md",
+      "origin": "openapis",
+      "issuer": "OpenAPI Initiative (OpenAPI Specification 3.0.3)",
+      "url": "https://raw.githubusercontent.com/OAI/OpenAPI-Specification/main/versions/3.0.3.md",
+      "fetched_utc": "2026-12-08T22:51:25.048871+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/plain; charset=utf-8",
+      "bytes": 125206
+    },
+    {
+      "doc_key": "json_schema_2020_12_core",
+      "sha256": "03834e2a60caff313476df9913dac2ccf9a34aad569df570f8ab80db7bd6d24a",
+      "file": "03834e2a60caff313476df9913dac2ccf9a34aad569df570f8ab80db7bd6d24a.txt",
+      "origin": "json-schema",
+      "issuer": "IETF Internet-Draft draft-bhutton-json-schema-01 (JSON Schema 2020-12 Core)",
+      "url": "https://www.ietf.org/archive/id/draft-bhutton-json-schema-01.txt",
+      "fetched_utc": "2026-12-08T22:51:27.735908+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/plain; charset=utf-8",
+      "bytes": 162227
+    },
+    {
+      "doc_key": "json_schema_draft_07_validation",
+      "sha256": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+      "file": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea.txt",
+      "origin": "json-schema",
+      "issuer": "IETF Internet-Draft draft-handrews-json-schema-validation-01 (JSON Schema Draft 07 Validation)",
+      "url": "https://www.ietf.org/archive/id/draft-handrews-json-schema-validation-01.txt",
+      "fetched_utc": "2026-12-08T22:51:30.343013+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/plain; charset=utf-8",
+      "bytes": 60889
     }
   ]
 }

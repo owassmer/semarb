@@ -454,11 +454,12 @@ fn an_exchange_tree_is_as_its_endpoint_s_row_describes() {
     ));
 }
 
-/// PMUS's reply of its balances as captured carries eight members its published schema does not
-/// state and writes null for `lastUpdated`, which the schema states as a date-time string. Under
-/// the catalog compiled from the schemas alone it is not as described, at the row: that is the
-/// departure, and the control. Under the catalog the desk reads, with the departures the capture
-/// proves (`rows/schema_departures.json`), it is as described.
+/// PMUS's reply of its balances as captured writes null for `lastUpdated`, which the schema states
+/// as a date-time string. Under the catalog compiled from the schemas alone it is not as described,
+/// at the row: that is the departure, and the control. Under the catalog the desk reads, with the
+/// departure the capture proves (`rows/schema_departures.json`), it is as described. (Its eight
+/// members the schema does not state are no departure: the schema's objects are open, as OpenAPI
+/// 3.0's are unless they say otherwise.)
 #[test]
 fn pmus_s_balances_depart_from_its_schema_as_its_capture_proves() {
     let fx = fs::read(
@@ -487,6 +488,69 @@ fn pmus_s_balances_depart_from_its_schema_as_its_capture_proves() {
     let body = body_of(&full, "polymarket-us", channel, &payload);
     let fits = reply(&full, "polymarket-us", channel, target, &[], body, true);
     assert!(matches!(fits, Establishes::What { .. }), "{}", said(&fits));
+}
+
+/// PMUS's account capture of 5 December 2026 (`rows/evidence/captures/20261205T073848Z`, each
+/// reply as its manifest records the read that fetched it): every PMUS reply in it is as described
+/// under the catalog the desk reads, and under the publishers' schemas alone every one but the
+/// balance reply, whose null `lastUpdated` is its one departure. PMUS's documents leave their
+/// objects open (OpenAPI 3.0: `additionalProperties` defaults to true), so the 71 pages of
+/// activities, whose trades, resolutions and balance changes carry members the portfolio document
+/// does not state, are as it describes them.
+#[test]
+fn pmus_s_account_capture_is_as_its_documents_describe_it() {
+    let capture = root().join("rows/evidence/captures/20261205T073848Z");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(capture.join("manifest.json")).expect("manifest"))
+            .expect("the manifest is JSON");
+    let full = full_catalog();
+    let pure = catalog();
+    let mut read = 0;
+    let mut failed: Vec<String> = Vec::new();
+    for entry in manifest["entries"].as_array().expect("entries") {
+        let file = entry["file"].as_str().expect("file");
+        if Path::new(file).parent() != Some(Path::new("pmus")) {
+            continue;
+        }
+        let path = entry["path"].as_str().expect("path");
+        let params = entry["params"].as_object().expect("params");
+        let query: Vec<String> = params
+            .iter()
+            .map(|(key, value)| {
+                let value = value.as_str().expect("a query value is a text");
+                format!(
+                    "{}={}",
+                    codec::percent_encode(key),
+                    codec::percent_encode(value)
+                )
+            })
+            .collect();
+        let target = if query.is_empty() {
+            path.to_owned()
+        } else {
+            format!("{path}?{}", query.join("&"))
+        };
+        let channel = format!("api.polymarket.us{path}");
+        let bytes = fs::read(capture.join(file)).expect("a reply's body");
+        for (name, catalog) in [("full", &full), ("pure", &pure)] {
+            let body = body_of(catalog, "polymarket-us", &channel, &bytes);
+            let got = reply(catalog, "polymarket-us", &channel, &target, &[], body, true);
+            let departs = name == "pure" && path == "/v1/account/balances";
+            if matches!(got, Establishes::What { .. }) == departs {
+                let mut why = said(&got);
+                why.truncate(300);
+                failed.push(format!("{name} {file}: {why}"));
+            }
+        }
+        read += 1;
+    }
+    assert_eq!(read, 74, "the capture's PMUS replies");
+    let first: Vec<&String> = failed.iter().take(5).collect();
+    assert!(
+        failed.is_empty(),
+        "{} replies, the first: {first:#?}",
+        failed.len()
+    );
 }
 
 /// The sample reply of Amazon's ListObjectsV2 reference ("Using a continuation token"), as the

@@ -352,7 +352,7 @@ pub fn parse_query(target_or_query: &str) -> Result<Vec<(String, String)>, Refus
 }
 
 /// Encode a percent-encoded HTTP query component (RFC 3986 unreserved characters kept verbatim).
-pub(crate) fn percent_encode(raw: &str) -> String {
+pub fn percent_encode(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         let unreserved = byte.is_ascii_alphanumeric()

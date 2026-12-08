@@ -2,62 +2,6 @@
   "rows": {
     "pmus_portfolio_openapi.AccountService_GetAccountBalances.200": [
       {
-        "op": "add_property",
-        "path": ["body", "balances", "*"],
-        "key": "availableToWithdraw",
-        "schema": {"type": "number", "format": "decimal"},
-        "evidence": "polymarket-us/account/rest_account_balances: 155.44"
-      },
-      {
-        "op": "add_property",
-        "path": ["body", "balances", "*"],
-        "key": "bonusHold",
-        "schema": {"type": "number", "format": "decimal"},
-        "evidence": "polymarket-us/account/rest_account_balances: 0"
-      },
-      {
-        "op": "add_property",
-        "path": ["body", "balances", "*"],
-        "key": "bonusPositions",
-        "schema": {"_opaque": true},
-        "evidence": "polymarket-us/account/rest_account_balances: null, the only value captured, so its form is not held"
-      },
-      {
-        "op": "add_property",
-        "path": ["body", "balances", "*"],
-        "key": "bonusReservation",
-        "schema": {"type": "number", "format": "decimal"},
-        "evidence": "polymarket-us/account/rest_account_balances: 0"
-      },
-      {
-        "op": "add_property",
-        "path": ["body", "balances", "*"],
-        "key": "depositReservation",
-        "schema": {"type": "number", "format": "decimal"},
-        "evidence": "polymarket-us/account/rest_account_balances: 0"
-      },
-      {
-        "op": "add_property",
-        "path": ["body", "balances", "*"],
-        "key": "displayedAvailableSoon",
-        "schema": {"type": "number", "format": "decimal"},
-        "evidence": "polymarket-us/account/rest_account_balances: 0"
-      },
-      {
-        "op": "add_property",
-        "path": ["body", "balances", "*"],
-        "key": "displayedBonus",
-        "schema": {"type": "number", "format": "decimal"},
-        "evidence": "polymarket-us/account/rest_account_balances: 0"
-      },
-      {
-        "op": "add_property",
-        "path": ["body", "balances", "*"],
-        "key": "displayedCash",
-        "schema": {"type": "number", "format": "decimal"},
-        "evidence": "polymarket-us/account/rest_account_balances: 155.4499"
-      },
-      {
         "op": "make_nullable",
         "path": ["body", "balances", "*", "lastUpdated"],
         "evidence": "polymarket-us/account/rest_account_balances: null, where the schema states a date-time string"
@@ -65,6 +9,6 @@
     ]
   },
   "evidence": {
-    "polymarket-us/account/rest_account_balances": "GET https://api.polymarket.us/v1/account/balances, a live read-only capture of 2026-12-07T17:10:00Z. PMUS's portfolio schema (pmus_portfolio_openapi, sha256 b4589054..., archived 2026-12-07T16:58:39Z and served unchanged on 2026-12-08) states twelve members of UserBalance, none of these eight, and lastUpdated as a date-time string, not nullable."
+    "polymarket-us/account/rest_account_balances": "GET https://api.polymarket.us/v1/account/balances, a live read-only capture of 2026-12-07T17:10:00Z. PMUS's portfolio schema (pmus_portfolio_openapi, sha256 b4589054..., archived 2026-12-07T16:58:39Z and served unchanged on 2026-12-08) states lastUpdated as a date-time string, not nullable. The reply's eight members the schema does not state (availableToWithdraw, bonusHold, bonusPositions, bonusReservation, depositReservation, displayedAvailableSoon, displayedBonus, displayedCash) are no departure: UserBalance states no additionalProperties, so under OpenAPI 3.0 it admits other members."
   }
 }

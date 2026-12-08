@@ -1233,7 +1233,7 @@ def compile_group(
                 # one.
                 is_http_envelope = path == () and set(props.keys()) == {"request", "status", "headers", "body"}
                 closed = is_http_envelope or bool(sc.get("_closed"))
-                add_pol = {"kind": "absent"} if closed else copy.deepcopy(additional_policy)
+                add_pol = object_additional(sc, closed, additional_policy, path_key(path))
                 return {"kind": "object", "members": members, "additional": add_pol}
 
             add_props = sc.get("additionalProperties")
@@ -1447,9 +1447,77 @@ def is_schema_nullable(sc: Any) -> bool:
 
 
 def resolve_citation_spec(manifest: dict[str, dict[str, Any]], cspec: dict[str, Any]) -> dict[str, Any]:
+    """A citation in the catalog's one form (`{source, version, span}`, the form the catalog's
+    reader parses): one written in it already, or a document's key with where in it: a span of
+    bytes (`start`, `stop`); the span from the first byte of a text the document holds exactly once
+    (`from`) through the last byte of the first occurrence after it of another (`through`), so a
+    citation is located by its own words; or, with neither, the whole document."""
     if "source" in cspec and "version" in cspec and "span" in cspec:
         return copy.deepcopy(cspec)
-    return citation_for_doc(manifest, cspec["doc_key"], cspec["start"], cspec["stop"])
+    doc_key = cspec["doc_key"]
+    if "from" in cspec:
+        data = (SOURCES_DIR / manifest[doc_key]["file"]).read_bytes()
+        opening = cspec["from"].encode("utf-8")
+        start = data.find(opening)
+        if start == -1 or data.find(opening, start + 1) != -1:
+            raise ValueError(f"{doc_key}: {cspec['from']!r} occurs {data.count(opening)} times, not once")
+        closing = cspec["through"].encode("utf-8")
+        last = data.find(closing, start)
+        if last == -1:
+            raise ValueError(f"{doc_key}: {cspec['through']!r} does not occur after {cspec['from']!r}")
+        return citation_for_doc(manifest, doc_key, start, last + len(closing))
+    if "start" in cspec:
+        return citation_for_doc(manifest, doc_key, cspec["start"], cspec["stop"])
+    return citation_for_doc(manifest, doc_key)
+
+
+def open_dialect(spec: dict[str, Any], store: SchemaStore) -> str | None:
+    """The schema dialect a received row's source is written in, where that dialect states what an
+    object admits beyond its stated members: an OpenAPI document's version line (3.0 or 3.1, by
+    its major and minor numbers), an AsyncAPI document's, or a JSON Schema stated with no
+    version. A source in no such dialect (a publisher's prose, a CSV header, an SBE layout, and
+    every request the desk sends) has none."""
+    kind = spec["source"]
+    if kind not in ("openapi", "asyncapi"):
+        return None
+    doc, _ = store.load_doc(spec["doc_key"])
+    declared = doc.get(kind) if isinstance(doc, dict) else None
+    if declared is None:
+        if kind == "asyncapi":
+            return "json schema"
+        raise ValueError(f"{spec['doc_key']}: an OpenAPI document that states no version")
+    major_minor = tuple(str(declared).split(".")[:2])
+    dialects = {
+        ("openapi", ("3", "0")): "openapi 3.0",
+        ("openapi", ("3", "1")): "openapi 3.1",
+        ("asyncapi", ("3", "0")): "asyncapi 3.0",
+    }
+    found = dialects.get((kind, major_minor))
+    if found is None:
+        raise ValueError(f"{spec['doc_key']}: {kind} {declared!r}, whose objects' openness no dialect here states")
+    return found
+
+
+def object_additional(sc: dict[str, Any], closed: bool, policy: dict[str, Any], where: str) -> dict[str, Any]:
+    """What an object with stated members admits beyond them. One the desk's own forms close (a
+    request, an exchange) admits nothing. Under a dialect (`policy` of kind `dialect`), the object's
+    own `additionalProperties` decides: false admits nothing, and absent or true admits any other
+    member, unread, by the dialect's statement that an object is open unless it says otherwise. A
+    schema there types the others, which no description can read yet (it would read each other
+    member by a group of its own), so such an object stays closed, which refuses what the publisher
+    admits rather than admit what it refuses, and is named at compile (`typed` in the policy).
+    Outside a dialect, the row's own policy."""
+    if closed:
+        return {"kind": "absent"}
+    if policy["kind"] != "dialect":
+        return copy.deepcopy(policy)
+    extra = sc.get("additionalProperties", True)
+    if extra is False:
+        return {"kind": "absent"}
+    if extra is True or extra == {}:
+        return {"kind": "unread", "by": copy.deepcopy(policy["open"])}
+    policy["typed"].append(where or "(root)")
+    return {"kind": "absent"}
 
 
 def resolve_telling_citations(manifest: dict[str, dict[str, Any]], telling: dict[str, Any]) -> dict[str, Any]:
@@ -1952,8 +2020,18 @@ def compile_catalog(
         if mode == "full" and rid in departures_by_row:
             raw_schema = apply_departures(raw_schema, departures_by_row[rid])
 
+        # What an object admits beyond its stated members: by the source's dialect where it has one
+        # (each object's own `additionalProperties`, open unless it says otherwise), and otherwise
+        # by the row (closed, or a stated unread with its passage).
+        dialect = open_dialect(rspec["schema"], store)
         add_spec = rspec.get("additional", {"kind": "absent"})
-        if add_spec["kind"] == "unread":
+        if dialect is not None:
+            add_policy = {
+                "kind": "dialect",
+                "open": resolve_citation_spec(manifest, sources_cfg["dialects"][dialect]),
+                "typed": [],
+            }
+        elif add_spec["kind"] == "unread":
             add_policy = {"kind": "unread", "by": resolve_citation_spec(manifest, add_spec["by"])}
         else:
             add_policy = {"kind": "absent"}
@@ -1963,7 +2041,8 @@ def compile_catalog(
             for p, dt_kind in rspec.get("slicedDateTimes", {}).items()
         }
         rm = meaning_by_row.get(rid, {})
-        group = compile_group(
+        try:
+            group = compile_group(
             schema=raw_schema,
             origin=origin,
             additional_policy=add_policy,
@@ -1971,10 +2050,14 @@ def compile_catalog(
             telling_key_paths=telling_keys_by_row.get(rid, set()),
             sliced_dt_paths=sliced_dt,
             meaning_fields=rm.get("fields", {}),
-            meaning_instants=rm.get("instants", {}),
-            manifest=manifest,
-            mode=mode,
-        )
+                meaning_instants=rm.get("instants", {}),
+                manifest=manifest,
+                mode=mode,
+            )
+        except ValueError as error:
+            raise ValueError(f"{rid}: {error}") from error
+        for where in add_policy.get("typed", []):
+            print(f"typed extras, closed: {rid}: {where}", file=sys.stderr)
 
         passages = rspec.get("passages")
         if not passages:

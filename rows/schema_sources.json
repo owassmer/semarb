@@ -5026,5 +5026,27 @@
         "tellBy": []
       }
     }
-  ]
+  ],
+  "dialects": {
+    "openapi 3.0": {
+      "doc_key": "oas_3_0_3",
+      "from": "- additionalProperties - Value can be boolean or object.",
+      "through": "`additionalProperties` defaults to `true`."
+    },
+    "openapi 3.1": {
+      "doc_key": "json_schema_2020_12_core",
+      "from": "10.3.2.3.  additionalProperties",
+      "through": "Omitting this keyword has the same assertion behavior as an empty\n   schema."
+    },
+    "json schema": {
+      "doc_key": "json_schema_2020_12_core",
+      "from": "10.3.2.3.  additionalProperties",
+      "through": "Omitting this keyword has the same assertion behavior as an empty\n   schema."
+    },
+    "asyncapi 3.0": {
+      "doc_key": "json_schema_draft_07_validation",
+      "from": "6.5.6.  additionalProperties\n\n   The value of",
+      "through": "Omitting this keyword has the same behavior as an empty schema."
+    }
+  }
 }
