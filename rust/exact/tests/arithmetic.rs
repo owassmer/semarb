@@ -27,11 +27,12 @@ fn positive(hex: &str) -> PosMag {
     PosMag::from_mag(natural(hex)).expect("the case states a number that is not zero")
 }
 
-/// An integer's sign and size as written: `None` for no sign, on zero.
+/// An integer's sign and size as written: a `-` or nothing, then hexadecimal digits. `None` for
+/// no sign, on zero. The sign is the first token of the grammar, compared whole.
 fn signed(text: &str) -> (Option<Sign>, Mag) {
-    let (sign, digits) = match text.strip_prefix('-') {
-        Some(rest) => (Sign::Neg, rest),
-        None => (Sign::Pos, text),
+    let (sign, digits) = match text.split_at_checked(1) {
+        Some(("-", rest)) => (Sign::Neg, rest),
+        Some(_) | None => (Sign::Pos, text),
     };
     let size = natural(digits);
     if size.is_zero() {

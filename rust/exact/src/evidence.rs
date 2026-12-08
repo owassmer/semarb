@@ -92,24 +92,17 @@ pub struct Descriptions {
 }
 
 /// What a codec made of a frame: its tree, or that the frame is not of the codec's grammar.
+/// Every channel has its reader, so every frame is one of these two: there is no frame that
+/// was not read.
 pub enum Projected {
     Tree { root: Node },
     NotOfItsGrammar,
 }
 
-/// How a record's writer came by it. A writer at receipt wrote the record as the bytes came,
-/// so the record's place on the tape is when the desk had it. An imported writer's records
-/// were written by another process at another time, and the desk had them when its importer
-/// says so and not before.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Taken {
-    AtReceipt,
-    Imported,
-}
-
 /// When a record happened, on its writer's two clocks, as the tape holds it: nanoseconds on
-/// the host's wall clock, and nanoseconds on the monotonic clock the writer names. Of an
-/// imported writer's record, these are the clocks of the process that first wrote it.
+/// the host's wall clock, and nanoseconds on the monotonic clock the writer names. Every
+/// record on a tape was taken at receipt by its writer, so its place on the tape is when the
+/// desk had it, and its stamp is when that was on the writer's clocks.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Stamp {
     pub wall_ns: Mag,
@@ -146,12 +139,11 @@ impl Attested {
 }
 
 /// A record that arrived: its position on the tape, which is the number of records before it;
-/// the frames it is one of; how its writer came by it; when, on its writer's clocks; who
-/// attested it, where a signature on it was verified; and what its codec made of its bytes.
+/// the frames it is one of; when, on its writer's clocks; who attested it, where a signature
+/// on it was verified; and what its codec made of its bytes.
 pub struct Arrived {
     position: Mag,
     flow: Flow,
-    taken: Taken,
     stamp: Stamp,
     attested: Opt<Attested>,
     frame: Projected,
@@ -164,7 +156,6 @@ impl Arrived {
     pub fn from_delivered(
         position: Mag,
         flow: Flow,
-        taken: Taken,
         stamp: Stamp,
         attested: Opt<Signed>,
         frame: Projected,
@@ -172,7 +163,6 @@ impl Arrived {
         Arrived {
             position,
             flow,
-            taken,
             stamp,
             attested: attester(attested),
             frame,
@@ -187,10 +177,6 @@ impl Arrived {
         &self.flow
     }
 
-    pub fn taken(&self) -> Taken {
-        self.taken
-    }
-
     pub fn stamp(&self) -> &Stamp {
         &self.stamp
     }
@@ -200,12 +186,9 @@ impl Arrived {
         &self.attested
     }
 
-    /// The tree its codec made of its bytes, where the frame is of the codec's grammar.
-    pub(crate) fn root(&self) -> Option<&Node> {
-        match &self.frame {
-            Projected::Tree { root } => Some(root),
-            Projected::NotOfItsGrammar => None,
-        }
+    /// What was made of its bytes.
+    pub(crate) fn frame(&self) -> &Projected {
+        &self.frame
     }
 }
 
@@ -223,12 +206,13 @@ fn attester(attested: Opt<Signed>) -> Opt<Attested> {
 }
 
 /// One thing a record establishes: an occurrence in a mechanism's log, the instant it is valid
-/// at where the message says one, the position and the stamp of the record that established
-/// it, and the party who speaks on that record's channel.
+/// at where the message says one, the position, the flow and the stamp of the record that
+/// established it, and the party who speaks on that record's channel.
 pub struct Assertion {
     occurrence: Occurrence,
     valid: Opt<UtcInstant>,
     position: Mag,
+    flow: Flow,
     stamp: Stamp,
     party: Party,
 }
@@ -244,6 +228,11 @@ impl Assertion {
 
     pub fn position(&self) -> &Mag {
         &self.position
+    }
+
+    /// The frames its record is one of.
+    pub fn flow(&self) -> &Flow {
+        &self.flow
     }
 
     /// When its record happened, on its writer's clocks.
@@ -264,7 +253,8 @@ pub enum Reading {
     Channel,
     /// A row.
     Row { index: usize },
-    /// The kernel's own form of a principal's statement (`authority`).
+    /// The kernel's own form of a statement on one of the desk's own channels: the
+    /// principal's (`authority`), or an instruction of the desk's (`instruct`).
     Statement,
 }
 
@@ -915,6 +905,7 @@ fn stamped(entries: Vec<Given>, arrived: &Arrived, party: &Party) -> Vec<Asserti
             occurrence,
             valid,
             position: arrived.position.clone(),
+            flow: arrived.flow.clone(),
             stamp: arrived.stamp.clone(),
             party: party.clone(),
         });
@@ -971,19 +962,24 @@ impl Descriptions {
 
 /// What a record establishes under the descriptions in force.
 pub fn establishes(descriptions: &Descriptions, arrived: &Arrived) -> Establishes {
+    match channel_of(&descriptions.channels, &arrived.flow) {
+        Found::NotYet => Establishes::NotAsDescribed {
+            of: Reading::Channel,
+            place: nowhere(),
+        },
+        Found::At { place } => of_frame(descriptions, &descriptions.channels[place], arrived),
+    }
+}
+
+/// What a frame on a described flow establishes. The flow is asked first: the description of
+/// a record's channel is what says which codec reads it, so the channel's reading is before
+/// the codec's.
+fn of_frame(descriptions: &Descriptions, channel: &Channel, arrived: &Arrived) -> Establishes {
     match &arrived.frame {
+        Projected::Tree { root } => of_tree(descriptions, channel, arrived, root),
         Projected::NotOfItsGrammar => Establishes::NotAsDescribed {
             of: Reading::Codec,
             place: nowhere(),
-        },
-        Projected::Tree { root } => match channel_of(&descriptions.channels, &arrived.flow) {
-            Found::NotYet => Establishes::NotAsDescribed {
-                of: Reading::Channel,
-                place: nowhere(),
-            },
-            Found::At { place } => {
-                of_tree(descriptions, &descriptions.channels[place], arrived, root)
-            }
         },
     }
 }
@@ -994,7 +990,7 @@ mod tests {
 
     use super::{
         establishes, in_force, Arrived, Assertion, Channel, Descriptions, Establishes, Flow,
-        Projected, Reading, Signed, Stamp, Taken,
+        Projected, Reading, Signed, Stamp,
     };
     use crate::amount::ScalarExpr;
     use crate::decimal::Exponents;
@@ -1208,7 +1204,6 @@ mod tests {
         Arrived::from_delivered(
             Mag::from_u64(position),
             flow,
-            Taken::AtReceipt,
             clocks(1_700, 9),
             Opt::None,
             frame,
@@ -1291,12 +1286,16 @@ mod tests {
         assert!(matches!(assertion.valid(), Opt::None));
     }
 
-    /// An assertion is of the record that established it: it has that record's position and
-    /// its stamp.
+    /// An assertion is of the record that established it: it has that record's position, its
+    /// flow and its stamp.
     #[test]
     fn an_assertion_is_at_its_record_s_position() {
         let assertion = the_one(&closed(), arrived("levels", tree(a_level())));
         assert!(*assertion.position() == Mag::from_u64(41));
+        assert!(matches!(
+            assertion.flow(),
+            Flow::Received { origin, channel } if origin.is(b"a venue") && channel.is(b"levels")
+        ));
         assert!(*assertion.stamp() == clocks(1_700, 9));
     }
 
@@ -1309,7 +1308,6 @@ mod tests {
         let signed = Arrived::from_delivered(
             Mag::from_u64(41),
             stated("statements"),
-            Taken::AtReceipt,
             clocks(1_700, 9),
             Opt::Some {
                 value: Signed {
@@ -1349,6 +1347,11 @@ mod tests {
         ));
         assert!(matches!(
             not_as_described(&set, arrived("trades", tree(a_level()))),
+            (Reading::Channel, 0)
+        ));
+        // The flow is asked first: the channel's reading is before the codec's.
+        assert!(matches!(
+            not_as_described(&set, arrived("trades", Projected::NotOfItsGrammar)),
             (Reading::Channel, 0)
         ));
         assert!(matches!(
@@ -1397,6 +1400,8 @@ mod tests {
         let as_stated = at(44, stated("levels"), tree(a_level()));
         let assertion = the_one(&each, as_stated);
         assert_eq!(assertion.party().id().code(), b"the desk");
+        // And it is of the flow its record was on: the statements, not the stream of that name.
+        assert!(matches!(assertion.flow(), Flow::Stated { channel } if channel.is(b"levels")));
     }
 
     /// Every description in force is a row.

@@ -72,9 +72,10 @@
 //! statement and `statement_from` reads it back, and the two are held to each other by the
 //! tests.
 //!
-//! A principal's frame is the statement beside its attestation's bytes. The kernel holds that
-//! the attestation is there as text. Whose it is, and the digest of the bytes it is over, is
-//! what the leaf established, and reaches the fold with the record.
+//! A principal's frame is the statement beside its attestation's bytes, and so is the frame of
+//! an instruction of the desk's (`instruct`). The kernel holds that the attestation is there
+//! as text. Whose it is, and the digest of the bytes it is over, is what the leaf
+//! established, and reaches the fold with the record.
 
 use alloc::vec::Vec;
 
@@ -956,13 +957,13 @@ impl AuthorityState {
 
 // The form of a statement: reading a tree.
 
-fn with_item(so_far: Vec<Node>, item: Node) -> Vec<Node> {
+pub(crate) fn with_item(so_far: Vec<Node>, item: Node) -> Vec<Node> {
     let mut items = so_far;
     items.push(item);
     items
 }
 
-fn array(items: Vec<Node>) -> Node {
+pub(crate) fn array(items: Vec<Node>) -> Node {
     Node::Array { items }
 }
 
@@ -983,7 +984,7 @@ fn items_of(node: &Node) -> Option<&[Node]> {
 }
 
 /// The items of an array of exactly this many.
-fn exactly(node: &Node, count: usize) -> Option<&[Node]> {
+pub(crate) fn exactly(node: &Node, count: usize) -> Option<&[Node]> {
     match items_of(node) {
         Some(items) => {
             if items.len() == count {
@@ -1079,7 +1080,7 @@ fn positive_natural_from(node: &Node) -> Option<PosMag> {
     }
 }
 
-fn rational_from(node: &Node) -> Option<Q> {
+pub(crate) fn rational_from(node: &Node) -> Option<Q> {
     let items = match exactly(node, 2) {
         Some(items) => items,
         None => return None,
@@ -1108,7 +1109,7 @@ fn positive_rational_from(node: &Node) -> Option<PosQ> {
 }
 
 /// The small number a tree's numeral is, which is how a sum says which of its forms it is.
-fn tag_from(node: &Node) -> Option<u64> {
+pub(crate) fn tag_from(node: &Node) -> Option<u64> {
     match natural_from(node) {
         Some(n) => match n {
             Mag::Small { value } => Some(value),
@@ -1119,16 +1120,16 @@ fn tag_from(node: &Node) -> Option<u64> {
 }
 
 /// A sum's tree: which form, and the array that holds it.
-struct Kinded<'a> {
-    tag: u64,
-    items: &'a [Node],
+pub(crate) struct Kinded<'a> {
+    pub(crate) tag: u64,
+    pub(crate) items: &'a [Node],
 }
 
 fn holds(items: &[Node], place: usize) -> bool {
     place < items.len()
 }
 
-fn kinded(node: &Node) -> Option<Kinded<'_>> {
+pub(crate) fn kinded(node: &Node) -> Option<Kinded<'_>> {
     let items = match items_of(node) {
         Some(items) => items,
         None => return None,
@@ -1169,7 +1170,7 @@ fn hex_pair(high: u8, low: u8) -> Option<u8> {
 }
 
 /// The digest 64 lowercase hexadecimal digits are.
-fn digest_from(node: &Node) -> Option<Digest> {
+pub(crate) fn digest_from(node: &Node) -> Option<Digest> {
     let held = match text_of(node) {
         Some(held) => held,
         None => return None,
@@ -1203,7 +1204,7 @@ fn named_head(items: &[Node]) -> Option<Opt<Digest>> {
 }
 
 /// The head a statement extends: none, or a statement by its digest.
-fn head_from(node: &Node) -> Option<Opt<Digest>> {
+pub(crate) fn head_from(node: &Node) -> Option<Opt<Digest>> {
     match kinded(node) {
         None => None,
         Some(form) => match form.tag {
@@ -1220,7 +1221,7 @@ fn head_from(node: &Node) -> Option<Opt<Digest>> {
     }
 }
 
-fn scoped_from(node: &Node) -> Option<Scoped> {
+pub(crate) fn scoped_from(node: &Node) -> Option<Scoped> {
     let items = match exactly(node, 2) {
         Some(items) => items,
         None => return None,
@@ -1239,7 +1240,7 @@ fn scoped_from(node: &Node) -> Option<Scoped> {
 macro_rules! named {
     ($( $read:ident, $kind:ident; )+) => {
         $(
-            fn $read(node: &Node) -> Option<$kind> {
+            pub(crate) fn $read(node: &Node) -> Option<$kind> {
                 match scoped_from(node) {
                     Some(id) => Some($kind::of(id)),
                     None => None,
@@ -1277,7 +1278,7 @@ fn utc_from(node: &Node) -> Option<UtcInstant> {
     }
 }
 
-fn provision_from(node: &Node) -> Option<ProvisionId> {
+pub(crate) fn provision_from(node: &Node) -> Option<ProvisionId> {
     let items = match exactly(node, 2) {
         Some(items) => items,
         None => return None,
@@ -1327,7 +1328,7 @@ fn agreements_from(node: &Node) -> Option<Vec<Agreement>> {
     }
 }
 
-fn route_from(node: &Node) -> Option<Route> {
+pub(crate) fn route_from(node: &Node) -> Option<Route> {
     let items = match exactly(node, 3) {
         Some(items) => items,
         None => return None,
@@ -1350,7 +1351,7 @@ fn route_from(node: &Node) -> Option<Route> {
     }
 }
 
-fn work_from(node: &Node) -> Option<DeskWorkKind> {
+pub(crate) fn work_from(node: &Node) -> Option<DeskWorkKind> {
     match tag_from(node) {
         Some(tag) => match tag {
             0 => Some(DeskWorkKind::Fetch),
@@ -1704,14 +1705,23 @@ pub fn statement_from(node: &Node) -> Option<Statement> {
     }
 }
 
-/// What a principal's frame states, where it is a statement beside its attestation's bytes.
-pub fn principal_stated(root: &Node) -> Option<Statement> {
+/// The statement in a frame of one of the desk's own channels, where the frame is a statement
+/// beside its attestation's bytes, as text.
+pub(crate) fn signed_part(root: &Node) -> Option<&Node> {
     let items = match exactly(root, 2) {
         Some(items) => items,
         None => return None,
     };
     match text_of(&items[1]) {
-        Some(_) => statement_from(&items[0]),
+        Some(_) => Some(&items[0]),
+        None => None,
+    }
+}
+
+/// What a principal's frame states, where it is a statement beside its attestation's bytes.
+pub fn principal_stated(root: &Node) -> Option<Statement> {
+    match signed_part(root) {
+        Some(part) => statement_from(part),
         None => None,
     }
 }
@@ -1785,7 +1795,7 @@ fn integer_to(n: &Int) -> Node {
     }
 }
 
-fn rational_to(q: &Q) -> Node {
+pub(crate) fn rational_to(q: &Q) -> Node {
     match q {
         Q::Zero => pair(natural_to(&Mag::zero()), natural_to(&Mag::one())),
         Q::Of { sign, size } => pair(
@@ -1798,7 +1808,7 @@ fn rational_to(q: &Q) -> Node {
     }
 }
 
-fn tag_to(tag: u64) -> Node {
+pub(crate) fn tag_to(tag: u64) -> Node {
     natural_to(&Mag::from_u64(tag))
 }
 
@@ -1818,7 +1828,7 @@ fn hex_digit(half: u8) -> u8 {
     }
 }
 
-fn digest_to(digest: &Digest) -> Node {
+pub(crate) fn digest_to(digest: &Digest) -> Node {
     let bytes = digest.bytes();
     let mut written: Vec<u8> = Vec::new();
     let mut i: usize = 0;
@@ -1832,14 +1842,14 @@ fn digest_to(digest: &Digest) -> Node {
     }
 }
 
-fn head_to(head: &Opt<Digest>) -> Node {
+pub(crate) fn head_to(head: &Opt<Digest>) -> Node {
     match head {
         Opt::None => array(with_item(Vec::new(), tag_to(0))),
         Opt::Some { value } => pair(tag_to(1), digest_to(value)),
     }
 }
 
-fn scoped_to(id: &Scoped) -> Node {
+pub(crate) fn scoped_to(id: &Scoped) -> Node {
     pair(text_to(id.registry()), text_to(id.code()))
 }
 
@@ -1852,7 +1862,7 @@ fn utc_to(at_utc: &UtcInstant) -> Node {
     ))
 }
 
-fn provision_to(provision: &ProvisionId) -> Node {
+pub(crate) fn provision_to(provision: &ProvisionId) -> Node {
     pair(
         scoped_to(provision.source.id()),
         text_to(provision.locator.bytes()),
@@ -1869,13 +1879,13 @@ fn agreements_to(agreements: &[Agreement]) -> Node {
     array(items)
 }
 
-fn route_to(route: &Route) -> Node {
+pub(crate) fn route_to(route: &Route) -> Node {
     let items = with_item(Vec::new(), scoped_to(route.account.id()));
     let items = with_item(items, agreements_to(&route.agreements));
     array(with_item(items, scoped_to(route.listing.id())))
 }
 
-fn work_to(kind: DeskWorkKind) -> Node {
+pub(crate) fn work_to(kind: DeskWorkKind) -> Node {
     match kind {
         DeskWorkKind::Fetch => tag_to(0),
         DeskWorkKind::Inquire => tag_to(1),

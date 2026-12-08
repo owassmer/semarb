@@ -35,7 +35,7 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
 /// shape are both here.)
 #[test]
 fn an_exchange_tree_is_as_its_endpoint_s_row_describes() {
-    use exact::evidence::{Arrived, Establishes, Flow, Projected, Reading, Stamp, Taken};
+    use exact::evidence::{Arrived, Establishes, Flow, Projected, Reading, Stamp};
     use exact::num::Mag;
     use exact::opt::Opt;
     use exact::text::Text;
@@ -90,7 +90,6 @@ fn an_exchange_tree_is_as_its_endpoint_s_row_describes() {
                 origin: Text::from_bytes(b"kalshi"),
                 channel: Text::from_bytes(channel.as_bytes()),
             },
-            Taken::Imported,
             // Nothing here reads when the record happened, and nobody signed it.
             Stamp {
                 wall_ns: Mag::from_u64(0),
