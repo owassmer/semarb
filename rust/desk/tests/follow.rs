@@ -12,7 +12,8 @@ use codec::transport::{http1, BodyEnd, Endpoints};
 use desk::Desk;
 use exact::evidence::Descriptions;
 use exact::tree::Node;
-use exact::view::{writers, View};
+use exact::text::Text;
+use exact::view::{writers, Desk as Channels, View};
 use intake::count::Count;
 use intake::door::{INSTRUCTS_ON, SENDS_ON};
 use intake::fold::Fold;
@@ -90,9 +91,14 @@ fn catalog() -> Vec<u8> {
     serde_json::to_vec(&catalog).unwrap()
 }
 
-/// The view of the empty prefix under a catalog's descriptions, with no writer stated.
+/// The view of the empty prefix of a desk whose channels are the door's, under a catalog's
+/// descriptions, with no writer stated.
 fn view(descriptions: Descriptions) -> View {
-    View::under(descriptions, writers(Vec::new()).unwrap())
+    let channels = Channels {
+        instructs_on: Text::from_bytes(INSTRUCTS_ON.as_bytes()),
+        sends_on: Text::from_bytes(SENDS_ON.as_bytes()),
+    };
+    View::of_desk(descriptions, writers(Vec::new()).unwrap(), channels).unwrap()
 }
 
 fn frame(kind: u8, bytes: &[u8]) -> Frame {
@@ -146,7 +152,7 @@ fn an_exchange(receipt: &Receipt, clock: &Clock, round: u64) {
         .unwrap();
     stream.end(Why::Origin, clock()).unwrap();
     let instruction = statement::bytes_of(&Node::Text {
-        bytes: exact::text::Text::from_bytes(format!("round {round}").as_bytes()),
+        bytes: Text::from_bytes(format!("round {round}").as_bytes()),
     });
     receipt.state(INSTRUCTS_ON, instruction, clock()).unwrap();
     receipt.state(SENDS_ON, vec![6], clock()).unwrap();

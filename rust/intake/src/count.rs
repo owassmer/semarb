@@ -2,9 +2,11 @@
 //!
 //! Each record of a tape is counted once, under exactly one of: what the kernel's fold gave of a
 //! frame of a flow (each assertion by its force; a repair owed, by the description that was read;
-//! a statement, an instruction or a tie of the desk's own), a frame the view had already taken a
+//! the desk's instruction as the fold judged it, the custodian's tie by its verdict, and its
+//! attempts and withholds by how the fold judged each use), a frame the view had already taken a
 //! record at or after, a part of a unit, one of a transport's own frames, the fault a transport
-//! recorded, or the tape's own custody. A mark that matched is counted beside them.
+//! recorded, or the tape's own custody. A mark that matched is counted beside them, and so is
+//! each act a record's reading expired.
 //!
 //! A tape with a channel nobody reads is not counted. Its set-up is refused, naming every such
 //! channel once, and no record of it is folded: what the tape holds is read whole or not read. A
@@ -17,9 +19,8 @@ use std::path::Path;
 
 use codec::rows_description::LoadedCatalog;
 use exact::evidence::{Flow, Reading};
-use exact::opt::Opt;
 use exact::text::Text;
-use exact::view::{Force, Gave, View};
+use exact::view::{Force, Gave, Judged, Used, Verdict, View};
 use tape::directory::{self, Delivery, Reader};
 use tape::record::{StreamId, Why};
 
@@ -98,6 +99,41 @@ fn against(reading: &Reading) -> Against {
     }
 }
 
+/// How the fold judged the desk's instructions, each at its record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Judgements {
+    pub admitted: u64,
+    pub refused: u64,
+    pub unmeetable: u64,
+    pub again: u64,
+}
+
+/// How the fold judged the custodian's ties, each at its place.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Verdicts {
+    pub eligible: u64,
+    pub late: u64,
+    pub not_awaited: u64,
+}
+
+/// How the fold judged uses of the right to send an act.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Uses {
+    pub permitted: u64,
+    pub not_permitted: u64,
+    pub no_right: u64,
+}
+
+impl Uses {
+    fn took(&mut self, used: &Used) {
+        match used {
+            Used::Permitted => self.permitted += 1,
+            Used::NotPermitted => self.not_permitted += 1,
+            Used::NoRight => self.no_right += 1,
+        }
+    }
+}
+
 /// What the kernel's fold gave of the frames of one flow.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OfFlow {
@@ -108,13 +144,13 @@ pub struct OfFlow {
     pub reportive: u64,
     /// Repairs owed, by the description each was read against.
     pub owed: BTreeMap<Against, u64>,
-    /// A principal's statements taken in.
-    pub stated: u64,
-    /// The desk's instructions: admitted with their hand-off released, and not admitted.
-    pub admitted: u64,
-    pub not_admitted: u64,
-    /// The custodian's ties.
-    pub tied: u64,
+    /// The desk's instructions, by how the fold judged each.
+    pub instructed: Judgements,
+    /// The custodian's ties, by verdict.
+    pub tied: Verdicts,
+    /// The custodian's attempts, and its withholds, by how the fold judged each use.
+    pub attempted: Uses,
+    pub withheld: Uses,
 }
 
 impl OfFlow {
@@ -130,12 +166,22 @@ impl OfFlow {
                 }
             }
             Gave::Owed { owed } => *self.owed.entry(against(owed.reading())).or_insert(0) += 1,
-            Gave::Stated => self.stated += 1,
-            Gave::Instructed { released } => match released {
-                Opt::Some { value: _ } => self.admitted += 1,
-                Opt::None => self.not_admitted += 1,
+            Gave::Instructed {
+                instruction: _,
+                judged,
+            } => match judged {
+                Judged::Admitted => self.instructed.admitted += 1,
+                Judged::Refused => self.instructed.refused += 1,
+                Judged::Unmeetable => self.instructed.unmeetable += 1,
+                Judged::Again => self.instructed.again += 1,
             },
-            Gave::Tied { tie: _ } => self.tied += 1,
+            Gave::Tied { tie: _, verdict } => match verdict {
+                Verdict::Eligible { deadline: _ } => self.tied.eligible += 1,
+                Verdict::Late => self.tied.late += 1,
+                Verdict::NotAwaited => self.tied.not_awaited += 1,
+            },
+            Gave::Attempted { attempt: _, used } => self.attempted.took(used),
+            Gave::Withheld { withhold: _, used } => self.withheld.took(used),
         }
     }
 }
@@ -190,6 +236,8 @@ pub struct Count {
     pub custody: OfCustody,
     /// Frames the fold did not apply because they were not after the records it had applied.
     pub not_after: u64,
+    /// Acts of the desk's that a record's reading expired while they awaited a tie.
+    pub expired: u64,
     /// The stream each frame is on: its received flow's names and its transport.
     streams: BTreeMap<StreamId, (String, String, String)>,
 }
@@ -292,8 +340,12 @@ impl Count {
             Took::Gave {
                 flow,
                 gave,
+                expired,
                 not_of_its_grammar: _,
-            } => self.flows.entry(flow_name(flow)).or_default().gave(gave),
+            } => {
+                self.flows.entry(flow_name(flow)).or_default().gave(gave);
+                self.expired += u64::try_from(expired.len()).expect("a count in memory fits 64 bits");
+            }
             Took::NotAfter {
                 flow: _,
                 not_of_its_grammar: _,

@@ -1,7 +1,8 @@
 //! The door and the count, on tapes written as the custodian writes them: a tape with a channel
 //! nobody reads refused by name, each channel once; an HTTP exchange read from its parts to its
-//! two flows and through the view; the statements on the desk's own channels read by the
-//! kernel's own form; the tape's own holds as custody; and every record filed exactly once.
+//! two flows and through the view; the desk's acts read by the kernel's own form, with the names
+//! and the clocks the door gives them; the tape's own holds as custody; and every record filed
+//! exactly once.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,10 +14,13 @@ use std::time::Duration;
 use codec::framing::SetUp;
 use codec::rows_description::LoadedCatalog;
 use codec::transport::{http1, BodyEnd, Endpoints};
-use exact::evidence::Flow;
+use exact::evidence::{BootClock, Flow};
+use exact::instruct::{custody_to, instruction_from, Attempt, Custody as Stated, Returned, Tie};
+use exact::num::Mag;
+use exact::opt::Opt;
 use exact::text::Text;
 use exact::tree::{Member, Node};
-use exact::view::{writers, View};
+use exact::view::{writers, Desk, View};
 use intake::count::{Against, Count, FlowName, Going, NotCounted};
 use intake::door::{Custody, Door, NotOfItsGrammar, Passed, Refused, INSTRUCTS_ON, SENDS_ON};
 use intake::statement;
@@ -54,6 +58,15 @@ fn run() -> Run {
         host: "host".to_owned(),
         boot: "boot".to_owned(),
         binary: Digest::of(b"a test"),
+    }
+}
+
+/// The clock this test's run names, by its host, its boot and the clock's name.
+fn the_run_s_clock() -> BootClock {
+    BootClock {
+        host: Text::from_bytes(b"host"),
+        boot: Text::from_bytes(b"boot"),
+        clock: Text::from_bytes(b"a test's clock"),
     }
 }
 
@@ -110,6 +123,20 @@ fn view(bytes: &[u8]) -> View {
         catalog(bytes).into_descriptions(),
         writers(Vec::new()).unwrap(),
     )
+}
+
+/// The view of the empty prefix of a desk whose channels are the door's.
+fn desk_view(bytes: &[u8]) -> View {
+    let desk = Desk {
+        instructs_on: Text::from_bytes(INSTRUCTS_ON.as_bytes()),
+        sends_on: Text::from_bytes(SENDS_ON.as_bytes()),
+    };
+    View::of_desk(
+        catalog(bytes).into_descriptions(),
+        writers(Vec::new()).unwrap(),
+        desk,
+    )
+    .unwrap()
 }
 
 /// PMUS's reply of its balances as archived: the bytes of the fixture's payload.
@@ -323,18 +350,72 @@ fn an_exchange_reaches_the_view_as_its_two_flows_and_every_record_is_filed_once(
     fs::remove_dir_all(&directory).unwrap();
 }
 
-/// A statement on the desk's channel or the custodian's is read by the kernel's own form: bytes
-/// of that form arrive as a tree, and bytes that are not arrive as a frame not of its grammar,
-/// with the fault. (Which tree is the form's own claim, in `statement`.) The tape's own statement of a hold is custody, with how
-/// long the hand-over waited. Through a view with no desk, both statements are frames of flows no
-/// description is of.
+/// A statement on the desk's channel or the custodian's is read by the kernel's own form, on its
+/// writer's clock: bytes of that form arrive as a tree, and bytes that are not arrive as a frame
+/// not of its grammar, with the fault. An instruction is called by the SHA-256 of its bytes,
+/// which the door gives beside it. So the desk's instruction to fetch, by a deadline on the clock
+/// its record is read on, is admitted; the custodian's tie of it under that name makes it
+/// eligible; and its attempt, judged at a reading within the deadline, is the use the right
+/// permits. A statement on the desk's channel that is no instruction is owed against the
+/// kernel's form. The tape's own statement of a hold is custody, with how long the hand-over
+/// waited.
 #[test]
-fn the_desk_s_channels_are_read_by_the_kernel_s_form_and_a_hold_is_custody() {
+fn the_desk_s_acts_pass_the_door_with_their_names_and_their_clocks() {
     let directory = scratch("statements");
     let clock = clock();
     let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
     let receipt = tape.receipt();
-    let tree = Node::Object {
+    // The first instruction: a fetch that costs at most 0 USD, resting on the law of work that
+    // costs nothing, to be committed by reading 1,000,000,000,000 of the run's clock. In the
+    // kernel's form of an instruction, written as the tree it is.
+    let number = |digits: &str| Node::Number {
+        bytes: Text::from_bytes(digits.as_bytes()),
+    };
+    let text = |written: &str| Node::Text {
+        bytes: Text::from_bytes(written.as_bytes()),
+    };
+    let array = |items: Vec<Node>| Node::Array { items };
+    let fetch = array(vec![
+        array(vec![number("0")]),
+        array(vec![
+            number("4"),
+            number("0"),
+            array(vec![text("iso4217"), text("USD")]),
+            array(vec![number("0"), number("1")]),
+        ]),
+        array(vec![number("0")]),
+        array(vec![
+            array(vec![text("host"), text("boot"), text("a test's clock")]),
+            number("1000000000000"),
+        ]),
+    ]);
+    assert!(instruction_from(&fetch).is_some_and(|read| read.deadline.clock == the_run_s_clock()));
+    let instruction = statement::bytes_of(&fetch);
+    let identity = statement::identity(&instruction);
+    receipt.state(INSTRUCTS_ON, instruction, clock()).unwrap();
+    let tie = Stated::Tie {
+        tie: Tie {
+            instruction: identity.clone(),
+            key: Opt::None,
+        },
+    };
+    receipt
+        .state(SENDS_ON, statement::bytes_of(&custody_to(&tie)), clock())
+        .unwrap();
+    let attempt = Stated::Attempt {
+        attempt: Attempt {
+            instruction: identity,
+            stream: Mag::from_u64(1),
+            before: Mag::from_u64(5_010_000),
+            returned: Returned::Whole {
+                after: Mag::from_u64(5_011_000),
+            },
+        },
+    };
+    receipt
+        .state(SENDS_ON, statement::bytes_of(&custody_to(&attempt)), clock())
+        .unwrap();
+    let no_instruction = Node::Object {
         members: vec![Member {
             key: Text::from_bytes(b"act"),
             value: Node::Text {
@@ -343,7 +424,7 @@ fn the_desk_s_channels_are_read_by_the_kernel_s_form_and_a_hold_is_custody() {
         }],
     };
     receipt
-        .state(INSTRUCTS_ON, statement::bytes_of(&tree), clock())
+        .state(INSTRUCTS_ON, statement::bytes_of(&no_instruction), clock())
         .unwrap();
     // A tag that is none of the form's six.
     receipt.state(SENDS_ON, vec![6], clock()).unwrap();
@@ -362,47 +443,62 @@ fn the_desk_s_channels_are_read_by_the_kernel_s_form_and_a_hold_is_custody() {
     tape.close().unwrap();
 
     let passed = passed(&directory, catalog(&compiled()));
-    assert_eq!(passed.len(), 5);
+    assert_eq!(passed.len(), 8);
     assert!(matches!(passed[0], Ok(Passed::Custody(Custody::Began))));
-    match &passed[1] {
-        Ok(Passed::Arrived {
-            arrived,
-            not_of_its_grammar: None,
-        }) => {
-            assert!(
-                matches!(arrived.flow(), Flow::Stated { channel } if channel.is(INSTRUCTS_ON.as_bytes()))
-            );
+    for (at, channel) in [
+        (1, INSTRUCTS_ON),
+        (2, SENDS_ON),
+        (3, SENDS_ON),
+        (4, INSTRUCTS_ON),
+    ] {
+        match &passed[at] {
+            Ok(Passed::Arrived {
+                arrived,
+                not_of_its_grammar: None,
+            }) => {
+                assert!(matches!(
+                    arrived.flow(),
+                    Flow::Stated { channel: of } if of.is(channel.as_bytes())
+                ));
+                assert!(*arrived.clock() == the_run_s_clock());
+            }
+            Ok(_) | Err(_) => panic!("statement {at} arrives as its tree"),
         }
-        Ok(_) | Err(_) => panic!("the desk's statement arrives as its tree"),
     }
-    match &passed[2] {
+    match &passed[5] {
         Ok(Passed::Arrived {
             arrived,
             not_of_its_grammar: Some(NotOfItsGrammar::Statement(Fault::Tag(6))),
         }) => {
-            assert!(
-                matches!(arrived.flow(), Flow::Stated { channel } if channel.is(SENDS_ON.as_bytes()))
-            );
+            assert!(matches!(
+                arrived.flow(),
+                Flow::Stated { channel } if channel.is(SENDS_ON.as_bytes())
+            ));
         }
         Ok(_) | Err(_) => panic!("bytes of no statement arrive as a frame not of its grammar"),
     }
-    assert!(matches!(&passed[3], Ok(Passed::Custody(Custody::Held(taken))) if *taken == held));
-    assert!(matches!(passed[4], Ok(Passed::Custody(Custody::Stopped))));
+    assert!(matches!(&passed[6], Ok(Passed::Custody(Custody::Held(taken))) if *taken == held));
+    assert!(matches!(passed[7], Ok(Passed::Custody(Custody::Stopped))));
 
     let compiled = compiled();
-    let count = Count::of(&directory, catalog(&compiled), view(&compiled)).unwrap();
+    let count = Count::of(&directory, catalog(&compiled), desk_view(&compiled)).unwrap();
     assert_eq!(count.filed(), count.records);
     let stated = |channel: &str| {
-        &count.flows[&FlowName {
+        count.flows[&FlowName {
             going: Going::Stated,
             origin: String::new(),
             channel: channel.to_owned(),
         }]
-            .owed
+            .clone()
     };
-    let owed_against_the_channel = BTreeMap::from([(Against::Channel, 1)]);
-    assert_eq!(*stated(INSTRUCTS_ON), owed_against_the_channel);
-    assert_eq!(*stated(SENDS_ON), owed_against_the_channel);
+    let instructions = stated(INSTRUCTS_ON);
+    assert_eq!(instructions.instructed.admitted, 1);
+    assert_eq!(instructions.owed, BTreeMap::from([(Against::Statement, 1)]));
+    let custody = stated(SENDS_ON);
+    assert_eq!(custody.tied.eligible, 1);
+    assert_eq!(custody.attempted.permitted, 1);
+    assert_eq!(custody.owed, BTreeMap::from([(Against::Codec, 1)]));
+    assert_eq!(count.expired, 0);
     assert_eq!((count.custody.held, count.custody.held_ns), (1, 250));
     fs::remove_dir_all(&directory).unwrap();
 }

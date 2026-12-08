@@ -10,6 +10,7 @@ use std::fmt;
 
 use codec::rows_description::LoadedCatalog;
 use exact::evidence::{Descriptions, Flow};
+use exact::schema::Digest;
 use exact::view::{Applied, Gave, View};
 use tape::directory::Delivered;
 
@@ -21,11 +22,12 @@ use crate::door::{Carried, Custody, Door, NotOfItsGrammar, Passed, Refused};
     reason = "one of these is made for a record and taken apart at once by the caller"
 )]
 pub enum Took {
-    /// A frame of a flow, applied to the view: what it gave, with how it is not of its grammar
-    /// where it is not.
+    /// A frame of a flow, applied to the view: what it gave, each act of the desk's its reading
+    /// expired, and how it is not of its grammar where it is not.
     Gave {
         flow: Flow,
         gave: Gave,
+        expired: Vec<Digest>,
         not_of_its_grammar: Option<NotOfItsGrammar>,
     },
     /// A frame of a flow at or before a record the view had applied: the view is as it was.
@@ -107,11 +109,12 @@ impl Fold {
                     .take()
                     .expect("the fold holds its view between records");
                 match view.apply(arrived) {
-                    Applied::After { now, gave } => {
+                    Applied::After { now, gave, expired } => {
                         self.view = Some(now);
                         Ok(Took::Gave {
                             flow,
                             gave,
+                            expired,
                             not_of_its_grammar,
                         })
                     }

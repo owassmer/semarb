@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use codec::framing::{Read, SetUp, Stream};
 use codec::rows_description::LoadedCatalog;
 use codec::Refusal;
-use exact::evidence::{Arrived, Flow, Projected, Stamp};
+use exact::evidence::{Arrived, BootClock, Flow, Projected, Stamp};
 use exact::num::Mag;
 use exact::opt::Opt;
 use exact::text::Text;
@@ -35,7 +35,7 @@ use exact::tree::Node;
 use tape::directory::Delivered;
 use tape::encoding::Fault;
 use tape::receipt::{Held, HELD};
-use tape::record::{Opened, RunId, StreamId, What, Why};
+use tape::record::{Opened, Run, RunId, StreamId, What, Why};
 
 use crate::statement;
 
@@ -153,6 +153,16 @@ fn text(name: &str) -> Text {
     Text::from_bytes(name.as_bytes())
 }
 
+/// The clock a record's monotonic reading is of: its writer's, by the writer's host, its boot and
+/// the clock's name.
+fn clock_of(writer: &Run) -> BootClock {
+    BootClock {
+        host: text(&writer.host),
+        boot: text(&writer.boot),
+        clock: text(&writer.monotonic_clock),
+    }
+}
+
 /// What a frame of a stream is, from what framing read of it.
 fn passed(
     read: Read,
@@ -218,8 +228,9 @@ impl Door {
                     channel: open.channel.clone(),
                 };
                 let read = open.reader.received(frame.kind, &frame.bytes);
+                let clock = clock_of(&delivered.writer);
                 Ok(passed(read, *stream, Way::Received, frame.kind, |frame| {
-                    Arrived::from_delivered(position, flow, stamp, Opt::None, frame)
+                    Arrived::from_delivered(position, flow, stamp, clock, Opt::None, frame)
                 }))
             }
             What::Sent { stream, frame } => {
@@ -229,8 +240,9 @@ impl Door {
                     channel: open.channel.clone(),
                 };
                 let read = open.reader.sent(record.seq.0, frame.kind, &frame.bytes);
+                let clock = clock_of(&delivered.writer);
                 Ok(passed(read, *stream, Way::Sent, frame.kind, |frame| {
-                    Arrived::from_delivered(position, flow, stamp, Opt::None, frame)
+                    Arrived::from_delivered(position, flow, stamp, clock, Opt::None, frame)
                 }))
             }
             What::Ended { stream, why } => {
@@ -241,7 +253,9 @@ impl Door {
                     why: why.clone(),
                 }))
             }
-            What::Stated { channel, bytes, .. } => stated(channel, bytes, position, stamp),
+            What::Stated { channel, bytes, .. } => {
+                stated(channel, bytes, position, stamp, &delivered.writer)
+            }
         }
     }
 
@@ -290,8 +304,16 @@ impl Door {
 }
 
 /// What a statement is: a frame of the desk's or the custodian's channel, read by the kernel's
-/// own form; the tape's own statement of a hold; or on no channel anything reads.
-fn stated(channel: &str, bytes: &[u8], position: Mag, stamp: Stamp) -> Result<Passed, Refused> {
+/// own form, on its writer's clock; the tape's own statement of a hold; or on no channel anything
+/// reads. An instruction is called by the SHA-256 of its bytes, which the door gives beside it,
+/// since the kernel reads trees and not bytes.
+fn stated(
+    channel: &str,
+    bytes: &[u8],
+    position: Mag,
+    stamp: Stamp,
+    writer: &Run,
+) -> Result<Passed, Refused> {
     if channel == INSTRUCTS_ON || channel == SENDS_ON {
         let (frame, not_of_its_grammar) = match statement::tree_of(bytes) {
             Ok(root) => (Projected::Tree { root }, None),
@@ -300,11 +322,19 @@ fn stated(channel: &str, bytes: &[u8], position: Mag, stamp: Stamp) -> Result<Pa
                 Some(NotOfItsGrammar::Statement(fault)),
             ),
         };
+        let identity = if channel == INSTRUCTS_ON {
+            Opt::Some {
+                value: statement::identity(bytes),
+            }
+        } else {
+            Opt::None
+        };
         let flow = Flow::Stated {
             channel: text(channel),
         };
+        let clock = clock_of(writer);
         Ok(Passed::Arrived {
-            arrived: Arrived::from_delivered(position, flow, stamp, Opt::None, frame),
+            arrived: Arrived::from_delivered(position, flow, stamp, clock, identity, frame),
             not_of_its_grammar,
         })
     } else if channel == HELD {
