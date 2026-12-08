@@ -320,6 +320,95 @@ fn the_program_counts_a_tape_as_the_desk_reads_it() {
     fs::remove_dir_all(&directory).unwrap();
 }
 
+/// The desk as a program follows a tape whose writer fills a segment and then waits before it
+/// writes on: it stays with the tape for as long as the writer is live, and when the writer writes
+/// on and stops, its last report is of the whole tape, closed where the writer closed it, counted
+/// as the desk reading the tape whole counts it. (Kilo found the program stopping at a full
+/// segment's end, which the reader called a closed tape.)
+#[test]
+fn the_program_follows_a_writer_that_waits_between_two_segments() {
+    let directory = scratch("follow-full-segment");
+    let clock = clock();
+    // Every mark closes the segment it ends, and the writer's next record begins the next one.
+    let full = Settings {
+        segment_bytes: 1,
+        ..settings()
+    };
+    let (tape, _) = receipt::open(&directory, &full, run(), clock.clone()).unwrap();
+    let receipt = tape.receipt();
+    an_exchange(&receipt, &clock, 0);
+    receipt.sync().unwrap();
+    let mut following = std::process::Command::new(env!("CARGO_BIN_EXE_desk"))
+        .arg("follow")
+        .arg(&directory)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let stdout = following.stdout.take().unwrap();
+    let (lines_out, lines_in) = std::sync::mpsc::channel();
+    let reading = std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(std::io::BufReader::new(stdout)) {
+            if lines_out.send(line.unwrap()).is_err() {
+                return;
+            }
+        }
+    });
+    // The program has read to the full segment's end once it has printed its first report, whose
+    // last line says what it took.
+    let mut printed = Vec::new();
+    loop {
+        let line = lines_in
+            .recv_timeout(Duration::from_secs(300))
+            .expect("the program reports the tape it follows");
+        let reported = line.split_once(": ").map(|(head, _)| head) == Some("taken already");
+        printed.push(line);
+        if reported {
+            break;
+        }
+    }
+    // The writer waits between two segments for five of the program's waits.
+    std::thread::sleep(Duration::from_millis(1_000));
+    assert!(
+        following.try_wait().unwrap().is_none(),
+        "the program stopped following while the tape's writer was live: {printed:#?}"
+    );
+    an_exchange(&receipt, &clock, 1);
+    let closed = tape.close().unwrap();
+    let status = following.wait().unwrap();
+    reading.join().unwrap();
+    printed.extend(lines_in.try_iter());
+    assert!(status.success(), "{printed:#?}");
+    let read = replayed(&directory, &catalog());
+    let count = read.count();
+    let lines: Vec<&str> = printed.iter().map(String::as_str).collect();
+    let printed = printed.join("\n");
+    let tape_closed = format!("tape: {} ({:?})", directory.display(), End::Closed(closed));
+    let last_report = lines
+        .iter()
+        .rposition(|line| *line == tape_closed)
+        .expect("the program's last report is of the tape, closed");
+    let records = format!(
+        "records: {}, filed once each: {}, marks: {}",
+        count.records,
+        count.filed(),
+        count.marks
+    );
+    assert_eq!(
+        lines.get(last_report + 1).copied(),
+        Some(records.as_str()),
+        "{printed}"
+    );
+    let last = format!(
+        "taken already: {}, acts expired: {}, learned state stepped: {}",
+        count.not_after,
+        count.expired,
+        read.stepped()
+    );
+    assert_eq!(lines.last().copied(), Some(last.as_str()), "{printed}");
+    fs::remove_dir_all(&directory).unwrap();
+}
+
 /// Where only time moves the view, live and replay reach one cut with one answer. On the tape the
 /// desk follows, one act's deadline is proved over by the tape's statement of a hold, a record
 /// that is no frame, and another's by the beginning of a run on a later boot of the host. At each

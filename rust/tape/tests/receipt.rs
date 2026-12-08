@@ -546,6 +546,60 @@ fn a_writer_s_feed_delivers_each_record_as_a_reader_of_its_tape_delivers_it() {
     fs::remove_dir_all(&directory).unwrap();
 }
 
+/// Everything a reader has not yet been given, to where the tape stops for now.
+fn read_on(reader: &mut Reader, given: &mut Vec<Record>) -> End {
+    loop {
+        match reader.next_item().unwrap() {
+            Next::Record(record) => given.push(record),
+            Next::Marked { .. } => {}
+            Next::End(end) => return end,
+        }
+    }
+}
+
+/// A segment its writer closed because it was full ends with that writer live, so a reader that
+/// reaches its end is told the tape is open there, and asked again is given what the writer wrote
+/// next. Only the writer's word that it stopped closes the tape. (Kilo found the reader calling a
+/// full segment's end a closed tape, which `desk follow` took for the writer's stop.)
+#[test]
+fn a_segment_closed_full_leaves_the_tape_open_until_its_writer_stops() {
+    let directory = scratch("full-segment");
+    let clock = clock();
+    // Every mark closes the segment it ends, and the writer's next record begins the next one.
+    let full = Settings {
+        segment_bytes: 1,
+        mark_every: Duration::from_secs(3_600),
+        ..settings(0)
+    };
+    let (tape, _) = receipt::open(&directory, &full, run(), clock.clone()).unwrap();
+    let receipt = tape.receipt();
+    receipt.state("first", Vec::new(), clock()).unwrap();
+    let synced = receipt.sync().unwrap();
+    let mut reader = Reader::open(&directory);
+    let mut given = Vec::new();
+    // The writer's beginning and its statement, and the tape open at the full segment's end.
+    let end = read_on(&mut reader, &mut given);
+    assert_eq!(given.len(), 2);
+    assert!(
+        matches!(end, End::Open(Some(cut)) if cut.next == synced),
+        "{end:?}"
+    );
+    // The writer waits between two segments, then writes on: its next record begins the next
+    // segment, and the reader, asked again, is given it.
+    thread::sleep(Duration::from_millis(50));
+    assert!(matches!(read_on(&mut reader, &mut given), End::Open(_)));
+    receipt.state("second", Vec::new(), clock()).unwrap();
+    receipt.sync().unwrap();
+    let end = read_on(&mut reader, &mut given);
+    assert_eq!(given.len(), 3);
+    assert!(matches!(end, End::Open(Some(_))), "{end:?}");
+    // The writer's word that it stopped closes the tape, and the reader has been given all of it.
+    let closed = tape.close().unwrap();
+    assert_eq!(read_on(&mut reader, &mut given), End::Closed(closed));
+    assert_eq!(given, read(&directory).0);
+    fs::remove_dir_all(&directory).unwrap();
+}
+
 #[test]
 fn a_hand_over_that_waits_says_for_how_long_and_goes_on_when_room_is_made() {
     let directory = scratch("hold");

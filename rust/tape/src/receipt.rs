@@ -151,7 +151,8 @@ pub struct Settings {
 pub type Clock = Arc<dyn Fn() -> Stamp + Send + Sync>;
 
 /// That a record is with the drive: it and every record before it are in the tape's file and
-/// given to the drive, so a crash of the process or of the host leaves it on the tape. Only
+/// given to the drive, so the death of the process leaves it on the tape. What a crash of the host
+/// or a loss of power leaves is the drive's to say (`directory`'s sync). Only
 /// [`Receipt::state_synced`] makes one, once for its record, and only to the writer that handed
 /// the record over. It is neither copied nor cloned, so whatever holds it holds the one witness
 /// of that record, and spends it by taking it by value. It is bound to the tape that made it and

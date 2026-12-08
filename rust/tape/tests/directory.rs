@@ -182,7 +182,9 @@ fn records_appended_across_segments_read_back_as_one_tape() {
 
     let (records, marks, end) = read(&directory);
     assert_eq!(records, written);
-    assert_eq!(end, End::Closed(closed));
+    // The writer closed its last segment without saying it stopped, so it is live where the tape
+    // stops, and the tape is open there: the second writer below says the first one stopped.
+    assert_eq!(end, End::Open(Some(closed)));
     assert_eq!(marks.last(), Some(&closed));
     // The cut the tape stops at is the chain of its records, in however many files they lie.
     assert_eq!(closed, chain(&records));
@@ -294,8 +296,8 @@ fn a_reader_begins_at_any_record_and_knows_what_is_open_there() {
 
 /// A reader delivers each record beside the stream it is on, as that stream was open at the
 /// record's place: a frame's, an end's (whose stream the end takes away), and the one an
-/// opening opens. A writer's beginning and its statements are on none. The records are the ones
-/// `next_item` gives.
+/// opening opens. A writer's beginning, its statements and its stop are on none. The records are
+/// the ones `next_item` gives.
 #[test]
 fn a_record_is_delivered_with_the_stream_it_is_on_where_it_stands() {
     let directory = scratch("delivered");
@@ -317,7 +319,13 @@ fn a_record_is_delivered_with_the_stream_it_is_on_where_it_stands() {
         why: Why::Origin,
     };
     appender.append(stamp(4), &ended).unwrap();
-    let closed = appender.close(stamp(5)).unwrap();
+    // The writer says it stopped, and closes the tape.
+    let stopped = What::Stopped {
+        run: began,
+        by: began,
+    };
+    appender.append(stamp(5), &stopped).unwrap();
+    let closed = appender.close(stamp(6)).unwrap();
     let mut reader = Reader::open(&directory);
     let mut delivered = Vec::new();
     let end = loop {
@@ -338,7 +346,7 @@ fn a_record_is_delivered_with_the_stream_it_is_on_where_it_stands() {
     );
     let streams: Vec<_> = delivered.iter().map(|given| given.stream.clone()).collect();
     let on = Some(opened(began));
-    assert_eq!(streams, [None, on.clone(), on.clone(), None, on]);
+    assert_eq!(streams, [None, on.clone(), on.clone(), None, on, None]);
     fs::remove_dir_all(&directory).unwrap();
 }
 
@@ -425,7 +433,9 @@ fn a_reader_follows_the_tape_as_it_is_written_and_from_one_writer_to_the_next() 
     appender.append(stamp(3), &stated(began, 3)).unwrap();
     let closed = appender.close(stamp(4)).unwrap();
     let (end, seen) = take(&mut reader);
-    assert_eq!(end, End::Closed(closed));
+    // The writer closed its segment without saying it stopped, so it is live where the tape
+    // stops, and the tape is open there: the next writer to take it says the first one stopped.
+    assert_eq!(end, End::Open(Some(closed)));
     assert_eq!(seen, [0, 1, 2]);
 
     // Another writer takes the tape up; the same reader goes on into its segment.
@@ -601,7 +611,9 @@ fn a_writer_that_stopped_without_closing_is_continued_from_its_last_mark() {
             by: second
         }
     );
-    assert_eq!(end, End::Closed(closed));
+    // The second writer closed its segment without saying it stopped, so it is live where the
+    // tape stops, and the tape is open there.
+    assert_eq!(end, End::Open(Some(closed)));
     assert_eq!(closed, chain(&records));
     let mut reader = Reader::open(&image);
     while !matches!(reader.next_item().unwrap(), Next::End(_)) {}
@@ -625,7 +637,8 @@ fn a_writer_that_stopped_without_closing_is_continued_from_its_last_mark() {
     appender.close(stamp(1)).unwrap();
     let (records, _, end) = read(&none);
     assert_eq!(records.len(), 1);
-    assert!(matches!(end, End::Closed(_)));
+    // Its writer closed the segment without saying it stopped, so the tape is open where it stops.
+    assert!(matches!(end, End::Open(Some(_))));
 
     for directory in [directory, image, none] {
         fs::remove_dir_all(directory).unwrap();

@@ -146,10 +146,11 @@ pub fn segments(directory: &Path) -> io::Result<Vec<(Seq, PathBuf)>> {
     Ok(found)
 }
 
-/// Give a file's bytes to the drive. This is the plain `fsync`: it survives a crash of the
-/// process or of the operating system. The standard library's sync asks the drive to empty its
-/// own cache as well, which on macOS takes milliseconds and waits behind every other process's
-/// unwritten data.
+/// Give a file's bytes to the drive. This is the plain `fsync`: what it gave survives the death of
+/// the process. On macOS the drive may keep it in its own cache and write it late or out of
+/// order, so a crash of the operating system or a loss of power can lose it (fsync(2)); emptying
+/// the drive's cache as well (`F_FULLFSYNC`, which the standard library's sync asks for) takes
+/// milliseconds and waits behind every other process's unwritten data.
 fn sync(file: &File) -> io::Result<()> {
     rustix::fs::fsync(file).map_err(io::Error::from)
 }
@@ -510,7 +511,8 @@ enum Item<A> {
 /// Where the tape stops for now, and how its last segment's bytes stand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
-    /// Its writer closed it at this cut. A tape with no segment stops so at the cut before any
+    /// Its last writer said it stopped, at this cut, and no segment follows: no writer is live
+    /// there, so nothing more is written. A tape with no segment stops so at the cut before any
     /// record.
     Closed(Cut),
     /// Its writer is still writing, or stopped without closing. The cut of the last mark the
@@ -695,7 +697,11 @@ impl Reader {
                         Some(cut) if found.iter().any(|(later, _)| *later > cut.next) => {
                             Err(Error::Gap { at: cut.next })
                         }
-                        Some(cut) => Ok(Item::End(End::Closed(cut))),
+                        // A segment its writer closed because it was full ends with that writer
+                        // live, and the writer's next record begins the next one: the tape is
+                        // closed only where no writer is live.
+                        Some(cut) if self.live.runs.is_empty() => Ok(Item::End(End::Closed(cut))),
+                        Some(cut) => Ok(Item::End(End::Open(Some(cut)))),
                         None => Ok(Item::End(End::Closed(Cut::empty()))),
                     };
                 };
