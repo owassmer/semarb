@@ -11,13 +11,13 @@
 #[path = "support/entries.rs"]
 mod entries;
 
-use exact::evidence::{Flow, Reading, Stamp};
+use exact::evidence::{in_force, Flow, Reading, Stamp};
 use exact::history::{BookLevel, KeeperEntry, Occurrence, PartiesEntry, VenueEntry, Written};
 use exact::instant::UtcInstant;
 use exact::name::Party;
 use exact::num::{Mag, PosMag, Sign, Q};
 use exact::opt::Opt;
-use exact::view::Force;
+use exact::view::{writers, Force, View};
 use latent::{Latent, LatentState, Record, Subject, What};
 
 /// An entry the kernel made, with the stamp of the record that carried it.
@@ -491,6 +491,30 @@ fn a_subject_holds_no_more_than_a_kilobyte_and_a_half() {
         state.heap_bytes()
     );
     assert!(per_subject <= 1536, "{per_subject} bytes a subject");
+}
+
+/// A record that gives the state nothing moves its cut to the view's, and nothing else.
+#[test]
+fn a_record_that_gives_nothing_moves_only_the_cut() {
+    let latent = Latent::new(1);
+    let items = every_entry();
+    let party = assignee(&items);
+    let mut state = stepped(&latent, &items, &received("ws"), &party);
+    let before = bits(&state);
+    let view = View::under(
+        in_force(Vec::new(), Vec::new()).expect("a catalog of nothing is in force"),
+        writers(Vec::new()).expect("no writers is a statement of writers"),
+    );
+    assert!(state.cut().is_none());
+    state.pass(&view);
+    assert!(
+        state.cut() == Some(view.next()),
+        "the state did not take the view's cut"
+    );
+    assert!(
+        bits(&state) == before,
+        "a record that gave nothing moved the state"
+    );
 }
 
 #[test]

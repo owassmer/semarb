@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use exact::evidence::Flow;
 use exact::num::Mag;
+use exact::view::View;
 
 use crate::model::U;
 use crate::subject::{put_bytes, Subject};
@@ -88,6 +89,15 @@ impl LatentState {
             universe: vec![0; U],
             cut: None,
         }
+    }
+
+    /// A record that gave the state nothing (a part of a unit, the tape's custody records, a
+    /// run's beginning or end): the state has read through the view's cut after it, and nothing
+    /// else moves. A run's end and the next run's beginning reach each subject through its own
+    /// next record, as the time since its previous one; the books a gap leaves stale are the
+    /// kernel's, whose book law answers not fixed until a whole statement re-anchors each.
+    pub fn pass(&mut self, view: &View) {
+        self.cut = Some(view.next().clone());
     }
 
     pub fn subject(&self, subject: &Subject) -> Option<&SubjectState> {
