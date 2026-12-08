@@ -1763,7 +1763,7 @@ fn turned(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// A natural number's decimal digits.
-fn numeral(n: &Mag) -> Vec<u8> {
+pub(crate) fn numeral(n: &Mag) -> Vec<u8> {
     let ten = PosMag::after(&Mag::from_u64(9));
     let mut rest = n.clone();
     let mut backwards: Vec<u8> = Vec::new();

@@ -1,28 +1,52 @@
-//! The view at a cut: what the desk holds of the world's logs, and what it replies to a read.
+//! The view at a cut: what the desk keeps of the world's logs, and what it replies to a read.
 //!
-//! The desk does not hold the world. It holds a prefix of its tape. The view is what that
-//! prefix establishes, record by record, and it is the one fold of the world in the desk:
-//! capture carries bytes, the learned state trains on a projection of this, and every law
+//! The desk does not hold the world. It holds a prefix of its tape, and the tape is the
+//! history. The view is the desk's state at a cut: what the laws read of what that prefix
+//! established, folded record by record. It is the one fold of the world in the desk: capture
+//! carries bytes, the learned state and the proposer read what each record gave, and every law
 //! reads the world through a reply given here.
 //!
-//! What the view holds, and what each thing is:
+//! ## What a record gives
 //!
-//! - **Assertions, each with its force and the cut it is usable from.** An assertion is what
-//!   one record established (`evidence`). Its **force** is derived and never stated by a row:
-//!   it is constitutive where the party who speaks on the record's channel is the writer of
-//!   the log the assertion is about, and reportive otherwise. A venue's statement of its own
-//!   book makes it so. A relay's statement of that book describes it. It is **usable** from
-//!   the cut just after its record: every record on a tape was taken at receipt by its
-//!   writer, so the desk had it from there. History is no exception: a keeper's account
-//!   history or a vendor's archive is received through the recorder like anything else, and
-//!   what it states is of the past.
-//! - **Who writes each log** (`Writers`): a reader's statements, each with its passage. The
-//!   logs of a kind whose subject is named in a registry are written by one party, whole.
-//!   There is no rule by a prefix of a name. A publisher writes its own log. Where no writer
-//!   is stated, nothing about that log is constitutive.
-//! - **Repairs owed.** A record whose frame is not as described established nothing. That is
-//!   a defect of the desk's description, held as what it is, with the reading and the place.
-//!   It is no state of the world, and no reply reads it as one.
+//! `apply` folds one record and hands back what it gave (`Gave`):
+//!
+//! - **The assertions a frame of the world established, each with its force.** An assertion
+//!   is what one record established (`evidence`). Its **force** is derived and never stated by
+//!   a row: it is constitutive where the party who speaks on the record's channel is the writer
+//!   of the log the assertion is about, and reportive otherwise. A venue's statement of its own
+//!   book makes it so. A relay's statement of that book describes it. It is **usable** from the
+//!   cut just after its record: every record on a tape was taken at receipt by its writer, so
+//!   the desk had it from there. History is no exception: a keeper's account history or a
+//!   vendor's archive is received through the recorder like anything else, and what it states
+//!   is of the past.
+//! - **A repair owed.** A record whose frame is not as described established nothing. That is a
+//!   defect of the desk's description, held as what it is, with the reading and the place. It
+//!   is no state of the world, and no reply reads it as one.
+//! - **A statement of the principal's, or an instruction of the desk's**, taken into the desk's
+//!   own logs, with the hand-off the fold released where it admitted an instruction.
+//!
+//! Whoever counts, learns or searches takes what each record gave from `apply`. The view does
+//! not keep it all: a view that kept every assertion would be a second copy of the tape.
+//!
+//! ## What the view keeps
+//!
+//! The view keeps what the kernel's laws read. Of the world, that is **the record of
+//! obligations**: for each log and key of the keeper of an account, of a venue's terms and the
+//! desk's own interests, fills and refusals, of a rail, of the issuer of a source, of the holder
+//! of a power and of the parties to an agreement, what the log's writer has stated there: one
+//! entry, or two that disagree. It is filed by log and key in a balanced tree, so a read is
+//! logarithmic in what is kept, and an entry stated again is the one entry.
+//!
+//! Market data passes through: a venue's books, its trades and its statements of what its own
+//! logs determine, and a publisher's reports. The proposer and the learned state read them from
+//! what `apply` gives. A law that reads a window of them (a fix recomputed under its terms; the
+//! outcome a reading is scored against) brings the window the view keeps, and until one does, a
+//! read of market data finds nothing kept under its key.
+//!
+//! **Who writes each log** (`Writers`) is given with the desk: a reader's statements, each with
+//! its passage. The logs of a kind whose subject is named in a registry are written by one
+//! party, whole. There is no rule by a prefix of a name. A publisher writes its own log. Where
+//! no writer is stated, nothing about that log is constitutive.
 //!
 //! ## A read, and its reply
 //!
@@ -32,33 +56,33 @@
 //! entry it wrote under the keys of a range. A reply is one of two things:
 //!
 //! - **fixed**: the entries. Every history compatible with what the desk holds gives the same;
-//! - **not fixed**, with what would fix it: the writer's own read-back, where two usable
-//!   constitutive statements disagree under one key; or the writer's whole log over the keys
-//!   read, where nothing the desk holds licenses reading them whole.
+//! - **not fixed**, with what would fix it: the writer's own read-back, where two constitutive
+//!   statements disagree under one key; or the writer's whole log over the keys read, where
+//!   nothing the desk holds licenses reading them whole.
 //!
 //! Not fixed is not a failure. It is what the evidence in hand does not settle, and it is
 //! genuine: the world's log is not in hand, or not yet agreed.
 //!
-//! A read under a key is fixed by one usable constitutive entry under it. The same entry
-//! stated twice is one entry. A keeper's attestation is an entry of the keeper's log like any
-//! other, so it fixes the read of its own key, which is how a balance is read with no whole
-//! log. A reportive statement fixes nothing by itself.
+//! A read under a key is fixed by one constitutive entry under it. The same entry stated twice
+//! is one entry. A keeper's attestation is an entry of the keeper's log like any other, so it
+//! fixes the read of its own key, which is how a balance is read with no whole log. A
+//! reportive statement fixes nothing by itself.
 //!
 //! A range is the keys of one of the writer's registries, up to an instant where one is given.
 //! A writer files one entry to a key, so a fill and a print are under different keys, and the
 //! registry of an entry's key is already the part of the log it belongs to. Coverage of a
 //! venue's prints therefore says nothing of its fills, by the form of a range.
 //!
-//! No record yet gives coverage (a paged read through its end, one exchange complete), so in
-//! this part no read of a range is fixed. That is the true reply until coverage is held.
+//! No record yet gives coverage (a paged read through its end, one exchange complete), so no
+//! read of a range is fixed. That is the true reply until coverage is held.
 //!
 //! ## The fold
 //!
 //! `View::under` is the view of the empty prefix under the descriptions and the writers given.
-//! `apply` extends it by one record, where the record is after every record applied. The
-//! descriptions and the writers are given for the whole prefix: that they arrive as records
-//! of the reader's own channel, and that a record which changes them means the prefix is read
-//! again, comes when the desk's own channels are read.
+//! `apply` extends it by one record, where the record is after every record applied, and hands
+//! back what the record gave. The descriptions and the writers are given for the whole prefix:
+//! that they arrive as records of the reader's own channel, and that a record which changes
+//! them means the prefix is read again, comes when the desk's own channels are read.
 //!
 //! ## The principal's statements
 //!
@@ -83,22 +107,23 @@
 //! any other bytes are another act. A desk is not its own principal: the party that
 //! instructs is not the party that mandates.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::authority::{principal_stated, AuthorityState, Statement};
+use crate::authority::{numeral, principal_stated, AuthorityState, Statement};
 use crate::description::{Citation, Code};
 use crate::evidence::{
     establishes, Arrived, Assertion, Attested, Descriptions, Establishes, Flow, Projected, Reading,
     Stamp,
 };
-use crate::history::{EntryKey, Mechanism, Occurrence};
+use crate::history::{EntryKey, Mechanism, Occurrence, VenueEntry, Written};
 use crate::instant::UtcInstant;
 use crate::instruct::{
     admitted, desk_stated, held_already, still_authorized, Handoff, Instructed, Instruction,
     WallClock,
 };
 use crate::name::{Party, Scoped};
-use crate::num::{Cmp, Mag};
+use crate::num::{Cmp, Int, Mag, Sign};
 use crate::opt::Opt;
 use crate::text::Text;
 use crate::tree::Segment;
@@ -280,7 +305,7 @@ fn force_of(known: &Writers, stated: &Assertion) -> Force {
     force_where(writer_of(known, &mechanism), stated.party())
 }
 
-/// An assertion the desk holds: what a record established, and its force.
+/// An assertion a record established, with its force.
 pub struct Held {
     stated: Assertion,
     force: Force,
@@ -348,8 +373,7 @@ pub enum Read {
 
 /// What would fix a read that is not fixed.
 pub enum Wanted {
-    /// Two usable constitutive statements disagree under this key: the writer's own read-back
-    /// of it.
+    /// Two constitutive statements disagree under this key: the writer's own read-back of it.
     ReadBack { mechanism: Mechanism, key: EntryKey },
     /// Nothing held licenses reading these keys whole: the writer's log over them.
     Coverage { of: Read },
@@ -413,43 +437,588 @@ struct Own {
     instructed: Vec<Instructed>,
 }
 
-/// What the desk holds at a cut.
+// The record of obligations: what is stated under each log and key that the laws read, in a
+// balanced search tree. Where an entry is filed is written as bytes, so that one comparison of
+// bytes is the whole order of the tree.
+
+/// What a log's writer has stated under one key: one entry, or two that disagree.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one of these is kept for each key, and boxing the entry would add an allocation \
+              to every key kept"
+)]
+enum Entered {
+    One { entry: Occurrence },
+    Two,
+}
+
+/// A balanced search tree from where an entry is filed to what is stated there. Every node's
+/// two sides differ in height by one at most.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a tree is built once a node at a time and moved only as its subtrees"
+)]
+enum Kept {
+    Empty,
+    Node {
+        place: Vec<u8>,
+        stated: Entered,
+        height: usize,
+        lower: Box<Kept>,
+        higher: Box<Kept>,
+    },
+}
+
+fn height_of(kept: &Kept) -> usize {
+    match kept {
+        Kept::Empty => 0,
+        Kept::Node {
+            place: _,
+            stated: _,
+            height,
+            lower: _,
+            higher: _,
+        } => *height,
+    }
+}
+
+/// A node over two sides, at the height they make.
+fn joined(place: Vec<u8>, stated: Entered, lower: Kept, higher: Kept) -> Kept {
+    let low = height_of(&lower);
+    let high = height_of(&higher);
+    let below = if low < high { high } else { low };
+    Kept::Node {
+        place,
+        stated,
+        height: below + 1,
+        lower: Box::new(lower),
+        higher: Box::new(higher),
+    }
+}
+
+/// A node whose lower side's higher child is the taller, made level by turning that child up
+/// into the node's place.
+fn turned_twice_from_lower(
+    place: Vec<u8>,
+    stated: Entered,
+    up: Vec<u8>,
+    up_stated: Entered,
+    outer: Kept,
+    inner: Kept,
+    higher: Kept,
+) -> Kept {
+    match inner {
+        Kept::Empty => joined(
+            up,
+            up_stated,
+            outer,
+            joined(place, stated, Kept::Empty, higher),
+        ),
+        Kept::Node {
+            place: middle,
+            stated: middle_stated,
+            height: _,
+            lower: inner_lower,
+            higher: inner_higher,
+        } => joined(
+            middle,
+            middle_stated,
+            joined(up, up_stated, outer, *inner_lower),
+            joined(place, stated, *inner_higher, higher),
+        ),
+    }
+}
+
+/// A node whose lower side is two taller than its higher side, made level by turning the
+/// lower side's root, or that root's higher child, up into the node's place.
+fn rotated_from_lower(place: Vec<u8>, stated: Entered, lower: Kept, higher: Kept) -> Kept {
+    match lower {
+        Kept::Empty => joined(place, stated, Kept::Empty, higher),
+        Kept::Node {
+            place: up,
+            stated: up_stated,
+            height: _,
+            lower: outer,
+            higher: inner,
+        } => {
+            let outer_height = height_of(&outer);
+            let inner_height = height_of(&inner);
+            if outer_height < inner_height {
+                turned_twice_from_lower(place, stated, up, up_stated, *outer, *inner, higher)
+            } else {
+                joined(up, up_stated, *outer, joined(place, stated, *inner, higher))
+            }
+        }
+    }
+}
+
+/// A node whose higher side's lower child is the taller, made level by turning that child up
+/// into the node's place.
+fn turned_twice_from_higher(
+    place: Vec<u8>,
+    stated: Entered,
+    up: Vec<u8>,
+    up_stated: Entered,
+    lower: Kept,
+    inner: Kept,
+    outer: Kept,
+) -> Kept {
+    match inner {
+        Kept::Empty => joined(
+            up,
+            up_stated,
+            joined(place, stated, lower, Kept::Empty),
+            outer,
+        ),
+        Kept::Node {
+            place: middle,
+            stated: middle_stated,
+            height: _,
+            lower: inner_lower,
+            higher: inner_higher,
+        } => joined(
+            middle,
+            middle_stated,
+            joined(place, stated, lower, *inner_lower),
+            joined(up, up_stated, *inner_higher, outer),
+        ),
+    }
+}
+
+/// A node whose higher side is two taller than its lower side, made level by turning the
+/// higher side's root, or that root's lower child, up into the node's place.
+fn rotated_from_higher(place: Vec<u8>, stated: Entered, lower: Kept, higher: Kept) -> Kept {
+    match higher {
+        Kept::Empty => joined(place, stated, lower, Kept::Empty),
+        Kept::Node {
+            place: up,
+            stated: up_stated,
+            height: _,
+            lower: inner,
+            higher: outer,
+        } => {
+            let outer_height = height_of(&outer);
+            let inner_height = height_of(&inner);
+            if outer_height < inner_height {
+                turned_twice_from_higher(place, stated, up, up_stated, lower, *inner, *outer)
+            } else {
+                joined(up, up_stated, joined(place, stated, lower, *inner), *outer)
+            }
+        }
+    }
+}
+
+/// A node over two sides that differ in height by two at most, made level.
+fn balanced(place: Vec<u8>, stated: Entered, lower: Kept, higher: Kept) -> Kept {
+    let low = height_of(&lower);
+    let high = height_of(&higher);
+    if low > high + 1 {
+        rotated_from_lower(place, stated, lower, higher)
+    } else if high > low + 1 {
+        rotated_from_higher(place, stated, lower, higher)
+    } else {
+        joined(place, stated, lower, higher)
+    }
+}
+
+/// What is stated under a key, with one more statement of an entry there: the same entry
+/// again is the one entry, and another is two that disagree.
+fn again(stated: Entered, entry: Occurrence) -> Entered {
+    match stated {
+        Entered::One { entry: held } => {
+            if held.written == entry.written {
+                Entered::One { entry: held }
+            } else {
+                Entered::Two
+            }
+        }
+        Entered::Two => Entered::Two,
+    }
+}
+
+/// The order of two runs of bytes: by their first byte that differs, and a run before every
+/// longer run it begins.
+fn bytes_compare(left: &[u8], right: &[u8]) -> Cmp {
+    let mut i: usize = 0;
+    loop {
+        if i == left.len() {
+            if i == right.len() {
+                return Cmp::Equal;
+            }
+            return Cmp::Less;
+        }
+        if i == right.len() {
+            return Cmp::Greater;
+        }
+        if left[i] < right[i] {
+            return Cmp::Less;
+        }
+        if left[i] > right[i] {
+            return Cmp::Greater;
+        }
+        i += 1;
+    }
+}
+
+/// The tree with one more statement of an entry under where it is filed.
+fn kept_with(kept: Kept, place: Vec<u8>, entry: Occurrence) -> Kept {
+    match kept {
+        Kept::Empty => joined(place, Entered::One { entry }, Kept::Empty, Kept::Empty),
+        Kept::Node {
+            place: here,
+            stated,
+            height,
+            lower,
+            higher,
+        } => {
+            let order = bytes_compare(&place, &here);
+            match order {
+                Cmp::Less => balanced(here, stated, kept_with(*lower, place, entry), *higher),
+                Cmp::Greater => balanced(here, stated, *lower, kept_with(*higher, place, entry)),
+                Cmp::Equal => Kept::Node {
+                    place: here,
+                    stated: again(stated, entry),
+                    height,
+                    lower,
+                    higher,
+                },
+            }
+        }
+    }
+}
+
+/// What is stated under a key: nothing, one entry, or two that disagree.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one of these is made for a read and taken apart at once"
+)]
+enum Under {
+    Nothing,
+    One { entry: Occurrence },
+    Two,
+}
+
+fn under_entered(stated: &Entered) -> Under {
+    match stated {
+        Entered::One { entry } => Under::One {
+            entry: entry.clone(),
+        },
+        Entered::Two => Under::Two,
+    }
+}
+
+/// What the tree holds under where an entry is filed.
+fn under_place(kept: &Kept, place: &[u8]) -> Under {
+    match kept {
+        Kept::Empty => Under::Nothing,
+        Kept::Node {
+            place: here,
+            stated,
+            height: _,
+            lower,
+            higher,
+        } => {
+            let order = bytes_compare(place, here);
+            match order {
+                Cmp::Less => under_place(lower, place),
+                Cmp::Greater => under_place(higher, place),
+                Cmp::Equal => under_entered(stated),
+            }
+        }
+    }
+}
+
+// Where an entry is filed, as bytes: its writer's log and its key. Each part is written so that
+// no two lists of parts are one list of bytes, so two entries are filed in one place exactly
+// where their logs and keys are one.
+
+fn pushed(so_far: Vec<u8>, byte: u8) -> Vec<u8> {
+    let mut out = so_far;
+    out.push(byte);
+    out
+}
+
+/// A run of bytes: each byte as it is, but a 0 or a 1 after a 1, and the run's end as a 0.
+fn with_run(so_far: Vec<u8>, run: &[u8]) -> Vec<u8> {
+    let mut out = so_far;
+    let mut i: usize = 0;
+    while i < run.len() {
+        if run[i] < 2 {
+            out.push(1);
+        }
+        out.push(run[i]);
+        i += 1;
+    }
+    out.push(0);
+    out
+}
+
+fn with_scoped(so_far: Vec<u8>, id: &Scoped) -> Vec<u8> {
+    let out = with_run(so_far, id.registry());
+    with_run(out, id.code())
+}
+
+fn with_mag(so_far: Vec<u8>, n: &Mag) -> Vec<u8> {
+    with_run(so_far, &numeral(n))
+}
+
+fn with_int(so_far: Vec<u8>, n: &Int) -> Vec<u8> {
+    match n {
+        Int::Zero => pushed(so_far, 0),
+        Int::Of { sign, mag } => match sign {
+            Sign::Pos => with_mag(pushed(so_far, 1), mag.as_mag()),
+            Sign::Neg => with_mag(pushed(so_far, 2), mag.as_mag()),
+        },
+    }
+}
+
+fn with_instant(so_far: Vec<u8>, at: &UtcInstant) -> Vec<u8> {
+    let out = with_scoped(so_far, at.clock().id());
+    let out = with_int(out, at.ticks_ns());
+    with_mag(out, at.precision().step_ns().as_mag())
+}
+
+fn with_opt_instant(so_far: Vec<u8>, at: &Opt<UtcInstant>) -> Vec<u8> {
+    match at {
+        Opt::None => pushed(so_far, 0),
+        Opt::Some { value } => with_instant(pushed(so_far, 1), value),
+    }
+}
+
+fn with_opt_mag(so_far: Vec<u8>, n: &Opt<Mag>) -> Vec<u8> {
+    match n {
+        Opt::None => pushed(so_far, 0),
+        Opt::Some { value } => with_mag(pushed(so_far, 1), value),
+    }
+}
+
+fn with_entry_key(so_far: Vec<u8>, key: &EntryKey) -> Vec<u8> {
+    let out = with_scoped(so_far, &key.id);
+    let out = with_opt_instant(out, &key.at_utc);
+    with_opt_mag(out, &key.seq)
+}
+
+fn with_mechanism(so_far: Vec<u8>, mechanism: &Mechanism) -> Vec<u8> {
+    match mechanism {
+        Mechanism::Publisher { party, quantity } => {
+            with_scoped(with_scoped(pushed(so_far, 0), party.id()), quantity.id())
+        }
+        Mechanism::Power {
+            agreement,
+            provision,
+        } => {
+            let out = with_scoped(pushed(so_far, 1), agreement.id());
+            let out = with_scoped(out, provision.source.id());
+            with_run(out, provision.locator.bytes())
+        }
+        Mechanism::Venue { listing } => with_scoped(pushed(so_far, 2), listing.id()),
+        Mechanism::Rail { rail_agreement } => with_scoped(pushed(so_far, 3), rail_agreement.id()),
+        Mechanism::Keeper { account } => with_scoped(pushed(so_far, 4), account.id()),
+        Mechanism::Issuer { source } => with_scoped(pushed(so_far, 5), source.id()),
+        Mechanism::Parties { agreement } => with_scoped(pushed(so_far, 6), agreement.id()),
+        Mechanism::Desk => pushed(so_far, 7),
+        Mechanism::Arrival => pushed(so_far, 8),
+        Mechanism::Reader => pushed(so_far, 9),
+    }
+}
+
+/// Where an entry under a key of a mechanism's log is filed.
+fn place_of(mechanism: &Mechanism, key: &EntryKey) -> Vec<u8> {
+    with_entry_key(with_mechanism(Vec::new(), mechanism), key)
+}
+
+/// Whether a venue's entry is of the record of obligations: the listing's terms, and the
+/// interests, fills and refusals of the desk's own acts. A book, a trade and the venue's
+/// statement of what its own logs determine are market data.
+fn venue_obligation(entry: &VenueEntry) -> bool {
+    match entry {
+        VenueEntry::Fill {
+            interest: _,
+            account: _,
+            liquidity_role: _,
+            trade_id: _,
+            price: _,
+            qty: _,
+            delivered_legs: _,
+            spawned_interest: _,
+        }
+        | VenueEntry::InterestStep {
+            interest: _,
+            protocol: _,
+            step: _,
+            account: _,
+            fields: _,
+            deadline: _,
+            causing_act: _,
+            spawned_interest: _,
+        }
+        | VenueEntry::Refusal {
+            causing_act: _,
+            code: _,
+            reason: _,
+        }
+        | VenueEntry::ListingTerms {
+            params: _,
+            legs: _,
+            trading_state: _,
+        } => true,
+        VenueEntry::BookSnapshot {
+            protocol: _,
+            bids: _,
+            asks: _,
+        }
+        | VenueEntry::LevelNow {
+            protocol: _,
+            side: _,
+            price: _,
+            qty: _,
+        }
+        | VenueEntry::LevelChange {
+            protocol: _,
+            side: _,
+            price: _,
+            by: _,
+        }
+        | VenueEntry::RowInserted {
+            protocol: _,
+            side: _,
+            position: _,
+            price: _,
+            qty: _,
+        }
+        | VenueEntry::RowUpdated {
+            protocol: _,
+            side: _,
+            position: _,
+            price: _,
+            qty: _,
+        }
+        | VenueEntry::RowDeleted {
+            protocol: _,
+            side: _,
+            position: _,
+        }
+        | VenueEntry::Trade {
+            protocol: _,
+            trade_id: _,
+            aggressor_side: _,
+            price: _,
+            qty: _,
+            legs: _,
+        }
+        | VenueEntry::Attestation {
+            projection: _,
+            value: _,
+        } => false,
+    }
+}
+
+/// Whether an entry is of the record of obligations, which the view keeps. Every log of an
+/// account, a rail, a source, a power and an agreement is; a venue's is in part; a publisher's
+/// reports are market data.
+fn is_obligation(written: &Written) -> bool {
+    match written {
+        Written::Venue { listing: _, entry } => venue_obligation(entry),
+        Written::Publisher {
+            party: _,
+            quantity: _,
+            entry: _,
+        } => false,
+        Written::Power {
+            agreement: _,
+            provision: _,
+            entry: _,
+        }
+        | Written::Rail {
+            rail_agreement: _,
+            entry: _,
+        }
+        | Written::Keeper {
+            account: _,
+            entry: _,
+        }
+        | Written::Issuer {
+            source: _,
+            entry: _,
+        }
+        | Written::Parties {
+            agreement: _,
+            entry: _,
+        } => true,
+    }
+}
+
+/// The record of obligations with one more assertion, where it is a constitutive statement of
+/// an obligation.
+fn kept_one(kept: Kept, one: &Held) -> Kept {
+    let occurrence = one.stated.occurrence();
+    let obligation = is_obligation(&occurrence.written);
+    let constitutive = one.force == Force::Constitutive;
+    if both(obligation, constitutive) {
+        let place = place_of(&occurrence.written.mechanism(), &occurrence.key);
+        kept_with(kept, place, occurrence.clone())
+    } else {
+        kept
+    }
+}
+
+/// The record of obligations with what a record established of it.
+fn with_obligations(kept: Kept, held: &[Held]) -> Kept {
+    let mut out = kept;
+    let mut i: usize = 0;
+    while i < held.len() {
+        out = kept_one(out, &held[i]);
+        i += 1;
+    }
+    out
+}
+
+/// What the desk keeps at a cut.
 pub struct View {
     descriptions: Descriptions,
     known: Writers,
     own: Opt<Own>,
     next: Mag,
-    held: Vec<Held>,
-    owed: Vec<Owed>,
+    kept: Kept,
 }
 
-/// A view extended by a record, with the hand-off the record released where it is an
-/// instruction the fold admitted; or the view as it was, where the record is not after those
-/// applied.
+/// What one record gave the view.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one of these is made for a record and taken apart at once by the caller"
+)]
+pub enum Gave {
+    /// A frame of the world as described: each assertion it established, with its force.
+    World { held: Vec<Held> },
+    /// A statement on the principal's channel, taken into its authority.
+    Stated,
+    /// An instruction on the desk's channel, taken into the desk's log, with the hand-off the
+    /// fold released where it admitted it.
+    Instructed { released: Opt<Handoff> },
+    /// A frame not as described: the repair owed.
+    Owed { owed: Owed },
+}
+
+/// A view extended by a record, with what the record gave; or the view as it was, where the
+/// record is not after those applied.
 #[allow(
     clippy::large_enum_variant,
     reason = "one of these is made for a record and taken apart at once by the caller"
 )]
 pub enum Applied {
-    After { now: View, released: Opt<Handoff> },
+    After { now: View, gave: Gave },
     NotAfter { as_it_was: View },
 }
 
-/// A view extended by a record, and the hand-off released with it where there is one.
+/// A view extended by a record, and what the record gave.
 struct Extended {
     now: View,
-    released: Opt<Handoff>,
+    gave: Gave,
 }
 
-fn unreleased(now: View) -> Extended {
-    Extended {
-        now,
-        released: Opt::None,
-    }
-}
-
-fn with_assertions(so_far: Vec<Held>, assertions: Vec<Assertion>, known: &Writers) -> Vec<Held> {
-    let mut held = so_far;
+/// Each assertion a record established, with its force.
+fn forced(assertions: Vec<Assertion>, known: &Writers) -> Vec<Held> {
+    let mut held: Vec<Held> = Vec::new();
     for stated in assertions {
         let force = force_of(known, &stated);
         held.push(Held { stated, force });
@@ -457,51 +1026,46 @@ fn with_assertions(so_far: Vec<Held>, assertions: Vec<Assertion>, known: &Writer
     held
 }
 
-fn with_owed(so_far: Vec<Owed>, repair: Owed) -> Vec<Owed> {
-    let mut owed = so_far;
-    owed.push(repair);
-    owed
-}
-
 /// The view with one more record that is a frame of a described flow, or of none.
 fn with_frame(
     descriptions: Descriptions,
     known: Writers,
     own: Opt<Own>,
-    held: Vec<Held>,
-    owed: Vec<Owed>,
+    kept: Kept,
     arrived: Arrived,
-) -> View {
+) -> Extended {
     let after = arrived.position().add(&Mag::one());
     match establishes(&descriptions, &arrived) {
         Establishes::What { assertions } => {
-            let held = with_assertions(held, assertions, &known);
-            View {
-                descriptions,
-                known,
-                own,
-                next: after,
-                held,
-                owed,
+            let held = forced(assertions, &known);
+            let kept = with_obligations(kept, &held);
+            Extended {
+                now: View {
+                    descriptions,
+                    known,
+                    own,
+                    next: after,
+                    kept,
+                },
+                gave: Gave::World { held },
             }
         }
         Establishes::NotAsDescribed { of, place } => {
-            let owed = with_owed(
-                owed,
-                Owed {
-                    position: arrived.position().clone(),
-                    flow: arrived.flow().clone(),
-                    reading: of,
-                    place,
+            let owed = Owed {
+                position: arrived.position().clone(),
+                flow: arrived.flow().clone(),
+                reading: of,
+                place,
+            };
+            Extended {
+                now: View {
+                    descriptions,
+                    known,
+                    own,
+                    next: after,
+                    kept,
                 },
-            );
-            View {
-                descriptions,
-                known,
-                own,
-                next: after,
-                held,
-                owed,
+                gave: Gave::Owed { owed },
             }
         }
     }
@@ -556,21 +1120,23 @@ fn owing(arrived: &Arrived, of: Reading) -> Owed {
     }
 }
 
-/// What a record on the principal's channel comes to: the authority, and what is owed.
+/// What a record on the principal's channel comes to: the authority, and what it gave.
 struct Told {
     state: AuthorityState,
-    owed: Vec<Owed>,
+    gave: Gave,
 }
 
-fn told(state: AuthorityState, owed: Vec<Owed>, arrived: &Arrived, after: &Mag) -> Told {
+fn told(state: AuthorityState, arrived: &Arrived, after: &Mag) -> Told {
     match heard(arrived) {
         Heard::Statement { statement } => Told {
             state: state.stating(statement, arrived.attested().clone(), after.clone()),
-            owed,
+            gave: Gave::Stated,
         },
         Heard::Nothing { of } => Told {
             state,
-            owed: with_owed(owed, owing(arrived, of)),
+            gave: Gave::Owed {
+                owed: owing(arrived, of),
+            },
         },
     }
 }
@@ -580,10 +1146,9 @@ fn with_statement(
     descriptions: Descriptions,
     known: Writers,
     own: Own,
-    held: Vec<Held>,
-    owed: Vec<Owed>,
+    kept: Kept,
     arrived: Arrived,
-) -> View {
+) -> Extended {
     let after = arrived.position().add(&Mag::one());
     let Own {
         party,
@@ -593,23 +1158,25 @@ fn with_statement(
         state,
         instructed,
     } = own;
-    let Told { state, owed } = told(state, owed, &arrived, &after);
-    View {
-        descriptions,
-        known,
-        own: Opt::Some {
-            value: Own {
-                party,
-                states_on,
-                instructs_on,
-                wall,
-                state,
-                instructed,
+    let Told { state, gave } = told(state, &arrived, &after);
+    Extended {
+        now: View {
+            descriptions,
+            known,
+            own: Opt::Some {
+                value: Own {
+                    party,
+                    states_on,
+                    instructs_on,
+                    wall,
+                    state,
+                    instructed,
+                },
             },
+            next: after,
+            kept,
         },
-        next: after,
-        held,
-        owed,
+        gave,
     }
 }
 
@@ -693,13 +1260,12 @@ fn taken_up(
     }
 }
 
-/// What a record on the desk's channel comes to: the authority, the desk's log, what is owed,
-/// and the hand-off where one is released.
+/// What a record on the desk's channel comes to: the authority, the desk's log, and what the
+/// record gave.
 struct Acted {
     state: AuthorityState,
     instructed: Vec<Instructed>,
-    owed: Vec<Owed>,
-    released: Opt<Handoff>,
+    gave: Gave,
 }
 
 /// The attestation of a record, where the desk gave it.
@@ -721,7 +1287,6 @@ fn by_the_desk(desk: &Party, attested: &Opt<Attested>) -> Option<Attested> {
 fn signed_by_the_desk(
     state: AuthorityState,
     instructed: Vec<Instructed>,
-    owed: Vec<Owed>,
     instruction: Instruction,
     attested: Attested,
     arrived: &Arrived,
@@ -732,8 +1297,9 @@ fn signed_by_the_desk(
         Acted {
             state,
             instructed,
-            owed,
-            released: Opt::None,
+            gave: Gave::Instructed {
+                released: Opt::None,
+            },
         }
     } else {
         let TakenUp {
@@ -744,8 +1310,7 @@ fn signed_by_the_desk(
         Acted {
             state,
             instructed,
-            owed,
-            released,
+            gave: Gave::Instructed { released },
         }
     }
 }
@@ -753,7 +1318,6 @@ fn signed_by_the_desk(
 fn acted(
     state: AuthorityState,
     instructed: Vec<Instructed>,
-    owed: Vec<Owed>,
     desk: &Party,
     arrived: &Arrived,
     at_utc: &UtcInstant,
@@ -762,19 +1326,14 @@ fn acted(
         HeardAct::Nothing { of } => Acted {
             state,
             instructed,
-            owed: with_owed(owed, owing(arrived, of)),
-            released: Opt::None,
+            gave: Gave::Owed {
+                owed: owing(arrived, of),
+            },
         },
         HeardAct::Instruction { instruction } => match by_the_desk(desk, arrived.attested()) {
-            Some(attested) => signed_by_the_desk(
-                state,
-                instructed,
-                owed,
-                instruction,
-                attested,
-                arrived,
-                at_utc,
-            ),
+            Some(attested) => {
+                signed_by_the_desk(state, instructed, instruction, attested, arrived, at_utc)
+            }
             None => {
                 let entry = Instructed::of(
                     instruction,
@@ -785,8 +1344,9 @@ fn acted(
                 Acted {
                     state,
                     instructed: with_instructed(instructed, entry),
-                    owed,
-                    released: Opt::None,
+                    gave: Gave::Instructed {
+                        released: Opt::None,
+                    },
                 }
             }
         },
@@ -798,8 +1358,7 @@ fn with_instruction(
     descriptions: Descriptions,
     known: Writers,
     own: Own,
-    held: Vec<Held>,
-    owed: Vec<Owed>,
+    kept: Kept,
     arrived: Arrived,
 ) -> Extended {
     let after = arrived.position().add(&Mag::one());
@@ -815,9 +1374,8 @@ fn with_instruction(
     let Acted {
         state,
         instructed,
-        owed,
-        released,
-    } = acted(state, instructed, owed, &party, &arrived, &at_utc);
+        gave,
+    } = acted(state, instructed, &party, &arrived, &at_utc);
     Extended {
         now: View {
             descriptions,
@@ -833,10 +1391,9 @@ fn with_instruction(
                 },
             },
             next: after,
-            held,
-            owed,
+            kept,
         },
-        released,
+        gave,
     }
 }
 
@@ -847,96 +1404,20 @@ fn extended(before: View, arrived: Arrived) -> Extended {
         known,
         own,
         next: _,
-        held,
-        owed,
+        kept,
     } = before;
     match own {
-        Opt::None => unreleased(with_frame(
-            descriptions,
-            known,
-            Opt::None,
-            held,
-            owed,
-            arrived,
-        )),
+        Opt::None => with_frame(descriptions, known, Opt::None, kept, arrived),
         Opt::Some { value } => {
             if is_stated_on(&value.states_on, arrived.flow()) {
-                unreleased(with_statement(
-                    descriptions,
-                    known,
-                    value,
-                    held,
-                    owed,
-                    arrived,
-                ))
+                with_statement(descriptions, known, value, kept, arrived)
             } else if is_stated_on(&value.instructs_on, arrived.flow()) {
-                with_instruction(descriptions, known, value, held, owed, arrived)
+                with_instruction(descriptions, known, value, kept, arrived)
             } else {
-                unreleased(with_frame(
-                    descriptions,
-                    known,
-                    Opt::Some { value },
-                    held,
-                    owed,
-                    arrived,
-                ))
+                with_frame(descriptions, known, Opt::Some { value }, kept, arrived)
             }
         }
     }
-}
-
-/// Whether an assertion is a constitutive statement of an entry under this key of this
-/// mechanism's log. Everything held is usable at the view's cut: each record applied is
-/// before it.
-fn states(held: &Held, mechanism: &Mechanism, key: &EntryKey) -> bool {
-    let constitutive = held.force == Force::Constitutive;
-    let occurrence = held.stated.occurrence();
-    let of_log = occurrence.written.mechanism() == *mechanism;
-    let of_key = occurrence.key == *key;
-    both(constitutive, both(of_log, of_key))
-}
-
-/// What is stated under a key: nothing, one entry, or two that disagree.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "one of these is carried along a single pass over what is held"
-)]
-enum Under {
-    Nothing,
-    One { entry: Occurrence },
-    Two,
-}
-
-/// What was found under the key so far, and this assertion where it states an entry there.
-/// The same entry stated again is the one entry.
-fn met(so_far: Under, held: &Held, mechanism: &Mechanism, key: &EntryKey) -> Under {
-    if states(held, mechanism, key) {
-        match so_far {
-            Under::Nothing => Under::One {
-                entry: held.stated.occurrence().clone(),
-            },
-            Under::One { entry } => {
-                if entry.written == held.stated.occurrence().written {
-                    Under::One { entry }
-                } else {
-                    Under::Two
-                }
-            }
-            Under::Two => Under::Two,
-        }
-    } else {
-        so_far
-    }
-}
-
-fn under_key(held: &[Held], mechanism: &Mechanism, key: &EntryKey) -> Under {
-    let mut found = Under::Nothing;
-    let mut i: usize = 0;
-    while i < held.len() {
-        found = met(found, &held[i], mechanism, key);
-        i += 1;
-    }
-    found
 }
 
 fn with_entry(so_far: Vec<Occurrence>, entry: Occurrence) -> Vec<Occurrence> {
@@ -953,8 +1434,7 @@ impl View {
             known,
             own: Opt::None,
             next: Mag::zero(),
-            held: Vec::new(),
-            owed: Vec::new(),
+            kept: Kept::Empty,
         }
     }
 
@@ -1003,8 +1483,7 @@ impl View {
                     },
                 },
                 next: Mag::zero(),
-                held: Vec::new(),
-                owed: Vec::new(),
+                kept: Kept::Empty,
             })
         }
     }
@@ -1046,24 +1525,15 @@ impl View {
         &self.next
     }
 
-    /// Every assertion held, in the order its record was applied.
-    pub fn held(&self) -> &Vec<Held> {
-        &self.held
-    }
-
-    /// Every repair owed, in the order its record was applied.
-    pub fn owed(&self) -> &Vec<Owed> {
-        &self.owed
-    }
-
-    /// The view with this record, where the record is after every record applied. A record at
-    /// or before one applied does not extend a prefix, and the view is given back as it was.
+    /// The view with this record, and what the record gave, where the record is after every
+    /// record applied. A record at or before one applied does not extend a prefix, and the
+    /// view is given back as it was.
     pub fn apply(self, arrived: Arrived) -> Applied {
         match arrived.position().compare(&self.next) {
             Cmp::Less => Applied::NotAfter { as_it_was: self },
             Cmp::Equal | Cmp::Greater => {
-                let Extended { now, released } = extended(self, arrived);
-                Applied::After { now, released }
+                let Extended { now, gave } = extended(self, arrived);
+                Applied::After { now, gave }
             }
         }
     }
@@ -1071,20 +1541,23 @@ impl View {
     /// The reply to a read.
     pub fn reply(&self, read: &Read) -> Reply {
         match read {
-            Read::Some { mechanism, key } => match under_key(&self.held, mechanism, key) {
-                Under::One { entry } => Reply::Fixed {
-                    entries: with_entry(Vec::new(), entry),
-                },
-                Under::Two => Reply::NotFixed {
-                    wants: Wanted::ReadBack {
-                        mechanism: mechanism.clone(),
-                        key: key.clone(),
+            Read::Some { mechanism, key } => {
+                let place = place_of(mechanism, key);
+                match under_place(&self.kept, &place) {
+                    Under::One { entry } => Reply::Fixed {
+                        entries: with_entry(Vec::new(), entry),
                     },
-                },
-                Under::Nothing => Reply::NotFixed {
-                    wants: Wanted::Coverage { of: read.clone() },
-                },
-            },
+                    Under::Two => Reply::NotFixed {
+                        wants: Wanted::ReadBack {
+                            mechanism: mechanism.clone(),
+                            key: key.clone(),
+                        },
+                    },
+                    Under::Nothing => Reply::NotFixed {
+                        wants: Wanted::Coverage { of: read.clone() },
+                    },
+                }
+            }
             Read::Whole {
                 mechanism: _,
                 range: _,
@@ -1097,10 +1570,12 @@ impl View {
 
 #[cfg(test)]
 mod tests {
-    //! Claims about what the desk holds and what it replies, on records as they arrive.
+    //! Claims about what each record gives, what the view keeps and replies, and the desk's own
+    //! channels, on records as they arrive.
 
     use super::{
-        writers, Applied, Desk, Force, LogKind, Principal, Range, Read, Reply, View, Wanted, Writes,
+        height_of, kept_with, place_of, under_place, writers, Applied, Desk, Force, Gave, Held,
+        Kept, LogKind, Owed, Principal, Range, Read, Reply, Under, View, Wanted, Writes,
     };
     use crate::amount::ScalarExpr;
     use crate::authority::{
@@ -1108,14 +1583,16 @@ mod tests {
     };
     use crate::decimal::Exponents;
     use crate::description::{
-        Additional, Binding, Citation, Code, Condition, Description, Group, Key, KeyAt, Measure,
-        NameSlot, NumberAt, NumberSlot, Output, Part, Presence, Shape, SideSlot, Telling, Template,
-        VenueTemplate, Written,
+        Additional, Binding, Citation, Code, CodeSlot, Condition, Description, Group, Key, KeyAt,
+        Measure, NameSlot, NumberAt, NumberSlot, Output, Part, Presence, Shape, SideSlot, Telling,
+        Template, TextAt, TextSlot, VenueTemplate, Written,
     };
     use crate::evidence::{
         in_force, Arrived, Channel, Descriptions, Flow, Projected, Reading, Signed, Stamp,
     };
-    use crate::history::{DeskWorkKind, EntryKey, Mechanism, Side, VenueEntry, Written as Entry};
+    use crate::history::{
+        DeskWorkKind, EntryKey, Mechanism, Occurrence, Side, VenueEntry, Written as Entry,
+    };
     use crate::instant::{Precision, UtcInstant};
     use crate::instruct::{instruction_to, Claim, Handoff, Instruction, Intent, WallClock};
     use crate::name::{Agreement, Asset, Clock, Protocol, Scoped, Step};
@@ -1161,6 +1638,13 @@ mod tests {
         })
     }
 
+    fn key_of(registry: &str) -> Shape {
+        token(Binding::Key {
+            registry: held(registry),
+            written: Written::Text,
+        })
+    }
+
     fn always(key: &str, shape: Shape) -> Part {
         Part::Of {
             key: held(key),
@@ -1182,13 +1666,7 @@ mod tests {
             message: Group {
                 shape: Shape::Object {
                     members: vec![
-                        always(
-                            "id",
-                            token(Binding::Key {
-                                registry: held("listing"),
-                                written: Written::Text,
-                            }),
-                        ),
+                        always("id", key_of("listing")),
                         always("price", number(Measure::SubjectPrice)),
                         always("qty", number(Measure::SubjectQuantity)),
                     ],
@@ -1224,6 +1702,51 @@ mod tests {
         }
     }
 
+    /// A venue's refusal of an act of the desk's: the listing, the act refused, and why.
+    fn refusal() -> Description {
+        Description {
+            message: Group {
+                shape: Shape::Object {
+                    members: vec![
+                        always("id", key_of("listing")),
+                        always("act", key_of("acts")),
+                        always("reason", token(Binding::Text)),
+                    ],
+                    additional: Additional::Absent,
+                },
+                instants: Vec::new(),
+            },
+            outputs: vec![Output {
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: Key {
+                    registry: held("refusals"),
+                    first: KeyAt { out: 0, at: 1 },
+                    more: Vec::new(),
+                    at: Opt::None,
+                    seq: Opt::None,
+                },
+                valid: Opt::None,
+                written: Template::Venue {
+                    listing: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry: VenueTemplate::Refusal {
+                        causing_act: CodeSlot::At {
+                            key: KeyAt { out: 0, at: 1 },
+                        },
+                        code: TextSlot::Stated {
+                            stated: held("refused"),
+                        },
+                        reason: TextSlot::At {
+                            at: TextAt { out: 0, at: 0 },
+                        },
+                    },
+                },
+            }],
+        }
+    }
+
     fn received(channel: &str) -> Flow {
         Flow::Received {
             origin: held("an origin"),
@@ -1231,19 +1754,22 @@ mod tests {
         }
     }
 
-    /// Two channels of the one row: the venue speaks on one, and a relay on the other.
+    /// Four channels of two rows. The venue speaks on two, its book and its refusals, and a
+    /// relay on the other two, of the same.
     fn descriptions() -> Descriptions {
-        let channel = |name: &str, party: &str| Channel {
+        let channel = |name: &str, party: &str, row: usize| Channel {
             flow: received(name),
             party: code("party", party),
-            telling: Telling::Row { row: 0 },
+            telling: Telling::Row { row },
         };
         in_force(
             vec![
-                channel("the venue's feed", "the venue"),
-                channel("a relay's feed", "a relay"),
+                channel("the venue's feed", "the venue", 0),
+                channel("a relay's feed", "a relay", 0),
+                channel("the venue's refusals", "the venue", 1),
+                channel("a relay's refusals", "a relay", 1),
             ],
-            vec![level()],
+            vec![level(), refusal()],
         )
         .expect("the descriptions are in force")
     }
@@ -1287,6 +1813,27 @@ mod tests {
         }
     }
 
+    fn a_refusal(id: &str, act: &str, reason: &str) -> Projected {
+        Projected::Tree {
+            root: Node::Object {
+                members: vec![
+                    Member {
+                        key: held("id"),
+                        value: text(id),
+                    },
+                    Member {
+                        key: held("act"),
+                        value: text(act),
+                    },
+                    Member {
+                        key: held("reason"),
+                        value: text(reason),
+                    },
+                ],
+            },
+        }
+    }
+
     fn clocks() -> Stamp {
         Stamp {
             wall_ns: Mag::from_u64(1_700),
@@ -1304,10 +1851,10 @@ mod tests {
         )
     }
 
-    /// The view after a record, and the hand-off the record released where it released one.
-    fn applied(seen: View, record: Arrived) -> (View, Opt<Handoff>) {
+    /// The view after a record, and what the record gave.
+    fn applied(seen: View, record: Arrived) -> (View, Gave) {
         match seen.apply(record) {
-            Applied::After { now, released } => (now, released),
+            Applied::After { now, gave } => (now, gave),
             Applied::NotAfter { .. } => panic!("the record is after those applied"),
         }
     }
@@ -1316,17 +1863,51 @@ mod tests {
         applied(seen, record).0
     }
 
-    fn book_of(id: &str) -> Mechanism {
+    /// What a frame of the world established.
+    fn held_of(gave: &Gave) -> &Vec<Held> {
+        match gave {
+            Gave::World { held } => held,
+            Gave::Stated | Gave::Instructed { .. } | Gave::Owed { .. } => {
+                panic!("the record is a frame of the world")
+            }
+        }
+    }
+
+    fn forces(gave: &Gave) -> Vec<Force> {
+        held_of(gave).iter().map(|one| one.force()).collect()
+    }
+
+    /// The repair a record owes.
+    fn owed_by(gave: &Gave) -> &Owed {
+        match gave {
+            Gave::Owed { owed } => owed,
+            Gave::World { .. } | Gave::Stated | Gave::Instructed { .. } => {
+                panic!("the record owes a repair")
+            }
+        }
+    }
+
+    /// The hand-off an instruction's record released, where it released one.
+    fn released_by(gave: Gave) -> Opt<Handoff> {
+        match gave {
+            Gave::Instructed { released } => released,
+            Gave::World { .. } | Gave::Stated | Gave::Owed { .. } => {
+                panic!("the record is an instruction")
+            }
+        }
+    }
+
+    fn venue_log(id: &str) -> Mechanism {
         Mechanism::Venue {
             listing: Agreement::of(Scoped::of(b"listing", id.as_bytes())),
         }
     }
 
-    /// The key a level of this listing is filed under: its one part after its length.
-    fn level_key(id: &str) -> EntryKey {
-        let identifier = format!("{}:{}", id.len(), id);
+    /// The key an entry is filed under in a registry: its one part after its length.
+    fn filed(registry: &str, part: &str) -> EntryKey {
+        let identifier = format!("{}:{}", part.len(), part);
         EntryKey {
-            id: Scoped::of(b"levels", identifier.as_bytes()),
+            id: Scoped::of(registry.as_bytes(), identifier.as_bytes()),
             at_utc: Opt::None,
             seq: Opt::None,
         }
@@ -1334,20 +1915,28 @@ mod tests {
 
     fn the_level(id: &str) -> Read {
         Read::Some {
-            mechanism: book_of(id),
-            key: level_key(id),
+            mechanism: venue_log(id),
+            key: filed("levels", id),
         }
     }
 
-    /// The quantity of the one level a reply fixes.
-    fn fixed_qty(reply: &Reply) -> Option<Q> {
+    fn the_refusal(id: &str, act: &str) -> Read {
+        Read::Some {
+            mechanism: venue_log(id),
+            key: filed("refusals", act),
+        }
+    }
+
+    /// The reason of the one refusal a reply fixes.
+    fn fixed_reason(reply: &Reply) -> Option<Vec<u8>> {
         match reply {
             Reply::Fixed { entries } => {
                 assert!(entries.len() == 1);
                 match &entries[0].written {
                     Entry::Venue { listing: _, entry } => match entry {
-                        VenueEntry::LevelNow { qty, .. } => Some(qty.clone()),
+                        VenueEntry::Refusal { reason, .. } => Some(reason.bytes().to_vec()),
                         VenueEntry::BookSnapshot { .. }
+                        | VenueEntry::LevelNow { .. }
                         | VenueEntry::LevelChange { .. }
                         | VenueEntry::RowInserted { .. }
                         | VenueEntry::RowUpdated { .. }
@@ -1355,9 +1944,8 @@ mod tests {
                         | VenueEntry::Trade { .. }
                         | VenueEntry::Fill { .. }
                         | VenueEntry::InterestStep { .. }
-                        | VenueEntry::Refusal { .. }
                         | VenueEntry::ListingTerms { .. }
-                        | VenueEntry::Attestation { .. } => panic!("the entry is a level"),
+                        | VenueEntry::Attestation { .. } => panic!("the entry is a refusal"),
                     },
                     Entry::Publisher { .. }
                     | Entry::Power { .. }
@@ -1386,74 +1974,93 @@ mod tests {
     /// venue of the listings in it.
     #[test]
     fn a_statement_s_force_is_who_speaks_against_who_writes() {
-        let forces = |known: super::Writers| {
+        let forces_under = |known: super::Writers| {
             let seen = View::under(descriptions(), known);
-            let seen = after(seen, arrived(0, "the venue's feed", a_level("KXBTC", "7")));
-            let seen = after(seen, arrived(1, "a relay's feed", a_level("KXBTC", "7")));
-            (seen.held()[0].force(), seen.held()[1].force())
+            let (seen, venue) =
+                applied(seen, arrived(0, "the venue's feed", a_level("KXBTC", "7")));
+            let (_, relay) = applied(seen, arrived(1, "a relay's feed", a_level("KXBTC", "7")));
+            (forces(&venue), forces(&relay))
         };
-        assert!(forces(the_venue_writes_its_books()) == (Force::Constitutive, Force::Reportive));
+        let constitutive = vec![Force::Constitutive];
+        let reportive = vec![Force::Reportive];
+        assert!(forces_under(the_venue_writes_its_books()) == (constitutive, reportive.clone()));
         // No writer established: nothing is constitutive.
         let none = writers(Vec::new()).expect("no statement");
-        assert!(forces(none) == (Force::Reportive, Force::Reportive));
+        assert!(forces_under(none) == (reportive.clone(), reportive.clone()));
         // The venue as keeper of the accounts in that registry is not the writer of its books.
         let keeper = writers(vec![venue_writes(LogKind::Keeper)]).expect("one statement");
-        assert!(forces(keeper) == (Force::Reportive, Force::Reportive));
+        assert!(forces_under(keeper) == (reportive.clone(), reportive));
     }
 
-    /// A read under a key is fixed by one usable constitutive entry there. A relay's statement
-    /// fixes nothing, a key nothing was stated under is not fixed, and no range is read whole
-    /// without coverage.
+    /// What a record establishes is handed back whole, and the view keeps the record of
+    /// obligations and not market data: a venue's level is given and not kept, and its refusal
+    /// of an act is given and kept.
+    #[test]
+    fn the_view_keeps_obligations_and_not_market_data() {
+        let seen = View::under(descriptions(), the_venue_writes_its_books());
+        let (seen, level) = applied(seen, arrived(0, "the venue's feed", a_level("KXBTC", "7")));
+        assert!(forces(&level) == [Force::Constitutive]);
+        assert!(wants_coverage(&seen.reply(&the_level("KXBTC"))));
+        let refused = a_refusal("KXBTC", "buy 1", "no funds");
+        let (seen, refusal) = applied(seen, arrived(1, "the venue's refusals", refused));
+        assert!(forces(&refusal) == [Force::Constitutive]);
+        assert!(
+            fixed_reason(&seen.reply(&the_refusal("KXBTC", "buy 1"))) == Some(b"no funds".to_vec())
+        );
+    }
+
+    /// A read under a key is fixed by one constitutive entry there. A relay's statement fixes
+    /// nothing, a key nothing was stated under is not fixed, a key is read in the log asked,
+    /// and no range is read whole without coverage.
     #[test]
     fn one_constitutive_statement_fixes_the_read_of_its_key() {
         let seen = View::under(descriptions(), the_venue_writes_its_books());
-        let seen = after(seen, arrived(0, "the venue's feed", a_level("KXBTC", "7")));
-        let seen = after(seen, arrived(1, "a relay's feed", a_level("KXETH", "9")));
-        assert!(fixed_qty(&seen.reply(&the_level("KXBTC"))) == Some(Q::from_u64(7)));
-        // The relay said a level of KXETH. It does not write that book.
-        assert!(wants_coverage(&seen.reply(&the_level("KXETH"))));
-        // Nothing was said of KXSOL, and nothing licenses its absence.
-        assert!(wants_coverage(&seen.reply(&the_level("KXSOL"))));
-        // The key is of its own listing's book: KXBTC's level is not under KXETH's key.
-        let crossed = Read::Some {
-            mechanism: book_of("KXBTC"),
-            key: level_key("KXETH"),
+        let by_the_venue = a_refusal("KXBTC", "buy 1", "no funds");
+        let seen = after(seen, arrived(0, "the venue's refusals", by_the_venue));
+        let by_a_relay = a_refusal("KXETH", "buy 2", "no funds");
+        let seen = after(seen, arrived(1, "a relay's refusals", by_a_relay));
+        assert!(
+            fixed_reason(&seen.reply(&the_refusal("KXBTC", "buy 1"))) == Some(b"no funds".to_vec())
+        );
+        // The relay said a refusal in KXETH's venue log. It does not write that log.
+        assert!(wants_coverage(&seen.reply(&the_refusal("KXETH", "buy 2"))));
+        // Nothing was said of another act, and nothing licenses its absence.
+        assert!(wants_coverage(&seen.reply(&the_refusal("KXBTC", "buy 3"))));
+        // And a key is read in the log asked: KXBTC's refusal is not in KXETH's log.
+        let other_log = Read::Some {
+            mechanism: venue_log("KXETH"),
+            key: filed("refusals", "buy 1"),
         };
-        assert!(wants_coverage(&seen.reply(&crossed)));
-        // And a key is read in the log asked: KXBTC's key in KXETH's book holds nothing.
-        let other_book = Read::Some {
-            mechanism: book_of("KXETH"),
-            key: level_key("KXBTC"),
-        };
-        assert!(wants_coverage(&seen.reply(&other_book)));
+        assert!(wants_coverage(&seen.reply(&other_log)));
         let whole = Read::Whole {
-            mechanism: book_of("KXBTC"),
+            mechanism: venue_log("KXBTC"),
             range: Range {
-                registry: held("levels"),
+                registry: held("refusals"),
                 through: Opt::None,
             },
         };
         assert!(wants_coverage(&seen.reply(&whole)));
     }
 
-    /// Two constitutive statements that disagree under one key fix neither value: what would
-    /// fix it is the writer's read-back. The same entry stated twice is one entry.
+    /// Two constitutive statements that disagree under one key fix neither: what would fix it
+    /// is the writer's read-back. The same entry stated twice is one entry.
     #[test]
     fn two_statements_that_disagree_fix_nothing() {
         let twice = |second: &str| {
             let seen = View::under(descriptions(), the_venue_writes_its_books());
-            let seen = after(seen, arrived(0, "the venue's feed", a_level("KXBTC", "7")));
-            after(
-                seen,
-                arrived(1, "the venue's feed", a_level("KXBTC", second)),
-            )
+            let first = a_refusal("KXBTC", "buy 1", "no funds");
+            let seen = after(seen, arrived(0, "the venue's refusals", first));
+            let again = a_refusal("KXBTC", "buy 1", second);
+            after(seen, arrived(1, "the venue's refusals", again))
         };
-        let agreed = twice("7");
-        assert!(agreed.held().len() == 2);
-        assert!(fixed_qty(&agreed.reply(&the_level("KXBTC"))) == Some(Q::from_u64(7)));
-        let disagreed = twice("8");
+        let agreed = twice("no funds");
+        assert!(
+            fixed_reason(&agreed.reply(&the_refusal("KXBTC", "buy 1")))
+                == Some(b"no funds".to_vec())
+        );
+        let disagreed = twice("halted");
         assert!(matches!(
-            disagreed.reply(&the_level("KXBTC")),
+            disagreed.reply(&the_refusal("KXBTC", "buy 1")),
             Reply::NotFixed {
                 wants: Wanted::ReadBack { .. }
             }
@@ -1473,7 +2080,7 @@ mod tests {
             Applied::NotAfter { as_it_was } => as_it_was,
             Applied::After { .. } => panic!("a record at one applied does not extend the prefix"),
         };
-        assert!(seen.held().len() == 1 && *seen.next() == Mag::from_u64(6));
+        assert!(*seen.next() == Mag::from_u64(6));
         let earlier = arrived(3, "the venue's feed", a_level("KXBTC", "8"));
         assert!(matches!(seen.apply(earlier), Applied::NotAfter { .. }));
     }
@@ -1482,17 +2089,18 @@ mod tests {
     /// is fixed by it.
     #[test]
     fn an_assertion_is_usable_from_the_cut_after_its_record() {
-        let seen = after(
+        let refused = a_refusal("KXBTC", "buy 1", "no funds");
+        let (seen, gave) = applied(
             View::under(descriptions(), the_venue_writes_its_books()),
-            arrived(4, "the venue's feed", a_level("KXBTC", "7")),
+            arrived(4, "the venue's refusals", refused),
         );
-        assert!(seen.held()[0].usable_from() == Mag::from_u64(5));
+        assert!(held_of(&gave)[0].usable_from() == Mag::from_u64(5));
         assert!(*seen.next() == Mag::from_u64(5));
-        assert!(fixed_qty(&seen.reply(&the_level("KXBTC"))) == Some(Q::from_u64(7)));
+        assert!(fixed_reason(&seen.reply(&the_refusal("KXBTC", "buy 1"))).is_some());
     }
 
     /// A record whose frame is not as described establishes nothing and is a repair owed,
-    /// with its position. The prefix still holds it.
+    /// with its position and the description that was read. The prefix still holds it.
     #[test]
     fn a_frame_not_as_described_is_a_repair_owed() {
         let unknown = Projected::Tree {
@@ -1503,20 +2111,22 @@ mod tests {
                 }],
             },
         };
-        let seen = after(
+        let (seen, gave) = applied(
             View::under(descriptions(), the_venue_writes_its_books()),
             arrived(2, "the venue's feed", unknown),
         );
-        assert!(seen.held().is_empty());
-        assert!(seen.owed().len() == 1);
-        assert!(*seen.owed()[0].position() == Mag::from_u64(2));
+        assert!(*owed_by(&gave).position() == Mag::from_u64(2));
+        assert!(matches!(
+            owed_by(&gave).reading(),
+            Reading::Row { index: 0 }
+        ));
         assert!(*seen.next() == Mag::from_u64(3));
-        // A frame on a flow no description is of is owed one too.
-        let seen = after(
+        // A frame on a flow no description is of is owed against the channel's description.
+        let (_, gave) = applied(
             seen,
             arrived(3, "an undescribed feed", a_level("KXBTC", "7")),
         );
-        assert!(seen.held().is_empty() && seen.owed().len() == 2);
+        assert!(matches!(owed_by(&gave).reading(), Reading::Channel));
     }
 
     /// A kind of log in a registry has one writer: two statements of it are not who writes.
@@ -1533,6 +2143,113 @@ mod tests {
             venue_writes(LogKind::Keeper)
         ])
         .is_some());
+    }
+
+    /// The greatest height a tree of this many keys can have where no node's sides differ in
+    /// height by more than one. The fewest keys a tree of height h holds is N(h), with N(0) = 0,
+    /// N(1) = 1 and N(h) = N(h - 1) + N(h - 2) + 1.
+    fn tallest(keys: usize) -> usize {
+        let mut height = 0;
+        let mut fewest = 0;
+        let mut fewest_lower = 0;
+        loop {
+            let next = fewest + fewest_lower + 1;
+            if next > keys {
+                return height;
+            }
+            fewest_lower = fewest;
+            fewest = next;
+            height += 1;
+        }
+    }
+
+    /// The record of obligations stays a balanced tree: as a thousand keys are filed in
+    /// ascending order, which a tree that never turns would stack into a chain, the tree is no
+    /// taller at each size than a tree whose every node's sides differ by one at most can be,
+    /// and each key is found where it was filed. The same entry again is one entry, and another
+    /// entry under its key is two that disagree.
+    #[test]
+    fn the_record_of_obligations_stays_balanced() {
+        assert!(tallest(3) == 2 && tallest(4) == 3 && tallest(1000) == 14);
+        let entry = |act: usize| {
+            let named = format!("{act:04}");
+            Occurrence {
+                key: filed("refusals", &named),
+                written: Entry::Venue {
+                    listing: Agreement::of(Scoped::of(b"listing", b"KXBTC")),
+                    entry: VenueEntry::Refusal {
+                        causing_act: Scoped::of(b"acts", named.as_bytes()),
+                        code: held("refused"),
+                        reason: held("no funds"),
+                    },
+                },
+            }
+        };
+        let place = |one: &Occurrence| place_of(&one.written.mechanism(), &one.key);
+        let mut kept = Kept::Empty;
+        for act in 0..1000 {
+            let one = entry(act);
+            kept = kept_with(kept, place(&one), one);
+            assert!(height_of(&kept) <= tallest(act + 1));
+        }
+        for act in [0, 1, 499, 998, 999] {
+            assert!(matches!(
+                under_place(&kept, &place(&entry(act))),
+                Under::One { .. }
+            ));
+        }
+        assert!(matches!(
+            under_place(&kept, &place(&entry(1000))),
+            Under::Nothing
+        ));
+        let again = entry(7);
+        let kept = kept_with(kept, place(&again), again);
+        assert!(matches!(
+            under_place(&kept, &place(&entry(7))),
+            Under::One { .. }
+        ));
+        let mut other = entry(7);
+        other.written = Entry::Venue {
+            listing: Agreement::of(Scoped::of(b"listing", b"KXBTC")),
+            entry: VenueEntry::Refusal {
+                causing_act: Scoped::of(b"acts", b"0007"),
+                code: held("refused"),
+                reason: held("halted"),
+            },
+        };
+        let kept = kept_with(kept, place(&other), other);
+        assert!(matches!(under_place(&kept, &place(&entry(7))), Under::Two));
+        assert!(height_of(&kept) <= 14);
+    }
+
+    /// Two entries are filed in one place exactly where their logs and keys are one. Each
+    /// pair here would be one list of bytes if a run's end were not written, or if a byte that
+    /// writes an end were not escaped inside a run.
+    #[test]
+    fn two_places_are_one_only_where_their_logs_and_keys_are_one() {
+        let venue = |code: &[u8]| Mechanism::Venue {
+            listing: Agreement::of(Scoped::of(b"listing", code)),
+        };
+        let key = |registry: &[u8], code: &[u8]| EntryKey {
+            id: Scoped::of(registry, code),
+            at_utc: Opt::None,
+            seq: Opt::None,
+        };
+        // "listing" "A" "refusalsX" "1" and "listing" "Arefusals" "X" "1" run together.
+        let one = place_of(&venue(b"A"), &key(b"refusalsX", b"1"));
+        let other = place_of(&venue(b"Arefusals"), &key(b"X", b"1"));
+        assert!(one != other);
+        // A 0 inside a code would read as a run's end.
+        let publisher = |party: &[u8], registry: &[u8], quantity: &[u8]| Mechanism::Publisher {
+            party: crate::name::Party::of(Scoped::of(b"P", party)),
+            quantity: crate::name::Quantity::of(Scoped::of(registry, quantity)),
+        };
+        let one = place_of(&publisher(b"A\x00B", b"Q", b"x"), &key(b"r", b"1"));
+        let other = place_of(&publisher(b"A", b"B", b"Q\x00x"), &key(b"r", b"1"));
+        assert!(one != other);
+        // And one log and key is one place.
+        let same = place_of(&venue(b"A"), &key(b"refusalsX", b"1"));
+        assert!(place_of(&venue(b"A"), &key(b"refusalsX", b"1")) == same);
     }
 
     fn principal() -> Principal {
@@ -1608,7 +2325,8 @@ mod tests {
                 digest: digest(1),
             },
         };
-        let seen = after(seen, stated(4, signed, framed(&a_stop(Opt::None))));
+        let (seen, gave) = applied(seen, stated(4, signed, framed(&a_stop(Opt::None))));
+        assert!(matches!(gave, Gave::Stated));
         let auth = seen.authority_state().expect("the desk has a principal");
         assert!(auth.issued().len() == 1);
         assert!(*auth.issued()[0].after() == Mag::from_u64(5));
@@ -1617,7 +2335,6 @@ mod tests {
             Opt::Some { value }
                 if *value.party() == *auth.principal() && *value.digest() == digest(1)
         ));
-        assert!(seen.held().is_empty() && seen.owed().is_empty());
         // A record there that nobody attested is a statement nobody attested.
         let after_the_first = a_stop(Opt::Some { value: digest(1) });
         let seen = after(seen, stated(5, Opt::None, framed(&after_the_first)));
@@ -1625,18 +2342,16 @@ mod tests {
         assert!(auth.issued().len() == 2);
         assert!(matches!(auth.issued()[1].attested(), Opt::None));
         // A frame there that is not a statement's form is read against that form, and owed.
-        let seen = after(seen, stated(6, Opt::None, a_level("KXBTC", "7")));
-        assert!(seen.owed().len() == 1);
-        assert!(matches!(seen.owed()[0].reading(), Reading::Statement));
+        let (seen, gave) = applied(seen, stated(6, Opt::None, a_level("KXBTC", "7")));
+        assert!(matches!(owed_by(&gave).reading(), Reading::Statement));
         // And one that is not of its codec's grammar, against the codec's.
-        let seen = after(seen, stated(7, Opt::None, Projected::NotOfItsGrammar));
-        assert!(seen.owed().len() == 2);
-        assert!(matches!(seen.owed()[1].reading(), Reading::Codec));
+        let (seen, gave) = applied(seen, stated(7, Opt::None, Projected::NotOfItsGrammar));
+        assert!(matches!(owed_by(&gave).reading(), Reading::Codec));
         let auth = seen.authority_state().expect("the desk has a principal");
         assert!(auth.issued().len() == 2);
         // The venue's frames are read as before.
-        let seen = after(seen, arrived(8, "the venue's feed", a_level("KXBTC", "7")));
-        assert!(seen.held().len() == 1);
+        let (seen, gave) = applied(seen, arrived(8, "the venue's feed", a_level("KXBTC", "7")));
+        assert!(held_of(&gave).len() == 1);
         assert!(*seen.next() == Mag::from_u64(9));
     }
 
@@ -1646,10 +2361,9 @@ mod tests {
     fn a_view_with_no_principal_holds_no_authority() {
         let seen = View::under(descriptions(), the_venue_writes_its_books());
         assert!(seen.authority_state().is_none());
-        let seen = after(seen, stated(0, Opt::None, framed(&a_stop(Opt::None))));
+        let (seen, gave) = applied(seen, stated(0, Opt::None, framed(&a_stop(Opt::None))));
         assert!(seen.authority_state().is_none());
-        assert!(seen.owed().len() == 1);
-        assert!(matches!(seen.owed()[0].reading(), Reading::Channel));
+        assert!(matches!(owed_by(&gave).reading(), Reading::Channel));
     }
 
     /// The principal's channel has one reading, the kernel's: descriptions with one of that
@@ -1877,8 +2591,8 @@ mod tests {
     #[test]
     fn an_instruction_admitted_is_charged_and_handed_off_once() {
         let first = a_fetch(Opt::None);
-        let (seen, released) = applied(mandated(), instructed(1, by_desk(11), stating(&first)));
-        match released {
+        let (seen, gave) = applied(mandated(), instructed(1, by_desk(11), stating(&first)));
+        match released_by(gave) {
             Opt::Some { value } => {
                 assert!(*value.act() == first.act);
                 assert!(*value.mandate() == digest(1));
@@ -1894,18 +2608,21 @@ mod tests {
         };
         assert!(held_log(&seen) == [true]);
         // The same signed bytes again are the instruction held.
-        let (seen, released) = applied(seen, instructed(2, by_desk(11), stating(&first)));
-        assert!(matches!(released, Opt::None));
+        let (seen, gave) = applied(seen, instructed(2, by_desk(11), stating(&first)));
+        assert!(matches!(released_by(gave), Opt::None));
         assert!(attempts(&seen) == Mag::from_u64(1));
-        assert!(held_log(&seen) == [true] && seen.owed().is_empty());
+        assert!(held_log(&seen) == [true]);
         // The same act, issued after the first, is another act: it uses the mandate's second
         // attempt, and a third has none left.
         let second = a_fetch(Opt::Some { value: digest(11) });
-        let (seen, released) = applied(seen, instructed(3, by_desk(12), stating(&second)));
-        assert!(matches!(released, Opt::Some { value } if *value.instruction() == digest(12)));
+        let (seen, gave) = applied(seen, instructed(3, by_desk(12), stating(&second)));
+        assert!(matches!(
+            released_by(gave),
+            Opt::Some { value } if *value.instruction() == digest(12)
+        ));
         let third = a_fetch(Opt::Some { value: digest(12) });
-        let (seen, released) = applied(seen, instructed(4, by_desk(13), stating(&third)));
-        assert!(matches!(released, Opt::None));
+        let (seen, gave) = applied(seen, instructed(4, by_desk(13), stating(&third)));
+        assert!(matches!(released_by(gave), Opt::None));
         assert!(attempts(&seen) == Mag::from_u64(2));
         assert!(held_log(&seen) == [true, true, false]);
         assert!(*seen.next() == Mag::from_u64(5));
@@ -1918,8 +2635,8 @@ mod tests {
     #[test]
     fn the_fold_believes_nothing_an_instruction_says() {
         let refused = |seen: View, signer: Opt<Signed>, instruction: Instruction| {
-            let (seen, released) = applied(seen, instructed(5, signer, stating(&instruction)));
-            let nothing_released = matches!(released, Opt::None);
+            let (seen, gave) = applied(seen, instructed(5, signer, stating(&instruction)));
+            let nothing_released = matches!(released_by(gave), Opt::None);
             let nothing_charged = attempts(&seen) == Mag::zero();
             let held_as_not_admitted = {
                 let log = seen.instructed().expect("the view is a desk's");
@@ -1993,11 +2710,11 @@ mod tests {
     /// act: until a stop, and within the mandate's window.
     #[test]
     fn a_hand_off_may_be_sent_while_its_mandate_stands() {
-        let (seen, released) = applied(
+        let (seen, gave) = applied(
             mandated(),
             instructed(1, by_desk(11), stating(&a_fetch(Opt::None))),
         );
-        let handoff = match released {
+        let handoff = match released_by(gave) {
             Opt::Some { value } => value,
             Opt::None => panic!("the instruction is admitted"),
         };
@@ -2029,21 +2746,17 @@ mod tests {
     #[test]
     fn a_frame_on_the_desk_s_channel_that_is_no_instruction_is_owed() {
         let level = a_level("KXBTC", "7");
-        let (seen, released) = applied(mandated(), instructed(1, Opt::None, level));
-        assert!(matches!(released, Opt::None));
-        assert!(seen.owed().len() == 1);
-        assert!(matches!(seen.owed()[0].reading(), Reading::Statement));
+        let (seen, gave) = applied(mandated(), instructed(1, Opt::None, level));
+        assert!(matches!(owed_by(&gave).reading(), Reading::Statement));
         // An instruction with no attestation beside it is not the frame's form.
         let bare = Projected::Tree {
             root: instruction_to(&a_fetch(Opt::None)),
         };
-        let (seen, released) = applied(seen, instructed(2, by_desk(11), bare));
-        assert!(matches!(released, Opt::None));
-        assert!(matches!(seen.owed()[1].reading(), Reading::Statement));
+        let (seen, gave) = applied(seen, instructed(2, by_desk(11), bare));
+        assert!(matches!(owed_by(&gave).reading(), Reading::Statement));
         let not_of_it = Projected::NotOfItsGrammar;
-        let (seen, released) = applied(seen, instructed(3, Opt::None, not_of_it));
-        assert!(matches!(released, Opt::None));
-        assert!(matches!(seen.owed()[2].reading(), Reading::Codec));
+        let (seen, gave) = applied(seen, instructed(3, Opt::None, not_of_it));
+        assert!(matches!(owed_by(&gave).reading(), Reading::Codec));
         assert!(seen.instructed().expect("the view is a desk's").is_empty());
     }
 }
