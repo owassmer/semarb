@@ -50,19 +50,18 @@ pub enum Write {
 pub enum NotEntered<W> {
     /// The gate withheld the right at its reading.
     Refused { withheld: W, reading: Stamp },
-    /// The transport could not enter the write, and withheld the right, in its words.
-    Unready { withheld: W, reason: String },
+    /// The transport could not enter the write, and withheld the right, which holds its words.
+    Unready { withheld: W },
 }
 
 /// What a transport did with an act and its gate.
 pub type Sent<P, W> = Result<Attempted<P>, NotEntered<W>>;
 
-/// The right withheld by a transport that cannot enter the write, in its words.
+/// The right withheld by a transport that cannot enter the write, in its words, which the
+/// withheld right holds.
 pub(crate) fn unready<G: Gate>(gate: G, reason: impl Into<String>) -> NotEntered<G::Withheld> {
-    let reason = reason.into();
     NotEntered::Unready {
-        withheld: gate.withhold(reason.clone()),
-        reason,
+        withheld: gate.withhold(reason.into()),
     }
 }
 

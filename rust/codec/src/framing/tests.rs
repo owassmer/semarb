@@ -40,7 +40,7 @@ fn written(node: &Node) -> String {
 
 fn whole(read: Read) -> Result<String, Refusal> {
     match read {
-        Read::Whole { tree } => tree.map(|node| written(&node)),
+        Read::Whole { tree, .. } => tree.map(|node| written(&node)),
         Read::Part => panic!("a part, not a whole unit"),
         Read::Transport { .. } => panic!("a transport's frame, not a whole unit"),
         Read::Malformed { .. } => panic!("a fault, not a whole unit"),
@@ -69,6 +69,108 @@ fn part(read: Read) {
         Read::Whole { .. } | Read::Transport { .. } | Read::Malformed { .. } => {
             panic!("not a part")
         }
+    }
+}
+
+/// The key a whole unit carries, its tree read.
+fn credential(read: Read) -> Option<String> {
+    match read {
+        Read::Whole { tree, credential } => {
+            tree.expect("the unit is read");
+            credential.map(|key| String::from_utf8_lossy(key.bytes()).into_owned())
+        }
+        Read::Part => panic!("a part, not a whole unit"),
+        Read::Transport { .. } => panic!("a transport's frame, not a whole unit"),
+        Read::Malformed { .. } => panic!("a fault, not a whole unit"),
+    }
+}
+
+/// A marker on the tape naming the key a credential was made with.
+fn signed_marker(key: u8) -> String {
+    crate::marker::Marker {
+        scheme: "PMUS-ED25519".to_owned(),
+        version: "v1".to_owned(),
+        reusable: false,
+        wire_len: 88,
+        spki_sha256: Some([key; 32]),
+    }
+    .text()
+}
+
+/// A request's head holding these values, each under a field name of its own.
+fn head_with(values: &[String]) -> String {
+    let mut head = "GET /x HTTP/1.1\r\nHost: x\r\n".to_owned();
+    for (at, value) in values.iter().enumerate() {
+        head.push_str(&format!("X-Credential-{at}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    head
+}
+
+/// An HTTP request, and the exchange its response completes, carry the key the request was signed
+/// with, as the marker in its head names it. The controls: a head whose only marker is a secret's
+/// names no key, nor does one whose markers name two keys, nor one whose value only begins like a
+/// marker.
+#[test]
+fn an_exchange_carries_the_key_its_request_was_signed_with() {
+    use transport::http1::*;
+    let carried = |head: String| -> (Option<String>, Option<String>) {
+        let mut stream =
+            Stream::in_grammars(TRANSPORT, GRAMMAR_SEC_EDGAR, GRAMMAR_SEC_EDGAR).unwrap();
+        part(stream.sent(1, REQUEST_PART, head.as_bytes()));
+        let request = credential(stream.sent(2, REQUEST_END, b""));
+        part(stream.received(
+            RESPONSE_HEAD_PART,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n",
+        ));
+        part(stream.received(RESPONSE_HEAD_END, b""));
+        part(stream.received(BODY_PART, b"{}"));
+        let exchange = credential(stream.received(BODY_END, &BodyEnd::StatedLength(2).encode()));
+        (request, exchange)
+    };
+    let secret = crate::marker::Marker {
+        scheme: "PMUS-KEY-ID".to_owned(),
+        version: "v1".to_owned(),
+        reusable: true,
+        wire_len: 36,
+        spki_sha256: None,
+    }
+    .text();
+    let key = Some("ab".repeat(32));
+    assert_eq!(
+        carried(head_with(&[secret.clone(), signed_marker(0xab)])),
+        (key.clone(), key)
+    );
+    assert_eq!(carried(head_with(&[secret])), (None, None));
+    assert_eq!(
+        carried(head_with(&[signed_marker(0xab), signed_marker(0xcd)])),
+        (None, None)
+    );
+    assert_eq!(
+        carried(head_with(&[format!("{}x", signed_marker(0xab))])),
+        (None, None)
+    );
+}
+
+/// A stream that authenticates at its opening carries the key of its upgrade request in every
+/// message, received and sent; a stream whose opening names no key carries none.
+#[test]
+fn a_stream_s_messages_carry_the_key_its_opening_was_signed_with() {
+    use transport::ws::*;
+    for (head, key) in [
+        (head_with(&[signed_marker(0xab)]), Some("ab".repeat(32))),
+        (head_with(&[]), None),
+    ] {
+        let mut stream =
+            Stream::in_grammars(TRANSPORT, GRAMMAR_SEC_EDGAR, GRAMMAR_SEC_EDGAR).unwrap();
+        own(stream.sent(1, UPGRADE_REQUEST, head.as_bytes())).expect("the opening");
+        part(stream.received(MESSAGE_PART, b"{\"type\":\"ok\"}"));
+        assert_eq!(
+            credential(stream.received(MESSAGE_END, &[OPCODE_TEXT])),
+            key
+        );
+        part(stream.sent(2, MESSAGE_PART, b"{\"cmd\":\"subscribe\"}"));
+        assert_eq!(credential(stream.sent(3, MESSAGE_END, &[OPCODE_TEXT])), key);
     }
 }
 

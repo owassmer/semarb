@@ -34,6 +34,7 @@ pub mod json;
 pub mod kalshi_rest_v2;
 pub mod kalshi_ws_sbe_v1;
 pub mod kalshi_ws_v2;
+pub mod marker;
 pub mod pmus_rest_retail;
 pub mod pmus_ws_retail;
 pub mod primary_sources;

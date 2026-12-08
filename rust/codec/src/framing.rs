@@ -23,16 +23,22 @@
 //! request's record; an FTP transfer is read with the command that opened it; the first unit a
 //! TWS session receives is the server's reply to the opening, by its place, read by its
 //! grammar's reader of that reply.
+//!
+//! A whole unit carries the key that authenticated it, where its stream names one: the public
+//! identity a credential's marker on the tape states ([`crate::marker`]). An HTTP exchange's is
+//! its request's, from the request's head; a WebSocket's messages carry their opening's, from the
+//! upgrade request. A head whose markers name no key, or two, names none.
 
 use std::fmt;
 
 use crate::http1;
+use crate::marker::Marker;
 use crate::rows_description::LoadedCatalog;
 use crate::transport::{
     self, form_node, BacklogInterval, BodyEnd, Endpoints, PartialUnit, PeerVerification,
     TransferEnd,
 };
-use crate::tree::{member, node_text, Node};
+use crate::tree::{member, node_text, Node, Text};
 use crate::Refusal;
 
 /// Why a stream has no reader: it is refused at set-up, by name.
@@ -85,8 +91,11 @@ impl std::error::Error for SetUp {}
 /// What a frame is.
 pub enum Read {
     /// A unit is whole: its tree in the grammar of its channel and its direction, or how it is
-    /// not of that grammar.
-    Whole { tree: Result<Node, Refusal> },
+    /// not of that grammar; and the key that authenticated it, where its stream names one.
+    Whole {
+        tree: Result<Node, Refusal>,
+        credential: Option<Text>,
+    },
     /// A part of a unit. The unit is whole at its end.
     Part,
     /// One of the transport's own frames: its tree in the transport's grammar, or how it is not
@@ -274,6 +283,23 @@ fn whole_unit(parts: &mut Vec<u8>) -> Vec<u8> {
     std::mem::take(parts)
 }
 
+/// The key a head's credentials were made with: the one key its markers name, where they name
+/// exactly one. A head whose markers name no key, or two keys, names none.
+fn credential_of(headers: &[(String, String)]) -> Option<Text> {
+    let mut named: Option<String> = None;
+    for (_, value) in headers {
+        let Some(key) = Marker::read(value.as_bytes()).and_then(|marker| marker.key()) else {
+            continue;
+        };
+        match &named {
+            None => named = Some(key),
+            Some(seen) if *seen == key => {}
+            Some(_) => return None,
+        }
+    }
+    named.map(|key| Text::from_bytes(key.as_bytes()))
+}
+
 // --- HTTP/1.1 ------------------------------------------------------------------------------------
 
 /// The request a response answers.
@@ -285,6 +311,8 @@ struct Asked {
     /// exchange's tree: the same bytes in the same grammar, because a tree is not copied.
     body: Vec<u8>,
     grammar: String,
+    /// The key the request's credentials were made with, where its head names one.
+    credential: Option<Text>,
 }
 
 #[derive(Default)]
@@ -331,9 +359,17 @@ impl Http1 {
                 self.body.extend_from_slice(bytes);
                 Read::Part
             }
-            transport::http1::BODY_END => Read::Whole {
-                tree: self.exchange(grammar, bytes),
-            },
+            transport::http1::BODY_END => {
+                // The exchange's key is its request's.
+                let credential = self
+                    .asked
+                    .as_ref()
+                    .and_then(|asked| asked.credential.clone());
+                Read::Whole {
+                    tree: self.exchange(grammar, bytes),
+                    credential,
+                }
+            }
             transport::http1::PARTIAL_OR_MALFORMED => {
                 self.head.clear();
                 self.response = None;
@@ -354,9 +390,16 @@ impl Http1 {
                 self.request.extend_from_slice(bytes);
                 Read::Part
             }
-            transport::http1::REQUEST_END => Read::Whole {
-                tree: self.request(grammar, bytes),
-            },
+            transport::http1::REQUEST_END => {
+                let tree = self.request(grammar, bytes);
+                Read::Whole {
+                    tree,
+                    credential: self
+                        .asked
+                        .as_ref()
+                        .and_then(|asked| asked.credential.clone()),
+                }
+            }
             other => unknown_kind(transport::http1::TRANSPORT, "sent", other),
         }
     }
@@ -393,6 +436,7 @@ impl Http1 {
             target: head.target,
             body: body.to_vec(),
             grammar: grammar.to_owned(),
+            credential: credential_of(&head.headers),
         });
         Ok(tree)
     }
@@ -464,6 +508,8 @@ struct Ws {
     head: Vec<u8>,
     received: Vec<u8>,
     sent: Vec<u8>,
+    /// The key the stream's opening was signed with, where its upgrade request names one.
+    credential: Option<Text>,
 }
 
 /// A message's end carries its opcode: text or binary.
@@ -510,6 +556,7 @@ impl Ws {
                 Read::Whole {
                     tree: message_end(bytes)
                         .and_then(|()| crate::project_grammar_node(grammar, &message)),
+                    credential: self.credential.clone(),
                 }
             }
             ws::PING => control(b"ping", bytes),
@@ -527,7 +574,15 @@ impl Ws {
     fn sent(&mut self, grammar: &str, kind: u8, bytes: &[u8]) -> Read {
         use transport::ws;
         match kind {
-            ws::UPGRADE_REQUEST => own_bytes(b"upgradeRequest", bytes),
+            ws::UPGRADE_REQUEST => {
+                // The opening's key, where its request names one. A request that is no head names
+                // none; the frame is the transport's either way.
+                self.credential = match http1::request_head(bytes) {
+                    Ok(head) => credential_of(&head.headers),
+                    Err(_) => None,
+                };
+                own_bytes(b"upgradeRequest", bytes)
+            }
             ws::MESSAGE_PART => {
                 self.sent.extend_from_slice(bytes);
                 Read::Part
@@ -537,6 +592,7 @@ impl Ws {
                 Read::Whole {
                     tree: message_end(bytes)
                         .and_then(|()| crate::project_grammar_node(grammar, &message)),
+                    credential: self.credential.clone(),
                 }
             }
             ws::PING => control(b"ping", bytes),
@@ -571,6 +627,7 @@ impl Tws {
                 let first = !self.answered;
                 self.answered = true;
                 Read::Whole {
+                    credential: None,
                     tree: end_of_unit(bytes).and_then(|()| {
                         if first {
                             crate::project_handshake_node(grammar, &unit)
@@ -603,6 +660,7 @@ impl Tws {
                 Read::Whole {
                     tree: end_of_unit(bytes)
                         .and_then(|()| crate::project_grammar_node(grammar, &unit)),
+                    credential: None,
                 }
             }
             other => unknown_kind(tws::TRANSPORT, "sent", other),
@@ -681,6 +739,7 @@ impl Ftp {
             }
             ftp::DATA_END => Read::Whole {
                 tree: self.transfer(grammar, bytes),
+                credential: None,
             },
             ftp::PARTIAL_OR_MALFORMED => {
                 self.data.clear();
@@ -703,6 +762,7 @@ impl Ftp {
                 let line = whole_unit(&mut self.command);
                 self.transfer = None;
                 Read::Whole {
+                    credential: None,
                     tree: end_of_unit(bytes)
                         .and_then(|()| command_of(&line))
                         .map(|command| {
@@ -772,6 +832,7 @@ fn ntp_received(grammar: &str, kind: u8, bytes: &[u8]) -> Read {
         ntp::ADDRESSES => addresses(bytes),
         ntp::SERVER_DATAGRAM => Read::Whole {
             tree: crate::project_grammar_node(grammar, bytes),
+            credential: None,
         },
         other => unknown_kind(ntp::TRANSPORT, "received", other),
     }
@@ -793,6 +854,7 @@ impl Ntp {
                 Read::Whole {
                     tree: end_of_unit(bytes)
                         .and_then(|()| crate::project_grammar_node(grammar, &datagram)),
+                    credential: None,
                 }
             }
             other => unknown_kind(ntp::TRANSPORT, "sent", other),

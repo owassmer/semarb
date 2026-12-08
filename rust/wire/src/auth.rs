@@ -90,24 +90,20 @@ impl RedactedCredential {
         &self.wire_value
     }
 
-    /// What the tape holds in the credential's place.
+    /// What the tape holds in the credential's place: its marker, in the form `codec::marker`
+    /// states, which framing reads back.
     pub fn authorized_marker(&self) -> String {
-        let mut marker = format!(
-            "<redacted scheme={} version={} reusable={} wire_len={}",
-            self.scheme,
-            self.credential_version,
-            self.reusable,
-            self.wire_value.len()
-        );
-        match &self.maker {
-            Maker::Secret => {}
-            Maker::Key { spki_sha256 } => {
-                marker.push_str(" spki_sha256=");
-                marker.push_str(&hex(spki_sha256));
-            }
+        codec::marker::Marker {
+            scheme: self.scheme.clone(),
+            version: self.credential_version.clone(),
+            reusable: self.reusable,
+            wire_len: self.wire_value.len(),
+            spki_sha256: match &self.maker {
+                Maker::Secret => None,
+                Maker::Key { spki_sha256 } => Some(*spki_sha256),
+            },
         }
-        marker.push('>');
-        marker
+        .text()
     }
 }
 
@@ -261,9 +257,7 @@ impl ResponseLines {
             tape.extend_from_slice(b": ");
             without_leading_whitespace(&content[name.len() + 1..])
         };
-        tape.extend_from_slice(
-            format!("<redacted-response-credential wire_len={}>", value.len()).as_bytes(),
-        );
+        tape.extend_from_slice(codec::marker::response_credential(value.len()).as_bytes());
         tape.extend_from_slice(ending);
         tape
     }

@@ -279,7 +279,9 @@ fn read_back(stream: &mut Stream, unit: &Unit) -> Result<Node, String> {
     for (kind, bytes) in frames(unit) {
         match stream.sent(RECORD, kind, &bytes) {
             Read::Part => {}
-            Read::Whole { tree } => whole = Some(tree.map_err(|err| format!("not read: {err}"))?),
+            Read::Whole { tree, .. } => {
+                whole = Some(tree.map_err(|err| format!("not read: {err}"))?)
+            }
             Read::Transport { .. } => {
                 return Err(format!("frame kind {kind} read as the transport's"))
             }

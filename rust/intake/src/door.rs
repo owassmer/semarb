@@ -218,7 +218,10 @@ impl At {
 /// for a frame of its flow; or what the stream carries beside its units.
 fn passed(read: Read, stream: StreamId, way: Way, kind: u8, flow: Flow, at: At) -> Passed {
     match read {
-        Read::Whole { tree } => match tree {
+        Read::Whole {
+            tree,
+            credential: _,
+        } => match tree {
             Ok(root) => Passed::Arrived {
                 arrived: at.arrived(flow, Opt::None, Projected::Tree { root }),
                 not_of_its_grammar: None,
