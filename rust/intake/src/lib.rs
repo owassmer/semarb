@@ -14,8 +14,12 @@
 //! - `fold`: each record through the door, and each frame of a flow into the view: the one way
 //!   both processes fold their tape.
 //! - `count`: every record of a tape through the fold, filed under what it is.
+//! - `sink`: the custodian's side of an act, from its tie to what became of its write: the right
+//!   to enter the write, made only of the tie's witness and the fold's verdict on that record,
+//!   and the custodian's statement of how it was used.
 
 pub mod count;
 pub mod door;
 pub mod fold;
+pub mod sink;
 pub mod statement;

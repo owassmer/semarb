@@ -7,7 +7,8 @@
 //! - an attempt: the transport takes a reading after its last wait, the right is judged at that
 //!   reading, and on a permit the transport enters the write at once;
 //! - a withhold: the act is ruled out before any byte leaves, either because the right was not
-//!   permitted at the reading or because the transport found it could not enter the write.
+//!   permitted at the reading or because the transport found it could not enter the write, and
+//!   said why.
 //!
 //! The right is its maker's: it is built from the tie's witness and the verdict, which the
 //! transport never sees. The transport that writes takes it as a [`Gate`] and spends it by value,
@@ -32,12 +33,12 @@ use crate::record::Stamp;
 ///     fn permit(self, reading: Stamp) -> Result<Stamp, ()> {
 ///         Ok(reading)
 ///     }
-///     fn withhold(self) {}
+///     fn withhold(self, _reason: String) {}
 /// }
 ///
 /// let right = Right;
 /// let _ = right.permit(tape::this_run::now());
-/// right.withhold();
+/// right.withhold("the stream ended".to_owned());
 /// ```
 ///
 /// One use of it is all there is:
@@ -54,7 +55,7 @@ use crate::record::Stamp;
 ///     fn permit(self, reading: Stamp) -> Result<Stamp, ()> {
 ///         Ok(reading)
 ///     }
-///     fn withhold(self) {}
+///     fn withhold(self, _reason: String) {}
 /// }
 ///
 /// let right = Right;
@@ -72,6 +73,7 @@ pub trait Gate {
     fn permit(self, reading: Stamp) -> Result<Self::Permit, Self::Withheld>;
 
     /// Spend the right without a write: before taking its reading, the transport found it cannot
-    /// enter the write (its stream ended, or the connection that was to carry it failed).
-    fn withhold(self) -> Self::Withheld;
+    /// enter the write (its stream ended, or the connection that was to carry it failed), for the
+    /// reason it gives in its own words.
+    fn withhold(self, reason: String) -> Self::Withheld;
 }

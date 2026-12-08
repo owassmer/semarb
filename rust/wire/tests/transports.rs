@@ -231,7 +231,7 @@ impl Gate for Right {
         }
     }
 
-    fn withhold(self) -> &'static str {
+    fn withhold(self, _reason: String) -> &'static str {
         "withheld by the transport"
     }
 }

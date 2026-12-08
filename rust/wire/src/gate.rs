@@ -59,9 +59,10 @@ pub type Sent<P, W> = Result<Attempted<P>, NotEntered<W>>;
 
 /// The right withheld by a transport that cannot enter the write, in its words.
 pub(crate) fn unready<G: Gate>(gate: G, reason: impl Into<String>) -> NotEntered<G::Withheld> {
+    let reason = reason.into();
     NotEntered::Unready {
-        withheld: gate.withhold(),
-        reason: reason.into(),
+        withheld: gate.withhold(reason.clone()),
+        reason,
     }
 }
 

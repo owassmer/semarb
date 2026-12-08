@@ -168,7 +168,7 @@ fn text(name: &str) -> Text {
 
 /// The clock a record's monotonic reading is of: its writer's, by the writer's host, its boot and
 /// the clock's name.
-fn clock_of(writer: &Run) -> BootClock {
+pub(crate) fn clock_of(writer: &Run) -> BootClock {
     BootClock {
         host: text(&writer.host),
         boot: text(&writer.boot),
