@@ -15,7 +15,8 @@ coordinates:
   2. Audited empirical schema departures (`rows/schema_departures.json`):
      - Strictly tape/fixture-proved divergences where a venue's live frames violate its own schema.
      - Omitted completely in `--mode pure` so pure venue schema fidelity can be measured honestly.
-  3. Orthogonal semantic meaning overlay (`rows/meaning.json`):
+  3. Orthogonal semantic meaning overlay (`rows/meaning/<rowId>.json`: one file per row, named by the row's
+     id, holding its `fields`, `instants` and `outputs`; a file named for no row is refused):
      - Registries, scales/measures/exponents, closed semantic tables (`SideOf`/`BasisOf`/`FlagOf`/`CountOf`/
        `DirectionOf`), `also` secondary readings, `Unsaid` / `ListOrNone` citations, `Instant` definitions,
        `NotHeld` justifications for non-economic display fields, and `exactOutputs` / `outputs`.
@@ -2176,12 +2177,28 @@ def requests_and_terms(
     return requests, terms, notes
 
 
+def load_meaning(meaning_dir: pathlib.Path) -> dict[str, dict[str, Any]]:
+    """Each row's meaning, from its own file in `meaning_dir`: `<rowId>.json`, holding the row's
+    `fields`, `instants` and `outputs`. Anything else there is refused, so nothing meant for a row
+    is passed over unread."""
+    meaning: dict[str, dict[str, Any]] = {}
+    for path in sorted(meaning_dir.iterdir()):
+        if not path.is_file() or path.suffix != ".json":
+            raise ValueError(f"{path}: the meaning directory holds only <rowId>.json files")
+        held = json.loads(path.read_text(encoding="utf-8"))
+        unread = sorted(set(held) - {"fields", "instants", "outputs"})
+        if unread:
+            raise ValueError(f"{path}: {unread} are no members of a row's meaning")
+        meaning[path.stem] = held
+    return meaning
+
+
 def compile_catalog(
     mode: str,
     sources_path: pathlib.Path,
     wire_schemas_path: pathlib.Path,
     departures_path: pathlib.Path | None,
-    meaning_path: pathlib.Path | None,
+    meaning_dir: pathlib.Path | None,
 ) -> dict[str, Any]:
     manifest = load_manifest()
     sources_cfg = json.loads(sources_path.read_text(encoding="utf-8"))
@@ -2190,8 +2207,8 @@ def compile_catalog(
     if mode == "full" and departures_path is not None and departures_path.exists():
         departures_by_row = json.loads(departures_path.read_text(encoding="utf-8")).get("rows", {})
     meaning_by_row: dict[str, dict[str, Any]] = {}
-    if mode == "full" and meaning_path is not None and meaning_path.exists():
-        meaning_by_row = json.loads(meaning_path.read_text(encoding="utf-8")).get("rows", {})
+    if mode == "full" and meaning_dir is not None and meaning_dir.exists():
+        meaning_by_row = load_meaning(meaning_dir)
 
     store = SchemaStore(manifest, wire_schemas)
     http_channels, http_rows = derived_http_sent(sources_cfg, store)
@@ -2298,6 +2315,9 @@ def compile_catalog(
         }
         rows_out.append(row_obj)
         row_objs[rid] = row_obj
+    unmeant = sorted(set(meaning_by_row) - set(row_objs))
+    if unmeant:
+        raise ValueError(f"meaning stated for no row: {', '.join(unmeant)}")
 
     sent_rows = {
         row for ch in channels_out if ch["flow"]["kind"] == "sent" for row in rows_told(ch["telling"])
@@ -2333,7 +2353,7 @@ def main() -> None:
     ap.add_argument("--sources", type=pathlib.Path, default=ROWS_DIR / "schema_sources.json")
     ap.add_argument("--wire-schemas", type=pathlib.Path, default=ROWS_DIR / "wire_schemas.json")
     ap.add_argument("--departures", type=pathlib.Path, default=ROWS_DIR / "schema_departures.json")
-    ap.add_argument("--meaning", type=pathlib.Path, default=ROWS_DIR / "meaning.json")
+    ap.add_argument("--meaning", type=pathlib.Path, default=ROWS_DIR / "meaning")
     ap.add_argument("--out", type=pathlib.Path, required=True)
     args = ap.parse_args()
 
@@ -2342,7 +2362,7 @@ def main() -> None:
         sources_path=args.sources,
         wire_schemas_path=args.wire_schemas,
         departures_path=args.departures,
-        meaning_path=args.meaning,
+        meaning_dir=args.meaning,
     )
     args.out.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     by_src: dict[str, int] = {}
