@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tape::directory::{End, Next, Reader};
-use tape::receipt::{self, Clock, Polled, Settings, Shut, HELD};
+use tape::receipt::{self, Clock, Polled, Settings, Shut, Synced, HELD};
 use tape::record::{Digest, Frame, Record, Run, RunId, Seq, Stamp, What, Why};
 
 /// A directory of this test's own, empty.
@@ -255,6 +255,24 @@ fn a_record_with_no_place_ends_the_thread_that_handed_it_over_and_the_tape_goes_
     fs::remove_dir_all(&directory).unwrap();
 }
 
+/// The witness that a record is with the drive is linear: it is neither `Copy` nor `Clone`. Were
+/// it either, one of the two calls below would name two methods and not compile.
+#[test]
+fn the_witness_that_a_record_is_with_the_drive_is_neither_copied_nor_cloned() {
+    trait AmbiguousIfCopy<A> {
+        fn some_item() {}
+    }
+    impl<T: ?Sized> AmbiguousIfCopy<()> for T {}
+    impl<T: Copy> AmbiguousIfCopy<u8> for T {}
+    trait AmbiguousIfClone<A> {
+        fn some_item() {}
+    }
+    impl<T: ?Sized> AmbiguousIfClone<()> for T {}
+    impl<T: Clone> AmbiguousIfClone<u8> for T {}
+    <Synced as AmbiguousIfCopy<_>>::some_item();
+    <Synced as AmbiguousIfClone<_>>::some_item();
+}
+
 /// A statement stated synced is with the drive when the call returns: a reader is given it,
 /// though the writer would not mark for an hour, and the witness names its record.
 #[test]
@@ -271,7 +289,7 @@ fn a_statement_stated_synced_is_on_the_tape_when_the_call_returns() {
     let synced = receipt
         .state_synced("tie", b"a tie".to_vec(), clock())
         .unwrap();
-    assert_eq!(synced.record, Seq(2));
+    assert_eq!(synced.record(), Seq(2));
     let (records, _) = read(&directory);
     assert_eq!(records.len(), 3);
     assert!(matches!(&records[2].what, What::Stated { channel, .. } if channel == "tie"));

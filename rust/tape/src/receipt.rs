@@ -80,13 +80,20 @@ pub struct Settings {
 pub type Clock = Arc<dyn Fn() -> Stamp + Send + Sync>;
 
 /// That a record is with the drive: it and every record before it are in the tape's file and
-/// given to the drive. Only [`Receipt::state_synced`] makes one, so whatever holds one holds a
-/// record that a crash of the process or of the host leaves on the tape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
+/// given to the drive, so a crash of the process or of the host leaves it on the tape. Only
+/// [`Receipt::state_synced`] makes one, once for its record, and only to the writer that handed
+/// the record over. It is neither copied nor cloned, so whatever holds it holds the one witness
+/// of that record, and spends it by taking it by value.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Synced {
-    /// The record.
-    pub record: Seq,
+    record: Seq,
+}
+
+impl Synced {
+    /// The record it is the witness of.
+    pub fn record(&self) -> Seq {
+        self.record
+    }
 }
 
 /// The tape is shut: it takes nothing more, and why.
