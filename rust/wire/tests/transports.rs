@@ -1,38 +1,39 @@
-//! Reference-sender witness tests for all five transports in `wire`:
-//! WebSocket (RFC 6455 over TLS), HTTP/1.1 (RFC 9112 over TLS), TWS API socket,
-//! FTP (RFC 959), and NTPv4 (RFC 5905 over UDP).
+//! Each transport against a reference peer on loopback, read back from a real tape.
 //!
-//! Every test opens a real `tape::receipt::Tape` in a fresh temp directory, runs an
-//! independent reference server on loopback, closes the tape cleanly, and reads the tape back
-//! through `tape::directory::Reader` to verify every unit, byte, order, credential redaction,
-//! peer verification, partial/malformed fault record, and backlog interval.
+//! Every frame is checked in the kinds and forms `codec::transport` states: each unit's parts
+//! joined at its end, an act's parts stamped with the reading its gate permitted it at and its
+//! end with the reading after the write, each head read again by `codec::http1`, the reader
+//! `codec::framing` reads it with, no credential anywhere on the tape, and each fault at the
+//! extent the transport observed.
 
-use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, UdpSocket};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use codec::http1::{head_end, request_head, response_head};
+use codec::transport::{
+    self, BacklogInterval, BodyEnd, Endpoints, PartialUnit, PeerOutcome, PeerVerification,
+    TransferEnd, PART_BYTES,
+};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use rustls::crypto::aws_lc_rs;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tape::directory::{Next, Reader};
+use tape::gate::Gate;
 use tape::receipt::{self, Clock, Settings, Tape};
-use tape::record::{Digest, Record, Run, Seq, Stamp, What, Why};
+use tape::record::{Digest, Record, Run, Stamp, StreamId, What, Why};
 use wire::auth::{Header, RedactedCredential};
-use wire::encoding::{
-    BacklogInterval, Endpoints, PartialUnit, PeerOutcome, PeerVerification, BACKLOG_CHANNEL,
-};
-use wire::ftp::{self, FtpPassword, TransferEnd};
-use wire::http1::{self, BodyEnd};
-use wire::ntp;
+use wire::gate::{Attempted, NotEntered, Sent, Write};
 use wire::poll::WakeablePoll;
-use wire::tls::TrustStore;
-use wire::tws;
-use wire::ws::{self, Message};
+use wire::tls::{Peer, TrustStore};
+use wire::{ftp, http1, ntp, tws, ws, Opening};
+
+// --- the tape ------------------------------------------------------------------------------------
 
 struct TestTape {
     dir: PathBuf,
@@ -48,16 +49,17 @@ impl TestTape {
             "semarb-wire-test-{name}-{}-{id}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create test tape dir");
-
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        // A clock that moves a millisecond at each reading, so every two readings differ.
         let tick = Arc::new(AtomicU64::new(1_796_620_000_000_000_000));
-        let tick_c = tick.clone();
         let clock: Clock = Arc::new(move || {
-            let v = tick_c.fetch_add(1_000_000, Ordering::SeqCst);
+            let wall_ns = tick.fetch_add(1_000_000, Ordering::SeqCst);
             Stamp {
-                wall_ns: v,
-                monotonic_ns: v - 1_796_600_000_000_000_000,
+                wall_ns,
+                monotonic_ns: wall_ns - 1_796_600_000_000_000_000,
             }
         });
         let settings = Settings {
@@ -74,7 +76,7 @@ impl TestTape {
             boot: "test-boot".to_owned(),
             binary: Digest::of(b"wire-test"),
         };
-        let (tape, _feeds) = receipt::open(&dir, &settings, run, clock.clone()).expect("open tape");
+        let (tape, _feeds) = receipt::open(&dir, &settings, run, clock.clone()).unwrap();
         Self {
             dir,
             tape: Some(tape),
@@ -83,7 +85,7 @@ impl TestTape {
     }
 
     fn receipt(&self) -> receipt::Receipt {
-        self.tape.as_ref().expect("tape still open").receipt()
+        self.tape.as_ref().unwrap().receipt()
     }
 
     fn clock(&self) -> Clock {
@@ -91,2004 +93,1309 @@ impl TestTape {
     }
 
     fn close_and_read_all(mut self) -> Vec<Record> {
-        let tape = self.tape.take().expect("tape open");
-        let _cut = tape.close().expect("close tape");
+        self.tape.take().unwrap().close().unwrap();
         let mut reader = Reader::open(&self.dir);
-        let mut out = Vec::new();
+        let mut records = Vec::new();
         loop {
-            match reader.next_item().expect("read item") {
-                Next::Record(rec) => out.push(rec),
+            match reader.next_item().unwrap() {
+                Next::Record(record) => records.push(record),
                 Next::Marked { .. } => {}
                 Next::End(_) => break,
             }
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
-        out
+        std::fs::remove_dir_all(&self.dir).unwrap();
+        records
     }
 }
 
 impl Drop for TestTape {
     fn drop(&mut self) {
         if let Some(tape) = self.tape.take() {
-            let _ = tape.close();
+            drop(tape.close());
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        drop(std::fs::remove_dir_all(&self.dir));
     }
 }
 
-struct TestTlsCerts {
-    trust_store: TrustStore,
-    server_config: Arc<ServerConfig>,
-    leaf_der: Vec<u8>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dir {
+    In,
+    Out,
 }
 
-fn make_test_tls_certs(dns_name: &str) -> TestTlsCerts {
-    let ca_key = KeyPair::generate().expect("generate ca key");
+/// One frame of a stream as the tape holds it.
+#[derive(Debug, Clone)]
+struct Taped {
+    dir: Dir,
+    kind: u8,
+    bytes: Vec<u8>,
+    at: Stamp,
+}
+
+/// Every frame of a stream, in the tape's order.
+fn frames(records: &[Record], stream: StreamId) -> Vec<Taped> {
+    records
+        .iter()
+        .filter_map(|record| match &record.what {
+            What::Received { stream: on, frame } if *on == stream => Some(Taped {
+                dir: Dir::In,
+                kind: frame.kind,
+                bytes: frame.bytes.clone(),
+                at: record.at,
+            }),
+            What::Sent { stream: on, frame } if *on == stream => Some(Taped {
+                dir: Dir::Out,
+                kind: frame.kind,
+                bytes: frame.bytes.clone(),
+                at: record.at,
+            }),
+            What::Began(_)
+            | What::Stopped { .. }
+            | What::Opened(_)
+            | What::Received { .. }
+            | What::Sent { .. }
+            | What::Ended { .. }
+            | What::Stated { .. } => None,
+        })
+        .collect()
+}
+
+/// Why a stream ended.
+fn end_of(records: &[Record], stream: StreamId) -> Why {
+    let ends: Vec<Why> = records
+        .iter()
+        .filter_map(|record| match &record.what {
+            What::Ended { stream: on, why } if *on == stream => Some(why.clone()),
+            What::Began(_)
+            | What::Stopped { .. }
+            | What::Opened(_)
+            | What::Received { .. }
+            | What::Sent { .. }
+            | What::Ended { .. }
+            | What::Stated { .. } => None,
+        })
+        .collect();
+    assert_eq!(ends.len(), 1, "a stream ends once");
+    ends[0].clone()
+}
+
+/// The frames of one kind in one direction.
+fn of_kind(frames: &[Taped], dir: Dir, kind: u8) -> Vec<Taped> {
+    frames
+        .iter()
+        .filter(|frame| frame.dir == dir && frame.kind == kind)
+        .cloned()
+        .collect()
+}
+
+/// Each unit in one direction: its parts joined, and its end frame.
+fn units(frames: &[Taped], dir: Dir, part: u8, end: u8) -> Vec<(Vec<u8>, Taped)> {
+    let mut units = Vec::new();
+    let mut joined = Vec::new();
+    for frame in frames.iter().filter(|frame| frame.dir == dir) {
+        if frame.kind == part {
+            joined.extend_from_slice(&frame.bytes);
+        } else if frame.kind == end {
+            units.push((std::mem::take(&mut joined), frame.clone()));
+        }
+    }
+    units
+}
+
+/// That no record of the tape holds `secret`.
+fn absent(records: &[Record], secret: &[u8]) {
+    for record in records {
+        let bytes: &[u8] = match &record.what {
+            What::Received { frame, .. } | What::Sent { frame, .. } => &frame.bytes,
+            What::Stated { bytes, .. } => bytes,
+            What::Began(_) | What::Stopped { .. } | What::Opened(_) | What::Ended { .. } => &[],
+        };
+        assert!(
+            !bytes.windows(secret.len()).any(|window| window == secret),
+            "a credential is on the tape at record {}",
+            record.seq.0
+        );
+    }
+}
+
+// --- the gate ------------------------------------------------------------------------------------
+
+/// A right that permits or withholds as the test states, giving back its reading.
+struct Right {
+    permits: bool,
+}
+
+impl Gate for Right {
+    type Permit = Stamp;
+    type Withheld = &'static str;
+
+    fn permit(self, reading: Stamp) -> Result<Stamp, &'static str> {
+        if self.permits {
+            Ok(reading)
+        } else {
+            Err("refused at its reading")
+        }
+    }
+
+    fn withhold(self) -> &'static str {
+        "withheld by the transport"
+    }
+}
+
+fn permitted() -> Right {
+    Right { permits: true }
+}
+
+fn refused() -> Right {
+    Right { permits: false }
+}
+
+/// An act whose write was entered and returned: its permit's reading, `r1`, and `r2`.
+fn whole(sent: Sent<Stamp, &'static str>) -> (Stamp, Stamp) {
+    match sent {
+        Ok(Attempted {
+            permit,
+            r1,
+            write: Write::Whole { r2 },
+            recorded,
+        }) => {
+            assert_eq!(permit, r1, "the permit was given at r1");
+            recorded.unwrap();
+            assert!(r1.monotonic_ns < r2.monotonic_ns, "r2 is read after r1");
+            (r1, r2)
+        }
+        Ok(Attempted {
+            write: Write::Failed { reason },
+            ..
+        }) => panic!("the write failed: {reason}"),
+        Err(NotEntered::Refused { withheld, .. } | NotEntered::Unready { withheld, .. }) => {
+            panic!("the write was not entered: {withheld}")
+        }
+    }
+}
+
+/// That an act's parts are stamped `r1` and its end `r2`.
+fn stamped(unit: &(Vec<u8>, Taped), frames: &[Taped], part: u8, readings: (Stamp, Stamp)) {
+    let (r1, r2) = readings;
+    let end = &unit.1;
+    assert_eq!(end.at, r2, "the unit's end is stamped r2");
+    let parts: Vec<&Taped> = frames
+        .iter()
+        .filter(|frame| frame.dir == Dir::Out && frame.kind == part && frame.at == r1)
+        .collect();
+    assert!(!parts.is_empty(), "the unit's parts are stamped r1");
+    let joined: Vec<u8> = parts.iter().flat_map(|frame| frame.bytes.clone()).collect();
+    assert_eq!(joined, unit.0);
+}
+
+// --- reference peers -----------------------------------------------------------------------------
+
+fn secs(count: u64) -> Duration {
+    Duration::from_secs(count)
+}
+
+fn opening(channel: &'static str) -> Opening<'static> {
+    Opening {
+        origin: "test-origin",
+        channel,
+        endpoint: "loopback",
+    }
+}
+
+struct TestCerts {
+    trust: TrustStore,
+    server: Arc<ServerConfig>,
+    leaf: Vec<u8>,
+}
+
+fn test_certs(dns_name: &str) -> TestCerts {
+    let ca_key = KeyPair::generate().unwrap();
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params
         .distinguished_name
         .push(DnType::CommonName, "SemArb Test CA");
-    let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign ca");
-    let ca_der = ca_cert.der().to_vec();
-
-    let leaf_key = KeyPair::generate().expect("generate leaf key");
-    let leaf_params = CertificateParams::new(vec![dns_name.to_owned()]).expect("leaf params");
+    let ca_der = ca_params.self_signed(&ca_key).unwrap().der().to_vec();
+    let leaf_key = KeyPair::generate().unwrap();
     let issuer = Issuer::from_params(&ca_params, &ca_key);
-    let leaf_cert = leaf_params
+    let leaf = CertificateParams::new(vec![dns_name.to_owned()])
+        .unwrap()
         .signed_by(&leaf_key, &issuer)
-        .expect("sign leaf cert");
-    let leaf_der = leaf_cert.der().to_vec();
-
+        .unwrap()
+        .der()
+        .to_vec();
     let chain = vec![
-        CertificateDer::from(leaf_der.clone()),
+        CertificateDer::from(leaf.clone()),
         CertificateDer::from(ca_der.clone()),
     ];
-    let priv_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
-    let provider = Arc::new(aws_lc_rs::default_provider());
-    let mut server_cfg = ServerConfig::builder_with_provider(provider)
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+    let mut server = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
-        .expect("server tls versions")
+        .unwrap()
         .with_no_client_auth()
-        .with_single_cert(chain, priv_key)
-        .expect("server cert");
-    server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-
-    let trust_store = TrustStore::from_der_roots("test-ca", &[ca_der]).expect("trust store");
-    TestTlsCerts {
-        trust_store,
-        server_config: Arc::new(server_cfg),
-        leaf_der,
+        .with_single_cert(chain, key)
+        .unwrap();
+    server.alpn_protocols = vec![b"http/1.1".to_vec()];
+    TestCerts {
+        trust: TrustStore::from_der_roots("test-ca", &[ca_der]).unwrap(),
+        server: Arc::new(server),
+        leaf,
     }
 }
 
-fn encode_server_ws_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(10 + payload.len());
-    out.push((if fin { 0x80 } else { 0x00 }) | (opcode & 0x0f));
-    if payload.len() < 126 {
-        out.push(u8::try_from(payload.len()).expect("fits u8"));
-    } else if payload.len() <= usize::from(u16::MAX) {
-        out.push(126);
-        out.extend_from_slice(
-            &u16::try_from(payload.len())
-                .expect("fits u16")
-                .to_be_bytes(),
-        );
-    } else {
-        out.push(127);
-        out.extend_from_slice(
-            &u64::try_from(payload.len())
-                .expect("fits u64")
-                .to_be_bytes(),
-        );
-    }
-    out.extend_from_slice(payload);
-    out
+fn accept_tls(
+    listener: &TcpListener,
+    config: &Arc<ServerConfig>,
+) -> StreamOwned<ServerConnection, TcpStream> {
+    let (tcp, _) = listener.accept().unwrap();
+    StreamOwned::new(ServerConnection::new(config.clone()).unwrap(), tcp)
 }
 
-fn read_client_ws_frame<R: std::io::Read>(reader: &mut R) -> (u8, Vec<u8>) {
-    let mut h2 = [0u8; 2];
-    reader.read_exact(&mut h2).expect("read ws hdr");
-    let opcode = h2[0] & 0x0f;
-    assert_ne!(h2[1] & 0x80, 0, "client ws frame must be masked");
-    let len7 = h2[1] & 0x7f;
-    let len = if len7 < 126 {
-        usize::from(len7)
-    } else if len7 == 126 {
-        let mut ext = [0u8; 2];
-        reader.read_exact(&mut ext).expect("read ext16");
-        usize::from(u16::from_be_bytes(ext))
-    } else {
-        let mut ext = [0u8; 8];
-        reader.read_exact(&mut ext).expect("read ext64");
-        usize::try_from(u64::from_be_bytes(ext)).expect("fits usize")
+/// Read a head through its empty line, keeping what follows it in `carry`.
+fn read_head_from(reader: &mut impl std::io::Read, carry: &mut Vec<u8>) -> Vec<u8> {
+    loop {
+        if let Some(end) = head_end(carry) {
+            let rest = carry.split_off(end);
+            return std::mem::replace(carry, rest);
+        }
+        let mut chunk = [0u8; 4096];
+        let count = reader.read(&mut chunk).unwrap();
+        assert!(count > 0, "the peer closed before the head ended");
+        carry.extend_from_slice(&chunk[..count]);
+    }
+}
+
+/// A request head's field, by its whole name without regard to case.
+fn field(head: &[u8], name: &str) -> Option<String> {
+    request_head(head)
+        .unwrap()
+        .headers
+        .into_iter()
+        .find(|(field, _)| field.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
+fn server_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![if fin { 0x80 | opcode } else { opcode }];
+    match (u8::try_from(payload.len()), u16::try_from(payload.len())) {
+        (Ok(short), _) if short < 126 => frame.push(short),
+        (_, Ok(medium)) => {
+            frame.push(126);
+            frame.extend_from_slice(&medium.to_be_bytes());
+        }
+        (_, Err(_)) => {
+            frame.push(127);
+            frame.extend_from_slice(&u64::try_from(payload.len()).unwrap().to_be_bytes());
+        }
+    }
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn read_client_frame(reader: &mut impl std::io::Read) -> (u8, Vec<u8>) {
+    let mut head = [0u8; 2];
+    reader.read_exact(&mut head).unwrap();
+    assert_ne!(head[1] & 0x80, 0, "a client's frame is masked");
+    let length = match head[1] & 0x7f {
+        126 => {
+            let mut octets = [0u8; 2];
+            reader.read_exact(&mut octets).unwrap();
+            usize::from(u16::from_be_bytes(octets))
+        }
+        127 => {
+            let mut octets = [0u8; 8];
+            reader.read_exact(&mut octets).unwrap();
+            usize::try_from(u64::from_be_bytes(octets)).unwrap()
+        }
+        short => usize::from(short),
     };
     let mut mask = [0u8; 4];
-    reader.read_exact(&mut mask).expect("read mask");
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).expect("read payload");
-    for (i, b) in payload.iter_mut().enumerate() {
-        *b ^= mask[i & 3];
+    reader.read_exact(&mut mask).unwrap();
+    let mut payload = vec![0u8; length];
+    reader.read_exact(&mut payload).unwrap();
+    for (byte, key) in payload.iter_mut().zip(mask.iter().cycle()) {
+        *byte ^= key;
     }
-    (opcode, payload)
+    (head[0] & 0x0f, payload)
 }
 
-fn received_frames(records: &[Record], kind: u8) -> Vec<&[u8]> {
-    records
-        .iter()
-        .filter_map(|r| match &r.what {
-            What::Received { frame, .. } if frame.kind == kind => Some(frame.bytes.as_slice()),
-            What::Began(_)
-            | What::Stopped { .. }
-            | What::Opened(_)
-            | What::Received { .. }
-            | What::Sent { .. }
-            | What::Ended { .. }
-            | What::Stated { .. } => None,
-        })
-        .collect()
+fn upgrade_response(request: &[u8], fields: &str) -> Vec<u8> {
+    let key = field(request, "sec-websocket-key").unwrap();
+    format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {}\r\n{fields}\r\n",
+        ws::accept_key(&key)
+    )
+    .into_bytes()
 }
 
-fn sent_frames(records: &[Record], kind: u8) -> Vec<&[u8]> {
-    records
-        .iter()
-        .filter_map(|r| match &r.what {
-            What::Sent { frame, .. } if frame.kind == kind => Some(frame.bytes.as_slice()),
-            What::Began(_)
-            | What::Stopped { .. }
-            | What::Opened(_)
-            | What::Received { .. }
-            | What::Sent { .. }
-            | What::Ended { .. }
-            | What::Stated { .. } => None,
-        })
-        .collect()
-}
+// --- HTTP/1.1 ------------------------------------------------------------------------------------
 
 #[test]
-fn rfc6455_accept_key_vector_and_encoding_roundtrips() {
-    assert_eq!(
-        ws::compute_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
-        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-    );
-    let ep = Endpoints {
-        local: "127.0.0.1:50000".to_owned(),
-        peer: "127.0.0.1:443".to_owned(),
-    };
-    assert_eq!(Endpoints::decode(&ep.encode()), Ok(ep));
-    let pv = PeerVerification {
-        server_name: "example.com".to_owned(),
-        trust_store_name: "test-ca".to_owned(),
-        trust_store_digest: Digest::of(b"roots"),
-        presented_chain_der: vec![vec![1, 2, 3], vec![4, 5]],
-        outcome: PeerOutcome::Verified {
-            protocol_version: "TLSv1_3".to_owned(),
-            cipher_suite: "TLS13_AES_256_GCM_SHA384".to_owned(),
-        },
-    };
-    assert_eq!(PeerVerification::decode(&pv.encode()), Ok(pv));
-    let pu = PartialUnit {
-        reason: "eof mid-frame".to_owned(),
-        observed: b"partial".to_vec(),
-    };
-    assert_eq!(PartialUnit::decode(&pu.encode()), Ok(pu));
-    let bi = BacklogInterval {
-        stream: tape::record::StreamId(Seq(7)),
-        from: Stamp {
-            wall_ns: 10,
-            monotonic_ns: 20,
-        },
-        to: Stamp {
-            wall_ns: 30,
-            monotonic_ns: 40,
-        },
-        reads_with_pending: 5,
-        max_pending_bytes: 12_345,
-    };
-    assert_eq!(BacklogInterval::decode(&bi.encode()), Ok(bi));
-    for end in [
-        BodyEnd::StatedLength(42),
-        BodyEnd::FinalChunk {
-            total_bytes: 99,
-            trailers: b"X-T: 1\r\n".to_vec(),
-        },
-        BodyEnd::ConnectionClose { total_bytes: 7 },
-        BodyEnd::NoBody,
-    ] {
-        assert_eq!(BodyEnd::decode(&end.encode()), Ok(end));
-    }
-    for te in [
-        TransferEnd::CompletedWith226 {
-            total_bytes: 100,
-            reply_code: 226,
-        },
-        TransferEnd::EofWithoutPositiveCompletion {
-            total_bytes: 50,
-            reply_code: 426,
-        },
-        TransferEnd::Interrupted {
-            total_bytes: 12,
-            reason: "reset".to_owned(),
-        },
-    ] {
-        assert_eq!(TransferEnd::decode(&te.encode()), Ok(te));
-    }
-}
-
-#[test]
-fn websocket_tls_fragments_control_interleaving_redaction_backlog_and_reset() {
-    let certs = make_test_tls_certs("localhost");
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws test server");
-    let addr = listener.local_addr().expect("local addr");
-    let srv_cfg = certs.server_config.clone();
-
-    let server_thread = thread::spawn(move || {
-        let (tcp, _) = listener.accept().expect("accept client");
-        let conn = ServerConnection::new(srv_cfg).expect("server conn");
-        let mut tls = StreamOwned::new(conn, tcp);
-
-        // Read HTTP upgrade request up to \r\n\r\n.
-        let mut req = Vec::new();
-        let mut tmp = [0u8; 1024];
-        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-            let n = tls.read(&mut tmp).expect("read upgrade");
-            assert!(n > 0);
-            req.extend_from_slice(&tmp[..n]);
-        }
-        let req_str = String::from_utf8(req).expect("utf8 upgrade");
-        // Verify server actually received the real secret token over TLS!
-        assert!(
-            req_str.contains("Authorization: Bearer TOP_SECRET_REUSABLE_JWT_999"),
-            "server must receive real credential on wire"
-        );
-        assert!(
-            !req_str
-                .to_ascii_lowercase()
-                .contains("sec-websocket-extensions"),
-            "no extension must be offered"
-        );
-        let key_line = req_str
-            .lines()
-            .find(|l| l.to_ascii_lowercase().starts_with("sec-websocket-key:"))
-            .expect("ws key header");
-        let ws_key = key_line.split_once(':').expect("colon").1.trim();
-        let accept = ws::compute_accept_key(ws_key);
-        let resp = format!(
-            "HTTP/1.1 101 Switching Protocols\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Accept: {accept}\r\n\
-             Set-Cookie: session=SECRET_COOKIE_XYZ; HttpOnly\r\n\r\n"
-        );
-        tls.write_all(resp.as_bytes()).expect("write 101");
-        tls.flush().expect("flush 101");
-
-        // Burst frames together so client observes backlog across reads, including:
-        // 1) Text("hello"), 2) Binary([0xde, 0xad]), 3) Fragmented Text with interleaved Ping & Pong!
-        let mut burst = Vec::new();
-        burst.extend_from_slice(&encode_server_ws_frame(true, 0x1, b"hello"));
-        burst.extend_from_slice(&encode_server_ws_frame(true, 0x2, &[0xde, 0xad]));
-        burst.extend_from_slice(&encode_server_ws_frame(false, 0x1, b"part1-"));
-        burst.extend_from_slice(&encode_server_ws_frame(true, 0x9, b"keepalive"));
-        burst.extend_from_slice(&encode_server_ws_frame(false, 0x0, b"part2"));
-        burst.extend_from_slice(&encode_server_ws_frame(true, 0xA, b"echo"));
-        burst.extend_from_slice(&encode_server_ws_frame(true, 0x0, b"-part3"));
-        tls.write_all(&burst).expect("write burst");
-        tls.flush().expect("flush burst");
-
-        // Receive client's Pong + Text reply and verify masking & payload.
-        let (op1, p1) = read_client_ws_frame(&mut tls);
-        assert_eq!((op1, p1), (0xA, b"keepalive".to_vec()));
-        let (op2, p2) = read_client_ws_frame(&mut tls);
-        assert_eq!((op2, p2), (0x1, b"ack-client".to_vec()));
-
-        // Send a fragmented message that gets truncated mid-continuation (reset witness!).
-        tls.write_all(&encode_server_ws_frame(false, 0x1, b"half-msg"))
-            .expect("write half frag");
-        // Start a continuation frame claiming 20 bytes, write only 3 bytes, then drop TCP!
-        tls.write_all(&[0x80, 20, b'a', b'b', b'c'])
-            .expect("write truncated cont");
-        tls.flush().expect("flush truncated");
-        drop(tls);
-    });
-
-    let test_tape = TestTape::new("ws_full");
-    let secret = RedactedCredential::new(
-        "Bearer",
-        "coinbase-jwt-v1",
-        true,
-        "Bearer TOP_SECRET_REUSABLE_JWT_999",
-    );
-    let headers = vec![Header::secret("Authorization", secret)];
-
-    let mut conn = ws::Connection::connect(
-        &test_tape.receipt(),
-        "test-origin",
-        "ws/test",
-        &format!("wss://localhost:{}/ws", addr.port()),
-        &addr.to_string(),
-        "localhost",
-        "localhost",
-        "/ws",
-        &headers,
-        &certs.trust_store,
-        Duration::from_secs(5),
-        1024 * 1024,
-        test_tape.clock(),
-    )
-    .expect("ws connect");
-
-    assert_eq!(
-        conn.peer_verification().presented_chain_der[0],
-        certs.leaf_der
-    );
-    assert!(matches!(
-        conn.peer_verification().outcome,
-        PeerOutcome::Verified { .. }
-    ));
-
-    // Verify exact completion order: Text, Binary, interleaved Ping, interleaved Pong, reassembled Text!
-    assert_eq!(
-        conn.recv().expect("m1").message,
-        Message::Text("hello".to_owned())
-    );
-    assert_eq!(
-        conn.recv().expect("m2").message,
-        Message::Binary(vec![0xde, 0xad])
-    );
-    assert_eq!(
-        conn.recv().expect("m3").message,
-        Message::Ping(b"keepalive".to_vec())
-    );
-    assert_eq!(
-        conn.recv().expect("m4").message,
-        Message::Pong(b"echo".to_vec())
-    );
-    assert_eq!(
-        conn.recv().expect("m5").message,
-        Message::Text("part1-part2-part3".to_owned())
-    );
-
-    // Exercise WakeablePoll wake from another thread while socket is idle.
-    let (wpoll, wake) = WakeablePoll::new().expect("wake pipe");
-    let wake_thread = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(15));
-        wake.wake().expect("wake");
-    });
-    let t0 = Instant::now();
-    let ready = conn
-        .wait(&wpoll, Some(Duration::from_secs(5)))
-        .expect("wait");
-    assert!(ready.woken, "supervisor wake must interrupt poll");
-    assert!(
-        t0.elapsed() < Duration::from_secs(1),
-        "wake latency must be well under timeout"
-    );
-    wake_thread.join().expect("wake join");
-
-    // Send Pong (transport control frame) + authorized Text back to reference server.
-    struct OneShotWsText(String);
-    impl ws::AuthorizedMessage for OneShotWsText {
-        type Rejection = String;
-        fn materialize_at(self, _gate_at: Stamp) -> Result<ws::OutboundMessage, String> {
-            Ok(ws::OutboundMessage::Plain(Message::Text(self.0)))
-        }
-    }
-    conn.send_control(ws::ControlFrame::Pong(b"keepalive".to_vec()))
-        .expect("send pong");
-    conn.send_authorized(OneShotWsText("ack-client".to_owned()))
-        .expect("send text");
-
-    // Next recv hits truncated continuation frame followed by abrupt TCP drop without TLS close_notify
-    // -> Io(UnexpectedEof) AND PARTIAL_OR_MALFORMED recorded with exact observed extent!
-    let err = conn.recv().expect_err("truncated continuation must fault");
-    assert!(matches!(err, ws::Error::Io(_)));
-    server_thread.join().expect("server join");
-
-    let records = test_tape.close_and_read_all();
-    // 1. Secret credential & Set-Cookie must NEVER appear anywhere on tape!
-    for rec in &records {
-        let bytes: &[u8] = match &rec.what {
-            What::Received { frame, .. } | What::Sent { frame, .. } => &frame.bytes,
-            What::Stated { bytes, .. } => bytes,
-            What::Began(_) | What::Stopped { .. } | What::Opened(_) | What::Ended { .. } => &[],
-        };
-        assert!(
-            !bytes.windows(10).any(|w| w == b"TOP_SECRET"),
-            "secret bearer token leaked onto tape!"
-        );
-        assert!(
-            !bytes.windows(13).any(|w| w == b"SECRET_COOKIE"),
-            "response Set-Cookie leaked onto tape!"
-        );
-    }
-    // 2. Verify redacted marker IS recorded in UPGRADE_REQUEST and UPGRADE_RESPONSE.
-    let up_req = String::from_utf8_lossy(
-        sent_frames(&records, ws::KIND_UPGRADE_REQUEST)
-            .into_iter()
-            .next()
-            .expect("upgrade request recorded"),
-    )
-    .into_owned();
-    assert!(up_req.contains("<redacted scheme=Bearer version=coinbase-jwt-v1 reusable=true"));
-
-    let up_resp = String::from_utf8_lossy(
-        received_frames(&records, ws::KIND_UPGRADE_RESPONSE)
-            .into_iter()
-            .next()
-            .expect("upgrade response recorded"),
-    )
-    .into_owned();
-    assert!(up_resp.contains("<redacted-response-credential"));
-
-    // 3. Verify PARTIAL_OR_MALFORMED recorded observed extent (`half-msg` + truncated bytes).
-    let partial = PartialUnit::decode(
-        received_frames(&records, ws::KIND_PARTIAL_OR_MALFORMED)
-            .into_iter()
-            .next()
-            .expect("partial unit recorded on truncated continuation"),
-    )
-    .expect("decode partial");
-    assert!(partial.observed.starts_with(b"half-msg"));
-    assert!(partial.observed.ends_with(b"abc"));
-
-    // 4. Verify at least one BACKLOG_CHANNEL interval was recorded from the burst!
-    let backlog_count = records
-        .iter()
-        .filter(|r| matches!(&r.what, What::Stated { channel, .. } if channel == BACKLOG_CHANNEL))
-        .count();
-    assert!(
-        backlog_count >= 1,
-        "expected observed backlog interval on burst"
-    );
-
-    // 5. Verify stream ended with Why::Failed.
-    assert!(records.iter().any(|r| matches!(
-        &r.what,
-        What::Ended {
-            why: Why::Failed(_),
-            ..
-        }
-    )));
-}
-
-#[test]
-fn tls_untrusted_peer_verification_failure_is_recorded_on_tape() {
-    let certs = make_test_tls_certs("localhost");
-    let wrong_trust = make_test_tls_certs("other.local").trust_store;
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind bad tls");
-    let addr = listener.local_addr().expect("addr");
-    let srv_cfg = certs.server_config.clone();
-
-    let srv = thread::spawn(move || {
-        let (tcp, _) = listener.accept().expect("accept");
-        let conn = ServerConnection::new(srv_cfg).expect("server conn");
-        let mut tls = StreamOwned::new(conn, tcp);
-        let mut b = [0u8; 16];
-        let _ = tls.read(&mut b);
-    });
-
-    let test_tape = TestTape::new("tls_reject");
-    let res = http1::Connection::connect(
-        &test_tape.receipt(),
-        "test-origin",
-        "http/bad-tls",
-        "https://localhost/",
-        &addr.to_string(),
-        "localhost",
-        "localhost",
-        &wrong_trust,
-        Duration::from_secs(5),
-        Some(Duration::from_secs(5)),
-        test_tape.clock(),
-    );
-    assert!(matches!(res, Err(http1::Error::Connect(_))));
-    let _ = srv.join();
-
-    let records = test_tape.close_and_read_all();
-    let pv = PeerVerification::decode(
-        received_frames(&records, http1::KIND_PEER_VERIFICATION)
-            .into_iter()
-            .next()
-            .expect("failed peer verification must still be recorded on tape"),
-    )
-    .expect("decode pv");
-    assert_eq!(pv.server_name, "localhost");
-    assert_eq!(pv.presented_chain_der[0], certs.leaf_der);
-    assert!(matches!(pv.outcome, PeerOutcome::Failed(_)));
-}
-
-#[test]
-fn http1_tls_content_length_chunked_close_and_truncation() {
-    let certs = make_test_tls_certs("localhost");
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind http1");
-    let addr = listener.local_addr().expect("addr");
-    let srv_cfg = certs.server_config.clone();
-
-    let srv = thread::spawn(move || {
-        // Connection 1: persistent keep-alive serving Content-Length then Chunked with trailer.
-        {
-            let (tcp, _) = listener.accept().expect("accept 1");
-            let conn = ServerConnection::new(srv_cfg.clone()).expect("srv 1");
-            let mut tls = StreamOwned::new(conn, tcp);
-            let mut buf = [0u8; 4096];
-            let n = tls.read(&mut buf).expect("read req 1");
-            let req1 = String::from_utf8_lossy(&buf[..n]);
-            assert!(req1.contains("X-API-Key: REAL_API_SECRET_123"));
-            tls.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nSet-Cookie: sid=COOKIE_SECRET\r\n\r\nhello",
-            )
-            .expect("write resp 1");
-            tls.flush().expect("flush 1");
-
-            let _ = tls.read(&mut buf).expect("read req 2");
-            tls.write_all(
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
-                  5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Check: yes\r\n\r\n",
-            )
-            .expect("write resp 2");
-            tls.flush().expect("flush 2");
-        }
-        // Connection 2: clean TLS close_notify close-delimited body (no Content-Length, no Transfer-Encoding).
-        {
-            let (tcp, _) = listener.accept().expect("accept 2");
-            let conn = ServerConnection::new(srv_cfg.clone()).expect("srv 2");
-            let mut tls = StreamOwned::new(conn, tcp);
-            let mut buf = [0u8; 2048];
-            let _ = tls.read(&mut buf).expect("read req 3");
-            tls.write_all(b"HTTP/1.1 200 OK\r\n\r\nclose-body")
-                .expect("write close");
-            tls.flush().expect("flush close");
-            tls.conn.send_close_notify();
-            let _ = tls.conn.complete_io(&mut tls.sock);
-        }
-        // Connection 3: truncated Content-Length body with clean TLS close_notify (negative witness).
-        {
-            let (tcp, _) = listener.accept().expect("accept 3");
-            let conn = ServerConnection::new(srv_cfg).expect("srv 3");
-            let mut tls = StreamOwned::new(conn, tcp);
-            let mut buf = [0u8; 2048];
-            let _ = tls.read(&mut buf).expect("read req 4");
-            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort-only")
-                .expect("write trunc");
-            tls.flush().expect("flush trunc");
-            tls.conn.send_close_notify();
-            let _ = tls.conn.complete_io(&mut tls.sock);
-        }
-    });
-
-    let test_tape = TestTape::new("http1_full");
-    let mut c1 = http1::Connection::connect(
-        &test_tape.receipt(),
-        "test-origin",
-        "http/api",
-        "https://localhost/api",
-        &addr.to_string(),
-        "localhost",
-        "localhost",
-        &certs.trust_store,
-        Duration::from_secs(5),
-        Some(Duration::from_secs(5)),
-        test_tape.clock(),
-    )
-    .expect("http1 c1");
-
-    struct DirectReq(http1::Request);
-    impl http1::AuthorizedRequest for DirectReq {
-        type Rejection = String;
-        fn materialize_at(self, _gate_at: Stamp) -> Result<http1::Request, String> {
-            Ok(self.0)
-        }
-    }
-
-    let r1 = c1
-        .exchange_authorized(
-            DirectReq(http1::Request {
-                method: "GET".to_owned(),
-                target: "/v1/a".to_owned(),
-                headers: vec![Header::secret(
-                    "X-API-Key",
-                    RedactedCredential::new("API-KEY", "v1", true, "REAL_API_SECRET_123"),
-                )],
-                body: Vec::new(),
-            }),
-            1024 * 1024,
-            http1::ContentDecodePolicy::BuiltInOrRaw,
+fn an_http_exchange_is_on_the_tape_as_it_arrived() {
+    let certs = test_certs("localhost");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let config = certs.server.clone();
+    let server = thread::spawn(move || {
+        let mut tls = accept_tls(&listener, &config);
+        let mut carry = Vec::new();
+        let first = read_head_from(&mut tls, &mut carry);
+        // The credential reaches the socket, and the transport states the codings it reads.
+        assert_eq!(field(&first, "x-api-key").unwrap(), "REAL_API_SECRET_123");
+        assert_eq!(field(&first, "accept-encoding").unwrap(), "gzip, deflate");
+        assert_eq!(field(&first, "content-length"), None);
+        tls.write_all(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\n\
+              HTTP/1.1 200 OK\r\nContent-Length: 5\r\nSet-Cookie: sid=COOKIE_SECRET\r\n\r\nhello",
         )
-        .expect("r1");
-    assert_eq!(r1.status, 200);
-    assert_eq!(r1.body, b"hello");
-    assert_eq!(r1.body_end, BodyEnd::StatedLength(5));
-    assert!(c1.is_reusable());
-
-    let r2 = c1
-        .exchange_authorized(
-            DirectReq(http1::Request {
-                method: "GET".to_owned(),
-                target: "/v1/b".to_owned(),
-                headers: Vec::new(),
-                body: Vec::new(),
-            }),
-            1024 * 1024,
-            http1::ContentDecodePolicy::BuiltInOrRaw,
+        .unwrap();
+        tls.flush().unwrap();
+        read_head_from(&mut tls, &mut carry);
+        tls.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+              5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Check: yes\r\n\r\n",
         )
-        .expect("r2");
-    assert_eq!(r2.body, b"hello world");
+        .unwrap();
+        tls.flush().unwrap();
+        read_head_from(&mut tls, &mut carry);
+        tls.write_all(b"HTTP/1.1 200 OK\r\n\r\nclose-body").unwrap();
+        tls.conn.send_close_notify();
+        tls.flush().unwrap();
+    });
+
+    let tape = TestTape::new("http1_exchange");
+    let peer = Peer {
+        connect_addr: &addr,
+        server_name: "localhost",
+        trust: &certs.trust,
+        connect_timeout: secs(5),
+    };
+    let mut connection = http1::Connection::connect(
+        &tape.receipt(),
+        &opening("http/api"),
+        &peer,
+        "localhost",
+        Some(secs(5)),
+        tape.clock(),
+    )
+    .unwrap();
+    let stream = connection.stream().unwrap();
+    let request = |target: &str, headers: Vec<Header>| http1::Request {
+        method: "GET".to_owned(),
+        target: target.to_owned(),
+        headers,
+        body: Vec::new(),
+    };
+    let secret = Header::secret(
+        "X-API-Key",
+        RedactedCredential::secret("API-KEY", "v1", true, "REAL_API_SECRET_123"),
+    );
+    let prepared = connection.prepare(&request("/v1/a?b=c", vec![secret])).unwrap();
+    let readings = whole(connection.send(permitted(), prepared));
+    let answer = connection.receive().unwrap();
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.end, BodyEnd::StatedLength(5));
+    assert!(answer.reusable);
+
+    let prepared = connection.prepare(&request("/v1/b", Vec::new())).unwrap();
+    whole(connection.send(permitted(), prepared));
+    let answer = connection.receive().unwrap();
     assert_eq!(
-        r2.body_end,
+        answer.end,
         BodyEnd::FinalChunk {
             total_bytes: 11,
-            trailers: b"X-Check: yes\r\n".to_vec()
+            trailers: b"X-Check: yes\r\n".to_vec(),
         }
     );
-    assert!(!c1.is_reusable());
 
-    let mut c2 = http1::Connection::connect(
-        &test_tape.receipt(),
-        "test-origin",
-        "http/close",
-        "https://localhost/close",
-        &addr.to_string(),
-        "localhost",
-        "localhost",
-        &certs.trust_store,
-        Duration::from_secs(5),
-        Some(Duration::from_secs(5)),
-        test_tape.clock(),
-    )
-    .expect("http1 c2");
-    let r3 = c2
-        .exchange_authorized(
-            DirectReq(http1::Request {
-                method: "GET".to_owned(),
-                target: "/v1/close".to_owned(),
-                headers: Vec::new(),
-                body: Vec::new(),
-            }),
-            1024 * 1024,
-            http1::ContentDecodePolicy::BuiltInOrRaw,
-        )
-        .expect("r3");
-    assert_eq!(r3.body, b"close-body");
-    assert_eq!(r3.body_end, BodyEnd::ConnectionClose { total_bytes: 10 });
+    let prepared = connection.prepare(&request("/v1/close", Vec::new())).unwrap();
+    whole(connection.send(permitted(), prepared));
+    let answer = connection.receive().unwrap();
+    assert_eq!(answer.end, BodyEnd::ConnectionClose { total_bytes: 10 });
+    assert!(!answer.reusable);
+    assert!(!connection.is_reusable());
+    server.join().unwrap();
 
-    let mut c3 = http1::Connection::connect(
-        &test_tape.receipt(),
-        "test-origin",
-        "http/trunc",
-        "https://localhost/trunc",
-        &addr.to_string(),
-        "localhost",
-        "localhost",
-        &certs.trust_store,
-        Duration::from_secs(5),
-        Some(Duration::from_secs(5)),
-        test_tape.clock(),
-    )
-    .expect("http1 c3");
-    let err = c3
-        .exchange_authorized(
-            DirectReq(http1::Request {
-                method: "GET".to_owned(),
-                target: "/v1/trunc".to_owned(),
-                headers: Vec::new(),
-                body: Vec::new(),
-            }),
-            1024 * 1024,
-            http1::ContentDecodePolicy::BuiltInOrRaw,
+    let records = tape.close_and_read_all();
+    absent(&records, b"REAL_API_SECRET_123");
+    absent(&records, b"COOKIE_SECRET");
+    let frames = frames(&records, stream);
+    use transport::http1::*;
+    assert_eq!((frames[0].dir, frames[0].kind), (Dir::In, ADDRESSES));
+    Endpoints::decode(&frames[0].bytes).unwrap();
+    assert_eq!((frames[1].dir, frames[1].kind), (Dir::In, PEER_VERIFICATION));
+    let verification = PeerVerification::decode(&frames[1].bytes).unwrap();
+    assert_eq!(verification.presented_chain_der[0], certs.leaf);
+    assert!(matches!(verification.outcome, PeerOutcome::Verified { .. }));
+
+    // The requests: each the act's bytes, each credential as its marker.
+    let requests = units(&frames, Dir::Out, REQUEST_PART, REQUEST_END);
+    assert_eq!(requests.len(), 3);
+    stamped(&requests[0], &frames, REQUEST_PART, readings);
+    let first = &requests[0].0;
+    let head = request_head(&first[..head_end(first).unwrap()]).unwrap();
+    assert_eq!((head.method.as_str(), head.target.as_str()), ("GET", "/v1/a?b=c"));
+    assert_eq!(
+        head.headers,
+        vec![
+            ("Host".to_owned(), "localhost".to_owned()),
+            (
+                "X-API-Key".to_owned(),
+                "<redacted scheme=API-KEY version=v1 reusable=true wire_len=19>".to_owned()
+            ),
+            ("Accept-Encoding".to_owned(), "gzip, deflate".to_owned()),
+        ]
+    );
+    assert!(requests.iter().all(|(_, end)| end.bytes.is_empty()));
+
+    // The heads: the interim one, then each final one, every credential as its marker.
+    let heads = units(&frames, Dir::In, RESPONSE_HEAD_PART, RESPONSE_HEAD_END);
+    let statuses: Vec<u16> = heads
+        .iter()
+        .map(|(head, _)| response_head(head).unwrap().status)
+        .collect();
+    assert_eq!(statuses, vec![103, 200, 200, 200]);
+    assert_eq!(
+        response_head(&heads[1].0).unwrap().headers,
+        vec![
+            ("Content-Length".to_owned(), "5".to_owned()),
+            (
+                "Set-Cookie".to_owned(),
+                "<redacted-response-credential wire_len=17>".to_owned()
+            ),
+        ]
+    );
+
+    // The bodies, as they arrived, and how each ended.
+    let bodies: Vec<(Vec<u8>, BodyEnd)> = units(&frames, Dir::In, BODY_PART, BODY_END)
+        .into_iter()
+        .map(|(body, end)| (body, BodyEnd::decode(&end.bytes).unwrap()))
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            (b"hello".to_vec(), BodyEnd::StatedLength(5)),
+            (
+                b"hello world".to_vec(),
+                BodyEnd::FinalChunk {
+                    total_bytes: 11,
+                    trailers: b"X-Check: yes\r\n".to_vec(),
+                }
+            ),
+            (
+                b"close-body".to_vec(),
+                BodyEnd::ConnectionClose { total_bytes: 10 }
+            ),
+        ]
+    );
+    assert_eq!(end_of(&records, stream), Why::Origin);
+}
+
+#[test]
+fn an_http_request_leaves_only_under_its_gate() {
+    let certs = test_certs("localhost");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let config = certs.server.clone();
+    let (closed, closed_seen) = mpsc::channel();
+    let server = thread::spawn(move || {
+        // The first connection: only the permitted request reaches it, and then it closes.
+        {
+            let mut tls = accept_tls(&listener, &config);
+            let mut carry = Vec::new();
+            let head = read_head_from(&mut tls, &mut carry);
+            assert_eq!(request_head(&head).unwrap().target, "/v1/permitted");
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+            tls.conn.send_close_notify();
+            tls.flush().unwrap();
+        }
+        closed.send(()).unwrap();
+        // The second: a body that ends before its stated length.
+        let mut tls = accept_tls(&listener, &config);
+        let mut carry = Vec::new();
+        read_head_from(&mut tls, &mut carry);
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort").unwrap();
+        tls.conn.send_close_notify();
+        tls.flush().unwrap();
+    });
+
+    let tape = TestTape::new("http1_gate");
+    let peer = Peer {
+        connect_addr: &addr,
+        server_name: "localhost",
+        trust: &certs.trust,
+        connect_timeout: secs(5),
+    };
+    let connect = || {
+        http1::Connection::connect(
+            &tape.receipt(),
+            &opening("http/orders"),
+            &peer,
+            "localhost",
+            Some(secs(5)),
+            tape.clock(),
         )
-        .expect_err("truncated content-length must fault");
+        .unwrap()
+    };
+    let request = |target: &str| http1::Request {
+        method: "POST".to_owned(),
+        target: target.to_owned(),
+        headers: Vec::new(),
+        body: b"{\"qty\":1}".to_vec(),
+    };
+    let mut connection = connect();
+    let first = connection.stream().unwrap();
+
+    // A request that states a field the transport states is refused before it is prepared.
+    let mut hosted = request("/v1/x");
+    hosted.headers.push(Header::plain("Host", "elsewhere"));
+    assert!(matches!(connection.prepare(&hosted), Err(http1::Error::Request(_))));
+
+    // Refused at its reading: no byte leaves, and nothing is on the tape.
+    let prepared = connection.prepare(&request("/v1/refused")).unwrap();
+    match connection.send(refused(), prepared) {
+        Err(NotEntered::Refused { withheld, .. }) => assert_eq!(withheld, "refused at its reading"),
+        Ok(_) | Err(NotEntered::Unready { .. }) => panic!("the gate refused it"),
+    }
+    let prepared = connection.prepare(&request("/v1/permitted")).unwrap();
+    whole(connection.send(permitted(), prepared));
+    // While a response is awaited, the connection cannot carry another request: the transport
+    // withholds the right.
+    let prepared = connection.prepare(&request("/v1/early")).unwrap();
+    match connection.send(permitted(), prepared) {
+        Err(NotEntered::Unready { withheld, .. }) => assert_eq!(withheld, "withheld by the transport"),
+        Ok(_) | Err(NotEntered::Refused { .. }) => panic!("the transport withheld it"),
+    }
+    assert_eq!(connection.receive().unwrap().status, 200);
+
+    // Kept between exchanges, the connection is probed when it is taken again: the origin closed
+    // it, so its stream ends by the origin and no connection is given.
+    let pool = http1::Pool::default();
+    let key = http1::PoolKey {
+        connect_addr: addr.clone(),
+        server_name: "localhost".to_owned(),
+        origin: "test-origin".to_owned(),
+        channel: "http/orders".to_owned(),
+    };
+    pool.checkin(key.clone(), connection).unwrap();
+    assert_eq!(pool.idle_count(&key), 1);
+    closed_seen.recv().unwrap();
+    thread::sleep(Duration::from_millis(50));
+    assert!(pool.checkout(&key).unwrap().is_none());
+    assert_eq!(pool.idle_count(&key), 0);
+
+    // A body that ends before its stated length is a fault, at the extent observed.
+    let mut connection = connect();
+    let second = connection.stream().unwrap();
+    let prepared = connection.prepare(&request("/v1/short")).unwrap();
+    whole(connection.send(permitted(), prepared));
+    assert!(matches!(connection.receive(), Err(http1::Error::Fault(_))));
+    server.join().unwrap();
+
+    let records = tape.close_and_read_all();
+    let frames_first = frames(&records, first);
+    let requests = units(&frames_first, Dir::Out, transport::http1::REQUEST_PART, transport::http1::REQUEST_END);
+    assert_eq!(requests.len(), 1);
+    let head = request_head(&requests[0].0[..head_end(&requests[0].0).unwrap()]).unwrap();
+    assert_eq!(head.target, "/v1/permitted");
+    assert_eq!(
+        head.headers,
+        vec![
+            ("Host".to_owned(), "localhost".to_owned()),
+            ("Accept-Encoding".to_owned(), "gzip, deflate".to_owned()),
+            ("Content-Length".to_owned(), "9".to_owned()),
+        ]
+    );
+    assert_eq!(end_of(&records, first), Why::Origin);
+
+    let frames_second = frames(&records, second);
+    let faults = of_kind(&frames_second, Dir::In, transport::http1::PARTIAL_OR_MALFORMED);
+    assert_eq!(faults.len(), 1);
+    let fault = PartialUnit::decode(&faults[0].bytes).unwrap();
+    assert_eq!(fault.reason, "the connection closed within the body");
+    assert_eq!(
+        units(&frames_second, Dir::In, transport::http1::BODY_PART, transport::http1::BODY_END).len(),
+        0
+    );
+    assert_eq!(
+        of_kind(&frames_second, Dir::In, transport::http1::BODY_PART)
+            .iter()
+            .flat_map(|frame| frame.bytes.clone())
+            .collect::<Vec<u8>>(),
+        b"short".to_vec()
+    );
+    assert_eq!(end_of(&records, second), Why::Failed(fault.reason));
+}
+
+#[test]
+fn a_failed_peer_verification_is_on_the_tape() {
+    let certs = test_certs("localhost");
+    let wrong = test_certs("other.local").trust;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let config = certs.server.clone();
+    let server = thread::spawn(move || {
+        let mut tls = accept_tls(&listener, &config);
+        let mut byte = [0u8; 1];
+        drop(tls.read(&mut byte));
+    });
+    let tape = TestTape::new("tls_refused");
+    let peer = Peer {
+        connect_addr: &addr,
+        server_name: "localhost",
+        trust: &wrong,
+        connect_timeout: secs(5),
+    };
+    let made = http1::Connection::connect(
+        &tape.receipt(),
+        &opening("http/refused"),
+        &peer,
+        "localhost",
+        Some(secs(5)),
+        tape.clock(),
+    );
+    assert!(matches!(made, Err(http1::Error::Connect(_))));
+    server.join().unwrap();
+    let records = tape.close_and_read_all();
+    let stream = records
+        .iter()
+        .find_map(|record| match &record.what {
+            What::Opened(_) => Some(StreamId(record.seq)),
+            What::Began(_)
+            | What::Stopped { .. }
+            | What::Received { .. }
+            | What::Sent { .. }
+            | What::Ended { .. }
+            | What::Stated { .. } => None,
+        })
+        .unwrap();
+    let frames = frames(&records, stream);
+    let verifications = of_kind(&frames, Dir::In, transport::http1::PEER_VERIFICATION);
+    let verification = PeerVerification::decode(&verifications[0].bytes).unwrap();
+    assert_eq!(verification.server_name, "localhost");
+    assert_eq!(verification.presented_chain_der[0], certs.leaf);
+    assert!(matches!(verification.outcome, PeerOutcome::Failed(_)));
+    assert!(matches!(end_of(&records, stream), Why::Failed(_)));
+}
+
+// --- WebSocket -----------------------------------------------------------------------------------
+
+#[test]
+fn the_accept_key_is_rfc_6455_s() {
+    assert_eq!(
+        ws::accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+}
+
+/// The events other than parts: where the reads fell decides how many parts a message has, and
+/// whether its last bytes come with its end, so a test holds the rest.
+fn without_parts(events: &[ws::Event]) -> Vec<ws::Event> {
+    events
+        .iter()
+        .filter(|event| **event != ws::Event::Part)
+        .copied()
+        .collect()
+}
+
+#[test]
+fn a_websocket_message_is_on_the_tape_in_parts_and_its_end() {
+    let certs = test_certs("localhost");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let config = certs.server.clone();
+    let big: Vec<u8> = (0..200_000u32)
+        .map(|index| u8::try_from(index % 251).unwrap())
+        .collect();
+    let big_server = big.clone();
+    let server = thread::spawn(move || {
+        let mut tls = accept_tls(&listener, &config);
+        let mut carry = Vec::new();
+        let request = read_head_from(&mut tls, &mut carry);
+        assert_eq!(field(&request, "authorization").unwrap(), "Bearer TOP_SECRET_JWT");
+        assert_eq!(field(&request, "sec-websocket-extensions"), None);
+        tls.write_all(&upgrade_response(&request, "Set-Cookie: s=SECRET_COOKIE\r\n")).unwrap();
+        let mut burst = Vec::new();
+        burst.extend(server_frame(true, 0x1, b"hello"));
+        burst.extend(server_frame(true, 0x2, &[0xde, 0xad]));
+        burst.extend(server_frame(false, 0x1, b"part1-"));
+        burst.extend(server_frame(true, 0x9, b"keepalive"));
+        burst.extend(server_frame(false, 0x0, b"part2"));
+        burst.extend(server_frame(true, 0xa, b"echo"));
+        burst.extend(server_frame(true, 0x0, b"-part3"));
+        tls.write_all(&burst).unwrap();
+        tls.flush().unwrap();
+        assert_eq!(read_client_frame(&mut tls), (0xa, b"keepalive".to_vec()));
+        assert_eq!(read_client_frame(&mut tls), (0x1, b"ack".to_vec()));
+        // A message larger than a part; a code point cut between two frames; then bytes that
+        // are not UTF-8.
+        tls.write_all(&server_frame(true, 0x2, &big_server)).unwrap();
+        tls.write_all(&server_frame(false, 0x1, b"caf\xc3")).unwrap();
+        tls.write_all(&server_frame(true, 0x0, b"\xa9")).unwrap();
+        tls.write_all(&server_frame(true, 0x1, &[0xff, 0xfe])).unwrap();
+        tls.flush().unwrap();
+        assert_eq!(read_client_frame(&mut tls), (0x8, 1007u16.to_be_bytes().to_vec()));
+    });
+
+    let tape = TestTape::new("ws_messages");
+    let peer = Peer {
+        connect_addr: &addr,
+        server_name: "localhost",
+        trust: &certs.trust,
+        connect_timeout: secs(5),
+    };
+    let headers = [Header::secret(
+        "Authorization",
+        RedactedCredential::secret("Bearer", "cb-v1", true, "Bearer TOP_SECRET_JWT"),
+    )];
+    let mut connection = ws::Connection::connect(
+        &tape.receipt(),
+        &opening("ws/test"),
+        &peer,
+        &ws::Upgrade {
+            host: "localhost",
+            target: "/ws",
+            headers: &headers,
+            subprotocols: &[],
+        },
+        tape.clock(),
+    )
+    .unwrap();
+    let stream = connection.stream().unwrap();
+    let mut events = Vec::new();
+    while events
+        .iter()
+        .filter(|event| matches!(event, ws::Event::Message(_)))
+        .count()
+        < 3
+    {
+        events.push(connection.recv().unwrap());
+    }
+    use ws::Event::{Message, Part, Ping, Pong};
+    use ws::Opcode::{Binary, Text};
+    assert_eq!(
+        without_parts(&events),
+        vec![Message(Text), Message(Binary), Ping, Pong, Message(Text)]
+    );
+    // A message in several frames is not whole at its first: that read brought a part.
+    assert!(events.contains(&Part));
+
+    // The wake handle wakes the thread waiting on its idle stream.
+    let (poll, wake) = WakeablePoll::new().unwrap();
+    let waker = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(15));
+        wake.wake().unwrap();
+    });
+    let started = Instant::now();
+    assert!(connection.wait(&poll, Some(secs(5))).unwrap().woken);
+    assert!(started.elapsed() < secs(1));
+    waker.join().unwrap();
+
+    let prepared = connection.prepare(ws::Message::text("ack")).unwrap();
+    let readings = whole(connection.send(permitted(), prepared));
+    let mut after = Vec::new();
+    let failure = loop {
+        match connection.recv() {
+            Ok(event) => after.push(event),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(without_parts(&after), vec![Message(Binary), Message(Text)]);
+    assert!(after.contains(&Part));
+    assert!(matches!(failure, ws::Error::Fault(_)));
+    server.join().unwrap();
+
+    let records = tape.close_and_read_all();
+    absent(&records, b"TOP_SECRET_JWT");
+    absent(&records, b"SECRET_COOKIE");
+    let frames = frames(&records, stream);
+    use transport::ws::*;
+    let upgrade = of_kind(&frames, Dir::Out, UPGRADE_REQUEST);
+    assert_eq!(
+        field(&upgrade[0].bytes, "authorization").unwrap(),
+        "<redacted scheme=Bearer version=cb-v1 reusable=true wire_len=21>"
+    );
+    let heads = units(&frames, Dir::In, UPGRADE_RESPONSE_PART, UPGRADE_RESPONSE_END);
+    let head = response_head(&heads[0].0).unwrap();
+    assert_eq!(head.status, 101);
+    assert!(head
+        .headers
+        .contains(&("Set-Cookie".to_owned(), "<redacted-response-credential wire_len=15>".to_owned())));
+
+    let received = units(&frames, Dir::In, MESSAGE_PART, MESSAGE_END);
+    let messages: Vec<(Vec<u8>, Vec<u8>)> = received
+        .iter()
+        .map(|(payload, end)| (payload.clone(), end.bytes.clone()))
+        .collect();
+    assert_eq!(
+        messages,
+        vec![
+            (b"hello".to_vec(), vec![OPCODE_TEXT]),
+            (vec![0xde, 0xad], vec![OPCODE_BINARY]),
+            (b"part1-part2-part3".to_vec(), vec![OPCODE_TEXT]),
+            (big.clone(), vec![OPCODE_BINARY]),
+            ("café".as_bytes().to_vec(), vec![OPCODE_TEXT]),
+        ]
+    );
+    assert!(of_kind(&frames, Dir::In, MESSAGE_PART)
+        .iter()
+        .all(|part| part.bytes.len() <= PART_BYTES));
+    assert_eq!(of_kind(&frames, Dir::In, PING)[0].bytes, b"keepalive");
+    assert_eq!(of_kind(&frames, Dir::Out, PONG)[0].bytes, b"keepalive");
+    assert_eq!(of_kind(&frames, Dir::In, PONG)[0].bytes, b"echo");
+
+    let sent = units(&frames, Dir::Out, MESSAGE_PART, MESSAGE_END);
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0].0.as_slice(), sent[0].1.bytes.as_slice()), (b"ack".as_slice(), [OPCODE_TEXT].as_slice()));
+    stamped(&sent[0], &frames, MESSAGE_PART, readings);
+
+    let backlogs = of_kind(&frames, Dir::In, BACKLOG);
+    assert!(!backlogs.is_empty(), "the burst was read with bytes waiting");
+    for backlog in &backlogs {
+        BacklogInterval::decode(&backlog.bytes).unwrap();
+    }
+
+    let faults = of_kind(&frames, Dir::In, PARTIAL_OR_MALFORMED);
+    let fault = PartialUnit::decode(&faults[0].bytes).unwrap();
+    assert_eq!(fault.reason, "a text message is not UTF-8 (RFC 6455 section 8.1)");
+    assert_eq!(fault.observed, vec![0xff, 0xfe]);
+    assert_eq!(of_kind(&frames, Dir::Out, CLOSE)[0].bytes, 1007u16.to_be_bytes().to_vec());
+    assert_eq!(end_of(&records, stream), Why::Failed(fault.reason));
+}
+
+#[test]
+fn a_websocket_upgrade_is_held_to_rfc_6455() {
+    let certs = test_certs("localhost");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let config = certs.server.clone();
+    let server = thread::spawn(move || {
+        for fields in [
+            "Sec-WebSocket-Extensions: permessage-deflate\r\n",
+            "Sec-WebSocket-Protocol: kalshi.predictions.sbe.v1\r\n",
+            "Sec-WebSocket-Protocol: bogus.v99\r\n",
+        ] {
+            let mut tls = accept_tls(&listener, &config);
+            let mut carry = Vec::new();
+            let request = read_head_from(&mut tls, &mut carry);
+            tls.write_all(&upgrade_response(&request, fields)).unwrap();
+            tls.flush().unwrap();
+        }
+    });
+    let tape = TestTape::new("ws_upgrade");
+    let peer = Peer {
+        connect_addr: &addr,
+        server_name: "localhost",
+        trust: &certs.trust,
+        connect_timeout: secs(5),
+    };
+    let connect = |subprotocols: &[&str]| {
+        ws::Connection::connect(
+            &tape.receipt(),
+            &opening("ws/upgrade"),
+            &peer,
+            &ws::Upgrade {
+                host: "localhost",
+                target: "/trade-api/ws/v2",
+                headers: &[],
+                subprotocols,
+            },
+            tape.clock(),
+        )
+    };
+    match connect(&[]) {
+        Err(ws::Error::Upgrade(reason)) => assert_eq!(
+            reason,
+            "the origin chose an extension none was offered: \"permessage-deflate\""
+        ),
+        Ok(_) | Err(_) => panic!("an extension that was not offered fails the upgrade"),
+    }
+    let connection = connect(&["kalshi.predictions.sbe.v1"]).unwrap();
+    assert_eq!(connection.protocol(), Some("kalshi.predictions.sbe.v1"));
+    connection.end().unwrap();
+    match connect(&["kalshi.predictions.sbe.v1"]) {
+        Err(ws::Error::Upgrade(reason)) => assert_eq!(
+            reason,
+            "the origin chose the subprotocol \"bogus.v99\", which was not offered"
+        ),
+        Ok(_) | Err(_) => panic!("a subprotocol that was not offered fails the upgrade"),
+    }
+    server.join().unwrap();
+    let records = tape.close_and_read_all();
+    let ends: Vec<Why> = records
+        .iter()
+        .filter_map(|record| match &record.what {
+            What::Ended { why, .. } => Some(why.clone()),
+            What::Began(_)
+            | What::Stopped { .. }
+            | What::Opened(_)
+            | What::Received { .. }
+            | What::Sent { .. }
+            | What::Stated { .. } => None,
+        })
+        .collect();
+    assert_eq!(
+        ends,
+        vec![
+            Why::Failed("the origin chose an extension none was offered: \"permessage-deflate\"".to_owned()),
+            Why::Desk,
+            Why::Failed("the origin chose the subprotocol \"bogus.v99\", which was not offered".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_close_handshake_ends_the_stream_by_the_origin() {
+    let certs = test_certs("localhost");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let config = certs.server.clone();
+    let server = thread::spawn(move || {
+        let mut tls = accept_tls(&listener, &config);
+        let mut carry = Vec::new();
+        let request = read_head_from(&mut tls, &mut carry);
+        tls.write_all(&upgrade_response(&request, "")).unwrap();
+        let mut close = 1000u16.to_be_bytes().to_vec();
+        close.extend_from_slice(b"bye");
+        tls.write_all(&server_frame(true, 0x8, &close)).unwrap();
+        tls.flush().unwrap();
+        assert_eq!(read_client_frame(&mut tls), (0x8, 1000u16.to_be_bytes().to_vec()));
+        tls.conn.send_close_notify();
+        tls.flush().unwrap();
+    });
+    let tape = TestTape::new("ws_close");
+    let peer = Peer {
+        connect_addr: &addr,
+        server_name: "localhost",
+        trust: &certs.trust,
+        connect_timeout: secs(5),
+    };
+    let mut connection = ws::Connection::connect(
+        &tape.receipt(),
+        &opening("ws/close"),
+        &peer,
+        &ws::Upgrade {
+            host: "localhost",
+            target: "/",
+            headers: &[],
+            subprotocols: &[],
+        },
+        tape.clock(),
+    )
+    .unwrap();
+    let stream = connection.stream().unwrap();
+    assert_eq!(connection.recv().unwrap(), ws::Event::Close);
+    let prepared = connection.prepare(ws::Message::text("late")).unwrap();
     assert!(matches!(
-        err,
-        http1::Error::AfterWrite {
-            response_bytes_received,
-            ..
-        } if response_bytes_received > 0
+        connection.send(permitted(), prepared),
+        Err(NotEntered::Unready { .. })
     ));
-    srv.join().expect("srv join");
+    assert!(matches!(connection.recv(), Err(ws::Error::Closed)));
+    server.join().unwrap();
+    let records = tape.close_and_read_all();
+    let frames = frames(&records, stream);
+    let mut close = 1000u16.to_be_bytes().to_vec();
+    close.extend_from_slice(b"bye");
+    assert_eq!(of_kind(&frames, Dir::In, transport::ws::CLOSE)[0].bytes, close);
+    assert_eq!(
+        of_kind(&frames, Dir::Out, transport::ws::CLOSE)[0].bytes,
+        1000u16.to_be_bytes().to_vec()
+    );
+    assert_eq!(end_of(&records, stream), Why::Origin);
+}
 
-    let records = test_tape.close_and_read_all();
-    for rec in &records {
-        let bytes: &[u8] = match &rec.what {
-            What::Received { frame, .. } | What::Sent { frame, .. } => &frame.bytes,
-            What::Stated { bytes, .. } => bytes,
-            What::Began(_) | What::Stopped { .. } | What::Opened(_) | What::Ended { .. } => &[],
-        };
-        assert!(!bytes.windows(15).any(|w| w == b"REAL_API_SECRET"));
-        assert!(!bytes.windows(13).any(|w| w == b"COOKIE_SECRET"));
-    }
-    assert!(records.iter().any(|r| matches!(
-        &r.what,
-        What::Received { frame, .. } if frame.kind == http1::KIND_PARTIAL_OR_MALFORMED
-    )));
+// --- the TWS API socket --------------------------------------------------------------------------
+
+fn tws_unit(payload: &[u8]) -> Vec<u8> {
+    let mut unit = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
+    unit.extend_from_slice(payload);
+    unit
+}
+
+fn read_tws_unit(sock: &mut TcpStream) -> Vec<u8> {
+    let mut length = [0u8; 4];
+    sock.read_exact(&mut length).unwrap();
+    let mut unit = vec![0u8; usize::try_from(u32::from_be_bytes(length)).unwrap()];
+    sock.read_exact(&mut unit).unwrap();
+    unit
 }
 
 #[test]
-fn tws_framing_opening_exchange_and_truncation_witness() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind tws");
-    let addr = listener.local_addr().expect("addr");
-    let srv = thread::spawn(move || {
-        let (mut sock, _) = listener.accept().expect("accept");
-        let mut magic = [0u8; 4];
-        sock.read_exact(&mut magic).expect("magic");
-        assert_eq!(&magic, b"API\0");
-        let mut lbuf = [0u8; 4];
-        sock.read_exact(&mut lbuf).expect("ver len");
-        let vlen = usize::try_from(u32::from_be_bytes(lbuf)).expect("fits");
-        let mut vstr = vec![0u8; vlen];
-        sock.read_exact(&mut vstr).expect("ver str");
-        assert_eq!(&vstr, b"v100..187 +PACEAPI");
-
-        let reply = b"187\x0020261206 22:03:11 EST\x00";
-        sock.write_all(&u32::try_from(reply.len()).expect("u32").to_be_bytes())
-            .expect("w len");
-        sock.write_all(reply).expect("w reply");
-
-        // Read client startApi frame.
-        sock.read_exact(&mut lbuf).expect("startApi len");
-        let slen = usize::try_from(u32::from_be_bytes(lbuf)).expect("fits");
-        let mut sbuf = vec![0u8; slen];
-        sock.read_exact(&mut sbuf).expect("startApi body");
-        assert_eq!(&sbuf, b"71\x002\x0097\x00\x00");
-
-        // Send managedAccounts, then a truncated frame claiming 20 bytes with only 4 sent.
-        let m1 = b"15\x001\x00DUR416015\x00";
-        sock.write_all(&u32::try_from(m1.len()).expect("u32").to_be_bytes())
-            .expect("w m1 len");
-        sock.write_all(m1).expect("w m1");
-        sock.write_all(&20u32.to_be_bytes()).expect("w trunc len");
-        sock.write_all(b"part").expect("w trunc payload");
-        sock.flush().expect("flush");
+fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
+    const REPLY: &[u8] = b"187\x0020261206 22:03:11 EST\x00";
+    const START_API: &[u8] = b"71\x002\x0097\x00\x00";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let big: Vec<u8> = (0..100_000u32)
+        .map(|index| u8::try_from(index % 97).unwrap())
+        .collect();
+    let big_server = big.clone();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut opening = [0u8; 8];
+        sock.read_exact(&mut opening).unwrap();
+        assert_eq!(&opening[..4], b"API\0");
+        let mut versions = vec![0u8; usize::try_from(u32::from_be_bytes([opening[4], opening[5], opening[6], opening[7]])).unwrap()];
+        sock.read_exact(&mut versions).unwrap();
+        assert_eq!(versions, b"v100..187 +PACEAPI");
+        sock.write_all(&tws_unit(REPLY)).unwrap();
+        assert_eq!(read_tws_unit(&mut sock), START_API);
+        sock.write_all(&tws_unit(b"15\x001\x00DUR416015\x00")).unwrap();
+        sock.write_all(&tws_unit(&big_server)).unwrap();
+        assert_eq!(read_tws_unit(&mut sock), b"49\x001\x00");
+        // Half of a unit's length, and the session closes.
+        sock.write_all(&[0, 0]).unwrap();
     });
-
-    let test_tape = TestTape::new("tws_full");
-    let mut conn = tws::Connection::connect(
-        &test_tape.receipt(),
-        "ibkr",
-        "tws/v187",
-        &addr.to_string(),
-        &addr.to_string(),
-        "v100..187 +PACEAPI",
-        Duration::from_secs(5),
-        1024 * 1024,
-        test_tape.clock(),
+    let tape = TestTape::new("tws");
+    let mut session = tws::Connection::connect(
+        &tape.receipt(),
+        &opening("ibkr/tws-api"),
+        &addr,
+        secs(5),
+        tws::Start {
+            versions: "v100..187 +PACEAPI",
+            start_api: |reply: &[u8]| {
+                if reply == REPLY {
+                    Ok(START_API.to_vec())
+                } else {
+                    Err(format!("a reply that is not the server's: {reply:?}"))
+                }
+            },
+        },
+        tape.clock(),
     )
-    .expect("tws connect");
-
-    assert_eq!(
-        conn.recv().expect("handshake").payload,
-        b"187\x0020261206 22:03:11 EST\x00"
-    );
-    struct OneShotStartApi(Vec<u8>);
-    impl tws::AuthorizedUnit for OneShotStartApi {
-        type Rejection = String;
-        fn materialize_at(self, _gate_at: Stamp) -> Result<Vec<u8>, String> {
-            Ok(self.0)
+    .unwrap();
+    let stream = session.stream().unwrap();
+    let mut whole_units = 0;
+    while whole_units < 2 {
+        if session.recv().unwrap() == tws::Event::Unit {
+            whole_units += 1;
         }
     }
-    conn.send_unit_authorized(OneShotStartApi(b"71\x002\x0097\x00\x00".to_vec()))
-        .expect("startApi");
-    assert_eq!(
-        conn.recv().expect("accts").payload,
-        b"15\x001\x00DUR416015\x00"
-    );
-    let err = conn.recv().expect_err("truncated tws frame must fault");
-    assert!(matches!(err, tws::Error::Protocol(_)));
-    srv.join().expect("srv join");
+    let prepared = session.prepare(b"49\x001\x00".to_vec()).unwrap();
+    let readings = whole(session.send(permitted(), prepared));
+    assert!(matches!(session.recv(), Err(tws::Error::Fault(_))));
+    server.join().unwrap();
 
-    let records = test_tape.close_and_read_all();
-    assert!(!sent_frames(&records, tws::KIND_CLIENT_OPENING).is_empty());
-    let partial = PartialUnit::decode(
-        received_frames(&records, tws::KIND_PARTIAL_OR_MALFORMED)
-            .into_iter()
-            .next()
-            .expect("partial tws frame recorded"),
-    )
-    .expect("decode partial");
-    assert_eq!(&partial.observed[4..], b"part");
+    let records = tape.close_and_read_all();
+    let frames = frames(&records, stream);
+    use transport::tws::*;
+    let mut opening_bytes = b"API\0".to_vec();
+    opening_bytes.extend_from_slice(&18u32.to_be_bytes());
+    opening_bytes.extend_from_slice(b"v100..187 +PACEAPI");
+    assert_eq!(of_kind(&frames, Dir::Out, CLIENT_OPENING)[0].bytes, opening_bytes);
+    assert_eq!(of_kind(&frames, Dir::Out, SESSION_UNIT)[0].bytes, START_API);
+    let received: Vec<Vec<u8>> = units(&frames, Dir::In, UNIT_PART, UNIT_END)
+        .into_iter()
+        .map(|(unit, _)| unit)
+        .collect();
+    assert_eq!(received, vec![REPLY.to_vec(), b"15\x001\x00DUR416015\x00".to_vec(), big]);
+    assert!(of_kind(&frames, Dir::In, UNIT_PART)
+        .iter()
+        .all(|part| part.bytes.len() <= PART_BYTES));
+    let sent = units(&frames, Dir::Out, UNIT_PART, UNIT_END);
+    assert_eq!(sent.len(), 1);
+    stamped(&sent[0], &frames, UNIT_PART, readings);
+    let fault = PartialUnit::decode(&of_kind(&frames, Dir::In, PARTIAL_OR_MALFORMED)[0].bytes).unwrap();
+    assert_eq!(fault.reason, "the session closed within a unit's length");
+    assert_eq!(fault.observed, vec![0, 0]);
+    assert_eq!(end_of(&records, stream), Why::Failed(fault.reason));
 }
 
+// --- FTP -----------------------------------------------------------------------------------------
+
 #[test]
-fn ftp_passive_transfer_redacted_pass_and_non_226_ending() {
-    let ctrl_listener = TcpListener::bind("127.0.0.1:0").expect("bind ftp ctrl");
-    let ctrl_addr = ctrl_listener.local_addr().expect("ctrl addr");
-    let data_listener_1 = TcpListener::bind("127.0.0.1:0").expect("bind ftp data 1");
-    let data_port_1 = data_listener_1.local_addr().expect("d1 addr").port();
-    let data_listener_2 = TcpListener::bind("127.0.0.1:0").expect("bind ftp data 2");
-    let data_port_2 = data_listener_2.local_addr().expect("d2 addr").port();
-
-    let srv = thread::spawn(move || {
-        let (mut ctrl, _) = ctrl_listener.accept().expect("accept ctrl");
-        ctrl.write_all(b"220-Welcome to CME test FTP\r\n220 Ready.\r\n")
-            .expect("greeting");
-        let mut line = [0u8; 512];
-        let n = ctrl.read(&mut line).expect("USER");
-        assert_eq!(&line[..n], b"USER tester\r\n");
-        ctrl.write_all(b"331 Password required.\r\n").expect("331");
-        let n = ctrl.read(&mut line).expect("PASS");
-        assert_eq!(&line[..n], b"PASS SUPER_SECRET_FTP_PASS\r\n");
-        ctrl.write_all(b"230 Logged in.\r\n").expect("230");
-        let n = ctrl.read(&mut line).expect("TYPE");
-        assert_eq!(&line[..n], b"TYPE I\r\n");
-        ctrl.write_all(b"200 Binary mode.\r\n").expect("200");
-
-        // File 1: clean 226 completion.
-        let n = ctrl.read(&mut line).expect("PASV 1");
-        assert_eq!(&line[..n], b"PASV\r\n");
-        let p1_hi = data_port_1 >> 8;
-        let p1_lo = data_port_1 & 0xff;
-        ctrl.write_all(
-            format!("227 Entering Passive Mode (127,0,0,1,{p1_hi},{p1_lo}).\r\n").as_bytes(),
-        )
-        .expect("227 1");
-        let (mut d1, _) = data_listener_1.accept().expect("accept d1");
-        let n = ctrl.read(&mut line).expect("RETR 1");
-        assert_eq!(&line[..n], b"RETR /fprf/csv/test.csv\r\n");
-        ctrl.write_all(b"150 Opening BINARY data connection.\r\n")
-            .expect("150 1");
-        d1.write_all(b"Exch,PFCode\nCME,ECNFP\n").expect("d1 body");
-        drop(d1);
-        ctrl.write_all(b"226 Transfer complete.\r\n").expect("226");
-
-        // File 2: EOF with non-226 reply (426 aborted).
-        let n = ctrl.read(&mut line).expect("PASV 2");
-        assert_eq!(&line[..n], b"PASV\r\n");
-        let p2_hi = data_port_2 >> 8;
-        let p2_lo = data_port_2 & 0xff;
-        ctrl.write_all(
-            format!("227 Entering Passive Mode (127,0,0,1,{p2_hi},{p2_lo}).\r\n").as_bytes(),
-        )
-        .expect("227 2");
-        let (mut d2, _) = data_listener_2.accept().expect("accept d2");
-        let n = ctrl.read(&mut line).expect("RETR 2");
-        assert_eq!(&line[..n], b"RETR /fprf/csv/bad.csv\r\n");
-        ctrl.write_all(b"150 Opening.\r\n").expect("150 2");
-        d2.write_all(b"partial-csv").expect("d2 body");
-        drop(d2);
-        ctrl.write_all(b"426 Connection closed; transfer aborted.\r\n")
-            .expect("426");
-
-        let _ = ctrl.read(&mut line);
-        let _ = ctrl.write_all(b"221 Goodbye.\r\n");
+fn an_ftp_transfer_is_on_the_tape_with_its_command() {
+    let control = TcpListener::bind("127.0.0.1:0").unwrap();
+    let control_addr = control.local_addr().unwrap().to_string();
+    let first_data = TcpListener::bind("127.0.0.1:0").unwrap();
+    let first_port = first_data.local_addr().unwrap().port();
+    let second_data = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second_port = second_data.local_addr().unwrap().port();
+    let (written, written_seen) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (sock, _) = control.accept().unwrap();
+        let mut lines = BufReader::new(sock.try_clone().unwrap());
+        let mut sock = sock;
+        let mut sent_bytes = Vec::new();
+        let mut say = |sock: &mut TcpStream, text: &[u8]| {
+            sock.write_all(text).unwrap();
+            sent_bytes.extend_from_slice(text);
+        };
+        let mut line = || {
+            let mut text = String::new();
+            lines.read_line(&mut text).unwrap();
+            text
+        };
+        say(&mut sock, b"220-Welcome to the test server\r\n220 Ready.\r\n");
+        assert_eq!(line(), "USER tester\r\n");
+        say(&mut sock, b"331 Password required.\r\n");
+        assert_eq!(line(), "PASS SUPER_SECRET_FTP_PASS\r\n");
+        say(&mut sock, b"230 Logged in.\r\n");
+        assert_eq!(line(), "TYPE I\r\n");
+        say(&mut sock, b"200 Binary.\r\n");
+        assert_eq!(line(), "EPSV\r\n");
+        say(&mut sock, format!("229 Entering Extended Passive Mode (|||{first_port}|)\r\n").as_bytes());
+        let (mut data, _) = first_data.accept().unwrap();
+        assert_eq!(line(), "RETR /fprf/csv/test.csv\r\n");
+        say(&mut sock, b"150 Opening BINARY data connection.\r\n");
+        data.write_all(b"Exch,PFCode\nCME,ECNFP\n").unwrap();
+        drop(data);
+        say(&mut sock, b"226 Transfer complete.\r\n");
+        assert_eq!(line(), "EPSV\r\n");
+        say(&mut sock, format!("229 Entering Extended Passive Mode (|||{second_port}|)\r\n").as_bytes());
+        let (data, _) = second_data.accept().unwrap();
+        assert_eq!(line(), "NLST /fprf/missing\r\n");
+        say(&mut sock, b"550 No such directory.\r\n");
+        drop(data);
+        assert_eq!(line(), "QUIT\r\n");
+        say(&mut sock, b"221 Goodbye.\r\n");
+        written.send(sent_bytes).unwrap();
     });
-
-    let test_tape = TestTape::new("ftp_full");
-    let mut sess = ftp::Session::connect_and_login(
-        &test_tape.receipt(),
-        "cme",
-        "ftp/fprf",
-        &format!("ftp://{ctrl_addr}"),
-        &ctrl_addr.to_string(),
-        "tester",
-        &FtpPassword::Secret(RedactedCredential::new(
-            "FTP-PASS",
-            "test-user-v1",
-            true,
-            "SUPER_SECRET_FTP_PASS",
-        )),
-        Duration::from_secs(5),
-        Some(Duration::from_secs(5)),
-        test_tape.clock(),
+    let tape = TestTape::new("ftp");
+    let mut session = ftp::Session::connect(
+        &tape.receipt(),
+        &opening("cmegroup/fprf-ftp"),
+        &control_addr,
+        &ftp::Login {
+            user: "tester".to_owned(),
+            password: ftp::Password::Secret(RedactedCredential::secret(
+                "FTP-PASS",
+                "v1",
+                true,
+                "SUPER_SECRET_FTP_PASS",
+            )),
+        },
+        ftp::Timeouts {
+            connect: secs(5),
+            io: Some(secs(5)),
+        },
+        tape.clock(),
     )
-    .expect("ftp login");
-
-    let f1 = sess
-        .retrieve_binary("/fprf/csv/test.csv", Duration::from_secs(5), 1024 * 1024)
-        .expect("f1");
-    assert_eq!(f1.bytes, b"Exch,PFCode\nCME,ECNFP\n");
+    .unwrap();
+    let stream = session.stream().unwrap();
+    let prepared = session.prepare("RETR /fprf/csv/test.csv").unwrap();
+    let readings = whole(session.send(permitted(), prepared));
     assert_eq!(
-        f1.end,
-        TransferEnd::CompletedWith226 {
+        session.receive().unwrap(),
+        TransferEnd::Completed {
             total_bytes: 22,
             reply_code: 226
         }
     );
-
-    let f2 = sess
-        .retrieve_binary("/fprf/csv/bad.csv", Duration::from_secs(5), 1024 * 1024)
-        .expect("f2");
-    assert_eq!(f2.bytes, b"partial-csv");
+    let prepared = session.prepare("NLST /fprf/missing").unwrap();
+    whole(session.send(permitted(), prepared));
     assert_eq!(
-        f2.end,
-        TransferEnd::EofWithoutPositiveCompletion {
-            total_bytes: 11,
-            reply_code: 426
+        session.receive().unwrap(),
+        TransferEnd::NotCompleted {
+            total_bytes: 0,
+            reply_code: 550
         }
     );
+    session.quit().unwrap();
+    let control_bytes = written_seen.recv().unwrap();
+    server.join().unwrap();
 
-    sess.quit().expect("quit");
-    srv.join().expect("srv join");
-
-    let records = test_tape.close_and_read_all();
-    for rec in &records {
-        let bytes: &[u8] = match &rec.what {
-            What::Received { frame, .. } | What::Sent { frame, .. } => &frame.bytes,
-            What::Stated { bytes, .. } => bytes,
-            What::Began(_) | What::Stopped { .. } | What::Opened(_) | What::Ended { .. } => &[],
-        };
-        assert!(
-            !bytes.windows(12).any(|w| w == b"SUPER_SECRET"),
-            "FTP password leaked onto tape!"
-        );
-    }
-}
-
-#[test]
-fn ntp_udp_offset_bound_and_mismatched_origin_rejection() {
-    let srv_sock = UdpSocket::bind("127.0.0.1:0").expect("bind ntp");
-    let srv_addr = srv_sock.local_addr().expect("ntp addr");
-
-    let srv = thread::spawn(move || {
-        // Exchange 1: valid server reply with server clock +25 ms ahead of T1 and +2 ms processing.
-        let mut req = [0u8; 64];
-        let (n, peer) = srv_sock.recv_from(&mut req).expect("recv 1");
-        assert_eq!(n, 48);
-        assert_eq!(req[0], 0x23);
-        let t1_ntp = u64::from_be_bytes([
-            req[40], req[41], req[42], req[43], req[44], req[45], req[46], req[47],
-        ]);
-        let t1_ns = u64::try_from(ntp::ntp_timestamp_to_unix_ns(t1_ntp)).expect("pos ns");
-        let t2_ntp = ntp::unix_ns_to_ntp_timestamp(t1_ns + 25_000_000);
-        let t3_ntp = ntp::unix_ns_to_ntp_timestamp(t1_ns + 27_000_000);
-        let mut resp = [0u8; 48];
-        resp[0] = 0x24; // LI=0, VN=4, Mode=4 (Server)
-        resp[1] = 1; // Stratum 1
-        resp[24..32].copy_from_slice(&t1_ntp.to_be_bytes());
-        resp[32..40].copy_from_slice(&t2_ntp.to_be_bytes());
-        resp[40..48].copy_from_slice(&t3_ntp.to_be_bytes());
-        srv_sock.send_to(&resp, peer).expect("send 1");
-
-        // Exchange 2: mismatched origin timestamp (negative witness).
-        let (_, peer2) = srv_sock.recv_from(&mut req).expect("recv 2");
-        let mut bad = resp;
-        bad[24..32].copy_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
-        srv_sock.send_to(&bad, peer2).expect("send 2");
-    });
-
-    let test_tape = TestTape::new("ntp_full");
-    let reading = ntp::exchange(
-        &test_tape.receipt(),
-        "time-authority",
-        "ntp/test",
-        &srv_addr.to_string(),
-        &srv_addr.to_string(),
-        Duration::from_secs(5),
-        test_tape.clock(),
-    )
-    .expect("ntp ok");
-    assert_eq!(reading.stratum, 1);
-    assert_eq!(reading.leap_indicator, 0);
-    // TestTape clock ticks +1ms per call: sent_at = T1, received_at = T1 + 1ms;
-    // T2 = T1 + 25ms, T3 = T1 + 27ms => offset = ((25) + (27 - 1))/2 = +25.5 ms!
-    assert!(
-        (reading.offset_ns - 25_500_000).abs() < 1_000,
-        "unexpected offset_ns: {}",
-        reading.offset_ns
-    );
-    assert_eq!(reading.host_monotonic_rtt_ns, 1_000_000);
-
-    let err = ntp::exchange(
-        &test_tape.receipt(),
-        "time-authority",
-        "ntp/bad",
-        &srv_addr.to_string(),
-        &srv_addr.to_string(),
-        Duration::from_secs(5),
-        test_tape.clock(),
-    )
-    .expect_err("mismatched origin timestamp must fault");
-    assert!(matches!(
-        err,
-        ntp::Error::AfterSend {
-            timed_out: false,
-            ..
-        }
-    ));
-    srv.join().expect("srv join");
-
-    let records = test_tape.close_and_read_all();
-    assert!(records.iter().any(|r| matches!(
-        &r.what,
-        What::Received { frame, .. } if frame.kind == ntp::KIND_SERVER_DATAGRAM
-    )));
-    assert!(records.iter().any(|r| matches!(
-        &r.what,
-        What::Received { frame, .. } if frame.kind == ntp::KIND_PARTIAL_OR_MALFORMED
-    )));
-}
-
-#[test]
-fn websocket_protocol_violation_witnesses_unoffered_extension_and_bad_utf8() {
-    let certs = make_test_tls_certs("localhost");
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws proto");
-    let addr = listener.local_addr().expect("addr");
-    let srv_cfg = certs.server_config.clone();
-
-    let srv = thread::spawn(move || {
-        // Conn 1: server returns unoffered Sec-WebSocket-Extensions header.
-        {
-            let (tcp, _) = listener.accept().expect("accept 1");
-            let mut tls =
-                StreamOwned::new(ServerConnection::new(srv_cfg.clone()).expect("s1"), tcp);
-            let mut req = Vec::new();
-            let mut tmp = [0u8; 1024];
-            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = tls.read(&mut tmp).expect("r1");
-                req.extend_from_slice(&tmp[..n]);
-            }
-            let req_str = String::from_utf8(req).expect("utf8");
-            let ws_key = req_str
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("sec-websocket-key:"))
-                .expect("key")
-                .split_once(':')
-                .expect("colon")
-                .1
-                .trim();
-            let accept = ws::compute_accept_key(ws_key);
-            let resp = format!(
-                "HTTP/1.1 101 Switching Protocols\r\n\
-                 Upgrade: websocket\r\n\
-                 Connection: Upgrade\r\n\
-                 Sec-WebSocket-Accept: {accept}\r\n\
-                 Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
-            );
-            tls.write_all(resp.as_bytes()).expect("w1");
-            tls.flush().expect("f1");
-        }
-        // Conn 2: valid upgrade, then invalid UTF-8 in Text frame.
-        {
-            let (tcp, _) = listener.accept().expect("accept 2");
-            let mut tls = StreamOwned::new(ServerConnection::new(srv_cfg).expect("s2"), tcp);
-            let mut req = Vec::new();
-            let mut tmp = [0u8; 1024];
-            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = tls.read(&mut tmp).expect("r2");
-                req.extend_from_slice(&tmp[..n]);
-            }
-            let req_str = String::from_utf8(req).expect("utf8");
-            let ws_key = req_str
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("sec-websocket-key:"))
-                .expect("key")
-                .split_once(':')
-                .expect("colon")
-                .1
-                .trim();
-            let accept = ws::compute_accept_key(ws_key);
-            let resp = format!(
-                "HTTP/1.1 101 Switching Protocols\r\n\
-                 Upgrade: websocket\r\n\
-                 Connection: Upgrade\r\n\
-                 Sec-WebSocket-Accept: {accept}\r\n\r\n"
-            );
-            tls.write_all(resp.as_bytes()).expect("w2");
-            tls.write_all(&encode_server_ws_frame(true, 0x1, &[0xff, 0xfe, 0xfd]))
-                .expect("bad utf8");
-            tls.flush().expect("f2");
-        }
-    });
-
-    let test_tape = TestTape::new("ws_proto_faults");
-    let err1 = ws::Connection::connect(
-        &test_tape.receipt(),
-        "test-origin",
-        "ws/ext",
-        "wss://localhost/ext",
-        &addr.to_string(),
-        "localhost",
-        "localhost",
-        "/ext",
-        &[],
-        &certs.trust_store,
-        Duration::from_secs(5),
-        1024 * 1024,
-        test_tape.clock(),
-    );
-    assert!(matches!(err1, Err(ws::Error::Upgrade(_))));
-
-    let mut conn2 = ws::Connection::connect(
-        &test_tape.receipt(),
-        "test-origin",
-        "ws/utf8",
-        "wss://localhost/utf8",
-        &addr.to_string(),
-        "localhost",
-        "localhost",
-        "/utf8",
-        &[],
-        &certs.trust_store,
-        Duration::from_secs(5),
-        1024 * 1024,
-        test_tape.clock(),
-    )
-    .expect("c2 connect");
-    let err2 = conn2.recv().expect_err("invalid utf-8 must fault");
-    assert!(matches!(err2, ws::Error::Protocol(_)));
-    srv.join().expect("srv join");
-
-    let records = test_tape.close_and_read_all();
-    let partials: Vec<PartialUnit> = received_frames(&records, ws::KIND_PARTIAL_OR_MALFORMED)
+    let records = tape.close_and_read_all();
+    absent(&records, b"SUPER_SECRET_FTP_PASS");
+    let frames = frames(&records, stream);
+    use transport::ftp::*;
+    let own: Vec<Vec<u8>> = of_kind(&frames, Dir::Out, CONTROL_SENT)
         .into_iter()
-        .map(|b| PartialUnit::decode(b).expect("decode partial"))
+        .map(|frame| frame.bytes)
         .collect();
-    assert_eq!(partials.len(), 2);
-    assert!(partials[0].reason.contains("unoffered websocket extension"));
-    assert_eq!(partials[1].observed, vec![0xff, 0xfe, 0xfd]);
-}
-
-#[test]
-fn http1_keepalive_pool_hook_stale_retry_non_idempotent_and_gzip() {
-    let certs = make_test_tls_certs("localhost");
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind http1 pool");
-    let addr = listener.local_addr().expect("addr");
-    let srv_cfg = certs.server_config.clone();
-
-    // Real zlib dynamic-Huffman gzip payload (925 B JSON -> 137 B compressed).
-    let expected_json = (0..12)
-        .map(|i| {
-            format!(
-                "{{\"ticker\": \"KXBTC15M-26DEC07-{i:02}\", \"yes_bid\": \"0.5100\", \"no_bid\": \"0.4800\"}}"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let expected_body = format!("{{\"markets\": [{expected_json}]}}");
-    let gzip_payload: [u8; 137] = [
-        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 202, 77, 44, 202, 78, 45, 41, 86, 178, 82, 136,
-        174, 86, 42, 201, 76, 206, 78, 45, 2, 178, 149, 188, 35, 156, 66, 156, 13, 77, 125, 117,
-        141, 204, 92, 92, 157, 13, 204, 117, 13, 12, 148, 116, 20, 148, 42, 83, 139, 227, 147, 50,
-        83, 64, 42, 12, 244, 76, 13, 33, 130, 121, 249, 8, 49, 19, 11, 160, 88, 173, 142, 2, 126,
-        179, 12, 169, 104, 150, 17, 21, 205, 50, 166, 162, 89, 38, 84, 52, 203, 148, 138, 102, 153,
-        81, 209, 44, 115, 42, 154, 101, 65, 69, 179, 44, 169, 103, 150, 33, 21, 211, 189, 33, 41,
-        233, 62, 182, 22, 0, 7, 238, 181, 92, 157, 3, 0, 0,
-    ];
-    let accepts = Arc::new(AtomicU64::new(0));
-    let accepts_srv = accepts.clone();
-
-    let srv = thread::spawn(move || {
-        // Conn 1: serves 2 keep-alive requests (plain + gzip), then drops immediately to simulate
-        // server-side idle keep-alive close before the 3rd request.
-        {
-            let (tcp, _) = listener.accept().expect("accept 1");
-            accepts_srv.fetch_add(1, Ordering::SeqCst);
-            let mut tls =
-                StreamOwned::new(ServerConnection::new(srv_cfg.clone()).expect("s1"), tcp);
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-
-            // Req 1 (plain GET)
-            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = tls.read(&mut tmp).expect("r1");
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            let h1 = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("h1") + 4;
-            buf.drain(..h1);
-            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nwarm")
-                .expect("w1");
-            tls.flush().expect("f1");
-
-            // Req 2 (gzip GET on same warm socket after pre_write_check refused an earlier try)
-            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = tls.read(&mut tmp).expect("r2");
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            let h2 = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("h2") + 4;
-            buf.drain(..h2);
-            let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
-                gzip_payload.len()
-            );
-            tls.write_all(hdr.as_bytes()).expect("w2h");
-            tls.write_all(&gzip_payload).expect("w2b");
-            tls.flush().expect("f2");
-            // Drop socket abruptly -> idle connection in pool becomes stale!
-        }
-
-        // Conn 2: handles the fresh GET cleanly, then reads the following POST and drops without
-        // replying (real indeterminate post-write EOF -> MUST NOT auto-retry!).
-        {
-            let (tcp, _) = listener.accept().expect("accept 2");
-            accepts_srv.fetch_add(1, Ordering::SeqCst);
-            let mut tls =
-                StreamOwned::new(ServerConnection::new(srv_cfg.clone()).expect("s2"), tcp);
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = tls.read(&mut tmp).expect("r3");
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            let h3 = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("h3") + 4;
-            buf.drain(..h3);
-            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nretried")
-                .expect("w3");
-            tls.flush().expect("f3");
-
-            // Read the POST request headers + body, then drop abruptly with 0 response bytes!
-            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = tls.read(&mut tmp).expect("r4");
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-            }
-        }
-    });
-
-    struct PoolAuthReq {
-        req: http1::Request,
-        reject: Option<String>,
-        seen_mono: Option<Arc<AtomicU64>>,
-    }
-    impl http1::AuthorizedRequest for PoolAuthReq {
-        type Rejection = String;
-        fn materialize_at(self, gate_at: Stamp) -> Result<http1::Request, String> {
-            if let Some(slot) = self.seen_mono {
-                slot.store(gate_at.monotonic_ns, Ordering::SeqCst);
-            }
-            if let Some(reason) = self.reject {
-                return Err(reason);
-            }
-            Ok(self.req)
-        }
-    }
-
-    let test_tape = TestTape::new("http1_pool_and_gzip");
-    let pool = http1::KeepAlivePool::new(
-        certs.trust_store.clone(),
-        Duration::from_secs(5),
-        Some(Duration::from_secs(5)),
-        Duration::from_secs(60),
-        2,
-    );
-    let key = http1::PoolKey {
-        connect_addr: addr.to_string(),
-        server_name: "localhost".to_owned(),
-        origin: "test-origin".to_owned(),
-        channel: "http/pool".to_owned(),
-    };
-
-    // 1. First GET opens Conn 1 and returns it warm to the pool.
-    let r1 = pool
-        .exchange_authorized(
-            &key,
-            "localhost",
-            "https://localhost/pool",
-            &test_tape.receipt(),
-            test_tape.clock(),
-            PoolAuthReq {
-                req: http1::Request {
-                    method: "GET".to_owned(),
-                    target: "/v1/warm".to_owned(),
-                    headers: Vec::new(),
-                    body: Vec::new(),
-                },
-                reject: None,
-                seen_mono: None,
-            },
-            1024 * 1024,
-            http1::ContentDecodePolicy::BuiltInOrRaw,
-        )
-        .expect("r1");
-    assert_eq!(r1.body, b"warm");
-    assert_eq!(pool.idle_count(&key), 1);
-    assert_eq!(accepts.load(Ordering::SeqCst), 1);
-
-    // 2. Pre-write witness rejects on warm Conn 1: zero bytes written, connection stays idle!
-    let hook_seen_mono = Arc::new(AtomicU64::new(0));
-    let err_hook = pool
-        .exchange_authorized(
-            &key,
-            "localhost",
-            "https://localhost/pool",
-            &test_tape.receipt(),
-            test_tape.clock(),
-            PoolAuthReq {
-                req: http1::Request {
-                    method: "POST".to_owned(),
-                    target: "/v1/orders".to_owned(),
-                    headers: Vec::new(),
-                    body: b"{\"qty\":1}".to_vec(),
-                },
-                reject: Some("mandate_window_closed".to_owned()),
-                seen_mono: Some(hook_seen_mono.clone()),
-            },
-            1024 * 1024,
-            http1::ContentDecodePolicy::BuiltInOrRaw,
-        )
-        .expect_err("witness must refuse before socket write");
-    assert!(
-        matches!(err_hook, http1::Error::PreWriteRejected(ref m) if m == "mandate_window_closed")
-    );
-    assert!(hook_seen_mono.load(Ordering::SeqCst) > 0);
-    assert_eq!(pool.idle_count(&key), 1);
-    assert_eq!(accepts.load(Ordering::SeqCst), 1);
-
-    // 3. Second GET reuses warm Conn 1 (still only 1 TCP accept!) and decodes Content-Encoding: gzip.
-    let r2 = pool
-        .exchange_authorized(
-            &key,
-            "localhost",
-            "https://localhost/pool",
-            &test_tape.receipt(),
-            test_tape.clock(),
-            PoolAuthReq {
-                req: http1::Request {
-                    method: "GET".to_owned(),
-                    target: "/v1/gzip".to_owned(),
-                    headers: vec![Header::plain("Accept-Encoding", "gzip")],
-                    body: Vec::new(),
-                },
-                reject: None,
-                seen_mono: None,
-            },
-            1024 * 1024,
-            http1::ContentDecodePolicy::BuiltInOrRaw,
-        )
-        .expect("r2 gzip");
-    assert_eq!(r2.body, expected_body.as_bytes());
-    assert_eq!(accepts.load(Ordering::SeqCst), 1);
-
-    // Give server thread a beat to close Conn 1 so Conn 1 is stale.
-    thread::sleep(Duration::from_millis(30));
-
-    // 4. `probe_alive()` evicts dead Conn 1 before consuming witness -> fresh Conn 2 succeeds!
-    let r3 = pool
-        .exchange_authorized(
-            &key,
-            "localhost",
-            "https://localhost/pool",
-            &test_tape.receipt(),
-            test_tape.clock(),
-            PoolAuthReq {
-                req: http1::Request {
-                    method: "GET".to_owned(),
-                    target: "/v1/retry".to_owned(),
-                    headers: Vec::new(),
-                    body: Vec::new(),
-                },
-                reject: None,
-                seen_mono: None,
-            },
-            1024 * 1024,
-            http1::ContentDecodePolicy::BuiltInOrRaw,
-        )
-        .expect("probe_alive evicts dead Conn 1 and opens fresh Conn 2");
-    assert_eq!(r3.body, b"retried");
-    assert_eq!(accepts.load(Ordering::SeqCst), 2);
-
-    // 5. Non-idempotent POST sent on live Conn 2, server drops mid-flight -> returns AfterWrite!
-    let err_post = pool
-        .exchange_authorized(
-            &key,
-            "localhost",
-            "https://localhost/pool",
-            &test_tape.receipt(),
-            test_tape.clock(),
-            PoolAuthReq {
-                req: http1::Request {
-                    method: "POST".to_owned(),
-                    target: "/v1/orders".to_owned(),
-                    headers: Vec::new(),
-                    body: b"{\"qty\":5}".to_vec(),
-                },
-                reject: None,
-                seen_mono: None,
-            },
-            1024 * 1024,
-            http1::ContentDecodePolicy::BuiltInOrRaw,
-        )
-        .expect_err("POST must never auto-retry");
-    let post_sent_seq = match err_post {
-        http1::Error::AfterWrite {
-            sent_seq,
-            response_bytes_received,
-            ..
-        } => {
-            assert_eq!(response_bytes_received, 0);
-            sent_seq
-        }
-        other @ (http1::Error::Tape(_)
-        | http1::Error::Connect(_)
-        | http1::Error::Io(_)
-        | http1::Error::Protocol(_)
-        | http1::Error::ConnectionClosed
-        | http1::Error::PreWriteRejected(_)) => {
-            panic!("expected AfterWrite for POST stale EOF, got {other:?}")
-        }
-    };
-    assert_eq!(accepts.load(Ordering::SeqCst), 2);
-    pool.close_all();
-    srv.join().expect("srv join");
-
-    let records = test_tape.close_and_read_all();
-    // Verify the POST KIND_REQUEST was witnessed at `post_sent_seq`, and the refused pre-write
-    // POST never wrote a KIND_REQUEST frame.
-    let sent_reqs = sent_frames(&records, http1::KIND_REQUEST);
-    assert!(sent_reqs
-        .iter()
-        .any(|b| b.windows(9).any(|w| w == b"{\"qty\":5}")));
-    assert!(!sent_reqs
-        .iter()
-        .any(|b| b.windows(9).any(|w| w == b"{\"qty\":1}")));
-    assert!(records.iter().any(|r| {
-        r.seq == post_sent_seq
-            && matches!(&r.what, What::Sent { frame, .. } if frame.kind == http1::KIND_REQUEST)
-    }));
-    // Raw gzip wire bytes remain verbatim on tape (`KIND_BODY_PART`).
-    assert!(received_frames(&records, http1::KIND_BODY_PART)
-        .iter()
-        .any(|b| b == &gzip_payload.as_slice()));
-}
-
-#[test]
-fn ws_subprotocol_negotiation_and_rejection_witness() {
-    let certs = make_test_tls_certs("localhost");
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ws subproto");
-    let addr = listener.local_addr().expect("addr");
-    let srv_cfg = certs.server_config.clone();
-
-    let srv = thread::spawn(move || {
-        // Conn 1: echoes offered subprotocol `kalshi.predictions.sbe.v1`.
-        {
-            let (tcp, _) = listener.accept().expect("a1");
-            let mut tls =
-                StreamOwned::new(ServerConnection::new(srv_cfg.clone()).expect("s1"), tcp);
-            let mut req = Vec::new();
-            let mut tmp = [0u8; 1024];
-            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = tls.read(&mut tmp).expect("r1");
-                req.extend_from_slice(&tmp[..n]);
-            }
-            let req_str = String::from_utf8(req).expect("utf8");
-            assert!(req_str.contains("Sec-WebSocket-Protocol: kalshi.predictions.sbe.v1"));
-            let ws_key = req_str
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("sec-websocket-key:"))
-                .expect("key")
-                .split_once(':')
-                .expect("colon")
-                .1
-                .trim();
-            let accept = ws::compute_accept_key(ws_key);
-            let resp = format!(
-                "HTTP/1.1 101 Switching Protocols\r\n\
-                 Upgrade: websocket\r\n\
-                 Connection: Upgrade\r\n\
-                 Sec-WebSocket-Accept: {accept}\r\n\
-                 Sec-WebSocket-Protocol: kalshi.predictions.sbe.v1\r\n\r\n"
-            );
-            tls.write_all(resp.as_bytes()).expect("w1");
-            tls.flush().expect("f1");
-            let _ = read_client_ws_frame(&mut tls);
-        }
-        // Conn 2: echoes unoffered subprotocol -> client MUST reject!
-        {
-            let (tcp, _) = listener.accept().expect("a2");
-            let mut tls = StreamOwned::new(ServerConnection::new(srv_cfg).expect("s2"), tcp);
-            let mut req = Vec::new();
-            let mut tmp = [0u8; 1024];
-            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = tls.read(&mut tmp).expect("r2");
-                req.extend_from_slice(&tmp[..n]);
-            }
-            let req_str = String::from_utf8(req).expect("utf8");
-            let ws_key = req_str
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("sec-websocket-key:"))
-                .expect("key")
-                .split_once(':')
-                .expect("colon")
-                .1
-                .trim();
-            let accept = ws::compute_accept_key(ws_key);
-            let resp = format!(
-                "HTTP/1.1 101 Switching Protocols\r\n\
-                 Upgrade: websocket\r\n\
-                 Connection: Upgrade\r\n\
-                 Sec-WebSocket-Accept: {accept}\r\n\
-                 Sec-WebSocket-Protocol: bogus.v99\r\n\r\n"
-            );
-            tls.write_all(resp.as_bytes()).expect("w2");
-            tls.flush().expect("f2");
-        }
-    });
-
-    let test_tape = TestTape::new("ws_subproto");
-    let mut conn1 = ws::Connection::connect_with_subprotocols(
-        &test_tape.receipt(),
-        "kalshi",
-        "kalshi.predictions.sbe.v1",
-        "wss://localhost/sbe",
-        &addr.to_string(),
-        "localhost",
-        "localhost",
-        "/trade-api/ws/v2",
-        &[],
-        &["kalshi.predictions.sbe.v1"],
-        &certs.trust_store,
-        Duration::from_secs(5),
-        1024 * 1024,
-        test_tape.clock(),
-    )
-    .expect("sbe subproto handshake");
     assert_eq!(
-        conn1.negotiated_protocol(),
-        Some("kalshi.predictions.sbe.v1")
-    );
-    // Exercise move-consumed `AuthorizedMessage` on WS.
-    struct OneShotWsClose;
-    impl ws::AuthorizedMessage for OneShotWsClose {
-        type Rejection = String;
-        fn materialize_at(self, _gate_at: Stamp) -> Result<ws::OutboundMessage, String> {
-            Ok(ws::OutboundMessage::Plain(Message::Close(Vec::new())))
-        }
-    }
-    let (_close_seq, _close_at) = conn1
-        .send_authorized(OneShotWsClose)
-        .expect("authorized close");
-    conn1.close().expect("close c1");
-
-    let err2 = ws::Connection::connect_with_subprotocols(
-        &test_tape.receipt(),
-        "kalshi",
-        "kalshi.predictions.sbe.v1",
-        "wss://localhost/sbe",
-        &addr.to_string(),
-        "localhost",
-        "localhost",
-        "/trade-api/ws/v2",
-        &[],
-        &["kalshi.predictions.sbe.v1"],
-        &certs.trust_store,
-        Duration::from_secs(5),
-        1024 * 1024,
-        test_tape.clock(),
-    );
-    assert!(matches!(err2, Err(ws::Error::Upgrade(_))));
-    srv.join().expect("srv join");
-    let _ = test_tape.close_and_read_all();
-}
-
-#[test]
-fn tws_send_unit_checked_separates_before_wire_and_after_write() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind tws checked");
-    let addr = listener.local_addr().expect("addr");
-
-    let srv = thread::spawn(move || {
-        let (mut tcp, _) = listener.accept().expect("accept");
-        let mut hdr = [0u8; 8];
-        tcp.read_exact(&mut hdr).expect("opening hdr");
-        let vlen =
-            usize::try_from(u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]])).expect("vlen");
-        let mut ver = vec![0u8; vlen];
-        tcp.read_exact(&mut ver).expect("ver");
-
-        // Read one accepted unit cleanly, then close socket.
-        let mut ulen_b = [0u8; 4];
-        tcp.read_exact(&mut ulen_b).expect("u1 len");
-        let ulen = usize::try_from(u32::from_be_bytes(ulen_b)).expect("u1");
-        let mut u1 = vec![0u8; ulen];
-        tcp.read_exact(&mut u1).expect("u1 body");
-        assert_eq!(u1, b"placeOrder-ok");
-    });
-
-    let test_tape = TestTape::new("tws_checked");
-    let mut conn = tws::Connection::connect(
-        &test_tape.receipt(),
-        "ibkr",
-        "ibkr/tws-api",
-        "tws://127.0.0.1",
-        &addr.to_string(),
-        "v226..228 +PACEAPI",
-        Duration::from_secs(5),
-        1024 * 1024,
-        test_tape.clock(),
-    )
-    .expect("tws connect");
-
-    // 1. Pre-write witness rejection -> BeforeWire, zero bytes sent, zero KIND_UNIT recorded.
-    struct RefusedTwsOrder;
-    impl tws::AuthorizedUnit for RefusedTwsOrder {
-        type Rejection = String;
-        fn materialize_at(self, _gate_at: Stamp) -> Result<Vec<u8>, String> {
-            Err("authority_refused".to_owned())
-        }
-    }
-    let err_pre = conn
-        .send_unit_authorized(RefusedTwsOrder)
-        .expect_err("witness rejects");
-    assert!(matches!(
-        err_pre,
-        tws::SendError::BeforeWire(tws::Error::Protocol(_))
-    ));
-
-    // 2. Move-consumed `AuthorizedUnit` succeeds and returns witnessed (Seq, Stamp).
-    struct OneShotTwsOrder(Vec<u8>);
-    impl tws::AuthorizedUnit for OneShotTwsOrder {
-        type Rejection = String;
-        fn materialize_at(self, _gate_at: Stamp) -> Result<Vec<u8>, String> {
-            Ok(self.0)
-        }
-    }
-    let (ok_seq, _at) = conn
-        .send_unit_authorized(OneShotTwsOrder(b"placeOrder-ok".to_vec()))
-        .expect("authorized send ok");
-    srv.join().expect("srv join");
-
-    // 3. After closing connection cleanly, sending returns BeforeWire(Closed).
-    conn.close().expect("close tws");
-
-    let records = test_tape.close_and_read_all();
-    let units = sent_frames(&records, tws::KIND_UNIT);
-    assert_eq!(units, vec![b"placeOrder-ok".as_slice()]);
-    assert!(records.iter().any(|r| r.seq == ok_seq));
-}
-
-#[test]
-fn ftp_passive_list_directory_and_ntp_clock_bridge_bounds() {
-    // 1. Passive FTP NLST witness
-    let ctrl_listener = TcpListener::bind("127.0.0.1:0").expect("bind ftp ctrl");
-    let ctrl_addr = ctrl_listener.local_addr().expect("ctrl addr");
-    let data_listener = TcpListener::bind("127.0.0.1:0").expect("bind ftp data");
-    let data_port = data_listener.local_addr().expect("data addr").port();
-
-    let ftp_srv = thread::spawn(move || {
-        let (mut ctrl, _) = ctrl_listener.accept().expect("ctrl accept");
-        ctrl.write_all(b"220 CME FTP ready\r\n").expect("220");
-        let mut line = [0u8; 256];
-        let _ = ctrl.read(&mut line).expect("USER");
-        ctrl.write_all(b"331 Password ok\r\n").expect("331");
-        let _ = ctrl.read(&mut line).expect("PASS");
-        ctrl.write_all(b"230 Logged in\r\n").expect("230");
-        let _ = ctrl.read(&mut line).expect("TYPE");
-        ctrl.write_all(b"200 Binary mode\r\n").expect("200");
-        let _ = ctrl.read(&mut line).expect("PASV");
-        let p1 = data_port >> 8;
-        let p2 = data_port & 0xff;
-        ctrl.write_all(format!("227 Entering Passive Mode (127,0,0,1,{p1},{p2})\r\n").as_bytes())
-            .expect("227");
-        let (mut data, _) = data_listener.accept().expect("data accept");
-        let n = ctrl.read(&mut line).expect("NLST");
-        assert!(std::str::from_utf8(&line[..n])
-            .expect("utf8")
-            .starts_with("NLST /fprf/csv"));
-        ctrl.write_all(b"150 Opening listing\r\n").expect("150");
-        data.write_all(b"CME.EventContracts.20261207.csv\r\ncmeg.fut.prf.csv.zip\r\n")
-            .expect("list bytes");
-        drop(data);
-        ctrl.write_all(b"226 Transfer complete\r\n").expect("226");
-        let _ = ctrl.read(&mut line);
-        ctrl.write_all(b"221 Bye\r\n").expect("221");
-    });
-
-    let test_tape = TestTape::new("ftp_nlst_and_ntp_bounds");
-    let mut sess = ftp::Session::connect_and_login(
-        &test_tape.receipt(),
-        "cme",
-        "cmegroup/fprf-ftp",
-        "ftp://127.0.0.1/fprf/csv",
-        &ctrl_addr.to_string(),
-        "anonymous",
-        &FtpPassword::Anonymous("semarb@localhost".to_owned()),
-        Duration::from_secs(5),
-        Some(Duration::from_secs(5)),
-        test_tape.clock(),
-    )
-    .expect("ftp login");
-    let listing = sess
-        .list_directory("/fprf/csv", Duration::from_secs(5), 1024 * 1024)
-        .expect("nlst");
-    assert_eq!(
-        listing.entries,
+        own,
         vec![
-            "CME.EventContracts.20261207.csv".to_owned(),
-            "cmeg.fut.prf.csv.zip".to_owned(),
+            b"USER tester\r\n".to_vec(),
+            b"PASS <redacted scheme=FTP-PASS version=v1 reusable=true wire_len=21>\r\n".to_vec(),
+            b"TYPE I\r\n".to_vec(),
+            b"EPSV\r\n".to_vec(),
+            b"EPSV\r\n".to_vec(),
+            b"QUIT\r\n".to_vec(),
         ]
     );
-    assert!(matches!(listing.end, TransferEnd::CompletedWith226 { .. }));
-    sess.quit().expect("ftp quit");
-    ftp_srv.join().expect("ftp srv");
-
-    // 2. NTP clock_bridge_bounds exact arithmetic check
-    let sample = ntp::Reading {
-        stream_id: tape::record::StreamId(Seq(1)),
-        sent_seq: Seq(2),
-        reply_seq: Seq(3),
-        sent_at: Stamp {
-            wall_ns: 1_000,
-            monotonic_ns: 100,
-        },
-        received_at: Stamp {
-            wall_ns: 1_011,
-            monotonic_ns: 111,
-        },
-        leap_indicator: 0,
-        stratum: 2,
-        root_delay_ns: 4_000_000,      // half = 2_000_000
-        root_dispersion_ns: 2_000_000, // full = 2_000_000
-        server_receive_wall_ns: 0,
-        server_transmit_wall_ns: 0,
-        offset_ns: -3_000_000,
-        round_trip_delay_ns: 10_000_001, // ceil(10_000_001 / 2) = 5_000_001
-        host_monotonic_rtt_ns: 10_000_001,
-    };
-    let (min_off, max_off) = sample.clock_bridge_bounds();
-    // half_width = 5_000_001 + 2_000_000 + 2_000_000 = 9_000_001
-    assert_eq!(min_off, -12_000_001);
-    assert_eq!(max_off, 6_000_001);
-
-    let _ = test_tape.close_and_read_all();
-}
-
-/// Optional live read-only production interop smoke test (`cargo test -p wire -- --ignored`).
-/// Verifies real `webpki-roots` TLS 1.3 HTTP/1.1 against Kalshi public REST, real TLS WebSocket
-/// against Coinbase public WS (`heartbeats`), and real UDP NTPv4 against `time.cloudflare.com:123`.
-#[test]
-#[ignore]
-fn live_readonly_smoke_kalshi_http_coinbase_ws_and_cloudflare_ntp() {
-    let trust = TrustStore::webpki_mozilla();
-    let test_tape = TestTape::new("live_smoke");
-
-    // 1. Kalshi public HTTP/1.1 over TLS (read-only exchange status).
-    let mut http_conn = http1::Connection::connect(
-        &test_tape.receipt(),
-        "kalshi",
-        "rest/exchange_status",
-        "https://api.elections.kalshi.com:443",
-        "api.elections.kalshi.com:443",
-        "api.elections.kalshi.com",
-        "api.elections.kalshi.com",
-        &trust,
-        Duration::from_secs(10),
-        Some(Duration::from_secs(10)),
-        test_tape.clock(),
-    )
-    .expect("kalshi tls connect");
-    struct SmokeReq(http1::Request);
-    impl http1::AuthorizedRequest for SmokeReq {
-        type Rejection = String;
-        fn materialize_at(self, _gate_at: Stamp) -> Result<http1::Request, String> {
-            Ok(self.0)
-        }
-    }
-    let resp = http_conn
-        .exchange_authorized(
-            SmokeReq(http1::Request {
-                method: "GET".to_owned(),
-                target: "/trade-api/v2/exchange/status".to_owned(),
-                headers: vec![Header::plain("User-Agent", "semarb-wire-smoke")],
-                body: Vec::new(),
-            }),
-            1024 * 1024,
-            http1::ContentDecodePolicy::BuiltInOrRaw,
-        )
-        .expect("kalshi exchange status");
-    assert_eq!(resp.status, 200);
-    assert!(String::from_utf8_lossy(&resp.body).contains("exchange_active"));
-    http_conn.close().expect("close http");
-
-    // 2. Coinbase public WebSocket over TLS (subscribe to heartbeats, read 2 frames).
-    let mut ws_conn = ws::Connection::connect(
-        &test_tape.receipt(),
-        "coinbase",
-        "ws/public",
-        "wss://advanced-trade-ws.coinbase.com:443",
-        "advanced-trade-ws.coinbase.com:443",
-        "advanced-trade-ws.coinbase.com",
-        "advanced-trade-ws.coinbase.com",
-        "/",
-        &[],
-        &trust,
-        Duration::from_secs(10),
-        16 * 1024 * 1024,
-        test_tape.clock(),
-    )
-    .expect("coinbase ws connect");
-    struct SmokeWsSub(String);
-    impl ws::AuthorizedMessage for SmokeWsSub {
-        type Rejection = String;
-        fn materialize_at(self, _gate_at: Stamp) -> Result<ws::OutboundMessage, String> {
-            Ok(ws::OutboundMessage::Plain(Message::Text(self.0)))
-        }
-    }
-    ws_conn
-        .send_authorized(SmokeWsSub(
-            r#"{"type":"subscribe","channel":"heartbeats","product_ids":["BTC-USD"]}"#.to_owned(),
-        ))
-        .expect("coinbase subscribe");
-    let m1 = ws_conn.recv().expect("cb msg 1");
-    let m2 = ws_conn.recv().expect("cb msg 2");
-    assert!(matches!(m1.message, Message::Text(_)));
-    assert!(matches!(m2.message, Message::Text(_)));
-    ws_conn.close().expect("close ws");
-
-    // 3. Cloudflare NTPv4 UDP exchange.
-    let ntp_reading = ntp::exchange(
-        &test_tape.receipt(),
-        "cloudflare-ntp",
-        "ntp/v4",
-        "time.cloudflare.com:123",
-        "time.cloudflare.com:123",
-        Duration::from_secs(5),
-        test_tape.clock(),
-    )
-    .expect("cloudflare ntp");
-    assert!(ntp_reading.stratum >= 1 && ntp_reading.stratum < 16);
-
-    let records = test_tape.close_and_read_all();
-    assert!(records.len() >= 15);
-}
-
-#[test]
-fn http1_authorized_handoff_stale_eviction_and_open_content_encodings() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    let certs = make_test_tls_certs("localhost");
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind auth http1");
-    let addr = listener.local_addr().expect("addr");
-    let srv_cfg = certs.server_config.clone();
-
-    let deflate_plain = b"{\"deflate\":true}";
-    let len_u16 = u16::try_from(deflate_plain.len()).expect("fits u16");
-    let nlen_u16 = !len_u16;
-    let mut zlib_body = vec![0x78, 0x01, 0x01];
-    zlib_body.extend_from_slice(&len_u16.to_le_bytes());
-    zlib_body.extend_from_slice(&nlen_u16.to_le_bytes());
-    zlib_body.extend_from_slice(deflate_plain);
-    zlib_body.extend_from_slice(&wire::gzip::adler32(deflate_plain).to_be_bytes());
-    let zlib_body_srv = zlib_body.clone();
-    let custom_raw = b"VENDOR_CUSTOM_COMPRESSED_BYTES".to_vec();
-    let custom_raw_srv = custom_raw.clone();
-
-    let srv = thread::spawn(move || {
-        // Conn 1: serves one keep-alive response, then server closes connection (making it stale).
-        {
-            let (tcp, _) = listener.accept().expect("a1");
-            let mut tls =
-                StreamOwned::new(ServerConnection::new(srv_cfg.clone()).expect("s1"), tcp);
-            let mut req = Vec::new();
-            let mut tmp = [0u8; 1024];
-            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = tls.read(&mut tmp).expect("r1");
-                req.extend_from_slice(&tmp[..n]);
-            }
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: {}\r\n\r\n",
-                zlib_body_srv.len()
-            );
-            tls.write_all(resp.as_bytes()).expect("w1h");
-            tls.write_all(&zlib_body_srv).expect("w1b");
-            tls.flush().expect("f1");
-            // Drop Conn 1 -> sends TLS close_notify / TCP FIN while client holds it idle!
-        }
-        // Conn 2: serves non-RFC custom `Content-Encoding: x-vendor-zstd` on keep-alive.
-        {
-            let (tcp, _) = listener.accept().expect("a2");
-            let mut tls = StreamOwned::new(ServerConnection::new(srv_cfg).expect("s2"), tcp);
-            for _ in 0..2 {
-                let mut req = Vec::new();
-                let mut tmp = [0u8; 1024];
-                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-                    let n = tls.read(&mut tmp).expect("r2");
-                    if n == 0 {
-                        return;
-                    }
-                    req.extend_from_slice(&tmp[..n]);
+    // Every byte of the control connection is on the tape, as it arrived.
+    let received: Vec<u8> = of_kind(&frames, Dir::In, CONTROL_RECEIVED_PART)
+        .into_iter()
+        .flat_map(|frame| frame.bytes)
+        .collect();
+    assert_eq!(received, control_bytes);
+    let commands = units(&frames, Dir::Out, TRANSFER_COMMAND_PART, TRANSFER_COMMAND_END);
+    let lines: Vec<&[u8]> = commands.iter().map(|(line, _)| line.as_slice()).collect();
+    assert_eq!(lines, vec![b"RETR /fprf/csv/test.csv\r\n".as_slice(), b"NLST /fprf/missing\r\n"]);
+    stamped(&commands[0], &frames, TRANSFER_COMMAND_PART, readings);
+    assert_eq!(of_kind(&frames, Dir::In, DATA_ADDRESSES).len(), 2);
+    let transfers: Vec<(Vec<u8>, TransferEnd)> = units(&frames, Dir::In, DATA_PART, DATA_END)
+        .into_iter()
+        .map(|(data, end)| (data, TransferEnd::decode(&end.bytes).unwrap()))
+        .collect();
+    assert_eq!(
+        transfers,
+        vec![
+            (
+                b"Exch,PFCode\nCME,ECNFP\n".to_vec(),
+                TransferEnd::Completed {
+                    total_bytes: 22,
+                    reply_code: 226
                 }
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Encoding: x-vendor-zstd\r\nContent-Length: {}\r\n\r\n",
-                    custom_raw_srv.len()
-                );
-                tls.write_all(resp.as_bytes()).expect("w2h");
-                tls.write_all(&custom_raw_srv).expect("w2b");
-                tls.flush().expect("f2");
-            }
-        }
-    });
-
-    let test_tape = TestTape::new("http1_auth_open");
-    let pool = http1::KeepAlivePool::new(
-        certs.trust_store,
-        Duration::from_secs(5),
-        Some(Duration::from_secs(5)),
-        Duration::from_secs(30),
-        2,
+            ),
+            (
+                Vec::new(),
+                TransferEnd::NotCompleted {
+                    total_bytes: 0,
+                    reply_code: 550
+                }
+            ),
+        ]
     );
-    let key = http1::PoolKey {
-        connect_addr: addr.to_string(),
-        server_name: "localhost".to_owned(),
-        origin: "venue".to_owned(),
-        channel: "rest/orders".to_owned(),
-    };
+    assert_eq!(end_of(&records, stream), Why::Desk);
+}
 
-    // Single-use, non-Clone LCF handoff witness.
-    struct OneShotHttpWrite {
-        target: String,
-        invocations: Arc<AtomicUsize>,
-    }
-    impl http1::AuthorizedRequest for OneShotHttpWrite {
-        type Rejection = String;
-        fn materialize_at(self, _gate_at: Stamp) -> Result<http1::Request, String> {
-            self.invocations.fetch_add(1, Ordering::SeqCst);
-            Ok(http1::Request {
-                method: "POST".to_owned(),
-                target: self.target,
-                headers: vec![Header::plain(
-                    "Accept-Encoding",
-                    "gzip, deflate, x-vendor-zstd",
-                )],
-                body: Vec::new(),
-            })
-        }
-    }
+// --- NTP -----------------------------------------------------------------------------------------
 
-    // 1. Warm pool with deflate response (Conn 1).
-    let calls1 = Arc::new(AtomicUsize::new(0));
-    let r1 = pool
-        .exchange_authorized(
-            &key,
-            "localhost",
-            "https://localhost/orders",
-            &test_tape.receipt(),
-            test_tape.clock(),
-            OneShotHttpWrite {
-                target: "/v1/orders/1".to_owned(),
-                invocations: Arc::clone(&calls1),
-            },
-            1024 * 1024,
-            http1::ContentDecodePolicy::BuiltInOrRaw,
-        )
-        .expect("r1 deflate");
-    assert_eq!(r1.body, deflate_plain);
-    assert_eq!(calls1.load(Ordering::SeqCst), 1);
+#[test]
+fn an_ntp_datagram_is_on_the_tape_whole() {
+    let server_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server_addr = server_sock.local_addr().unwrap().to_string();
+    let mut reply = [0u8; 48];
+    reply[0] = 0x24;
+    reply[1] = 1;
+    let server = thread::spawn(move || {
+        let mut request = [0u8; 64];
+        let (count, peer) = server_sock.recv_from(&mut request).unwrap();
+        assert_eq!((count, request[0]), (48, 0x23));
+        server_sock.send_to(&reply, peer).unwrap();
+    });
+    let tape = TestTape::new("ntp");
+    let mut exchange = ntp::Exchange::open(
+        &tape.receipt(),
+        &opening("ntp/v4"),
+        &server_addr,
+        secs(5),
+        tape.clock(),
+    )
+    .unwrap();
+    let stream = exchange.stream().unwrap();
+    let mut datagram = [0u8; 48];
+    datagram[0] = 0x23;
+    assert!(matches!(
+        exchange.send(refused(), &datagram),
+        Err(NotEntered::Refused { .. })
+    ));
+    let readings = whole(exchange.send(permitted(), &datagram));
+    exchange.receive().unwrap();
+    exchange.end().unwrap();
+    server.join().unwrap();
 
-    // Give server thread a moment to drop Conn 1 (sending FIN/close_notify).
-    thread::sleep(Duration::from_millis(50));
-
-    // 2. Pool evicts stale Conn 1 BEFORE consuming OneShotHttpWrite, opens Conn 2, and
-    //    passes non-RFC `x-vendor-zstd` raw bytes cleanly under `BuiltInOrRaw`.
-    let calls2 = Arc::new(AtomicUsize::new(0));
-    let r2 = pool
-        .exchange_authorized(
-            &key,
-            "localhost",
-            "https://localhost/orders",
-            &test_tape.receipt(),
-            test_tape.clock(),
-            OneShotHttpWrite {
-                target: "/v1/orders/2".to_owned(),
-                invocations: Arc::clone(&calls2),
-            },
-            1024 * 1024,
-            http1::ContentDecodePolicy::BuiltInOrRaw,
-        )
-        .expect("r2 custom encoding passthrough");
-    assert_eq!(r2.body, custom_raw);
-    assert_eq!(calls2.load(Ordering::SeqCst), 1);
-
-    // 3. Strict `BuiltInOnly` refuses unknown encoding explicitly.
-    let calls3 = Arc::new(AtomicUsize::new(0));
-    let err3 = pool
-        .exchange_authorized(
-            &key,
-            "localhost",
-            "https://localhost/orders",
-            &test_tape.receipt(),
-            test_tape.clock(),
-            OneShotHttpWrite {
-                target: "/v1/orders/3".to_owned(),
-                invocations: Arc::clone(&calls3),
-            },
-            1024 * 1024,
-            http1::ContentDecodePolicy::BuiltInOnly,
-        )
-        .expect_err("BuiltInOnly refuses unknown encoding");
-    assert!(matches!(err3, http1::Error::AfterWrite { .. }));
-    assert_eq!(calls3.load(Ordering::SeqCst), 1);
-
-    pool.close_all();
-    srv.join().expect("srv join");
-    let _ = test_tape.close_and_read_all();
+    let records = tape.close_and_read_all();
+    let frames = frames(&records, stream);
+    use transport::ntp::*;
+    let sent = units(&frames, Dir::Out, CLIENT_DATAGRAM, CLIENT_DATAGRAM_END);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, datagram.to_vec());
+    stamped(&sent[0], &frames, CLIENT_DATAGRAM, readings);
+    assert_eq!(of_kind(&frames, Dir::In, SERVER_DATAGRAM)[0].bytes, reply.to_vec());
+    assert_eq!(end_of(&records, stream), Why::Desk);
 }

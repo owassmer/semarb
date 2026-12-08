@@ -152,27 +152,19 @@ pub fn validate_exact_decimal(raw: &str, field: &'static str) -> Result<(), Refu
     Ok(())
 }
 
-/// Build an owned [`Node`] representing a paired HTTP exchange (`request`, `status`, `headers`,
-/// `body`) matching `exact::description` (§5 of the settled exchange-tree contract).
-///
-/// - `request`: `{ record: Number, method: Text, path: Array<Text>, query: Object<Text>, body?: Node }`
-///   (`record` is the tape's record number of the sent record this reply answers, as a decimal
-///   numeral with no padding: a reply that states no identifier of its own is keyed by the
-///   request it answers, and `intake`, which paired the two records, supplies the number;
-///   `path` holds each percent-decoded non-empty path segment; `query` holds every parameter as
-///   written so a repeated query key is held twice and detected by `exact::tree`; `body` is
-///   included iff a request body tree was sent).
-/// - `status`: numeric HTTP status code.
-/// - `headers`: lowercased response headers object.
-/// - `body`: projected response body tree.
-pub fn http_exchange_node(
+/// Build the tree of an HTTP request, the act a sent request is and the `request` of the
+/// exchange its reply completes:
+/// `{ record: Number, method: Text, path: Array<Text>, query: Object<Text>, body?: Node }`.
+/// `record` is the tape's record number of the request's first sent part, as a decimal numeral
+/// with no padding (a reply that states no identifier of its own is keyed by the request it
+/// answers); `path` holds each percent-decoded non-empty path segment; `query` holds every
+/// parameter as written, so a repeated query key is held twice and detected by `exact::tree`;
+/// `body` is there iff the request has a body, read by its channel's sent description.
+pub fn http_request_node(
     record: u64,
     method: &str,
     target: &str,
     request_body: Option<Node>,
-    status: u16,
-    headers: &[(String, String)],
-    body: Node,
 ) -> Result<Node, Refusal> {
     let (raw_path, raw_query) = match target.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -206,7 +198,28 @@ pub fn http_exchange_node(
     if let Some(rb) = request_body {
         req_members.push(member(b"body", rb));
     }
+    Ok(Node::Object {
+        members: req_members,
+    })
+}
 
+/// Build an owned [`Node`] representing a paired HTTP exchange (`request`, `status`, `headers`,
+/// `body`) matching `exact::description` (§5 of the settled exchange-tree contract).
+///
+/// - `request`: [`http_request_node`].
+/// - `status`: numeric HTTP status code.
+/// - `headers`: lowercased response headers object.
+/// - `body`: projected response body tree.
+pub fn http_exchange_node(
+    record: u64,
+    method: &str,
+    target: &str,
+    request_body: Option<Node>,
+    status: u16,
+    headers: &[(String, String)],
+    body: Node,
+) -> Result<Node, Refusal> {
+    let request = http_request_node(record, method, target, request_body)?;
     let mut grouped: Vec<(String, Vec<&str>)> = Vec::new();
     for (name, val) in headers {
         let lower = name.to_ascii_lowercase();
@@ -229,12 +242,7 @@ pub fn http_exchange_node(
 
     Ok(Node::Object {
         members: vec![
-            member(
-                b"request",
-                Node::Object {
-                    members: req_members,
-                },
-            ),
+            member(b"request", request),
             member(b"status", node_num(status)),
             member(
                 b"headers",

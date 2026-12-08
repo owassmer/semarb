@@ -87,6 +87,64 @@ fn token_at<'a>(root: &'a Node, path: &[Segment]) -> &'a [u8] {
     }
 }
 
+/// The grammar a fixture's channel is written in: its reader, found by the channel's whole name.
+fn grammar_of(catalog: &LoadedCatalog, w: &Value) -> String {
+    let origin = w["origin"].as_str().expect("a fixture states its origin");
+    let channel = w["channel"].as_str().expect("a fixture states its channel");
+    match catalog.received_channel(origin, channel) {
+        Some(meta) => meta.grammar.clone(),
+        None => panic!("the catalog holds no channel {origin} | {channel}"),
+    }
+}
+
+/// Every value a JSON document holds under a member of this name, at any depth.
+fn under_key<'a>(document: &'a Value, key: &str) -> Vec<&'a Value> {
+    fn walk<'a>(value: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
+        match value {
+            Value::Object(members) => {
+                for (name, held) in members {
+                    if name.as_str() == key {
+                        out.push(held);
+                    }
+                    walk(held, key, out);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, key, out);
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(document, key, &mut out);
+    out
+}
+
+/// Every text a JSON document holds as a value, at any depth.
+fn texts_in(document: &Value) -> Vec<&str> {
+    fn walk<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+        match value {
+            Value::Object(members) => {
+                for held in members.values() {
+                    walk(held, out);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            Value::String(text) => out.push(text),
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(document, &mut out);
+    out
+}
+
 fn fixtures_root() -> PathBuf {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence/fixtures");
     assert!(
@@ -202,7 +260,15 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
             json_checked += 1;
             payload_bytes(&w)
         };
-        let tree = match project_grammar_node(&meta.grammar, &bytes) {
+        // A unit that is the first its session received is the reply to the session's opening,
+        // read by that place, which the fixture states, and by nothing in its bytes.
+        let first_received = w.get("received_unit").and_then(|n| n.as_u64()) == Some(1);
+        let read = if first_received {
+            codec::project_handshake_node(&meta.grammar, &bytes)
+        } else {
+            project_grammar_node(&meta.grammar, &bytes)
+        };
+        let tree = match read {
             Ok(n) => n,
             Err(e) => panic!(
                 "fixture {rel} is not of its channel's grammar {}: {e}",
@@ -384,16 +450,30 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
         ),
         b"prices/daily_prices_20261207.csv"
     );
-    let _cme_nlst = project_grammar_node(
+    // An FTP transfer is read with the command that opened it, and by no other route.
+    let _cme_nlst = codec::project_transfer_node(
         catalog_sources::GRAMMAR_CME_FTP,
+        "NLST",
+        "/fprf/csv",
         b"CME.EventContracts.20261207.csv\r\n",
     )
     .expect("cme nlst node");
-    let _cme_csv = project_grammar_node(
+    let csv = b"Exch,PFCode,GBX_ID,Period,CallPut\nCBT,ECD10,42281364,20261207,C\n";
+    let _cme_csv = codec::project_transfer_node(
         catalog_sources::GRAMMAR_CME_FTP,
-        b"Exch,PFCode,GBX_ID,Period,CallPut\nCBT,ECD10,42281364,20261207,C\n",
+        "RETR",
+        "/fprf/csv/CME.EventContracts.20261207.csv",
+        csv,
     )
     .expect("cme csv node");
+    assert!(project_grammar_node(catalog_sources::GRAMMAR_CME_FTP, csv).is_err());
+    assert!(codec::project_transfer_node(
+        catalog_sources::GRAMMAR_CME_FTP,
+        "RETR",
+        "/fprf/csv/cmeg.fut.prf.csv.zip",
+        csv,
+    )
+    .is_err());
 
     let nws_obs = load_fixture_json("sources/nws_knyc_observation.json");
     let nws_node = project_grammar_node(primary_sources::GRAMMAR_NWS_API, &payload_bytes(&nws_obs))
@@ -464,8 +544,11 @@ fn every_top_level_venue_fixture_decodes_typed_grammars() {
         "expected all 74 top-level captured fixtures"
     );
 
+    let catalog = catalog();
     for rel in &files {
         let w = load_fixture_json(rel);
+        // A fixture's typed reader is its channel's grammar, found by the channel's whole name.
+        let grammar = grammar_of(&catalog, &w);
         match rel.as_str() {
             "coinbase/rest_product_cde_future.json" => {
                 let p = coinbase_rest_v3::decode_product(&payload_bytes(&w)).expect(rel);
@@ -575,13 +658,11 @@ fn every_top_level_venue_fixture_decodes_typed_grammars() {
                     }
                 );
             }
-            "ibkr/tws_v187_handshake.json" => {
-                let h = ibkr_tws::decode_handshake(&payload_b64_bytes(&w)).expect(rel);
-                assert_eq!(h.server_version, 187);
-            }
-            "ibkr/tws_v228_handshake.json" => {
-                let h = ibkr_tws::decode_handshake(&payload_b64_bytes(&w)).expect(rel);
-                assert_eq!(h.server_version, 228);
+            "ibkr/tws_v187_handshake.json" | "ibkr/tws_v228_handshake.json" => {
+                ibkr_tws::project_handshake_node(&payload_b64_bytes(&w)).expect(rel);
+                // By its place alone: the same bytes later in a session are no unit of the
+                // grammar's.
+                assert!(ibkr_tws::project_node(&payload_b64_bytes(&w)).is_err(), "{rel}");
             }
             "ibkr/tws_v187_frame_0.json" => {
                 let p = ibkr_tws::decode_v187_text(&payload_b64_bytes(&w)).expect(rel);
@@ -726,7 +807,7 @@ fn every_top_level_venue_fixture_decodes_typed_grammars() {
                     Some(SourceInstant::UnixMillis(_))
                 ));
             }
-            rel_k if rel_k.starts_with("kalshi/") => {
+            rel_k if grammar == kalshi_ws_v2::GRAMMAR => {
                 let p = kalshi_ws_v2::decode(&payload_bytes(&w)).expect(rel_k);
                 match rel_k {
                     "kalshi/ticker_update.json" => {
@@ -810,7 +891,10 @@ fn every_top_level_venue_fixture_decodes_typed_grammars() {
                     SettlementProjection::UnsettledNotFound { code: 5, .. }
                 ));
             }
-            rel_p if rel_p.starts_with("polymarket-us/") => {
+            rel_p
+                if grammar == pmus_ws_retail::GRAMMAR_MARKETS
+                    || grammar == pmus_ws_retail::GRAMMAR_PRIVATE =>
+            {
                 let p = pmus_ws_retail::decode(&payload_bytes(&w)).expect(rel_p);
                 match rel_p {
                     "polymarket-us/book_error_envelope.json" => {
@@ -951,9 +1035,15 @@ fn unified_request_forms_encode_and_refuse_bound_violations() {
     }
     .to_json_bytes()
     .expect("pyth_value subscribe");
-    let pyth_str = std::str::from_utf8(&pyth_bytes).expect("utf8");
-    assert!(pyth_str.contains("pyth_value"));
-    assert!(pyth_str.contains("underlying_tickers"));
+    let pyth: Value = serde_json::from_slice(&pyth_bytes).expect("json");
+    assert_eq!(
+        under_key(&pyth, "channels"),
+        [&serde_json::json!(["pyth_value"])]
+    );
+    assert_eq!(
+        under_key(&pyth, "underlying_tickers"),
+        [&serde_json::json!(["all"])]
+    );
 
     assert!(kalshi_ws_v2::Request::Subscribe {
         id: one,
@@ -1015,7 +1105,8 @@ fn unified_request_forms_encode_and_refuse_bound_violations() {
     assert_eq!(k_get.op, NormalizedOperationKind::Read);
     assert!(!k_get.writes_log);
     assert_eq!(k_get.path, "/trade-api/v2/markets");
-    assert!(k_get.target().contains("tickers=KXBTC15M-1%2CKXBTC15M-2"));
+    let k_query = parse_query(&k_get.target()).expect("the target's query");
+    assert!(k_query.contains(&("tickers".to_owned(), "KXBTC15M-1,KXBTC15M-2".to_owned())));
 
     let k_create = kalshi_rest_v2::Request::CreateOrderV2 {
         ticker: "KXBTC15M-TEST".to_owned(),
@@ -1092,9 +1183,8 @@ fn unified_request_forms_encode_and_refuse_bound_violations() {
     assert!(pmus_create.writes_log);
     assert!(!pmus_create.retry_on_indeterminate_write);
     assert_eq!(pmus_create.path, "/v1/orders");
-    assert!(std::str::from_utf8(&pmus_create.body)
-        .expect("utf8")
-        .contains("\"reduceOnly\":true"));
+    let pmus_body: Value = serde_json::from_slice(&pmus_create.body).expect("json");
+    assert_eq!(under_key(&pmus_body, "reduceOnly"), [&Value::Bool(true)]);
 
     // PMUS WS data-driven bounds: wire encoder accepts >100 when unbounded, refuses when plan cap set.
     let too_many: Vec<String> = (0..101).map(|i| format!("slug-{i}")).collect();
@@ -1116,9 +1206,8 @@ fn unified_request_forms_encode_and_refuse_bound_violations() {
     }
     .to_json_bytes()
     .expect("valid pmus private");
-    assert!(std::str::from_utf8(&pmus_priv)
-        .expect("utf8")
-        .contains("SUBSCRIPTION_TYPE_RFQ"));
+    let pmus_priv: Value = serde_json::from_slice(&pmus_priv).expect("json");
+    assert!(texts_in(&pmus_priv).contains(&"SUBSCRIPTION_TYPE_RFQ"));
 
     // Coinbase unified REST + WS bounds.
     let cb_create = coinbase_rest_v3::Request::CreateOrder {

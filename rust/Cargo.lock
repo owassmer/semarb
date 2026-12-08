@@ -1139,20 +1139,6 @@ dependencies = [
 [[package]]
 name = "capture"
 version = "0.0.0"
-dependencies = [
- "aws-lc-rs",
- "base64 0.23.1",
- "codec",
- "rcgen",
- "rustix 1.1.6",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tape",
- "wire",
-]
 
 [[package]]
 name = "cc"
@@ -1280,6 +1266,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "exact",
+ "httparse",
  "serde_json",
 ]
 
@@ -7247,8 +7234,8 @@ version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
+ "codec",
  "getrandom 0.4.4",
- "httparse",
  "rcgen",
  "rustix 1.1.6",
  "rustls",

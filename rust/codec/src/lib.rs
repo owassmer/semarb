@@ -27,6 +27,9 @@ pub mod aws_s3;
 pub mod catalog_sources;
 pub mod coinbase_rest_v3;
 pub mod coinbase_ws_advanced;
+pub mod framing;
+pub mod gzip;
+pub mod http1;
 pub mod ibkr_tws;
 pub mod json;
 pub mod kalshi_rest_v2;
@@ -36,6 +39,7 @@ pub mod pmus_rest_retail;
 pub mod pmus_ws_retail;
 pub mod primary_sources;
 pub mod rows_description;
+pub mod transport;
 pub mod tree;
 pub mod xml;
 
@@ -370,7 +374,6 @@ pub fn project_grammar_node(grammar: &str, bytes: &[u8]) -> Result<exact::tree::
         ibkr_tws::GRAMMAR => ibkr_tws::project_node(bytes),
         aws_s3::GRAMMAR_LIST_OBJECTS_V2 => aws_s3::project_list_objects_v2_node(bytes),
         catalog_sources::GRAMMAR_FORECASTEX_S3 => catalog_sources::project_forecastex_node(bytes),
-        catalog_sources::GRAMMAR_CME_FTP => catalog_sources::project_cme_ftp_node(bytes),
         primary_sources::GRAMMAR_NTP_V4 => primary_sources::project_ntp_v4_node(bytes),
         primary_sources::GRAMMAR_NWS_API => primary_sources::project_nws_node(bytes),
         primary_sources::GRAMMAR_BISON_REPLY
@@ -385,6 +388,39 @@ pub fn project_grammar_node(grammar: &str, bytes: &[u8]) -> Result<exact::tree::
         }
         other => Err(Refusal::UnknownVariant {
             field: "grammar",
+            value: other.to_owned(),
+        }),
+    }
+}
+
+/// The tree of the server's reply to a session's opening in a grammar, by the grammar's whole
+/// name: the first unit a session of that grammar receives, which is the reply by its place.
+pub fn project_handshake_node(grammar: &str, bytes: &[u8]) -> Result<exact::tree::Node, Refusal> {
+    match grammar {
+        ibkr_tws::GRAMMAR => ibkr_tws::project_handshake_node(bytes),
+        other => Err(Refusal::UnknownVariant {
+            field: "handshake_grammar",
+            value: other.to_owned(),
+        }),
+    }
+}
+
+/// The tree of one FTP transfer written in a grammar, by the grammar's whole name and the
+/// command that opened the transfer, or how the transfer is not of that grammar. An FTP
+/// transfer is read with its command, so its grammar is read here and not by
+/// [`project_grammar_node`].
+pub fn project_transfer_node(
+    grammar: &str,
+    verb: &str,
+    argument: &str,
+    bytes: &[u8],
+) -> Result<exact::tree::Node, Refusal> {
+    match grammar {
+        catalog_sources::GRAMMAR_CME_FTP => {
+            catalog_sources::project_cme_ftp_transfer_node(verb, argument, bytes)
+        }
+        other => Err(Refusal::UnknownVariant {
+            field: "ftp_grammar",
             value: other.to_owned(),
         }),
     }

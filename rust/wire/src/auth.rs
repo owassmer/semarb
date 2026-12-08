@@ -1,30 +1,46 @@
-//! Authorized credential boundary for transport headers and opening lines.
+//! The credential boundary: what crosses to the socket, and what the tape holds in its place.
 //!
-//! A credential value that confers reusable access (or carries a secret/signature) stays inside
-//! [`RedactedCredential`]. The socket receives its wire bytes; the tape receives only the
-//! authorized representation naming the header/field, its scheme, its scoped credential version,
-//! whether it confers reusable access, and the byte length transmitted—never the secret bytes.
+//! A credential (a secret, a signature, a signed token) stays inside [`RedactedCredential`]. The
+//! socket receives its bytes; the tape receives its marker, which states its scheme, the version
+//! of the credential it is, whether it confers access beyond one request, and its length on the
+//! wire. Where a key pair made it, the marker also states the SHA-256 of that key's
+//! SubjectPublicKeyInfo: the key's public identity, which anyone holding the public key can
+//! check, so the tape says exactly which key a sent unit went out under.
+//!
+//! A response's head is held to the same boundary: the value of a field that carries a
+//! credential reaches the tape as its marker ([`ResponseLines`]).
 
 use std::fmt;
+use std::fmt::Write as _;
 
-/// A credential value held inside the transport boundary.
+/// What made a credential.
+#[derive(Clone, PartialEq, Eq)]
+enum Maker {
+    /// The credential is itself a secret: a password, an API key, a key's identifier.
+    Secret,
+    /// A key pair made it: the SHA-256 of the key's SubjectPublicKeyInfo (DER).
+    Key { spki_sha256: [u8; 32] },
+}
+
+/// A credential held inside the transport boundary.
 ///
-/// Its `wire_value` is private to `wire`: `Debug` and tape serialization never expose it.
+/// Its bytes reach only the socket: `Debug` and the tape see its marker.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RedactedCredential {
-    /// Authentication scheme (e.g., `"Bearer"`, `"KALSHI-RSA-PSS"`, `"PMUS-ED25519"`, `"FTP-PASS"`).
+    /// The authentication scheme (e.g. `KALSHI-RSA-PSS`, `PMUS-ED25519`, `FTP-PASS`).
     scheme: String,
-    /// Scoped credential version or key identifier (never the secret material itself).
+    /// The version of the credential, as its holder names it (never the secret itself).
     credential_version: String,
-    /// Whether the transmitted wire value confers reusable access beyond one request.
+    /// Whether the bytes on the wire confer access beyond one request.
     reusable: bool,
-    /// The actual bytes placed on the socket. Never written to the tape or formatted in `Debug`.
+    maker: Maker,
+    /// The bytes placed on the socket.
     wire_value: String,
 }
 
 impl RedactedCredential {
-    /// Construct a credential bound to its scheme, scoped version, and reusability flag.
-    pub fn new(
+    /// A credential that is itself a secret.
+    pub fn secret(
         scheme: impl Into<String>,
         credential_version: impl Into<String>,
         reusable: bool,
@@ -34,6 +50,24 @@ impl RedactedCredential {
             scheme: scheme.into(),
             credential_version: credential_version.into(),
             reusable,
+            maker: Maker::Secret,
+            wire_value: wire_value.into(),
+        }
+    }
+
+    /// A credential a key pair made, named by the SHA-256 of the key's SubjectPublicKeyInfo.
+    pub fn signed(
+        scheme: impl Into<String>,
+        credential_version: impl Into<String>,
+        reusable: bool,
+        spki_sha256: [u8; 32],
+        wire_value: impl Into<String>,
+    ) -> Self {
+        Self {
+            scheme: scheme.into(),
+            credential_version: credential_version.into(),
+            reusable,
+            maker: Maker::Key { spki_sha256 },
             wire_value: wire_value.into(),
         }
     }
@@ -50,44 +84,57 @@ impl RedactedCredential {
         self.reusable
     }
 
-    /// The exact wire bytes sent to the socket. Crate-private so callers outside `wire`
-    /// cannot accidentally log or re-emit it.
+    /// The bytes sent to the socket. Private to `wire`, so nothing outside it can log or send
+    /// them elsewhere.
     pub(crate) fn wire_value(&self) -> &str {
         &self.wire_value
     }
 
-    /// Authorized representation recorded on the tape in place of `wire_value`.
+    /// What the tape holds in the credential's place.
     pub fn authorized_marker(&self) -> String {
-        format!(
-            "<redacted scheme={} version={} reusable={} wire_len={}>",
+        let mut marker = format!(
+            "<redacted scheme={} version={} reusable={} wire_len={}",
             self.scheme,
             self.credential_version,
             self.reusable,
             self.wire_value.len()
-        )
+        );
+        match &self.maker {
+            Maker::Secret => {}
+            Maker::Key { spki_sha256 } => {
+                marker.push_str(" spki_sha256=");
+                marker.push_str(&hex(spki_sha256));
+            }
+        }
+        marker.push('>');
+        marker
     }
 }
 
 impl fmt::Debug for RedactedCredential {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RedactedCredential")
-            .field("scheme", &self.scheme)
-            .field("credential_version", &self.credential_version)
-            .field("reusable", &self.reusable)
-            .field("wire_len", &self.wire_value.len())
-            .finish()
+        f.write_str(&self.authorized_marker())
     }
 }
 
-/// An HTTP/WebSocket header value: either plain text recorded verbatim, or a credential whose
-/// secret bytes cross only to the socket while the tape records its authorized representation.
+/// Bytes as lowercase hexadecimal.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(out, "{byte:02x}").expect("writing to a String does not fail");
+    }
+    out
+}
+
+/// A request header's value: text the tape holds as written, or a credential whose bytes cross
+/// only to the socket while the tape holds its marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeaderValue {
     Plain(String),
     Secret(RedactedCredential),
 }
 
-/// One HTTP/WebSocket request header.
+/// One request header field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
     pub name: String,
@@ -109,83 +156,158 @@ impl Header {
         }
     }
 
-    /// Bytes placed on the socket.
+    /// The value placed on the socket.
     pub(crate) fn wire_value(&self) -> &str {
         match &self.value {
             HeaderValue::Plain(value) => value,
-            HeaderValue::Secret(cred) => cred.wire_value(),
+            HeaderValue::Secret(credential) => credential.wire_value(),
         }
     }
 
-    /// Authorized text placed on the tape.
+    /// The value placed on the tape.
     pub fn tape_value(&self) -> String {
         match &self.value {
             HeaderValue::Plain(value) => value.clone(),
-            HeaderValue::Secret(cred) => cred.authorized_marker(),
+            HeaderValue::Secret(credential) => credential.authorized_marker(),
         }
     }
 }
 
-/// Whether an inbound response header carries a reusable credential that must be redacted
-/// before entering the tape (`Set-Cookie`, `Authorization`, `Proxy-Authenticate`).
-pub fn is_sensitive_response_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("set-cookie")
-        || name.eq_ignore_ascii_case("authorization")
-        || name.eq_ignore_ascii_case("proxy-authenticate")
+/// The response fields whose values are credentials, by their whole names, compared without
+/// regard to case (RFC 9110 section 5.1).
+const SENSITIVE_RESPONSE_FIELDS: [&str; 3] = ["set-cookie", "authorization", "proxy-authenticate"];
+
+fn is_sensitive_field(name: &[u8]) -> bool {
+    SENSITIVE_RESPONSE_FIELDS
+        .iter()
+        .any(|sensitive| name.eq_ignore_ascii_case(sensitive.as_bytes()))
 }
 
-/// Redact sensitive inbound response header lines (such as `Set-Cookie`) before recording the
-/// response head onto the tape, preserving the header name and transmitted byte length.
-pub fn redact_response_head(raw_head: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(raw_head.len());
-    let mut pos = 0usize;
-    let mut first_line = true;
-    while pos < raw_head.len() {
-        let line_end = find_crlf(raw_head, pos);
-        let (line, next_pos, has_crlf) = match line_end {
-            Some(idx) => (&raw_head[pos..idx], idx + 2, true),
-            None => (&raw_head[pos..], raw_head.len(), false),
-        };
-        if first_line {
-            first_line = false;
-            out.extend_from_slice(line);
-        } else if let Some(colon) = line.iter().position(|byte| *byte == b':') {
-            let name_bytes = &line[..colon];
-            let redact = match std::str::from_utf8(name_bytes) {
-                Ok(name) => is_sensitive_response_header(name.trim()),
-                Err(_) => false,
-            };
-            if redact {
-                let raw_val = &line[colon + 1..];
-                let trimmed_len = raw_val
-                    .iter()
-                    .skip_while(|b| **b == b' ' || **b == b'\t')
-                    .count();
-                out.extend_from_slice(name_bytes);
-                out.extend_from_slice(
-                    format!(": <redacted-response-credential wire_len={trimmed_len}>").as_bytes(),
-                );
-            } else {
-                out.extend_from_slice(line);
-            }
+/// A line's content and its ending: CRLF, or a bare LF, which a recipient may take as a line's
+/// end (RFC 9112 section 2.2). A line with neither has no ending.
+pub(crate) fn line_ending(line: &[u8]) -> (&[u8], &[u8]) {
+    let content = match line {
+        [content @ .., b'\r', b'\n'] | [content @ .., b'\n'] => content,
+        content => content,
+    };
+    (content, &line[content.len()..])
+}
+
+/// A field line's name: the bytes before its colon, where it has one (RFC 9112 section 5).
+fn field_name(content: &[u8]) -> Option<&[u8]> {
+    let mut halves = content.splitn(2, |byte| *byte == b':');
+    let name = halves.next()?;
+    halves.next().map(|_| name)
+}
+
+/// A value without the whitespace before it (OWS, RFC 9110 section 5.6.3).
+fn without_leading_whitespace(value: &[u8]) -> &[u8] {
+    let leading = value
+        .iter()
+        .take_while(|byte| matches!(byte, b' ' | b'\t'))
+        .count();
+    &value[leading..]
+}
+
+/// The lines of a response head, or of a trailer section, as the tape holds them: each line as
+/// it arrived, except that the value of a field whose name is sensitive, and every line that
+/// continues it (obsolete line folding, RFC 9112 section 5.2), is its marker, which keeps the
+/// value's length.
+pub(crate) struct ResponseLines {
+    /// The next line is the status line.
+    status_line: bool,
+    /// The field the last line belonged to is sensitive.
+    sensitive: bool,
+}
+
+impl ResponseLines {
+    /// The lines of a head, the status line first.
+    pub(crate) fn head() -> Self {
+        Self {
+            status_line: true,
+            sensitive: false,
+        }
+    }
+
+    /// The lines of a trailer section, every one a field line.
+    pub(crate) fn trailers() -> Self {
+        Self {
+            status_line: false,
+            sensitive: false,
+        }
+    }
+
+    /// One line, through its ending, as the tape holds it.
+    pub(crate) fn on_tape(&mut self, line: &[u8]) -> Vec<u8> {
+        if self.status_line {
+            self.status_line = false;
+            return line.to_vec();
+        }
+        let (content, ending) = line_ending(line);
+        let continues = matches!(content.first(), Some(b' ' | b'\t'));
+        if !continues {
+            self.sensitive = field_name(content).is_some_and(is_sensitive_field);
+        }
+        if !self.sensitive {
+            return line.to_vec();
+        }
+        let mut tape = Vec::with_capacity(line.len());
+        let value = if continues {
+            tape.push(b' ');
+            without_leading_whitespace(content)
         } else {
-            out.extend_from_slice(line);
-        }
-        if has_crlf {
-            out.extend_from_slice(b"\r\n");
-        }
-        pos = next_pos;
+            let name = field_name(content).expect("a sensitive line is a field line");
+            tape.extend_from_slice(name);
+            tape.extend_from_slice(b": ");
+            without_leading_whitespace(&content[name.len() + 1..])
+        };
+        tape.extend_from_slice(
+            format!("<redacted-response-credential wire_len={}>", value.len()).as_bytes(),
+        );
+        tape.extend_from_slice(ending);
+        tape
     }
-    out
 }
 
-fn find_crlf(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
-            return Some(i);
-        }
-        i += 1;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sensitive_field_and_its_continuation_reach_the_tape_as_markers() {
+        let mut lines = ResponseLines::head();
+        assert_eq!(lines.on_tape(b"HTTP/1.1 200 OK\r\n"), b"HTTP/1.1 200 OK\r\n");
+        assert_eq!(
+            lines.on_tape(b"Set-Cookie:  sid=abc\r\n"),
+            b"Set-Cookie: <redacted-response-credential wire_len=7>\r\n"
+        );
+        assert_eq!(
+            lines.on_tape(b" more\n"),
+            b" <redacted-response-credential wire_len=4>\n"
+        );
+        assert_eq!(lines.on_tape(b"Content-Length: 2\r\n"), b"Content-Length: 2\r\n");
+        assert_eq!(lines.on_tape(b"\r\n"), b"\r\n");
+        // A name is compared whole: a field whose name only begins like a sensitive one is not.
+        let mut trailers = ResponseLines::trailers();
+        assert_eq!(trailers.on_tape(b"Set-Cookies: x\r\n"), b"Set-Cookies: x\r\n");
     }
-    None
+
+    #[test]
+    fn a_marker_states_the_key_that_made_the_credential() {
+        let secret = RedactedCredential::secret("FTP-PASS", "v1", true, "hunter2");
+        assert_eq!(
+            secret.authorized_marker(),
+            "<redacted scheme=FTP-PASS version=v1 reusable=true wire_len=7>"
+        );
+        let signed = RedactedCredential::signed("PMUS-ED25519", "v2", false, [0xab; 32], "sig");
+        assert_eq!(
+            signed.authorized_marker(),
+            format!(
+                "<redacted scheme=PMUS-ED25519 version=v2 reusable=false wire_len=3 \
+                 spki_sha256={}>",
+                "ab".repeat(32)
+            )
+        );
+        assert_eq!(format!("{signed:?}"), signed.authorized_marker());
+    }
 }

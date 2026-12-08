@@ -1,8 +1,7 @@
-//! Safe, zero-`unsafe` wakeable `poll(2)` for blocking OS stream threads (capture layout §3.6).
+//! A wakeable `poll(2)` for a thread that holds a stream.
 //!
-//! Each stream thread waits simultaneously on its live socket and a supervisor wake pipe, so
-//! subscription changes, rotations, or orderly stops wake the thread in microseconds without
-//! timeout polling or async runtimes.
+//! The thread waits at once on its socket and on a wake pipe, so an act to send on its stream,
+//! or an orderly stop, wakes it in microseconds, with no timeout polling and no async runtime.
 
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
@@ -22,7 +21,7 @@ pub struct Ready {
     pub woken: bool,
 }
 
-/// Thread-safe handle held by the supervisor to wake a blocked stream thread immediately.
+/// A handle that wakes a thread blocked on its stream, from any thread.
 #[derive(Clone, Debug)]
 pub struct WakeHandle {
     write_end: Arc<OwnedFd>,

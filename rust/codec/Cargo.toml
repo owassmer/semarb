@@ -11,6 +11,8 @@ publish.workspace = true
 
 [dependencies]
 exact = { path = "../exact" }
+# The one reader of an HTTP/1.1 head (`http1`), which the transport and `framing` both read with.
+httparse = "1"
 serde_json = "1"
 
 [dev-dependencies]

@@ -14,5 +14,6 @@
   "payload_b64": "MjI4ADIwMjYxMjA2IDIyOjIyOjMzIEVTVAA=",
   "payload_len": 26,
   "payload_sha256": "c7ee71fc30d7f924d9c1e68d1860f132e7b16b3aec3b56508b64c58462218cfd",
+  "received_unit": 1,
   "source_ref": "tcp://127.0.0.1:4001"
 }

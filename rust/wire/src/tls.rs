@@ -1,9 +1,9 @@
-//! TLS over TCP with explicit, recorded peer verification (`rustls` + `aws-lc-rs`).
+//! TLS over TCP with the peer's verification recorded (`rustls` with `aws-lc-rs`).
 //!
-//! Every TLS connection wraps `WebPkiServerVerifier` in a recording verifier that captures the
-//! exact requested SNI, the pinned trust store's name and SHA-256 digest, the full DER certificate
-//! chain presented by the peer, and the validation outcome—even when verification fails—so the
-//! transport records peer verification on the tape before returning an error or proceeding.
+//! Every TLS connection verifies its peer with `WebPkiServerVerifier`, wrapped so that what the
+//! verification saw is kept: the server name asked for, the trust store by its name and SHA-256
+//! digest, every certificate the peer presented in the order it presented them, and the outcome,
+//! a failure included. The transport puts that on the tape before it proceeds or fails.
 
 use std::fmt;
 use std::io;
@@ -11,6 +11,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use codec::transport::{Endpoints, PeerOutcome, PeerVerification};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::WebPkiServerVerifier;
 use rustls::crypto::aws_lc_rs;
@@ -22,9 +23,7 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest as _, Sha256};
 use tape::record::Digest;
 
-use crate::encoding::{Endpoints, PeerOutcome, PeerVerification};
-
-/// Explicit, versioned trust store for TLS peer verification.
+/// The roots a peer is verified against, by name and by a SHA-256 over every anchor.
 #[derive(Clone)]
 pub struct TrustStore {
     name: String,
@@ -43,20 +42,19 @@ impl fmt::Debug for TrustStore {
 }
 
 impl TrustStore {
-    /// Mozilla roots compiled into `webpki-roots`, with an explicit SHA-256 over all anchors.
+    /// The Mozilla roots compiled into `webpki-roots`.
     pub fn webpki_mozilla() -> Self {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let mut hasher = Sha256::new();
         hasher.update(b"webpki-roots\0");
         for anchor in webpki_roots::TLS_SERVER_ROOTS {
-            let s_len = u64::try_from(anchor.subject.as_ref().len()).expect("len fits u64");
-            hasher.update(s_len.to_le_bytes());
-            hasher.update(anchor.subject.as_ref());
-            let spki_len =
-                u64::try_from(anchor.subject_public_key_info.as_ref().len()).expect("len fits u64");
-            hasher.update(spki_len.to_le_bytes());
-            hasher.update(anchor.subject_public_key_info.as_ref());
+            let subject = anchor.subject.as_ref();
+            hasher.update(u64::try_from(subject.len()).expect("a length fits 64 bits").to_le_bytes());
+            hasher.update(subject);
+            let spki = anchor.subject_public_key_info.as_ref();
+            hasher.update(u64::try_from(spki.len()).expect("a length fits 64 bits").to_le_bytes());
+            hasher.update(spki);
         }
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&hasher.finalize());
@@ -67,20 +65,15 @@ impl TrustStore {
         }
     }
 
-    /// Custom trust store from explicit DER root certificates (used by local reference-server tests
-    /// and any origin pinned to a private CA).
-    pub fn from_der_roots(
-        name: impl Into<String>,
-        ders: &[Vec<u8>],
-    ) -> Result<Self, rustls::Error> {
+    /// Roots given as DER certificates, under a name: a private CA, or a test's.
+    pub fn from_der_roots(name: impl Into<String>, ders: &[Vec<u8>]) -> Result<Self, rustls::Error> {
         let name = name.into();
         let mut roots = RootCertStore::empty();
         let mut hasher = Sha256::new();
         hasher.update(name.as_bytes());
         hasher.update([0]);
         for der in ders {
-            let len = u64::try_from(der.len()).expect("len fits u64");
-            hasher.update(len.to_le_bytes());
+            hasher.update(u64::try_from(der.len()).expect("a length fits 64 bits").to_le_bytes());
             hasher.update(der);
             roots.add(CertificateDer::from(der.clone()))?;
         }
@@ -102,22 +95,22 @@ impl TrustStore {
     }
 }
 
-/// Captured verification evidence collected during `rustls` handshake.
+/// What the verification saw during the handshake.
 #[derive(Debug, Default)]
-struct CapturedCerts {
+struct Seen {
     presented_chain_der: Vec<Vec<u8>>,
-    verify_error: Option<String>,
+    failure: Option<String>,
 }
 
-/// Wraps `WebPkiServerVerifier` to record the exact presented certificate chain and validation
-/// verdict without altering standard WebPKI verification semantics.
+/// `WebPkiServerVerifier`, keeping the chain the peer presented and the verdict, and verifying
+/// exactly as it does.
 #[derive(Debug)]
-struct RecordingVerifier {
+struct KeepingVerifier {
     inner: Arc<WebPkiServerVerifier>,
-    captured: Arc<Mutex<CapturedCerts>>,
+    seen: Arc<Mutex<Seen>>,
 }
 
-impl ServerCertVerifier for RecordingVerifier {
+impl ServerCertVerifier for KeepingVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -128,22 +121,18 @@ impl ServerCertVerifier for RecordingVerifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         let mut chain = Vec::with_capacity(1 + intermediates.len());
         chain.push(end_entity.as_ref().to_vec());
-        for cert in intermediates {
-            chain.push(cert.as_ref().to_vec());
+        for certificate in intermediates {
+            chain.push(certificate.as_ref().to_vec());
         }
-        let result = self.inner.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        );
-        let mut guard = self.captured.lock().expect("no panic under cert lock");
-        guard.presented_chain_der = chain;
-        if let Err(err) = &result {
-            guard.verify_error = Some(err.to_string());
+        let verdict =
+            self.inner
+                .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now);
+        let mut seen = self.seen.lock().expect("no thread panics holding what was seen");
+        seen.presented_chain_der = chain;
+        if let Err(error) = &verdict {
+            seen.failure = Some(error.to_string());
         }
-        result
+        verdict
     }
 
     fn verify_tls12_signature(
@@ -169,8 +158,18 @@ impl ServerCertVerifier for RecordingVerifier {
     }
 }
 
-/// Error returned when establishing a TLS connection, preserving whatever connection addresses
-/// and peer verification evidence were already witnessed before failure.
+/// The TLS peer a connection is to: the address it connects to, the name the peer's
+/// certificate must carry, the roots it is verified against, and how long the TCP connect may
+/// take.
+#[derive(Debug, Clone, Copy)]
+pub struct Peer<'a> {
+    pub connect_addr: &'a str,
+    pub server_name: &'a str,
+    pub trust: &'a TrustStore,
+    pub connect_timeout: Duration,
+}
+
+/// A TLS connection that was not made, with what was witnessed before it failed.
 #[derive(Debug)]
 pub struct TlsConnectError {
     pub endpoints: Option<Endpoints>,
@@ -180,177 +179,138 @@ pub struct TlsConnectError {
 
 impl fmt::Display for TlsConnectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.message)
+        f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for TlsConnectError {}
 
-/// An established TLS-over-TCP stream with its verified endpoints and peer record.
+/// A TLS connection, its handshake complete, with its endpoints and its peer's verification.
 pub struct TlsConnection {
     pub stream: StreamOwned<ClientConnection, TcpStream>,
     pub endpoints: Endpoints,
     pub peer_verification: PeerVerification,
 }
 
-/// Connect TCP to `connect_addr` and complete a verified TLS handshake for `server_name`
-/// (HTTP/1.1 ALPN `"http/1.1"`).
-pub fn connect_tls(
-    connect_addr: &str,
-    server_name: &str,
-    trust: &TrustStore,
-    connect_timeout: Duration,
-) -> Result<TlsConnection, Box<TlsConnectError>> {
-    let tcp = connect_tcp_with_timeout(connect_addr, connect_timeout).map_err(|err| {
-        Box::new(TlsConnectError {
-            endpoints: None,
-            peer_verification: None,
-            message: format!("tcp connect {connect_addr}: {err}"),
-        })
-    })?;
-    let _ = tcp.set_nodelay(true);
-    let endpoints = Endpoints::from_addrs(
-        tcp.local_addr().map_err(|err| {
-            Box::new(TlsConnectError {
-                endpoints: None,
-                peer_verification: None,
-                message: format!("local_addr: {err}"),
-            })
-        })?,
-        tcp.peer_addr().map_err(|err| {
-            Box::new(TlsConnectError {
-                endpoints: None,
-                peer_verification: None,
-                message: format!("peer_addr: {err}"),
-            })
-        })?,
-    );
+fn failed(
+    endpoints: Option<&Endpoints>,
+    message: String,
+) -> Box<TlsConnectError> {
+    Box::new(TlsConnectError {
+        endpoints: endpoints.cloned(),
+        peer_verification: None,
+        message,
+    })
+}
+
+/// Connect over TCP and complete a verified TLS handshake (ALPN `http/1.1`).
+pub fn connect_tls(peer: &Peer<'_>) -> Result<TlsConnection, Box<TlsConnectError>> {
+    let tcp = connect_tcp_with_timeout(peer.connect_addr, peer.connect_timeout)
+        .map_err(|error| failed(None, format!("tcp connect {}: {error}", peer.connect_addr)))?;
+    let local = tcp
+        .local_addr()
+        .map_err(|error| failed(None, format!("the connection's local address: {error}")))?;
+    let remote = tcp
+        .peer_addr()
+        .map_err(|error| failed(None, format!("the connection's peer address: {error}")))?;
+    let endpoints = Endpoints::from_addrs(local, remote);
+    tcp.set_nodelay(true)
+        .map_err(|error| failed(Some(&endpoints), format!("setting TCP_NODELAY: {error}")))?;
 
     let provider = Arc::new(aws_lc_rs::default_provider());
-    let inner_verifier =
-        WebPkiServerVerifier::builder_with_provider(trust.roots.clone(), provider.clone())
-            .build()
-            .map_err(|err| {
-                Box::new(TlsConnectError {
-                    endpoints: Some(endpoints.clone()),
-                    peer_verification: None,
-                    message: format!("tls verifier build: {err}"),
-                })
-            })?;
-    let captured = Arc::new(Mutex::new(CapturedCerts::default()));
-    let recorder = Arc::new(RecordingVerifier {
-        inner: inner_verifier,
-        captured: captured.clone(),
+    let inner = WebPkiServerVerifier::builder_with_provider(peer.trust.roots.clone(), provider.clone())
+        .build()
+        .map_err(|error| failed(Some(&endpoints), format!("building the verifier: {error}")))?;
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let verifier = Arc::new(KeepingVerifier {
+        inner,
+        seen: seen.clone(),
     });
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|err| {
-            Box::new(TlsConnectError {
-                endpoints: Some(endpoints.clone()),
-                peer_verification: None,
-                message: format!("tls protocol versions: {err}"),
-            })
-        })?
+        .map_err(|error| failed(Some(&endpoints), format!("TLS protocol versions: {error}")))?
         .dangerous()
-        .with_custom_certificate_verifier(recorder)
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-
-    let sni = ServerName::try_from(server_name.to_owned()).map_err(|err| {
-        Box::new(TlsConnectError {
-            endpoints: Some(endpoints.clone()),
-            peer_verification: None,
-            message: format!("invalid server name {server_name:?}: {err}"),
-        })
+    let name = ServerName::try_from(peer.server_name.to_owned()).map_err(|error| {
+        failed(
+            Some(&endpoints),
+            format!("the server name {:?}: {error}", peer.server_name),
+        )
     })?;
+    let connection = ClientConnection::new(Arc::new(config), name)
+        .map_err(|error| failed(Some(&endpoints), format!("the TLS client: {error}")))?;
 
-    let conn = ClientConnection::new(Arc::new(config), sni).map_err(|err| {
-        Box::new(TlsConnectError {
-            endpoints: Some(endpoints.clone()),
-            peer_verification: None,
-            message: format!("tls client init: {err}"),
-        })
-    })?;
-
-    let mut tls_stream = StreamOwned::new(conn, tcp);
-    // Complete handshake explicitly so we record peer verification before any application bytes.
-    let handshake_res: io::Result<()> = loop {
-        if !tls_stream.conn.is_handshaking() {
+    let mut stream = StreamOwned::new(connection, tcp);
+    // The handshake completes before any application byte, so the peer's verification is known
+    // before the transport proceeds.
+    let handshake: io::Result<()> = loop {
+        if !stream.conn.is_handshaking() {
             break Ok(());
         }
-        match tls_stream.conn.complete_io(&mut tls_stream.sock) {
-            Ok(_) => {}
-            Err(err) => break Err(err),
+        if let Err(error) = stream.conn.complete_io(&mut stream.sock) {
+            break Err(error);
         }
     };
-
-    let guard = captured.lock().expect("no panic under cert lock");
-    let presented_chain_der = guard.presented_chain_der.clone();
-    let verify_err = guard.verify_error.clone();
-    drop(guard);
-
-    match handshake_res {
+    let seen = std::mem::take(&mut *seen.lock().expect("no thread panics holding what was seen"));
+    let verification = |outcome| PeerVerification {
+        server_name: peer.server_name.to_owned(),
+        trust_store_name: peer.trust.name().to_owned(),
+        trust_store_digest: peer.trust.digest().0,
+        presented_chain_der: seen.presented_chain_der.clone(),
+        outcome,
+    };
+    match handshake {
         Ok(()) => {
-            let protocol_version = match tls_stream.conn.protocol_version() {
-                Some(ver) => format!("{ver:?}"),
-                None => "unknown".to_owned(),
-            };
-            let cipher_suite = match tls_stream.conn.negotiated_cipher_suite() {
-                Some(cs) => format!("{:?}", cs.suite()),
-                None => "unknown".to_owned(),
-            };
-            let peer_verification = PeerVerification {
-                server_name: server_name.to_owned(),
-                trust_store_name: trust.name().to_owned(),
-                trust_store_digest: trust.digest(),
-                presented_chain_der,
-                outcome: PeerOutcome::Verified {
-                    protocol_version,
-                    cipher_suite,
-                },
-            };
+            let version = stream
+                .conn
+                .protocol_version()
+                .expect("a completed handshake has agreed its protocol version");
+            let suite = stream
+                .conn
+                .negotiated_cipher_suite()
+                .expect("a completed handshake has agreed its cipher suite");
+            let peer_verification = verification(PeerOutcome::Verified {
+                protocol_version: format!("{version:?}"),
+                cipher_suite: format!("{:?}", suite.suite()),
+            });
             Ok(TlsConnection {
-                stream: tls_stream,
+                stream,
                 endpoints,
                 peer_verification,
             })
         }
-        Err(err) => {
-            let reason = match verify_err {
-                Some(verr) => format!("{verr} ({err})"),
-                None => err.to_string(),
-            };
-            let peer_verification = PeerVerification {
-                server_name: server_name.to_owned(),
-                trust_store_name: trust.name().to_owned(),
-                trust_store_digest: trust.digest(),
-                presented_chain_der,
-                outcome: PeerOutcome::Failed(reason.clone()),
+        Err(error) => {
+            let reason = match &seen.failure {
+                Some(failure) => format!("{failure} ({error})"),
+                None => error.to_string(),
             };
             Err(Box::new(TlsConnectError {
                 endpoints: Some(endpoints),
-                peer_verification: Some(peer_verification),
-                message: format!("tls handshake {server_name}: {reason}"),
+                peer_verification: Some(verification(PeerOutcome::Failed(reason.clone()))),
+                message: format!("the TLS handshake with {}: {reason}", peer.server_name),
             }))
         }
     }
 }
 
-/// Resolve and connect a TCP stream trying every resolved address until one succeeds.
+/// Resolve `addr` and connect over TCP to its addresses in the resolver's order (RFC 6724),
+/// until one connects: the connection, or the last address's failure.
 pub fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
     let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
-    let mut last_err: Option<io::Error> = None;
-    for sock_addr in addrs {
-        match TcpStream::connect_timeout(&sock_addr, timeout) {
+    let mut last = None;
+    for socket_addr in addrs {
+        match TcpStream::connect_timeout(&socket_addr, timeout) {
             Ok(stream) => return Ok(stream),
-            Err(err) => last_err = Some(err),
+            Err(error) => last = Some(error),
         }
     }
-    match last_err {
-        Some(err) => Err(err),
-        None => Err(io::Error::new(
+    Err(match last {
+        Some(error) => error,
+        None => io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("no socket addresses resolved for {addr:?}"),
-        )),
-    }
+            format!("{addr:?} resolves to no socket address"),
+        ),
+    })
 }

@@ -766,34 +766,6 @@ fn pb_as_str<'a>(val: PbValue<'a>, field: &'static str) -> Result<&'a str, Refus
     }
 }
 
-/// Decoded server handshake reply (`<serverVersion>\0<connectionTime>\0`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HandshakeReply {
-    pub server_version: u32,
-    pub connection_time: SourceInstant,
-}
-
-/// Decode the server's length-stripped handshake reply payload.
-pub fn decode_handshake(payload: &[u8]) -> Result<HandshakeReply, Refusal> {
-    let fields = split_nul_fields(payload)?;
-    if fields.len() < 2 {
-        return Err(Refusal::BadFraming {
-            part: "tws_handshake",
-            detail: format!("expected >= 2 NUL-delimited fields, got {}", fields.len()),
-        });
-    }
-    let server_version = fields[0]
-        .parse::<u32>()
-        .map_err(|_| Refusal::BadFieldType {
-            field: "serverVersion",
-            expected: "unsigned integer",
-        })?;
-    Ok(HandshakeReply {
-        server_version,
-        connection_time: SourceInstant::OriginText(fields[1].to_owned()),
-    })
-}
-
 /// The fields of a TWS text unit. Each field is terminated by NUL, so what follows the last
 /// terminator is empty; a unit whose last field has no terminator is not of the grammar.
 fn split_nul_fields(payload: &[u8]) -> Result<Vec<&str>, Refusal> {
@@ -1706,26 +1678,37 @@ fn pb_as_f64(val: PbValue<'_>, field: &'static str) -> Result<f64, Refusal> {
     }
 }
 
-fn is_handshake_payload(payload: &[u8]) -> Option<(u32, String)> {
-    let fields = match split_nul_fields(payload) {
-        Ok(f) => f,
-        Err(_) => return None,
+/// The tree of the server's reply to the client's opening: the first unit a session receives,
+/// which is the reply by its place in the session and by nothing in its bytes. It is two
+/// NUL-terminated fields, the server version and the connection time in the gateway's date-time
+/// grammar, and its tree is `{handshake: true, serverVersion, connectionTime}`, the time as
+/// written.
+pub fn project_handshake_node(payload: &[u8]) -> Result<Node, Refusal> {
+    let fields = split_nul_fields(payload)?;
+    let [version, time] = fields.as_slice() else {
+        return Err(Refusal::BadFraming {
+            part: "tws_handshake",
+            detail: format!("{} NUL-terminated fields, not 2", fields.len()),
+        });
     };
-    if fields.len() != 2 {
-        return None;
+    if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Refusal::BadFieldType {
+            field: "serverVersion",
+            expected: "decimal digits",
+        });
     }
-    if fields[0].is_empty() || !fields[0].bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    // The second field is the connection time, in the gateway's date-time grammar.
-    if crate::tree::slice_ibkr_datetime_node(fields[1]).is_err() {
-        return None;
-    }
-    let server_version = match fields[0].parse::<u32>() {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
-    Some((server_version, fields[1].to_owned()))
+    let server_version = version.parse::<u32>().map_err(|_| Refusal::BadFieldType {
+        field: "serverVersion",
+        expected: "an unsigned 32-bit integer",
+    })?;
+    crate::tree::slice_ibkr_datetime_node(time)?;
+    Ok(Node::Object {
+        members: vec![
+            member(b"handshake", node_flag(true)),
+            member(b"serverVersion", node_num(server_version)),
+            member(b"connectionTime", node_text(time.as_bytes())),
+        ],
+    })
 }
 
 /// Slice a comma-separated IBKR `accountsList` string (grammar-level list encoding) into
@@ -2499,16 +2482,6 @@ fn parse_v228_proto_fields<'a>(
 /// native protobuf) directly into a whole [`exact::tree::Node`], or return [`Refusal`] when the
 /// frame is not of the TWS grammar.
 pub fn project_node(payload: &[u8]) -> Result<Node, Refusal> {
-    if let Some((server_version, connection_time)) = is_handshake_payload(payload) {
-        return Ok(Node::Object {
-            members: vec![
-                member(b"handshake", node_flag(true)),
-                member(b"serverVersion", node_num(server_version)),
-                member(b"connectionTime", node_text(connection_time.as_bytes())),
-            ],
-        });
-    }
-
     if let Some(&first) = payload.first() {
         if first.is_ascii_digit() && payload.contains(&0u8) {
             return project_v187_text_node(payload);

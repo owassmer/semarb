@@ -495,22 +495,33 @@ pub fn project_forecastex_node(bytes: &[u8]) -> Result<Node, Refusal> {
     Ok(node)
 }
 
-/// Project one CME Group FTP transfer (an RFC 4180 CSV file, or an RFC 959 `NLST` directory
-/// listing) into a whole [`Node`]. Which of the two a transfer is, is stated by the FTP command
-/// that opened its data connection, and this reader is not given that command: it tells them
-/// apart by whether the first line holds a comma. That is a guess, and it goes when a transfer's
-/// tree carries its command, the way an HTTP exchange's tree carries its request.
-pub fn project_cme_ftp_node(bytes: &[u8]) -> Result<Node, Refusal> {
-    let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
-    let Some(first_line) = text.lines().find(|l| !l.trim().is_empty()) else {
-        return Err(Refusal::BadFraming {
-            part: "cme_ftp",
-            detail: "empty payload".to_owned(),
-        });
-    };
-    if first_line.contains(',') {
-        project_csv_node(bytes)
-    } else {
-        project_ftp_nlst_node(bytes)
+/// Project one CME Group FTP transfer into a whole [`Node`], by the command that opened it: an
+/// `NLST` is an RFC 959 directory listing, and a `RETR` is the file its argument names, read by
+/// the file's type, which is the last token of its name cut at its dots (`csv`, RFC 4180). A
+/// command or a file type this grammar has no reader of is refused.
+pub fn project_cme_ftp_transfer_node(
+    verb: &str,
+    argument: &str,
+    bytes: &[u8],
+) -> Result<Node, Refusal> {
+    match verb {
+        "NLST" => project_ftp_nlst_node(bytes),
+        "RETR" => {
+            let name = match argument.rsplit_once('/') {
+                Some((_, name)) => name,
+                None => argument,
+            };
+            match name.rsplit_once('.') {
+                Some((_, "csv")) => project_csv_node(bytes),
+                Some(_) | None => Err(Refusal::UnknownVariant {
+                    field: "cme_ftp_file_type",
+                    value: argument.to_owned(),
+                }),
+            }
+        }
+        other => Err(Refusal::UnknownVariant {
+            field: "ftp_transfer_command",
+            value: other.to_owned(),
+        }),
     }
 }

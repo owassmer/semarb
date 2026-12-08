@@ -1,8 +1,7 @@
-//! Pure-Rust RFC 1952 (gzip), RFC 1950 (zlib), and RFC 1951 (DEFLATE) decoders for HTTP/1.1
-//! response bodies.
-//!
-//! Zero external dependencies, `#![forbid(unsafe_code)]`, zero `as` casts, strict CRC-32 / Adler-32
-//! and `ISIZE` verification, multi-member support, and explicit decompression-bomb output bounds.
+//! The HTTP content codings a response body is read through (RFC 9110 section 8.4.1): `gzip`,
+//! RFC 1952 (one or more members), and `deflate`, the zlib format of RFC 1950 around an RFC 1951
+//! DEFLATE stream. Each is read whole, its checks held (CRC-32 and `ISIZE`, Adler-32), and a
+//! body not of its coding is refused. No other form is tried in its place.
 
 use std::fmt;
 
@@ -67,67 +66,53 @@ pub fn adler32(bytes: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 
-/// Decode HTTP `Content-Encoding: deflate`, supporting standard zlib-wrapped streams (RFC 1950,
-/// verifying CMF/FLG and Adler-32) as well as legacy raw DEFLATE streams (RFC 1951) emitted by
-/// non-conforming servers.
-pub fn decode_deflate(input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>, GzipError> {
-    if input.is_empty() {
-        return Err(GzipError("empty deflate stream".to_owned()));
+/// Decode a body of the `deflate` coding: the zlib format (RFC 1950), its header (CMF and FLG,
+/// method 8, no preset dictionary) and its Adler-32 held, and nothing after it.
+pub fn decode_deflate(input: &[u8]) -> Result<Vec<u8>, GzipError> {
+    if input.len() < 6 {
+        return Err(GzipError("a zlib stream is at least 6 bytes".to_owned()));
     }
-    let maybe_zlib = input.len() >= 6
-        && (input[0] & 0x0f) == 8
-        && ((u16::from(input[0]) * 256 + u16::from(input[1])) % 31) == 0
-        && (input[1] & 0x20) == 0;
-
-    let mut zlib_err: Option<GzipError> = None;
-    if maybe_zlib {
-        let mut out = Vec::new();
-        match inflate_deflate(&input[2..], &mut out, max_output_bytes) {
-            Ok(consumed) => {
-                let trailer_off = 2 + consumed;
-                if input.len() >= trailer_off + 4 {
-                    let expected = u32::from_be_bytes([
-                        input[trailer_off],
-                        input[trailer_off + 1],
-                        input[trailer_off + 2],
-                        input[trailer_off + 3],
-                    ]);
-                    let actual = adler32(&out);
-                    if actual == expected {
-                        return Ok(out);
-                    }
-                    zlib_err = Some(GzipError(format!(
-                        "zlib Adler-32 mismatch: expected {expected:#010x}, got {actual:#010x}"
-                    )));
-                } else {
-                    zlib_err = Some(GzipError("truncated zlib Adler-32 trailer".to_owned()));
-                }
-            }
-            Err(err) => {
-                zlib_err = Some(err);
-            }
-        }
+    if (input[0] & 0x0f) != 8 {
+        return Err(GzipError(format!(
+            "zlib compression method {} is not 8 (DEFLATE)",
+            input[0] & 0x0f
+        )));
     }
-
-    let mut raw_out = Vec::new();
-    match inflate_deflate(input, &mut raw_out, max_output_bytes) {
-        Ok(consumed) if consumed == input.len() => Ok(raw_out),
-        Ok(_) => match zlib_err {
-            Some(err) => Err(err),
-            None => Err(GzipError(
-                "trailing bytes after raw deflate stream".to_owned(),
-            )),
-        },
-        Err(raw_err) => match zlib_err {
-            Some(err) => Err(err),
-            None => Err(raw_err),
-        },
+    if ((u16::from(input[0]) * 256 + u16::from(input[1])) % 31) != 0 {
+        return Err(GzipError("zlib header check (FCHECK) fails".to_owned()));
     }
+    if (input[1] & 0x20) != 0 {
+        return Err(GzipError(
+            "zlib preset dictionary, which HTTP's deflate coding does not use".to_owned(),
+        ));
+    }
+    let mut out = Vec::new();
+    let consumed = inflate_deflate(&input[2..], &mut out)?;
+    let trailer_off = 2 + consumed;
+    if input.len() != trailer_off + 4 {
+        return Err(GzipError(format!(
+            "zlib stream of {} bytes after its DEFLATE data, not its 4-byte Adler-32",
+            input.len() - trailer_off
+        )));
+    }
+    let expected = u32::from_be_bytes([
+        input[trailer_off],
+        input[trailer_off + 1],
+        input[trailer_off + 2],
+        input[trailer_off + 3],
+    ]);
+    let actual = adler32(&out);
+    if actual != expected {
+        return Err(GzipError(format!(
+            "zlib Adler-32 mismatch: expected {expected:#010x}, got {actual:#010x}"
+        )));
+    }
+    Ok(out)
 }
 
-/// Decode one or more concatenated RFC 1952 gzip members, failing if output exceeds
-/// `max_output_bytes` or any header, DEFLATE block, CRC-32, or ISIZE check fails.
-pub fn decode_gzip(input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>, GzipError> {
+/// Decode one or more concatenated RFC 1952 gzip members, each header, DEFLATE block, CRC-32
+/// and ISIZE held.
+pub fn decode_gzip(input: &[u8]) -> Result<Vec<u8>, GzipError> {
     if input.is_empty() {
         return Err(GzipError("empty gzip stream".to_owned()));
     }
@@ -202,7 +187,7 @@ pub fn decode_gzip(input: &[u8], max_output_bytes: usize) -> Result<Vec<u8>, Gzi
         }
 
         let member_out_start = out.len();
-        let consumed = inflate_deflate(&input[offset..], &mut out, max_output_bytes)?;
+        let consumed = inflate_deflate(&input[offset..], &mut out)?;
         offset += consumed;
 
         if input.len() - offset < 8 {
@@ -512,11 +497,7 @@ fn read_dynamic_trees(reader: &mut BitReader<'_>) -> Result<(HuffmanTree, Huffma
     Ok((lit_tree, dist_tree))
 }
 
-fn inflate_deflate(
-    input: &[u8],
-    out: &mut Vec<u8>,
-    max_output_bytes: usize,
-) -> Result<usize, GzipError> {
+fn inflate_deflate(input: &[u8], out: &mut Vec<u8>) -> Result<usize, GzipError> {
     let mut reader = BitReader::new(input);
     loop {
         let bfinal = reader.read_bit()?;
@@ -533,25 +514,16 @@ fn inflate_deflate(
                     )));
                 }
                 let count = usize::from(len);
-                if out
-                    .len()
-                    .checked_add(count)
-                    .is_none_or(|tot| tot > max_output_bytes)
-                {
-                    return Err(GzipError(format!(
-                        "gzip decompressed output exceeded limit {max_output_bytes}"
-                    )));
-                }
                 let raw = reader.take_aligned_bytes(count)?;
                 out.extend_from_slice(raw);
             }
             1 => {
                 let (lit_tree, dist_tree) = fixed_trees()?;
-                decode_huffman_block(&mut reader, &lit_tree, &dist_tree, out, max_output_bytes)?;
+                decode_huffman_block(&mut reader, &lit_tree, &dist_tree, out)?;
             }
             2 => {
                 let (lit_tree, dist_tree) = read_dynamic_trees(&mut reader)?;
-                decode_huffman_block(&mut reader, &lit_tree, &dist_tree, out, max_output_bytes)?;
+                decode_huffman_block(&mut reader, &lit_tree, &dist_tree, out)?;
             }
             other => {
                 return Err(GzipError(format!("reserved DEFLATE block type {other}")));
@@ -569,16 +541,10 @@ fn decode_huffman_block(
     lit_tree: &HuffmanTree,
     dist_tree: &HuffmanTree,
     out: &mut Vec<u8>,
-    max_output_bytes: usize,
 ) -> Result<(), GzipError> {
     loop {
         let sym = lit_tree.decode(reader)?;
         if sym < 256 {
-            if out.len() >= max_output_bytes {
-                return Err(GzipError(format!(
-                    "gzip decompressed output exceeded limit {max_output_bytes}"
-                )));
-            }
             out.push(u8::try_from(sym).expect("< 256 fits u8"));
         } else if sym == 256 {
             return Ok(());
@@ -602,15 +568,6 @@ fn decode_huffman_block(
                 return Err(GzipError(format!(
                     "DEFLATE back-reference distance {distance} exceeds output length {}",
                     out.len()
-                )));
-            }
-            if out
-                .len()
-                .checked_add(length)
-                .is_none_or(|tot| tot > max_output_bytes)
-            {
-                return Err(GzipError(format!(
-                    "gzip decompressed output exceeded limit {max_output_bytes}"
                 )));
             }
             for _ in 0..length {
@@ -655,27 +612,21 @@ mod tests {
                 .to_le_bytes(),
         );
 
-        assert_eq!(
-            decode_gzip(&stored_member, 1024).expect("stored member"),
-            payload
-        );
+        assert_eq!(decode_gzip(&stored_member).expect("stored member"), payload);
 
         // Concatenated two-member gzip stream
         let mut two = stored_member.clone();
         two.extend_from_slice(&stored_member);
         assert_eq!(
-            decode_gzip(&two, 1024).expect("two members"),
+            decode_gzip(&two).expect("two members"),
             b"hello semarbhello semarb"
         );
-
-        // Output bomb cap rejected
-        assert!(decode_gzip(&stored_member, 4).is_err());
 
         // Corrupted CRC rejected
         let mut bad_crc = stored_member.clone();
         let last = bad_crc.len() - 5;
         bad_crc[last] ^= 0xff;
-        assert!(decode_gzip(&bad_crc, 1024).is_err());
+        assert!(decode_gzip(&bad_crc).is_err());
     }
 
     #[test]
@@ -688,19 +639,21 @@ mod tests {
         raw_deflate.extend_from_slice(&nlen_u16.to_le_bytes());
         raw_deflate.extend_from_slice(payload);
 
-        assert_eq!(
-            decode_deflate(&raw_deflate, 1024).expect("raw deflate"),
-            payload
-        );
+        // A raw DEFLATE stream is not of the `deflate` coding, which is the zlib format.
+        assert!(decode_deflate(&raw_deflate).is_err());
 
         let mut zlib = vec![0x78, 0x01];
         zlib.extend_from_slice(&raw_deflate);
         zlib.extend_from_slice(&adler32(payload).to_be_bytes());
-        assert_eq!(decode_deflate(&zlib, 1024).expect("zlib deflate"), payload);
+        assert_eq!(decode_deflate(&zlib).expect("zlib deflate"), payload);
 
         let mut bad_zlib = zlib.clone();
         let idx = bad_zlib.len() - 1;
         bad_zlib[idx] ^= 0xff;
-        assert!(decode_deflate(&bad_zlib, 1024).is_err());
+        assert!(decode_deflate(&bad_zlib).is_err());
+
+        let mut trailing = zlib.clone();
+        trailing.push(0);
+        assert!(decode_deflate(&trailing).is_err());
     }
 }

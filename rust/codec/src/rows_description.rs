@@ -272,6 +272,13 @@ impl LoadedCatalog {
             c.flow_kind == "received" && c.origin.as_deref() == Some(origin) && c.channel == channel
         })
     }
+
+    /// The description of what the desk sends an origin on a channel: its acts.
+    pub fn sent_channel(&self, origin: &str, channel: &str) -> Option<&ChannelMeta> {
+        self.channels.iter().find(|c| {
+            c.flow_kind == "sent" && c.origin.as_deref() == Some(origin) && c.channel == channel
+        })
+    }
 }
 
 // --- Group scope counting & label resolution -----------------------------------------------------

@@ -1,141 +1,47 @@
-//! HTTP/1.1 (RFC 9112) over TLS.
+//! HTTP/1.1 (RFC 9112), over TLS.
 //!
-//! # Capture boundary and frame kinds
+//! One connection carries one exchange at a time: a request the desk sent, then the response
+//! that answers it. Its frames are those of [`codec::transport::http1`].
 //!
-//! Transport name: [`TRANSPORT`] (`"HTTP/1.1 (RFC 9112), over TLS"`).
-//! One connection carries one HTTP/1.1 exchange at a time (sequential keep-alive or close).
-//! Every unit is stamped at completion and handed to [`tape::receipt::Stream`] before returning
-//! to the caller:
-//!
-//! - `0` ([`KIND_ADDRESSES`], `Received`): [`crate::encoding::Endpoints`] local & peer socket addrs.
-//! - `1` ([`KIND_PEER_VERIFICATION`], `Received`): [`crate::encoding::PeerVerification`] (recorded
-//!   on both verified handshakes and verification failures).
-//! - `2` ([`KIND_REQUEST`], `Sent`): authorized HTTP/1.1 request head + body (credentials replaced
-//!   by their [`crate::auth::RedactedCredential::authorized_marker`]; real credentials cross only
-//!   to the socket).
-//! - `3` ([`KIND_RESPONSE_HEAD`], `Received`): raw response status line and headers up to
-//!   `\r\n\r\n` with sensitive response headers (`Set-Cookie`, `Authorization`,
-//!   `Proxy-Authenticate`) redacted.
-//! - `4` ([`KIND_BODY_PART`], `Received`): one delivered body part (chunk payload or read slice).
-//! - `5` ([`KIND_BODY_END`], `Received`): [`BodyEnd`] encoding how the body ended (`StatedLength`,
-//!   `FinalChunk`, `ConnectionClose`, or `NoBody`). `ConnectionClose` explicitly establishes NO
-//!   completeness per RFC 9112 §6.3.
-//! - `6` ([`KIND_PARTIAL_OR_MALFORMED`], `Received`): [`crate::encoding::PartialUnit`] recording
-//!   the exact observed extent and reason when a response head, chunk, or fixed-length body is
-//!   truncated or malformed.
+//! - A request is prepared first ([`Connection::prepare`]): its bytes for the socket, and for the
+//!   tape with each credential as its marker. It enters the wire under a gate
+//!   ([`Connection::send`], on the path [`crate::gate`] states): its parts are stamped with the
+//!   reading the gate permitted it at, and its end with the reading after the write returned.
+//! - The response's head is handed to the tape line by line as its lines arrive, each credential's
+//!   value as its marker, then the head's end. An interim (1xx) response is a head alone, and the
+//!   final response follows it.
+//! - The body is handed over as it arrives, as its framing gives it (RFC 9112 section 6.3): a
+//!   chunk's payload, or a slice of a body framed by its length or by the connection's close,
+//!   then the body's end. Nothing is decoded here and no body is too large: [`codec::framing`]
+//!   reads the exchange whole at the body's end.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::net::TcpStream;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use codec::http1::{body_framing, response_head, BodyFraming, ACCEPTED_CODINGS};
+use codec::transport::http1::{
+    ADDRESSES, BODY_END, BODY_PART, PARTIAL_OR_MALFORMED, PEER_VERIFICATION, REQUEST_END,
+    REQUEST_PART, RESPONSE_HEAD_END, RESPONSE_HEAD_PART, TRANSPORT,
+};
+use codec::transport::{BodyEnd, Endpoints, PeerVerification};
 use rustls::{ClientConnection, StreamOwned};
-use tape::encoding::{put_varint, Fault, In};
-use tape::receipt::{Clock, Receipt, Shut, Stream};
-use tape::record::{Frame, Seq, Stamp, StreamId, Why};
+use tape::gate::Gate;
+use tape::receipt::{Clock, Receipt, Shut};
+use tape::record::{Seq, StreamId, Why};
 
-use crate::auth::{redact_response_head, Header};
-use crate::encoding::{Endpoints, PartialUnit, PeerVerification};
-use crate::gzip::{decode_deflate, decode_gzip};
-use crate::tls::{connect_tls, TrustStore};
+use crate::auth::{line_ending, Header, ResponseLines};
+use crate::buffer::Buffer;
+use crate::gate::{self, Sent, Unit, Write};
+use crate::head::{read_head, HeadFault, HeadKinds};
+use crate::recording::{Opening, Recording};
+use crate::tls::{connect_tls, Peer};
 
-pub const TRANSPORT: &str = "HTTP/1.1 (RFC 9112), over TLS";
-
-pub const KIND_ADDRESSES: u8 = 0;
-pub const KIND_PEER_VERIFICATION: u8 = 1;
-pub const KIND_REQUEST: u8 = 2;
-pub const KIND_RESPONSE_HEAD: u8 = 3;
-pub const KIND_BODY_PART: u8 = 4;
-pub const KIND_BODY_END: u8 = 5;
-pub const KIND_PARTIAL_OR_MALFORMED: u8 = 6;
-
-pub const DEFAULT_MAX_HEAD_BYTES: usize = 64 * 1024;
-pub const DEFAULT_MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
-const READ_SLICE_BYTES: usize = 64 * 1024;
-
-/// Configurable HTTP/1.1 framing safety limits (replaces silent compile-time constants).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FramingLimits {
-    pub max_head_bytes: usize,
-    pub max_chunk_line_bytes: usize,
-}
-
-impl Default for FramingLimits {
-    fn default() -> Self {
-        Self {
-            max_head_bytes: DEFAULT_MAX_HEAD_BYTES,
-            max_chunk_line_bytes: DEFAULT_MAX_CHUNK_LINE_BYTES,
-        }
-    }
-}
-
-/// How an HTTP/1.1 response body ended (RFC 9112 §6.3).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BodyEnd {
-    /// Exact `Content-Length` bytes received.
-    StatedLength(u64),
-    /// Terminal `0\r\n` chunk and final CRLF (plus any trailer block) received.
-    FinalChunk { total_bytes: u64, trailers: Vec<u8> },
-    /// Delimited only by TCP/TLS EOF — establishes NO completeness on its own.
-    ConnectionClose { total_bytes: u64 },
-    /// Response carries no body by rule (`HEAD`, `1xx`, `204`, `304`).
-    NoBody,
-}
-
-impl BodyEnd {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        match self {
-            BodyEnd::StatedLength(len) => {
-                out.push(0);
-                put_varint(&mut out, *len);
-            }
-            BodyEnd::FinalChunk {
-                total_bytes,
-                trailers,
-            } => {
-                out.push(1);
-                put_varint(&mut out, *total_bytes);
-                let tlen = u64::try_from(trailers.len()).expect("trailer len fits u64");
-                put_varint(&mut out, tlen);
-                out.extend_from_slice(trailers);
-            }
-            BodyEnd::ConnectionClose { total_bytes } => {
-                out.push(2);
-                put_varint(&mut out, *total_bytes);
-            }
-            BodyEnd::NoBody => out.push(3),
-        }
-        out
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, Fault> {
-        let mut input = In { bytes };
-        let value = match input.byte()? {
-            0 => BodyEnd::StatedLength(input.varint()?),
-            1 => {
-                let total_bytes = input.varint()?;
-                let tlen = usize::try_from(input.varint()?).map_err(|_| Fault::Short)?;
-                let trailers = input.take(tlen)?.to_vec();
-                BodyEnd::FinalChunk {
-                    total_bytes,
-                    trailers,
-                }
-            }
-            2 => BodyEnd::ConnectionClose {
-                total_bytes: input.varint()?,
-            },
-            3 => BodyEnd::NoBody,
-            other => return Err(Fault::Tag(other)),
-        };
-        input.end()?;
-        Ok(value)
-    }
-}
-
-/// One HTTP/1.1 request to execute on an open connection.
+/// An HTTP/1.1 request: its method, its target, its header fields and its body. The transport
+/// states `Host`, `Accept-Encoding` and `Content-Length` itself.
 #[derive(Debug, Clone)]
 pub struct Request {
     pub method: String,
@@ -144,89 +50,58 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
-/// Move-consumed authorization witness for HTTP/1.1 write paths.
-///
-/// Downstream LCF kernels (e.g. `exact::MaySend` + typed `codec` encoders) implement this trait
-/// on a single-use, non-`Clone` witness type so wire request bytes are produced strictly from an
-/// authorized token evaluated AFTER the TLS connection is warm and microseconds BEFORE `write_all`.
-pub trait AuthorizedRequest {
-    type Rejection: Into<String>;
-
-    /// Consume the authorization token at the exact pre-write host clock `Stamp` and materialize
-    /// the concrete [`Request`] to transmit. Returning `Err` refuses cleanly before any bytes
-    /// touch the socket while keeping the warm connection reusable.
-    fn materialize_at(self, gate_at: Stamp) -> Result<Request, Self::Rejection>;
+/// A request prepared for a connection: its method, and its bytes for the socket and for the
+/// tape, each credential as its marker on the tape.
+pub struct Prepared {
+    method: String,
+    wire: Vec<u8>,
+    tape: Vec<u8>,
 }
 
-/// How [`Connection`] handles HTTP `Content-Encoding` headers on returned response bodies.
-///
-/// Raw wire bytes are ALWAYS recorded verbatim on the tape via `KIND_BODY_PART` regardless of
-/// this policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContentDecodePolicy {
-    /// Decode built-in encodings (`identity`, `gzip`/`x-gzip`, `deflate`) and pass any other or
-    /// custom/non-RFC encodings through as raw wire bytes with `Content-Encoding` intact.
-    BuiltInOrRaw,
-    /// Decode built-in encodings (`identity`, `gzip`/`x-gzip`, `deflate`) and return
-    /// `Error::AfterWrite` if an unknown encoding is encountered.
-    BuiltInOnly,
-    /// Return raw wire body bytes untouched without applying any `Content-Encoding` decoder.
-    RawPassthrough,
-}
+/// The fields the transport states of every request, which a request does not state itself.
+const TRANSPORT_FIELDS: [&str; 4] = ["host", "accept-encoding", "content-length", "transfer-encoding"];
 
-/// Decoded HTTP/1.1 response returned to the caller after every unit has been recorded on tape.
+/// The methods that give an enclosed body a meaning (RFC 9110 sections 9.3.3 to 9.3.4, RFC
+/// 5789), whose requests state their length even when it is zero (RFC 9110 section 8.6).
+const METHODS_WITH_CONTENT: [&str; 3] = ["POST", "PUT", "PATCH"];
+
+/// The final response to a request, whole on the tape.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Response {
+pub struct Answer {
     pub status: u16,
-    pub reason: String,
-    pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
-    pub body_end: BodyEnd,
-    pub peer_requested_close: bool,
-    pub stream_id: Option<StreamId>,
-    pub sent_seq: Option<Seq>,
-    pub received_seq: Option<Seq>,
+    pub end: BodyEnd,
+    /// The record of the body's end: the exchange is whole there.
+    pub recorded: Seq,
+    /// Whether the connection can carry another exchange.
+    pub reusable: bool,
 }
 
 #[derive(Debug)]
 pub enum Error {
+    /// The tape takes nothing more.
     Tape(Shut),
+    /// The connection was not made, in the transport's words; its stream ended for it.
     Connect(String),
+    /// The request cannot be written as it is stated, in the transport's words.
+    Request(String),
+    /// No request is in flight on the connection, so no response is awaited.
+    NotAsked,
+    /// The transport observed a fault, which is on the tape at its extent; the stream ended for
+    /// it.
+    Fault(String),
+    /// The socket's mode could not be set.
     Io(io::Error),
-    Protocol(String),
-    ConnectionClosed,
-    /// Refused by the caller's pre-write hook AFTER TLS was warm and BEFORE any request bytes
-    /// touched the socket (connection remains reusable).
-    PreWriteRejected(String),
-    /// Socket I/O, framing, truncation, or decompression fault strictly AFTER the request entered
-    /// write handoff and was witnessed on tape at `(stream_id, sent_seq)`.
-    AfterWrite {
-        stream_id: StreamId,
-        sent_seq: Seq,
-        response_bytes_received: u64,
-        cause: String,
-    },
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Tape(shut) => write!(f, "tape shut: {shut}"),
-            Error::Connect(msg) => write!(f, "connect failed: {msg}"),
-            Error::Io(err) => write!(f, "io error: {err}"),
-            Error::Protocol(msg) => write!(f, "http/1.1 protocol fault: {msg}"),
-            Error::ConnectionClosed => write!(f, "http/1.1 connection is closed"),
-            Error::PreWriteRejected(msg) => write!(f, "http/1.1 pre-write gate rejected: {msg}"),
-            Error::AfterWrite {
-                stream_id,
-                sent_seq,
-                response_bytes_received,
-                cause,
-            } => write!(
-                f,
-                "http/1.1 fault after write entry (stream {}, sent_seq {}, resp_bytes={response_bytes_received}): {cause}",
-                stream_id.0 .0, sent_seq.0
-            ),
+            Error::Tape(shut) => write!(f, "the tape takes nothing more: {shut}"),
+            Error::Connect(message) => write!(f, "the connection was not made: {message}"),
+            Error::Request(message) => write!(f, "the request cannot be written: {message}"),
+            Error::NotAsked => write!(f, "no request is in flight"),
+            Error::Fault(message) => write!(f, "the exchange failed: {message}"),
+            Error::Io(error) => write!(f, "the socket: {error}"),
         }
     }
 }
@@ -234,106 +109,69 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl From<Shut> for Error {
-    fn from(value: Shut) -> Self {
-        Error::Tape(value)
+    fn from(shut: Shut) -> Self {
+        Error::Tape(shut)
     }
 }
 
-/// An open HTTP/1.1-over-TLS connection bound to its [`tape::receipt::Stream`].
+/// An HTTP/1.1 connection over TLS, and its stream on the tape.
 pub struct Connection {
     tls: StreamOwned<ClientConnection, TcpStream>,
-    stream: Option<Stream>,
-    clock: Clock,
-    host_header: String,
-    buf: Vec<u8>,
-    pos: usize,
-    reusable: bool,
+    recording: Recording,
+    buffer: Buffer,
+    host: String,
+    /// The method of the request whose response is still to be read.
+    asked: Option<String>,
     endpoints: Endpoints,
     peer_verification: PeerVerification,
-    limits: FramingLimits,
-    last_sent_seq: Option<Seq>,
-    last_received_seq: Option<Seq>,
 }
 
 impl Connection {
-    /// Open a new HTTP/1.1-over-TLS connection, recording its stream opening, socket addresses,
-    /// and TLS peer verification (even if TLS verification fails).
-    #[allow(clippy::too_many_arguments)]
+    /// Open a stream and connect to the peer, recording the connection's addresses and the peer's
+    /// verification (a failed one included).
     pub fn connect(
         receipt: &Receipt,
-        origin: &str,
-        channel: &str,
-        endpoint_label: &str,
-        connect_addr: &str,
-        server_name: &str,
-        host_header: &str,
-        trust: &TrustStore,
-        connect_timeout: Duration,
+        opening: &Opening<'_>,
+        peer: &Peer<'_>,
+        host: &str,
         io_timeout: Option<Duration>,
         clock: Clock,
     ) -> Result<Self, Error> {
-        let open_at = clock();
-        let stream = receipt.open(origin, channel, TRANSPORT, endpoint_label, open_at)?;
-        match connect_tls(connect_addr, server_name, trust, connect_timeout) {
-            Ok(conn) => {
-                let addr_at = clock();
-                stream.received(
-                    Frame {
-                        kind: KIND_ADDRESSES,
-                        bytes: conn.endpoints.encode(),
-                    },
-                    addr_at,
-                )?;
-                let peer_at = clock();
-                stream.received(
-                    Frame {
-                        kind: KIND_PEER_VERIFICATION,
-                        bytes: conn.peer_verification.encode(),
-                    },
-                    peer_at,
-                )?;
-                if let Some(dur) = io_timeout {
-                    let _ = conn.stream.sock.set_read_timeout(Some(dur));
-                    let _ = conn.stream.sock.set_write_timeout(Some(dur));
+        let mut recording = Recording::open(receipt, opening, TRANSPORT, clock)?;
+        let tls = match connect_tls(peer) {
+            Ok(tls) => tls,
+            Err(failed) => {
+                if let Some(endpoints) = &failed.endpoints {
+                    recording.received_now(ADDRESSES, endpoints.encode())?;
                 }
-                Ok(Self {
-                    tls: conn.stream,
-                    stream: Some(stream),
-                    clock,
-                    host_header: host_header.to_owned(),
-                    buf: Vec::with_capacity(16 * 1024),
-                    pos: 0,
-                    reusable: true,
-                    endpoints: conn.endpoints,
-                    peer_verification: conn.peer_verification,
-                    limits: FramingLimits::default(),
-                    last_sent_seq: None,
-                    last_received_seq: None,
-                })
+                if let Some(verification) = &failed.peer_verification {
+                    recording.received_now(PEER_VERIFICATION, verification.encode())?;
+                }
+                recording.end(Why::Failed(failed.message.clone()))?;
+                return Err(Error::Connect(failed.message));
             }
-            Err(err) => {
-                if let Some(endpoints) = err.endpoints {
-                    let _ = stream.received(
-                        Frame {
-                            kind: KIND_ADDRESSES,
-                            bytes: endpoints.encode(),
-                        },
-                        clock(),
-                    );
-                }
-                if let Some(peer) = err.peer_verification {
-                    let _ = stream.received(
-                        Frame {
-                            kind: KIND_PEER_VERIFICATION,
-                            bytes: peer.encode(),
-                        },
-                        clock(),
-                    );
-                }
-                let _ = stream.end(Why::Failed(err.message.clone()), clock());
-                Err(Error::Connect(err.message))
-            }
+        };
+        recording.received_now(ADDRESSES, tls.endpoints.encode())?;
+        recording.received_now(PEER_VERIFICATION, tls.peer_verification.encode())?;
+        let timeouts = tls
+            .stream
+            .sock
+            .set_read_timeout(io_timeout)
+            .and_then(|()| tls.stream.sock.set_write_timeout(io_timeout));
+        if let Err(error) = timeouts {
+            let reason = format!("setting the socket's timeouts: {error}");
+            recording.end(Why::Failed(reason.clone()))?;
+            return Err(Error::Connect(reason));
         }
+        Ok(Self {
+            tls: tls.stream,
+            recording,
+            buffer: Buffer::default(),
+            host: host.to_owned(),
+            asked: None,
+            endpoints: tls.endpoints,
+            peer_verification: tls.peer_verification,
+        })
     }
 
     pub fn endpoints(&self) -> &Endpoints {
@@ -344,963 +182,387 @@ impl Connection {
         &self.peer_verification
     }
 
-    /// Override framing safety limits on this connection.
-    pub fn set_limits(&mut self, limits: FramingLimits) {
-        self.limits = limits;
+    /// The connection's stream on the tape, while it is open.
+    pub fn stream(&self) -> Option<StreamId> {
+        self.recording.name()
     }
 
-    /// Update read/write I/O timeout on the underlying socket (applied per pooled request).
-    pub fn set_io_timeout(&self, io_timeout: Option<Duration>) -> io::Result<()> {
-        self.tls.sock.set_read_timeout(io_timeout)?;
-        self.tls.sock.set_write_timeout(io_timeout)
-    }
-
+    /// Whether the connection can carry another exchange: its stream is open and no response is
+    /// awaited on it.
     pub fn is_reusable(&self) -> bool {
-        self.reusable && self.stream.is_some()
+        self.recording.is_open() && self.asked.is_none()
     }
 
-    /// Non-blocking liveness probe on an idle keep-alive socket before consuming a single-use
-    /// write authorization witness. Returns `true` strictly when the underlying TCP socket is
-    /// open and quiescent (`WouldBlock`), returning `false` on peer FIN (`Ok(0)`), unexpected
-    /// unsolicited bytes/TLS close_notify alerts (`Ok(n)`), or socket errors.
-    pub fn probe_alive(&self) -> bool {
-        if !self.is_reusable() || !self.available().is_empty() {
-            return false;
+    /// Prepare a request for this connection: its request line, `Host`, the request's fields,
+    /// the content codings the reader decodes, its length where it has a body or its method gives
+    /// one meaning, then its body.
+    pub fn prepare(&self, request: &Request) -> Result<Prepared, Error> {
+        for header in &request.headers {
+            if TRANSPORT_FIELDS
+                .iter()
+                .any(|field| header.name.eq_ignore_ascii_case(field))
+            {
+                return Err(Error::Request(format!(
+                    "the transport states {:?} itself",
+                    header.name
+                )));
+            }
         }
-        let sock = &self.tls.sock;
-        if sock.set_nonblocking(true).is_err() {
-            return false;
+        let mut wire = Vec::new();
+        let mut tape = Vec::new();
+        let mut both = |line: &str| {
+            wire.extend_from_slice(line.as_bytes());
+            tape.extend_from_slice(line.as_bytes());
+        };
+        both(&format!("{} {} HTTP/1.1\r\n", request.method, request.target));
+        both(&format!("Host: {}\r\n", self.host));
+        for header in &request.headers {
+            wire.extend_from_slice(format!("{}: {}\r\n", header.name, header.wire_value()).as_bytes());
+            tape.extend_from_slice(format!("{}: {}\r\n", header.name, header.tape_value()).as_bytes());
         }
-        let mut byte = [0u8; 1];
-        let alive = match sock.peek(&mut byte) {
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => true,
-            Ok(_) | Err(_) => false,
+        let mut both = |line: &str| {
+            wire.extend_from_slice(line.as_bytes());
+            tape.extend_from_slice(line.as_bytes());
         };
-        if sock.set_nonblocking(false).is_err() {
-            return false;
+        both(&format!("Accept-Encoding: {ACCEPTED_CODINGS}\r\n"));
+        let states_length = !request.body.is_empty()
+            || METHODS_WITH_CONTENT
+                .iter()
+                .any(|method| request.method == *method);
+        if states_length {
+            both(&format!("Content-Length: {}\r\n", request.body.len()));
         }
-        alive
-    }
-
-    pub fn stream_id(&self) -> Option<StreamId> {
-        self.stream.as_ref().map(Stream::name)
-    }
-
-    pub fn last_sent_seq(&self) -> Option<Seq> {
-        self.last_sent_seq
-    }
-
-    pub fn last_received_seq(&self) -> Option<Seq> {
-        self.last_received_seq
-    }
-
-    /// Perform one HTTP/1.1 exchange consuming a single-use [`AuthorizedRequest`] witness right
-    /// before socket `write_all`, under an explicit [`ContentDecodePolicy`].
-    ///
-    /// This is the sole outbound transmission method on [`Connection`]: every HTTP request must
-    /// pass through a move-consumed [`AuthorizedRequest`] witness evaluated AFTER TLS is warm.
-    pub fn exchange_authorized<A>(
-        &mut self,
-        auth: A,
-        max_body_bytes: usize,
-        decode_policy: ContentDecodePolicy,
-    ) -> Result<Response, Error>
-    where
-        A: AuthorizedRequest,
-    {
-        if !self.reusable {
-            return Err(Error::ConnectionClosed);
-        }
-        let Some(stream_id) = self.stream_id() else {
-            return Err(Error::ConnectionClosed);
-        };
-
-        // Consume the authorization witness at the exact pre-write host clock right before bytes
-        // touch the warm TLS socket.
-        let gate_at = (self.clock)();
-        let req = match auth.materialize_at(gate_at) {
-            Ok(req) => req,
-            Err(rejection) => return Err(Error::PreWriteRejected(rejection.into())),
-        };
-        let (wire_bytes, tape_bytes) = build_request_bytes(&self.host_header, &req);
-
-        // Record `KIND_REQUEST` immediately on write entry so any indeterminate socket fault
-        // carries a witnessed `(stream_id, sent_seq)` on the tape.
-        let write_entry_at = (self.clock)();
-        let sent_seq = self
-            .record_sent(KIND_REQUEST, tape_bytes, write_entry_at)?
-            .expect("stream was verified open");
-
-        let write_res = self
-            .tls
-            .write_all(&wire_bytes)
-            .and_then(|()| self.tls.flush());
-        if let Err(err) = write_res {
-            self.reusable = false;
-            self.finish_stream(Why::Failed(format!("http write: {err}")))?;
-            return Err(Error::AfterWrite {
-                stream_id,
-                sent_seq,
-                response_bytes_received: 0,
-                cause: format!("http write: {err}"),
-            });
-        }
-
-        // Read response head up to `\r\n\r\n`.
-        let head_raw = match self.read_head_bytes() {
-            Ok(bytes) => bytes,
-            Err(HeadError::MalformedOrTruncated { reason, observed }) => {
-                let obs_len = u64::try_from(observed.len()).expect("usize fits u64");
-                self.reusable = false;
-                self.record_partial(&reason, observed)?;
-                self.finish_stream(Why::Failed(reason.clone()))?;
-                return Err(Error::AfterWrite {
-                    stream_id,
-                    sent_seq,
-                    response_bytes_received: obs_len,
-                    cause: reason,
-                });
-            }
-            Err(HeadError::Io { err, observed }) => {
-                let obs_len = u64::try_from(observed.len()).expect("usize fits u64");
-                self.reusable = false;
-                if !observed.is_empty() {
-                    self.record_partial(&format!("io during response head: {err}"), observed)?;
-                }
-                self.finish_stream(Why::Failed(format!("http head io: {err}")))?;
-                return Err(Error::AfterWrite {
-                    stream_id,
-                    sent_seq,
-                    response_bytes_received: obs_len,
-                    cause: format!("http head io: {err}"),
-                });
-            }
-        };
-
-        let head_len = u64::try_from(head_raw.len()).expect("usize fits u64");
-        let head_at = (self.clock)();
-        let redacted_head = redact_response_head(&head_raw);
-        self.record_received(KIND_RESPONSE_HEAD, redacted_head, head_at)?;
-
-        let parsed = match parse_response_head(&head_raw) {
-            Ok(head) => head,
-            Err(reason) => {
-                self.reusable = false;
-                self.record_partial(&reason, head_raw)?;
-                self.finish_stream(Why::Failed(reason.clone()))?;
-                return Err(Error::AfterWrite {
-                    stream_id,
-                    sent_seq,
-                    response_bytes_received: head_len,
-                    cause: reason,
-                });
-            }
-        };
-
-        let framing = match select_framing(&req.method, parsed.status, &parsed.headers) {
-            Ok(framing) => framing,
-            Err(reason) => {
-                self.reusable = false;
-                self.record_partial(&reason, Vec::new())?;
-                self.finish_stream(Why::Failed(reason.clone()))?;
-                return Err(Error::AfterWrite {
-                    stream_id,
-                    sent_seq,
-                    response_bytes_received: head_len,
-                    cause: reason,
-                });
-            }
-        };
-
-        let mut body = Vec::new();
-        let body_end = match framing {
-            Framing::NoBody => BodyEnd::NoBody,
-            Framing::ContentLength(expected) => {
-                if expected > u64::try_from(max_body_bytes).expect("usize fits u64") {
-                    let reason = format!(
-                        "content-length {expected} exceeds max_body_bytes {max_body_bytes}"
-                    );
-                    self.reusable = false;
-                    self.record_partial(&reason, Vec::new())?;
-                    self.finish_stream(Why::Failed(reason.clone()))?;
-                    return Err(Error::AfterWrite {
-                        stream_id,
-                        sent_seq,
-                        response_bytes_received: head_len,
-                        cause: reason,
-                    });
-                }
-                match self.read_exact_body(expected, &mut body) {
-                    Ok(()) => BodyEnd::StatedLength(expected),
-                    Err(BodyReadError::Truncated { reason, observed }) => {
-                        let resp_bytes = head_len
-                            + u64::try_from(body.len()).expect("usize fits u64")
-                            + u64::try_from(observed.len()).expect("usize fits u64");
-                        self.reusable = false;
-                        self.record_partial(&reason, observed)?;
-                        self.finish_stream(Why::Failed(reason.clone()))?;
-                        return Err(Error::AfterWrite {
-                            stream_id,
-                            sent_seq,
-                            response_bytes_received: resp_bytes,
-                            cause: reason,
-                        });
-                    }
-                    Err(BodyReadError::Io { err, observed }) => {
-                        let resp_bytes = head_len
-                            + u64::try_from(body.len()).expect("usize fits u64")
-                            + u64::try_from(observed.len()).expect("usize fits u64");
-                        self.reusable = false;
-                        self.record_partial(&format!("io during fixed body: {err}"), observed)?;
-                        self.finish_stream(Why::Failed(format!("http body io: {err}")))?;
-                        return Err(Error::AfterWrite {
-                            stream_id,
-                            sent_seq,
-                            response_bytes_received: resp_bytes,
-                            cause: format!("http body io: {err}"),
-                        });
-                    }
-                    Err(BodyReadError::Tape(shut)) => {
-                        self.reusable = false;
-                        return Err(Error::Tape(shut));
-                    }
-                }
-            }
-            Framing::Chunked => match self.read_chunked_body(max_body_bytes, &mut body) {
-                Ok(trailers) => BodyEnd::FinalChunk {
-                    total_bytes: u64::try_from(body.len()).expect("body len fits u64"),
-                    trailers,
-                },
-                Err(BodyReadError::Truncated { reason, observed }) => {
-                    let resp_bytes = head_len
-                        + u64::try_from(body.len()).expect("usize fits u64")
-                        + u64::try_from(observed.len()).expect("usize fits u64");
-                    self.reusable = false;
-                    self.record_partial(&reason, observed)?;
-                    self.finish_stream(Why::Failed(reason.clone()))?;
-                    return Err(Error::AfterWrite {
-                        stream_id,
-                        sent_seq,
-                        response_bytes_received: resp_bytes,
-                        cause: reason,
-                    });
-                }
-                Err(BodyReadError::Io { err, observed }) => {
-                    let resp_bytes = head_len
-                        + u64::try_from(body.len()).expect("usize fits u64")
-                        + u64::try_from(observed.len()).expect("usize fits u64");
-                    self.reusable = false;
-                    self.record_partial(&format!("io during chunked body: {err}"), observed)?;
-                    self.finish_stream(Why::Failed(format!("http chunked io: {err}")))?;
-                    return Err(Error::AfterWrite {
-                        stream_id,
-                        sent_seq,
-                        response_bytes_received: resp_bytes,
-                        cause: format!("http chunked io: {err}"),
-                    });
-                }
-                Err(BodyReadError::Tape(shut)) => {
-                    self.reusable = false;
-                    return Err(Error::Tape(shut));
-                }
-            },
-            Framing::CloseDelimited => {
-                self.reusable = false;
-                match self.read_until_eof_body(max_body_bytes, &mut body) {
-                    Ok(()) => BodyEnd::ConnectionClose {
-                        total_bytes: u64::try_from(body.len()).expect("body len fits u64"),
-                    },
-                    Err(BodyReadError::Truncated { reason, observed }) => {
-                        let resp_bytes = head_len
-                            + u64::try_from(body.len()).expect("usize fits u64")
-                            + u64::try_from(observed.len()).expect("usize fits u64");
-                        self.record_partial(&reason, observed)?;
-                        self.finish_stream(Why::Failed(reason.clone()))?;
-                        return Err(Error::AfterWrite {
-                            stream_id,
-                            sent_seq,
-                            response_bytes_received: resp_bytes,
-                            cause: reason,
-                        });
-                    }
-                    Err(BodyReadError::Io { err, observed }) => {
-                        let resp_bytes = head_len
-                            + u64::try_from(body.len()).expect("usize fits u64")
-                            + u64::try_from(observed.len()).expect("usize fits u64");
-                        self.record_partial(
-                            &format!("io during close-delimited body: {err}"),
-                            observed,
-                        )?;
-                        self.finish_stream(Why::Failed(format!("http close body io: {err}")))?;
-                        return Err(Error::AfterWrite {
-                            stream_id,
-                            sent_seq,
-                            response_bytes_received: resp_bytes,
-                            cause: format!("http close body io: {err}"),
-                        });
-                    }
-                    Err(BodyReadError::Tape(shut)) => return Err(Error::Tape(shut)),
-                }
-            }
-        };
-
-        let raw_body_len = u64::try_from(body.len()).expect("usize fits u64");
-        let end_at = (self.clock)();
-        self.record_received(KIND_BODY_END, body_end.encode(), end_at)?;
-
-        let peer_requested_close = parsed.peer_requested_close || !self.reusable;
-        if peer_requested_close {
-            self.reusable = false;
-            self.finish_stream(Why::Origin)?;
-        }
-
-        // Apply explicit `ContentDecodePolicy` to the returned response body (raw wire bytes
-        // remain recorded verbatim on the tape via `KIND_BODY_PART`).
-        let final_body = match decode_policy {
-            ContentDecodePolicy::RawPassthrough => body,
-            ContentDecodePolicy::BuiltInOrRaw | ContentDecodePolicy::BuiltInOnly => {
-                match content_encoding_kind(&parsed.headers) {
-                    ContentEncoding::Identity => body,
-                    ContentEncoding::Gzip => {
-                        if body.is_empty() || matches!(body_end, BodyEnd::NoBody) {
-                            body
-                        } else {
-                            match decode_gzip(&body, max_body_bytes) {
-                                Ok(decoded) => decoded,
-                                Err(err) => {
-                                    return Err(Error::AfterWrite {
-                                        stream_id,
-                                        sent_seq,
-                                        response_bytes_received: head_len + raw_body_len,
-                                        cause: err.to_string(),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    ContentEncoding::Deflate => {
-                        if body.is_empty() || matches!(body_end, BodyEnd::NoBody) {
-                            body
-                        } else {
-                            match decode_deflate(&body, max_body_bytes) {
-                                Ok(decoded) => decoded,
-                                Err(err) => {
-                                    return Err(Error::AfterWrite {
-                                        stream_id,
-                                        sent_seq,
-                                        response_bytes_received: head_len + raw_body_len,
-                                        cause: err.to_string(),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    ContentEncoding::Other(tokens) => match decode_policy {
-                        ContentDecodePolicy::BuiltInOrRaw => body,
-                        ContentDecodePolicy::BuiltInOnly => {
-                            return Err(Error::AfterWrite {
-                                stream_id,
-                                sent_seq,
-                                response_bytes_received: head_len + raw_body_len,
-                                cause: format!("unsupported Content-Encoding: {tokens:?}"),
-                            });
-                        }
-                        ContentDecodePolicy::RawPassthrough => unreachable!("handled above"),
-                    },
-                }
-            }
-        };
-
-        Ok(Response {
-            status: parsed.status,
-            reason: parsed.reason,
-            headers: parsed.headers,
-            body: final_body,
-            body_end,
-            peer_requested_close,
-            stream_id: Some(stream_id),
-            sent_seq: Some(sent_seq),
-            received_seq: self.last_received_seq,
+        both("\r\n");
+        wire.extend_from_slice(&request.body);
+        tape.extend_from_slice(&request.body);
+        Ok(Prepared {
+            method: request.method.clone(),
+            wire,
+            tape,
         })
     }
 
-    /// Close the connection explicitly by desk rule.
-    pub fn close(mut self) -> Result<(), Shut> {
-        self.reusable = false;
-        self.finish_stream(Why::Desk)
-    }
-
-    fn record_sent(
-        &mut self,
-        kind: u8,
-        bytes: Vec<u8>,
-        at: tape::record::Stamp,
-    ) -> Result<Option<Seq>, Shut> {
-        if let Some(stream) = &self.stream {
-            let seq = stream.sent(Frame { kind, bytes }, at)?;
-            self.last_sent_seq = Some(seq);
-            return Ok(Some(seq));
+    /// Put a prepared request on the wire under the gate. Where the connection cannot carry it
+    /// (its stream has ended, or a response is still awaited), the right is withheld.
+    pub fn send<G: Gate>(&mut self, gate: G, prepared: Prepared) -> Sent<G::Permit, G::Withheld> {
+        if !self.recording.is_open() {
+            return Err(gate::unready(gate, "the connection's stream has ended"));
         }
-        Ok(None)
-    }
-
-    fn record_received(
-        &mut self,
-        kind: u8,
-        bytes: Vec<u8>,
-        at: tape::record::Stamp,
-    ) -> Result<(), Shut> {
-        if let Some(stream) = &self.stream {
-            let seq = stream.received(Frame { kind, bytes }, at)?;
-            self.last_received_seq = Some(seq);
+        if self.asked.is_some() {
+            return Err(gate::unready(
+                gate,
+                "the response to the request before is still to be read",
+            ));
         }
-        Ok(())
+        let Prepared { method, wire, tape } = prepared;
+        let tls = &mut self.tls;
+        let sent = gate::attempt(
+            gate,
+            &mut self.recording,
+            Unit {
+                part: REQUEST_PART,
+                end: REQUEST_END,
+                end_bytes: Vec::new(),
+            },
+            &tape,
+            || {
+                tls.write_all(&wire)?;
+                tls.flush()
+            },
+        );
+        if let Ok(attempted) = &sent {
+            match attempted.write {
+                Write::Whole { .. } => self.asked = Some(method),
+                Write::Failed { .. } => {}
+            }
+        }
+        sent
     }
 
-    fn record_partial(&mut self, reason: &str, observed: Vec<u8>) -> Result<(), Shut> {
-        let partial = PartialUnit {
-            reason: reason.to_owned(),
-            observed,
+    /// Read the response to the request in flight, handing the tape each of its frames as it
+    /// arrives: the final response, after any interim one.
+    pub fn receive(&mut self) -> Result<Answer, Error> {
+        let Some(method) = self.asked.take() else {
+            return Err(Error::NotAsked);
         };
-        self.record_received(KIND_PARTIAL_OR_MALFORMED, partial.encode(), (self.clock)())
+        let head = loop {
+            let raw = match read_head(
+                &mut self.tls,
+                &mut self.buffer,
+                &self.recording,
+                &HeadKinds {
+                    part: RESPONSE_HEAD_PART,
+                    end: RESPONSE_HEAD_END,
+                },
+            ) {
+                Ok(raw) => raw,
+                Err(HeadFault::Tape(shut)) => return Err(Error::Tape(shut)),
+                Err(HeadFault::Closed { observed }) => {
+                    return Err(self.fail(
+                        "the connection closed before the response's head ended".to_owned(),
+                        observed,
+                    ))
+                }
+                Err(HeadFault::Io { error, observed }) => {
+                    return Err(self.fail(format!("reading the response's head: {error}"), observed))
+                }
+            };
+            let head = match response_head(&raw) {
+                Ok(head) => head,
+                Err(refusal) => {
+                    return Err(self.fail(
+                        format!("the response's head is not of HTTP/1.1: {refusal}"),
+                        Vec::new(),
+                    ))
+                }
+            };
+            if head.status == 101 {
+                return Err(self.fail(
+                    "a 101 (Switching Protocols) answers no request this transport sends"
+                        .to_owned(),
+                    Vec::new(),
+                ));
+            }
+            if (100..200).contains(&head.status) {
+                continue;
+            }
+            break head;
+        };
+        let framing = match body_framing(&method, head.status, &head.headers) {
+            Ok(framing) => framing,
+            Err(refusal) => {
+                return Err(self.fail(
+                    format!("the response's body cannot be framed: {refusal}"),
+                    Vec::new(),
+                ))
+            }
+        };
+        let end = match framing {
+            BodyFraming::NoBody => BodyEnd::NoBody,
+            BodyFraming::Length(length) => {
+                self.read_body_bytes(length, "the body")?;
+                BodyEnd::StatedLength(length)
+            }
+            BodyFraming::Chunked => self.read_chunked()?,
+            BodyFraming::ToClose => self.read_to_close()?,
+        };
+        let recorded = self.recording.received_now(BODY_END, end.encode())?;
+        let closes = head.closes || framing == BodyFraming::ToClose;
+        if closes {
+            self.recording.end(Why::Origin)?;
+        }
+        Ok(Answer {
+            status: head.status,
+            end,
+            recorded,
+            reusable: !closes,
+        })
     }
 
-    fn finish_stream(&mut self, why: Why) -> Result<(), Shut> {
-        if let Some(stream) = self.stream.take() {
-            stream.end(why, (self.clock)())?;
+    /// Whether this idle connection is still open and quiet. One the origin closed, or on which
+    /// bytes arrived that answer no request, ends here.
+    pub fn probe(&mut self) -> Result<bool, Error> {
+        if !self.is_reusable() {
+            return Ok(false);
+        }
+        if !self.buffer.is_empty() {
+            let observed = self.buffer.take_all();
+            return self.unsolicited(observed);
+        }
+        self.tls.sock.set_nonblocking(true).map_err(Error::Io)?;
+        let read = self.buffer.fill(&mut self.tls);
+        self.tls.sock.set_nonblocking(false).map_err(Error::Io)?;
+        match read {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(true),
+            Ok(0) => {
+                self.recording.end(Why::Origin)?;
+                Ok(false)
+            }
+            Ok(_) => {
+                let observed = self.buffer.take_all();
+                self.unsolicited(observed)
+            }
+            Err(error) => match self.fail(format!("probing the idle connection: {error}"), Vec::new()) {
+                Error::Tape(shut) => Err(Error::Tape(shut)),
+                Error::Fault(_)
+                | Error::Connect(_)
+                | Error::Request(_)
+                | Error::NotAsked
+                | Error::Io(_) => Ok(false),
+            },
+        }
+    }
+
+    fn unsolicited(&mut self, observed: Vec<u8>) -> Result<bool, Error> {
+        match self.fail(
+            "bytes arrived on the idle connection that answer no request".to_owned(),
+            observed,
+        ) {
+            Error::Tape(shut) => Err(Error::Tape(shut)),
+            Error::Fault(_) | Error::Connect(_) | Error::Request(_) | Error::NotAsked | Error::Io(_) => {
+                Ok(false)
+            }
+        }
+    }
+
+    /// End the connection by the desk's rule.
+    pub fn close(mut self) -> Result<(), Shut> {
+        if self.recording.is_open() {
+            self.recording.end(Why::Desk)?;
         }
         Ok(())
     }
 
-    fn available(&self) -> &[u8] {
-        &self.buf[self.pos..]
+    /// A fault, recorded at its extent, and the stream's end for it.
+    fn fail(&mut self, reason: String, observed: Vec<u8>) -> Error {
+        self.asked = None;
+        if let Err(shut) = self.recording.fault(PARTIAL_OR_MALFORMED, &reason, observed) {
+            return Error::Tape(shut);
+        }
+        if let Err(shut) = self.recording.end(Why::Failed(reason.clone())) {
+            return Error::Tape(shut);
+        }
+        Error::Fault(reason)
     }
 
-    fn consume(&mut self, n: usize) {
-        self.pos += n;
-        if self.pos == self.buf.len() {
-            self.buf.clear();
-            self.pos = 0;
-        } else if self.pos >= 64 * 1024 {
-            self.buf.drain(..self.pos);
-            self.pos = 0;
+    /// Wait until bytes are available; `what` names what is being read, for a fault.
+    fn await_bytes(&mut self, what: &str) -> Result<(), Error> {
+        if !self.buffer.is_empty() {
+            return Ok(());
+        }
+        match self.buffer.fill(&mut self.tls) {
+            Ok(0) => Err(self.fail(format!("the connection closed within {what}"), Vec::new())),
+            Ok(_) => Ok(()),
+            Err(error) => Err(self.fail(format!("reading {what}: {error}"), Vec::new())),
         }
     }
 
-    fn fill_more(&mut self) -> io::Result<usize> {
-        let mut tmp = [0u8; 16 * 1024];
-        loop {
-            match self.tls.read(&mut tmp) {
-                Ok(n) => {
-                    if n > 0 {
-                        self.buf.extend_from_slice(&tmp[..n]);
-                    }
-                    return Ok(n);
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
-            }
-        }
-    }
-
-    fn read_head_bytes(&mut self) -> Result<Vec<u8>, HeadError> {
-        loop {
-            if let Some(end_idx) = find_header_end(self.available()) {
-                let head = self.available()[..end_idx].to_vec();
-                self.consume(end_idx);
-                return Ok(head);
-            }
-            if self.available().len() > self.limits.max_head_bytes {
-                let observed = self.available().to_vec();
-                self.consume(observed.len());
-                return Err(HeadError::MalformedOrTruncated {
-                    reason: format!(
-                        "response head exceeded {} bytes",
-                        self.limits.max_head_bytes
-                    ),
-                    observed,
-                });
-            }
-            match self.fill_more() {
-                Ok(0) => {
-                    let observed = self.available().to_vec();
-                    self.consume(observed.len());
-                    return Err(HeadError::MalformedOrTruncated {
-                        reason: "eof before end of response headers".to_owned(),
-                        observed,
-                    });
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    let observed = self.available().to_vec();
-                    self.consume(observed.len());
-                    return Err(HeadError::Io { err, observed });
-                }
-            }
-        }
-    }
-
-    fn read_exact_body(&mut self, expected: u64, body: &mut Vec<u8>) -> Result<(), BodyReadError> {
-        let mut remaining = expected;
+    /// Hand over `length` bytes of the body as they arrive.
+    fn read_body_bytes(&mut self, length: u64, what: &str) -> Result<(), Error> {
+        let mut remaining = length;
         while remaining > 0 {
-            if self.available().is_empty() {
-                match self.fill_more() {
-                    Ok(0) => {
-                        return Err(BodyReadError::Truncated {
-                            reason: format!(
-                                "eof with {remaining} of {expected} content-length bytes remaining"
-                            ),
-                            observed: Vec::new(),
-                        });
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        return Err(BodyReadError::Io {
-                            err,
-                            observed: Vec::new(),
-                        });
-                    }
-                }
-            }
-            let avail_u64 = u64::try_from(self.available().len()).expect("usize fits u64");
-            let take = usize::try_from(
-                remaining
-                    .min(avail_u64)
-                    .min(u64::try_from(READ_SLICE_BYTES).expect("const fits u64")),
-            )
-            .expect("clamped take fits usize");
-            let part = self.available()[..take].to_vec();
-            self.consume(take);
-            let at = (self.clock)();
-            self.record_received(KIND_BODY_PART, part.clone(), at)
-                .map_err(BodyReadError::Tape)?;
-            body.extend_from_slice(&part);
-            remaining -= u64::try_from(take).expect("usize fits u64");
+            self.await_bytes(what)?;
+            let available = u64::try_from(self.buffer.available().len()).expect("a length fits 64 bits");
+            let count = usize::try_from(remaining.min(available)).expect("no more than is in memory");
+            let part = self.buffer.take(count);
+            self.recording.received_now(BODY_PART, part)?;
+            remaining -= u64::try_from(count).expect("a length fits 64 bits");
         }
         Ok(())
     }
 
-    fn read_chunked_body(
-        &mut self,
-        max_body_bytes: usize,
-        body: &mut Vec<u8>,
-    ) -> Result<Vec<u8>, BodyReadError> {
+    /// One line, through its ending, held whole: a chunk's size line, or a trailer field.
+    fn read_line(&mut self, what: &str) -> Result<Vec<u8>, Error> {
         loop {
-            let line = self.read_crlf_line(self.limits.max_chunk_line_bytes, "chunk size line")?;
-            let size_hex = match line.split(|b| *b == b';').next() {
-                Some(part) => part,
-                None => &line[..],
-            };
-            let size_str = match std::str::from_utf8(size_hex) {
-                Ok(s) => s.trim(),
-                Err(_) => {
-                    return Err(BodyReadError::Truncated {
-                        reason: "non-utf8 chunk size line".to_owned(),
-                        observed: line,
-                    });
-                }
-            };
-            let chunk_len = match usize::from_str_radix(size_str, 16) {
-                Ok(n) => n,
-                Err(_) => {
-                    return Err(BodyReadError::Truncated {
-                        reason: format!("invalid hex chunk size {size_str:?}"),
-                        observed: line,
-                    });
-                }
-            };
-            if chunk_len == 0 {
-                // Read optional trailer headers terminated by an empty CRLF line.
-                let mut trailers = Vec::new();
-                loop {
-                    let tline = self
-                        .read_crlf_line(self.limits.max_chunk_line_bytes, "chunk trailer line")?;
-                    if tline.is_empty() {
-                        return Ok(trailers);
-                    }
-                    trailers.extend_from_slice(&tline);
-                    trailers.extend_from_slice(b"\r\n");
-                    if trailers.len() > self.limits.max_head_bytes {
-                        return Err(BodyReadError::Truncated {
-                            reason: "chunk trailers exceeded limit".to_owned(),
-                            observed: trailers,
-                        });
-                    }
-                }
+            if let Some(at) = self.buffer.available().iter().position(|byte| *byte == b'\n') {
+                return Ok(self.buffer.take(at + 1));
             }
-            if body
-                .len()
-                .checked_add(chunk_len)
-                .is_none_or(|tot| tot > max_body_bytes)
-            {
-                return Err(BodyReadError::Truncated {
-                    reason: format!("chunked body exceeded max_body_bytes {max_body_bytes}"),
-                    observed: line,
-                });
-            }
-            let chunk_bytes = self.read_exact_raw(chunk_len, "chunk payload")?;
-            let crlf = self.read_exact_raw(2, "chunk trailing crlf")?;
-            if crlf != b"\r\n" {
-                let mut obs = chunk_bytes;
-                obs.extend_from_slice(&crlf);
-                return Err(BodyReadError::Truncated {
-                    reason: "chunk payload not followed by CRLF".to_owned(),
-                    observed: obs,
-                });
-            }
-            let at = (self.clock)();
-            self.record_received(KIND_BODY_PART, chunk_bytes.clone(), at)
-                .map_err(BodyReadError::Tape)?;
-            body.extend_from_slice(&chunk_bytes);
-        }
-    }
-
-    fn read_until_eof_body(
-        &mut self,
-        max_body_bytes: usize,
-        body: &mut Vec<u8>,
-    ) -> Result<(), BodyReadError> {
-        loop {
-            if self.available().is_empty() {
-                match self.fill_more() {
-                    Ok(0) => return Ok(()),
-                    Ok(_) => {}
-                    Err(err) => {
-                        return Err(BodyReadError::Io {
-                            err,
-                            observed: Vec::new(),
-                        });
-                    }
-                }
-            }
-            let take = self.available().len().min(READ_SLICE_BYTES);
-            if body
-                .len()
-                .checked_add(take)
-                .is_none_or(|tot| tot > max_body_bytes)
-            {
-                let obs = self.available()[..take].to_vec();
-                self.consume(take);
-                return Err(BodyReadError::Truncated {
-                    reason: format!(
-                        "close-delimited body exceeded max_body_bytes {max_body_bytes}"
-                    ),
-                    observed: obs,
-                });
-            }
-            let part = self.available()[..take].to_vec();
-            self.consume(take);
-            let at = (self.clock)();
-            self.record_received(KIND_BODY_PART, part.clone(), at)
-                .map_err(BodyReadError::Tape)?;
-            body.extend_from_slice(&part);
-        }
-    }
-
-    fn read_crlf_line(&mut self, max_len: usize, label: &str) -> Result<Vec<u8>, BodyReadError> {
-        loop {
-            let avail = self.available();
-            let mut i = 0usize;
-            while i + 1 < avail.len() {
-                if avail[i] == b'\r' && avail[i + 1] == b'\n' {
-                    let line = avail[..i].to_vec();
-                    self.consume(i + 2);
-                    return Ok(line);
-                }
-                i += 1;
-            }
-            if avail.len() > max_len {
-                let observed = avail.to_vec();
-                self.consume(observed.len());
-                return Err(BodyReadError::Truncated {
-                    reason: format!("{label} exceeded {max_len} bytes"),
-                    observed,
-                });
-            }
-            match self.fill_more() {
+            match self.buffer.fill(&mut self.tls) {
                 Ok(0) => {
-                    let observed = self.available().to_vec();
-                    self.consume(observed.len());
-                    return Err(BodyReadError::Truncated {
-                        reason: format!("eof while reading {label}"),
-                        observed,
-                    });
+                    let observed = self.buffer.take_all();
+                    return Err(self.fail(format!("the connection closed within {what}"), observed));
                 }
                 Ok(_) => {}
-                Err(err) => {
-                    let observed = self.available().to_vec();
-                    self.consume(observed.len());
-                    return Err(BodyReadError::Io { err, observed });
+                Err(error) => {
+                    let observed = self.buffer.take_all();
+                    return Err(self.fail(format!("reading {what}: {error}"), observed));
                 }
             }
         }
     }
 
-    fn read_exact_raw(&mut self, len: usize, label: &str) -> Result<Vec<u8>, BodyReadError> {
-        let mut out = Vec::with_capacity(len.min(64 * 1024));
-        while out.len() < len {
-            if self.available().is_empty() {
-                match self.fill_more() {
-                    Ok(0) => {
-                        return Err(BodyReadError::Truncated {
-                            reason: format!(
-                                "eof while reading {label}: got {} of {len} bytes",
-                                out.len()
-                            ),
-                            observed: out,
+    /// A body in the chunked transfer coding (RFC 9112 section 7.1): each chunk's payload handed
+    /// over as it arrives, then the trailer section.
+    fn read_chunked(&mut self) -> Result<BodyEnd, Error> {
+        let mut total: u64 = 0;
+        loop {
+            let line = self.read_line("a chunk's size line")?;
+            let size = match chunk_size(&line) {
+                Ok(size) => size,
+                Err(reason) => return Err(self.fail(reason, line)),
+            };
+            if size == 0 {
+                let mut trailers = Vec::new();
+                let mut lines = ResponseLines::trailers();
+                loop {
+                    let trailer = self.read_line("the trailer section")?;
+                    // The empty line ends the message; the trailer section is the field lines
+                    // before it (RFC 9112 section 7.1.2).
+                    if line_ending(&trailer).0.is_empty() {
+                        return Ok(BodyEnd::FinalChunk {
+                            total_bytes: total,
+                            trailers,
                         });
                     }
-                    Ok(_) => {}
-                    Err(err) => return Err(BodyReadError::Io { err, observed: out }),
+                    trailers.extend_from_slice(&lines.on_tape(&trailer));
                 }
             }
-            let need = len - out.len();
-            let take = need.min(self.available().len());
-            out.extend_from_slice(&self.available()[..take]);
-            self.consume(take);
-        }
-        Ok(out)
-    }
-}
-
-enum HeadError {
-    MalformedOrTruncated { reason: String, observed: Vec<u8> },
-    Io { err: io::Error, observed: Vec<u8> },
-}
-
-enum BodyReadError {
-    Truncated { reason: String, observed: Vec<u8> },
-    Io { err: io::Error, observed: Vec<u8> },
-    Tape(Shut),
-}
-
-struct ParsedHead {
-    status: u16,
-    reason: String,
-    headers: Vec<(String, String)>,
-    peer_requested_close: bool,
-}
-
-enum Framing {
-    NoBody,
-    ContentLength(u64),
-    Chunked,
-    CloseDelimited,
-}
-
-pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
-    let mut i = 0usize;
-    while i + 3 < buf.len() {
-        if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
-            return Some(i + 4);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn build_request_bytes(host_header: &str, req: &Request) -> (Vec<u8>, Vec<u8>) {
-    let mut wire = Vec::new();
-    let mut tape = Vec::new();
-    let req_line = format!("{} {} HTTP/1.1\r\n", req.method, req.target);
-    wire.extend_from_slice(req_line.as_bytes());
-    tape.extend_from_slice(req_line.as_bytes());
-
-    let mut has_host = false;
-    let mut has_content_length = false;
-    let mut has_accept_encoding = false;
-    for h in &req.headers {
-        if h.name.eq_ignore_ascii_case("host") {
-            has_host = true;
-        }
-        if h.name.eq_ignore_ascii_case("content-length") {
-            has_content_length = true;
-        }
-        if h.name.eq_ignore_ascii_case("accept-encoding") {
-            has_accept_encoding = true;
-        }
-    }
-    if !has_host {
-        let line = format!("Host: {host_header}\r\n");
-        wire.extend_from_slice(line.as_bytes());
-        tape.extend_from_slice(line.as_bytes());
-    }
-    if !has_accept_encoding {
-        let line = b"Accept-Encoding: identity\r\n";
-        wire.extend_from_slice(line);
-        tape.extend_from_slice(line);
-    }
-    if !req.body.is_empty() && !has_content_length {
-        let line = format!("Content-Length: {}\r\n", req.body.len());
-        wire.extend_from_slice(line.as_bytes());
-        tape.extend_from_slice(line.as_bytes());
-    }
-    for h in &req.headers {
-        let wline = format!("{}: {}\r\n", h.name, h.wire_value());
-        let tline = format!("{}: {}\r\n", h.name, h.tape_value());
-        wire.extend_from_slice(wline.as_bytes());
-        tape.extend_from_slice(tline.as_bytes());
-    }
-    wire.extend_from_slice(b"\r\n");
-    tape.extend_from_slice(b"\r\n");
-    wire.extend_from_slice(&req.body);
-    tape.extend_from_slice(&req.body);
-    (wire, tape)
-}
-
-fn parse_response_head(raw: &[u8]) -> Result<ParsedHead, String> {
-    let max_cap = (raw.len() / 2).max(64);
-    let mut cap = 64usize;
-    loop {
-        let mut headers_buf = vec![httparse::EMPTY_HEADER; cap];
-        let mut resp = httparse::Response::new(&mut headers_buf);
-        match resp.parse(raw) {
-            Ok(httparse::Status::Complete(_)) => {
-                let Some(status) = resp.code else {
-                    return Err("missing http status code".to_owned());
-                };
-                let reason = match resp.reason {
-                    Some(r) => r.to_owned(),
-                    None => String::new(),
-                };
-                let http_10 = resp.version == Some(0);
-                let mut headers = Vec::with_capacity(resp.headers.len());
-                let mut conn_close = http_10;
-                let mut conn_keep_alive = false;
-                for h in resp.headers {
-                    let val = std::str::from_utf8(h.value)
-                        .map_err(|_| format!("non-utf8 value in header {:?}", h.name))?
-                        .trim()
-                        .to_owned();
-                    if h.name.eq_ignore_ascii_case("connection") {
-                        for token in val.split(',') {
-                            let tok = token.trim();
-                            if tok.eq_ignore_ascii_case("close") {
-                                conn_close = true;
-                            } else if tok.eq_ignore_ascii_case("keep-alive") {
-                                conn_keep_alive = true;
-                            }
-                        }
-                    }
-                    headers.push((h.name.to_owned(), val));
+            self.read_body_bytes(size, "a chunk")?;
+            total = match total.checked_add(size) {
+                Some(total) => total,
+                None => {
+                    return Err(self.fail(
+                        "the body's chunks sum past 64 bits".to_owned(),
+                        Vec::new(),
+                    ))
                 }
-                let peer_requested_close = if http_10 {
-                    !conn_keep_alive || conn_close
-                } else {
-                    conn_close
-                };
-                return Ok(ParsedHead {
-                    status,
-                    reason,
-                    headers,
-                    peer_requested_close,
-                });
-            }
-            Ok(httparse::Status::Partial) => {
-                return Err("incomplete http/1.1 response head".to_owned());
-            }
-            Err(httparse::Error::TooManyHeaders) if cap < max_cap => {
-                cap = match cap.checked_mul(2) {
-                    Some(next) => next.min(max_cap),
-                    None => max_cap,
-                };
-            }
-            Err(err) => return Err(format!("malformed http/1.1 response head: {err}")),
-        }
-    }
-}
-
-fn select_framing(
-    method: &str,
-    status: u16,
-    headers: &[(String, String)],
-) -> Result<Framing, String> {
-    if method.eq_ignore_ascii_case("HEAD")
-        || (100..200).contains(&status)
-        || status == 204
-        || status == 304
-    {
-        return Ok(Framing::NoBody);
-    }
-
-    let mut transfer_encodings: Vec<String> = Vec::new();
-    let mut content_lengths: Vec<u64> = Vec::new();
-    for (name, val) in headers {
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            for part in val.split(',') {
-                let t = part.trim().to_ascii_lowercase();
-                if !t.is_empty() {
-                    transfer_encodings.push(t);
-                }
-            }
-        } else if name.eq_ignore_ascii_case("content-length") {
-            for part in val.split(',') {
-                let n = part
-                    .trim()
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid content-length {val:?}"))?;
-                content_lengths.push(n);
-            }
-        }
-    }
-
-    if !transfer_encodings.is_empty() {
-        if !content_lengths.is_empty() {
-            return Err("response carries both Transfer-Encoding and Content-Length".to_owned());
-        }
-        if transfer_encodings.last().is_some_and(|t| t == "chunked")
-            && transfer_encodings.len() == 1
-        {
-            return Ok(Framing::Chunked);
-        }
-        return Err(format!(
-            "unsupported Transfer-Encoding: {transfer_encodings:?}"
-        ));
-    }
-
-    if let Some(first) = content_lengths.first() {
-        for other in &content_lengths[1..] {
-            if other != first {
-                return Err(format!(
-                    "conflicting Content-Length headers: {content_lengths:?}"
+            };
+            let ending = self.read_line("the line end after a chunk")?;
+            if !line_ending(&ending).0.is_empty() {
+                return Err(self.fail(
+                    "a chunk's payload is not followed by a line end".to_owned(),
+                    ending,
                 ));
             }
         }
-        return Ok(Framing::ContentLength(*first));
     }
 
-    Ok(Framing::CloseDelimited)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ContentEncoding {
-    Identity,
-    Gzip,
-    Deflate,
-    Other(Vec<String>),
-}
-
-fn content_encoding_kind(headers: &[(String, String)]) -> ContentEncoding {
-    let mut tokens: Vec<String> = Vec::new();
-    for (name, val) in headers {
-        if name.eq_ignore_ascii_case("content-encoding") {
-            for part in val.split(',') {
-                let tok = part.trim().to_ascii_lowercase();
-                if !tok.is_empty() && tok != "identity" {
-                    tokens.push(tok);
+    /// A body framed by the connection's close: what arrives until the origin closes it, which,
+    /// over TLS, is its close_notify.
+    fn read_to_close(&mut self) -> Result<BodyEnd, Error> {
+        let mut total: u64 = 0;
+        loop {
+            if !self.buffer.is_empty() {
+                let part = self.buffer.take_all();
+                total += u64::try_from(part.len()).expect("a length fits 64 bits");
+                self.recording.received_now(BODY_PART, part)?;
+                continue;
+            }
+            match self.buffer.fill(&mut self.tls) {
+                Ok(0) => return Ok(BodyEnd::ConnectionClose { total_bytes: total }),
+                Ok(_) => {}
+                Err(error) => {
+                    return Err(self.fail(
+                        format!("reading a body framed by the connection's close: {error}"),
+                        Vec::new(),
+                    ))
                 }
             }
         }
     }
-    match tokens.as_slice() {
-        [] => ContentEncoding::Identity,
-        [single] if single == "gzip" || single == "x-gzip" => ContentEncoding::Gzip,
-        [single] if single == "deflate" => ContentEncoding::Deflate,
-        _ => ContentEncoding::Other(tokens),
-    }
 }
 
-/// Key identifying one persistent HTTP/1.1 keep-alive connection pool lane.
+/// A chunk's size (RFC 9112 section 7.1): the hexadecimal digits before its extensions, if any.
+fn chunk_size(line: &[u8]) -> Result<u64, String> {
+    let (content, _) = line_ending(line);
+    let size = content
+        .split(|byte| *byte == b';')
+        .next()
+        .expect("a split yields at least one piece");
+    let trailing = size
+        .iter()
+        .rev()
+        .take_while(|byte| matches!(byte, b' ' | b'\t'))
+        .count();
+    let digits = &size[..size.len() - trailing];
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return Err("a chunk's size is not hexadecimal digits".to_owned());
+    }
+    let text = std::str::from_utf8(digits).expect("hexadecimal digits are ASCII");
+    u64::from_str_radix(text, 16).map_err(|error| format!("a chunk's size: {error}"))
+}
+
+/// The connections of one origin and channel at one peer.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PoolKey {
     pub connect_addr: String,
@@ -1309,223 +571,62 @@ pub struct PoolKey {
     pub channel: String,
 }
 
-struct PooledConn {
-    conn: Connection,
-    last_used: Instant,
+/// Connections kept open between exchanges (RFC 9112 section 9.3), by their key.
+#[derive(Default)]
+pub struct Pool {
+    idle: Mutex<BTreeMap<PoolKey, Vec<Connection>>>,
 }
 
-/// Persistent HTTP/1.1-over-TLS keep-alive pool keyed by `(connect_addr, server_name, origin,
-/// channel)` with idle-TTL expiration, `probe_alive()` eviction before witness consumption, and
-/// move-consumed [`AuthorizedRequest`] dispatch.
-pub struct KeepAlivePool {
-    trust: TrustStore,
-    connect_timeout: Duration,
-    io_timeout: Option<Duration>,
-    idle_ttl: Duration,
-    max_idle_per_key: usize,
-    limits: FramingLimits,
-    idle: Mutex<BTreeMap<PoolKey, VecDeque<PooledConn>>>,
-}
-
-impl KeepAlivePool {
-    pub fn new(
-        trust: TrustStore,
-        connect_timeout: Duration,
-        io_timeout: Option<Duration>,
-        idle_ttl: Duration,
-        max_idle_per_key: usize,
-    ) -> Self {
-        Self {
-            trust,
-            connect_timeout,
-            io_timeout,
-            idle_ttl,
-            max_idle_per_key,
-            limits: FramingLimits::default(),
-            idle: Mutex::new(BTreeMap::new()),
+impl Pool {
+    /// An open, quiet connection for `key`, the one used last first, where there is one. Each
+    /// idle connection is probed, and one found closed ends.
+    pub fn checkout(&self, key: &PoolKey) -> Result<Option<Connection>, Error> {
+        loop {
+            let candidate = {
+                let mut idle = self.idle.lock().expect("no thread panics holding the pool");
+                match idle.get_mut(key) {
+                    Some(connections) => connections.pop(),
+                    None => None,
+                }
+            };
+            let Some(mut connection) = candidate else {
+                return Ok(None);
+            };
+            if connection.probe()? {
+                return Ok(Some(connection));
+            }
         }
     }
 
-    /// Configure explicit framing safety limits applied to every pooled HTTP/1.1 connection.
-    pub fn with_limits(mut self, limits: FramingLimits) -> Self {
-        self.limits = limits;
-        self
+    /// Keep a connection for its key, where it can carry another exchange; end it by the desk's
+    /// rule where it is open and cannot.
+    pub fn checkin(&self, key: PoolKey, connection: Connection) -> Result<(), Shut> {
+        if !connection.is_reusable() {
+            return connection.close();
+        }
+        self.idle
+            .lock()
+            .expect("no thread panics holding the pool")
+            .entry(key)
+            .or_default()
+            .push(connection);
+        Ok(())
     }
 
-    /// Number of currently idle pooled connections held for `key`.
+    /// The connections idle for `key`.
     pub fn idle_count(&self, key: &PoolKey) -> usize {
-        let guard = self.idle.lock().expect("no panic under http1 pool lock");
-        match guard.get(key) {
-            Some(q) => q.len(),
+        match self.idle.lock().expect("no thread panics holding the pool").get(key) {
+            Some(connections) => connections.len(),
             None => 0,
         }
     }
 
-    /// Close every idle pooled connection cleanly (`Why::Desk`).
-    pub fn close_all(&self) {
-        let drained: Vec<PooledConn> = {
-            let mut guard = self.idle.lock().expect("no panic under http1 pool lock");
-            let mut all = Vec::new();
-            for (_, mut q) in std::mem::take(&mut *guard) {
-                while let Some(item) = q.pop_front() {
-                    all.push(item);
-                }
-            }
-            all
-        };
-        for item in drained {
-            let _ = item.conn.close();
+    /// End every idle connection by the desk's rule.
+    pub fn close_all(&self) -> Result<(), Shut> {
+        let idle = std::mem::take(&mut *self.idle.lock().expect("no thread panics holding the pool"));
+        for connection in idle.into_values().flatten() {
+            connection.close()?;
         }
-    }
-
-    /// Execute one HTTP/1.1 exchange consuming a single-use [`AuthorizedRequest`] witness strictly
-    /// ONCE on a warm, liveness-probed TLS connection (zero silent retry on move-consumed writes).
-    ///
-    /// This is the sole outbound transmission method on [`KeepAlivePool`]. Any idle pooled
-    /// connections closed by the peer (`!conn.probe_alive()`) are closed and evicted BEFORE
-    /// `auth.materialize_at(gate_at)` is invoked; if none remain live, a fresh warm TLS connection
-    /// is established BEFORE consuming `auth`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn exchange_authorized<A>(
-        &self,
-        key: &PoolKey,
-        host_header: &str,
-        endpoint_label: &str,
-        receipt: &Receipt,
-        clock: Clock,
-        auth: A,
-        max_body_bytes: usize,
-        decode_policy: ContentDecodePolicy,
-    ) -> Result<Response, Error>
-    where
-        A: AuthorizedRequest,
-    {
-        self.exchange_authorized_with_timeout(
-            key,
-            host_header,
-            endpoint_label,
-            receipt,
-            clock,
-            auth,
-            self.io_timeout,
-            max_body_bytes,
-            decode_policy,
-        )
-    }
-
-    /// Execute one authorized HTTP/1.1 exchange with an explicit per-request `io_timeout` applied
-    /// directly to the checked-out warm (or freshly opened) TLS socket before transmitting.
-    #[allow(clippy::too_many_arguments)]
-    pub fn exchange_authorized_with_timeout<A>(
-        &self,
-        key: &PoolKey,
-        host_header: &str,
-        endpoint_label: &str,
-        receipt: &Receipt,
-        clock: Clock,
-        auth: A,
-        io_timeout: Option<Duration>,
-        max_body_bytes: usize,
-        decode_policy: ContentDecodePolicy,
-    ) -> Result<Response, Error>
-    where
-        A: AuthorizedRequest,
-    {
-        let mut conn = match self.take_live_idle(key) {
-            Some(live) => {
-                let _ = live.set_io_timeout(io_timeout);
-                live
-            }
-            None => Connection::connect(
-                receipt,
-                &key.origin,
-                &key.channel,
-                endpoint_label,
-                &key.connect_addr,
-                &key.server_name,
-                host_header,
-                &self.trust,
-                self.connect_timeout,
-                io_timeout,
-                clock,
-            )?,
-        };
-        conn.set_limits(self.limits);
-        match conn.exchange_authorized(auth, max_body_bytes, decode_policy) {
-            Ok(resp) => {
-                self.put_idle(key, conn);
-                Ok(resp)
-            }
-            Err(Error::PreWriteRejected(reason)) => {
-                self.put_idle(key, conn);
-                Err(Error::PreWriteRejected(reason))
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    fn take_live_idle(&self, key: &PoolKey) -> Option<Connection> {
-        while let Some(conn) = self.take_idle(key) {
-            if conn.probe_alive() {
-                return Some(conn);
-            }
-            let _ = conn.close();
-        }
-        None
-    }
-
-    fn take_idle(&self, key: &PoolKey) -> Option<Connection> {
-        let mut expired = Vec::new();
-        let chosen = {
-            let mut guard = self.idle.lock().expect("no panic under http1 pool lock");
-            let mut found = None;
-            if let Some(queue) = guard.get_mut(key) {
-                while let Some(item) = queue.pop_back() {
-                    if item.last_used.elapsed() <= self.idle_ttl && item.conn.is_reusable() {
-                        found = Some(item.conn);
-                        break;
-                    }
-                    expired.push(item.conn);
-                }
-                if queue.is_empty() {
-                    guard.remove(key);
-                }
-            }
-            found
-        };
-        for conn in expired {
-            let _ = conn.close();
-        }
-        chosen
-    }
-
-    fn put_idle(&self, key: &PoolKey, conn: Connection) {
-        if !conn.is_reusable() || self.max_idle_per_key == 0 {
-            let _ = conn.close();
-            return;
-        }
-        let evicted = {
-            let mut guard = self.idle.lock().expect("no panic under http1 pool lock");
-            let queue = guard.entry(key.clone()).or_default();
-            let ev = if queue.len() >= self.max_idle_per_key {
-                queue.pop_front().map(|item| item.conn)
-            } else {
-                None
-            };
-            queue.push_back(PooledConn {
-                conn,
-                last_used: Instant::now(),
-            });
-            ev
-        };
-        if let Some(old) = evicted {
-            let _ = old.close();
-        }
-    }
-}
-
-impl Drop for KeepAlivePool {
-    fn drop(&mut self) {
-        self.close_all();
+        Ok(())
     }
 }
