@@ -52,7 +52,7 @@ use codec::tree::{
     slice_iso_date_node, slice_rfc3339_node,
 };
 use codec::{
-    parse_query, percent_decode, project_channel_node, project_encoding_node, project_wire_node,
+    parse_query, percent_decode, project_encoding_node, project_grammar_node, project_wire_node,
     target_with_query_updates, NormalizedOperationKind, Refusal, SourceInstant, WireEncoding,
 };
 
@@ -285,10 +285,10 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
     // What a fixture establishes under the descriptions in force is the count's question, and
     // the count is `intake`'s, on the tape. Here a fixture is held to its codec alone.
 
-    // Spot-check exact verbatim tokens on Coinbase, ForecastEx, and NWS + ForecastEx CSV & S3 XML & CME FTP via project_channel_node!
+    // Spot-check exact verbatim tokens on Coinbase, ForecastEx, and NWS + ForecastEx CSV & S3 XML & CME FTP via project_grammar_node!
     let cb_l2 = load_fixture_json("coinbase/ws_l2_update_cde.json");
     let cb_node =
-        project_channel_node(coinbase_ws_advanced::GRAMMAR_PUBLIC, &payload_bytes(&cb_l2))
+        project_grammar_node(coinbase_ws_advanced::GRAMMAR_PUBLIC, &payload_bytes(&cb_l2))
             .expect("cb_l2 node");
     assert_eq!(read_str(&cb_node, &["timestamp", "year"]), "2026");
     assert_eq!(read_str(&cb_node, &["timestamp", "month"]), "12");
@@ -306,7 +306,7 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
         .is_none());
 
     let fx_pair = load_fixture_json("ibkr/forecastex_s3_daily_pair_row.json");
-    let fx_node = project_channel_node(
+    let fx_node = project_grammar_node(
         catalog_sources::GRAMMAR_FORECASTEX_S3,
         &payload_bytes(&fx_pair),
     )
@@ -317,7 +317,7 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
 
     let fx_csv = b"event_contract,subtype,date,expiration_date,settlement_price\nACD_1226_432.0,YES,2026-12-07,2026-12-31T17:00:00-06:00,0.45\n";
     let fx_csv_node =
-        project_channel_node(catalog_sources::GRAMMAR_FORECASTEX_S3, fx_csv).expect("fx csv node");
+        project_grammar_node(catalog_sources::GRAMMAR_FORECASTEX_S3, fx_csv).expect("fx csv node");
     match fx_csv_node.follow(&[
         key_seg("rows"),
         Segment::Position { position: 0 },
@@ -337,20 +337,20 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
 
     let fx_xml = b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>prices/daily_prices_20261207.csv</Key></Contents></ListBucketResult>";
     let _fx_xml_node =
-        project_channel_node(catalog_sources::GRAMMAR_FORECASTEX_S3, fx_xml).expect("fx xml node");
-    let _cme_nlst = project_channel_node(
+        project_grammar_node(catalog_sources::GRAMMAR_FORECASTEX_S3, fx_xml).expect("fx xml node");
+    let _cme_nlst = project_grammar_node(
         catalog_sources::GRAMMAR_CME_FTP,
         b"CME.EventContracts.20261207.csv\r\n",
     )
     .expect("cme nlst node");
-    let _cme_csv = project_channel_node(
+    let _cme_csv = project_grammar_node(
         catalog_sources::GRAMMAR_CME_FTP,
         b"Exch,PFCode,GBX_ID,Period,CallPut\nCBT,ECD10,42281364,20261207,C\n",
     )
     .expect("cme csv node");
 
     let nws_obs = load_fixture_json("sources/nws_knyc_observation.json");
-    let nws_node = project_channel_node(primary_sources::GRAMMAR_NWS_API, &payload_bytes(&nws_obs))
+    let nws_node = project_grammar_node(primary_sources::GRAMMAR_NWS_API, &payload_bytes(&nws_obs))
         .expect("nws node");
     assert_eq!(
         read_str(&nws_node, &["properties", "timestamp", "offsetDirection"]),
@@ -362,7 +362,7 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
     // empty string `""` or syntactically malformed date-time returns `Err(Refusal::BadFraming)`
     // (whole-frame refusal, zero partial trees).
     assert!(matches!(
-        project_channel_node(
+        project_grammar_node(
             coinbase_ws_advanced::GRAMMAR_PUBLIC,
             br#"{"channel":"heartbeats","timestamp":""}"#,
         ),

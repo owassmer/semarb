@@ -95,6 +95,9 @@ pub struct ChannelMeta {
     pub channel: String,
     pub party_registry: String,
     pub party_code: String,
+    /// The grammar the channel's units are written in, as the description states it: the
+    /// name of the codec's reader that makes their tree ([`crate::project_grammar_node`]).
+    pub grammar: String,
     pub http_exchange: bool,
 }
 
@@ -189,6 +192,7 @@ impl LoadedCatalog {
             let party = parse_code(party_node, &format!("{cp}.party"))?;
             let party_registry = String::from_utf8_lossy(party.registry.bytes()).into_owned();
             let party_code = String::from_utf8_lossy(party.code.bytes()).into_owned();
+            let grammar = req_str(cm, "grammar", &cp)?.to_owned();
             let http_exchange = req_bool(cm, "httpExchange", &cp)?;
             let telling_node = req_member(cm, "telling", &cp)?;
             let telling = parse_telling(telling_node, &row_index_by_id, &format!("{cp}.telling"))?;
@@ -204,6 +208,7 @@ impl LoadedCatalog {
                 channel: channel_str,
                 party_registry,
                 party_code,
+                grammar,
                 http_exchange,
             });
         }

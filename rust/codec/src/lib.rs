@@ -405,17 +405,15 @@ pub fn canonical_channel(base: &str, params: &[(&str, &str)]) -> Result<String, 
     Ok(out)
 }
 
-/// Project one raw wire frame directly into a whole [`exact::tree::Node`] using its origin grammar
-/// channel (`Opened.channel`), applying that grammar's own date-time token slicing (§3.3 & §9), or
-/// return [`Refusal`] when the frame is not of that channel's grammar.
+/// The tree of one unit written in a grammar, by the grammar's whole name, or how the unit is
+/// not of that grammar.
 ///
-/// Accepts canonical meaning-bearing channel parameters (`;use_yes_price=true`, `;key=<id>`) and
-/// one-channel-per-endpoint REST channel identifiers (`kalshi/trade-api/v2/...`, `pmus/v1/...`,
-/// `coinbase/api/v3/...`, etc.).
-pub fn project_channel_node(channel: &str, bytes: &[u8]) -> Result<exact::tree::Node, Refusal> {
-    let _ = channel_params(channel)?;
-    let base = channel_base(channel);
-    match base {
+/// A grammar is one of this crate's readers. Which grammar a channel's units are in is stated
+/// by the channel's description (`ChannelMeta::grammar` in [`rows_description`]) and looked up
+/// there by the channel's whole bytes. Nothing here reads a channel's name: a name that is no
+/// grammar's is refused, and no part of a name selects a reader.
+pub fn project_grammar_node(grammar: &str, bytes: &[u8]) -> Result<exact::tree::Node, Refusal> {
+    match grammar {
         kalshi_ws_v2::GRAMMAR => kalshi_ws_v2::project_node(bytes),
         kalshi_ws_sbe_v1::GRAMMAR => kalshi_ws_sbe_v1::project_node(bytes),
         kalshi_rest_v2::GRAMMAR => kalshi_rest_v2::project_node(bytes),
@@ -442,23 +440,8 @@ pub fn project_channel_node(channel: &str, bytes: &[u8]) -> Result<exact::tree::
         primary_sources::GRAMMAR_HTTP_DOCUMENT => {
             Ok(primary_sources::project_opaque_bytes_node(bytes))
         }
-        other if other.starts_with("kalshi/trade-api/v2/") => kalshi_rest_v2::project_node(bytes),
-        other if other.starts_with("pmus/v1/") => pmus_rest_retail::project_node(bytes),
-        other if other.starts_with("coinbase/api/v3/") => coinbase_rest_v3::project_node(bytes),
-        other if other.starts_with("forecastex/public-s3/") => {
-            catalog_sources::project_forecastex_node(bytes)
-        }
-        other if other.starts_with("nws/api/") => primary_sources::project_nws_node(bytes),
-        other
-            if other.starts_with("sec/edgar/")
-                || other.starts_with("bls/api_v2/")
-                || other.starts_with("pyth/hermes/")
-                || other.starts_with("chainlink/streams/") =>
-        {
-            primary_sources::project_json_source_node(bytes)
-        }
         other => Err(Refusal::UnknownVariant {
-            field: "channel_grammar",
+            field: "grammar",
             value: other.to_owned(),
         }),
     }

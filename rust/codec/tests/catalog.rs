@@ -60,9 +60,25 @@ fn an_exchange_tree_is_as_its_endpoint_s_row_describes() {
             )
         })
         .collect();
+    // The reader of the reply's body is the grammar its channel's description states, found
+    // by the channel's whole name; the two described names state the same one.
+    let grammar = catalog
+        .received_channel("kalshi", "kalshi/trade-api/v2/markets")
+        .expect("the markets endpoint is described")
+        .grammar
+        .clone();
+    assert_eq!(
+        catalog
+            .received_channel("kalshi", "kalshi/trade-api/v2")
+            .expect("the old name is described")
+            .grammar,
+        grammar
+    );
+    assert!(catalog
+        .received_channel("kalshi", "kalshi/trade-api")
+        .is_none());
     let make = |with_record: bool, channel: &str| {
-        let body =
-            codec::project_channel_node("kalshi/trade-api/v2/markets", &payload).expect("body");
+        let body = codec::project_grammar_node(&grammar, &payload).expect("body");
         let mut node = codec::tree::http_exchange_node(
             41,
             ex["method"].as_str().expect("method"),

@@ -22,6 +22,7 @@
         "registry": "party",
         "code": "kalshi"
       },
+      "grammar": "kalshi/trade-api/ws/v2",
       "httpExchange": false,
       "telling": {
         "kind": "byToken",
@@ -451,6 +452,7 @@
         "registry": "party",
         "code": "kalshi"
       },
+      "grammar": "kalshi/trade-api/ws/v2",
       "httpExchange": false,
       "telling": {
         "kind": "byToken",
@@ -900,6 +902,7 @@
         "registry": "party",
         "code": "kalshi"
       },
+      "grammar": "kalshi.predictions.sbe.v1",
       "httpExchange": false,
       "telling": {
         "kind": "byToken",
@@ -952,6 +955,7 @@
         "registry": "party",
         "code": "kalshi"
       },
+      "grammar": "kalshi.predictions.sbe.v1",
       "httpExchange": false,
       "telling": {
         "kind": "byToken",
@@ -1024,6 +1028,7 @@
         "registry": "party",
         "code": "kalshi"
       },
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1056,6 +1061,7 @@
         "registry": "party",
         "code": "kalshi"
       },
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1088,6 +1094,7 @@
         "registry": "party",
         "code": "kalshi"
       },
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1120,6 +1127,7 @@
         "registry": "party",
         "code": "kalshi"
       },
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1152,6 +1160,7 @@
         "registry": "party",
         "code": "kalshi"
       },
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1184,6 +1193,7 @@
         "registry": "party",
         "code": "kalshi"
       },
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1216,6 +1226,7 @@
         "registry": "party",
         "code": "kalshi"
       },
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1248,6 +1259,7 @@
         "registry": "party",
         "code": "kalshi"
       },
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1280,6 +1292,7 @@
         "registry": "party",
         "code": "kalshi"
       },
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1312,6 +1325,7 @@
         "registry": "party",
         "code": "kalshi"
       },
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1344,6 +1358,7 @@
         "registry": "party",
         "code": "kalshi"
       },
+      "grammar": "kalshi/trade-api/v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1376,6 +1391,7 @@
         "registry": "party",
         "code": "polymarket-us"
       },
+      "grammar": "polymarket-us/v1/ws/markets",
       "httpExchange": false,
       "telling": {
         "kind": "byKey",
@@ -1415,6 +1431,7 @@
         "registry": "party",
         "code": "polymarket-us"
       },
+      "grammar": "polymarket-us/v1/ws/private",
       "httpExchange": false,
       "telling": {
         "kind": "byKey",
@@ -1502,6 +1519,7 @@
         "registry": "party",
         "code": "polymarket-us"
       },
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1534,6 +1552,7 @@
         "registry": "party",
         "code": "polymarket-us"
       },
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1566,6 +1585,7 @@
         "registry": "party",
         "code": "polymarket-us"
       },
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1598,6 +1618,7 @@
         "registry": "party",
         "code": "polymarket-us"
       },
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1640,6 +1661,7 @@
         "registry": "party",
         "code": "polymarket-us"
       },
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1672,6 +1694,7 @@
         "registry": "party",
         "code": "polymarket-us"
       },
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1704,6 +1727,7 @@
         "registry": "party",
         "code": "polymarket-us"
       },
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1736,6 +1760,7 @@
         "registry": "party",
         "code": "polymarket-us"
       },
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1768,6 +1793,7 @@
         "registry": "party",
         "code": "polymarket-us"
       },
+      "grammar": "polymarket-us/v1/rest",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1800,6 +1826,7 @@
         "registry": "party",
         "code": "coinbase"
       },
+      "grammar": "coinbase/advanced-trade/ws/public",
       "httpExchange": false,
       "telling": {
         "kind": "byToken",
@@ -1892,6 +1919,7 @@
         "registry": "party",
         "code": "coinbase"
       },
+      "grammar": "coinbase/advanced-trade/ws/user",
       "httpExchange": false,
       "telling": {
         "kind": "byToken",
@@ -1934,6 +1962,7 @@
         "registry": "party",
         "code": "coinbase"
       },
+      "grammar": "coinbase/api/v3/brokerage",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -1995,6 +2024,7 @@
         "registry": "party",
         "code": "coinbase"
       },
+      "grammar": "coinbase/api/v3/brokerage",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2027,6 +2057,7 @@
         "registry": "party",
         "code": "coinbase"
       },
+      "grammar": "coinbase/api/v3/brokerage",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2059,6 +2090,7 @@
         "registry": "party",
         "code": "coinbase"
       },
+      "grammar": "coinbase/api/v3/brokerage",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2091,6 +2123,7 @@
         "registry": "party",
         "code": "coinbase"
       },
+      "grammar": "coinbase/api/v3/brokerage",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2123,6 +2156,7 @@
         "registry": "party",
         "code": "ibkr"
       },
+      "grammar": "ibkr/tws-api",
       "httpExchange": false,
       "telling": {
         "kind": "byToken",
@@ -2373,6 +2407,7 @@
         "registry": "party",
         "code": "forecastex"
       },
+      "grammar": "forecastex/public-s3",
       "httpExchange": false,
       "telling": {
         "kind": "row",
@@ -2389,6 +2424,7 @@
         "registry": "party",
         "code": "forecastex"
       },
+      "grammar": "forecastex/public-s3",
       "httpExchange": false,
       "telling": {
         "kind": "row",
@@ -2405,6 +2441,7 @@
         "registry": "party",
         "code": "cme"
       },
+      "grammar": "cmegroup/fprf-ftp",
       "httpExchange": false,
       "telling": {
         "kind": "row",
@@ -2421,6 +2458,7 @@
         "registry": "party",
         "code": "cloudflare_ntp"
       },
+      "grammar": "ntp/v4",
       "httpExchange": false,
       "telling": {
         "kind": "byToken",
@@ -2453,6 +2491,7 @@
         "registry": "party",
         "code": "bison_reader"
       },
+      "grammar": "bison/reply",
       "httpExchange": false,
       "telling": {
         "kind": "row",
@@ -2469,6 +2508,7 @@
         "registry": "party",
         "code": "nws"
       },
+      "grammar": "nws/api",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2501,6 +2541,7 @@
         "registry": "party",
         "code": "sec_edgar"
       },
+      "grammar": "sec/edgar",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2533,6 +2574,7 @@
         "registry": "party",
         "code": "bls"
       },
+      "grammar": "bls/api_v2",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2584,6 +2626,7 @@
         "registry": "party",
         "code": "pyth"
       },
+      "grammar": "pyth/hermes",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",
@@ -2616,6 +2659,7 @@
         "registry": "party",
         "code": "chainlink"
       },
+      "grammar": "chainlink/streams",
       "httpExchange": true,
       "telling": {
         "kind": "byToken",

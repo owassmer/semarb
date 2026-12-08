@@ -1250,6 +1250,9 @@ def compile_catalog(
             {
                 "flow": flow,
                 "party": party,
+                # The grammar the channel's units are written in: which of the codec's readers
+                # makes their tree. Stated here, once, and looked up by the channel's whole name.
+                "grammar": ch["grammar"],
                 "httpExchange": ch["httpExchange"],
                 "telling": resolve_telling_citations(manifest, ch["telling"]),
             }
