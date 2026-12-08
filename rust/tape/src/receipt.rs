@@ -83,10 +83,15 @@ pub type Clock = Arc<dyn Fn() -> Stamp + Send + Sync>;
 /// given to the drive, so a crash of the process or of the host leaves it on the tape. Only
 /// [`Receipt::state_synced`] makes one, once for its record, and only to the writer that handed
 /// the record over. It is neither copied nor cloned, so whatever holds it holds the one witness
-/// of that record, and spends it by taking it by value.
+/// of that record, and spends it by taking it by value. It is bound to the tape that made it and
+/// to its record, and it says when the record became durable, between two readings of the
+/// appender's own: when the record took its place, and after the drive confirmed it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Synced {
+    tape: u64,
     record: Seq,
+    placed: Stamp,
+    durable_by: Stamp,
 }
 
 impl Synced {
@@ -94,6 +99,36 @@ impl Synced {
     pub fn record(&self) -> Seq {
         self.record
     }
+
+    /// The instant the record took its place, read by the appender as it did: the record's own
+    /// stamp, and the earliest it can have been with the drive.
+    pub fn placed(&self) -> Stamp {
+        self.placed
+    }
+
+    /// An instant the appender read after the drive confirmed the record: by then it was
+    /// durable.
+    pub fn durable_by(&self) -> Stamp {
+        self.durable_by
+    }
+
+    /// Whether this is the witness of that record of the tape this receipt is the way in to.
+    pub fn witnesses(&self, receipt: &Receipt, record: Seq) -> bool {
+        self.tape == receipt.shared.tape && self.record == record
+    }
+}
+
+/// The tapes this process has opened, numbered as each is opened, so a witness is bound to the
+/// tape that made it.
+static OPENED: AtomicU64 = AtomicU64::new(0);
+
+/// When a record handed over happened.
+enum When {
+    /// At an instant its caller read.
+    At(Stamp),
+    /// As it takes its place: the appender reads its clock then, holding the order, after any wait
+    /// for room.
+    Placed,
 }
 
 /// The tape is shut: it takes nothing more, and why.
@@ -144,6 +179,8 @@ struct Progress {
 }
 
 struct Shared {
+    /// The tape's number among those this process has opened.
+    tape: u64,
     order: Mutex<Order>,
     /// Signalled when room is made or the tape shuts, for a hand-over that waits.
     room: Condvar,
@@ -235,6 +272,12 @@ impl Shared {
     }
 
     fn hand(&self, run: RunId, at: Stamp, what: What) -> Result<Seq, Shut> {
+        self.hand_when(run, When::At(at), what)
+            .map(|(seq, _)| seq)
+    }
+
+    /// Hand a record over, stamped as `when` says, and give its place and its stamp.
+    fn hand_when(&self, run: RunId, when: When, what: What) -> Result<(Seq, Stamp), Shut> {
         // A record with no place in a segment would stop the writer, and the tape with it,
         // after its consumers had been fed it. No caller hands one over, so one that does has a
         // defect, which ends the caller's thread here, before the record takes a place.
@@ -275,7 +318,11 @@ impl Shared {
             };
             self.place(&mut order, to, held)?;
         }
-        self.place(&mut order, at, what)
+        let at = match when {
+            When::At(at) => at,
+            When::Placed => (self.clock)(),
+        };
+        self.place(&mut order, at, what).map(|seq| (seq, at))
     }
 }
 
@@ -345,11 +392,25 @@ impl Receipt {
 
     /// The writer states something of its own, on one of its own channels, and returns once the
     /// record is with the drive: what the one sender states before an act's bytes leave.
-    pub fn state_synced(&self, channel: &str, bytes: Vec<u8>, at: Stamp) -> Result<Synced, Shut> {
-        let record = self.state(channel, bytes, at)?;
+    /// The record is stamped by the appender as it takes its place, and the witness carries that
+    /// reading and one taken after the drive confirmed the record, between which it became
+    /// durable.
+    pub fn state_synced(&self, channel: &str, bytes: Vec<u8>) -> Result<Synced, Shut> {
+        let stated = What::Stated {
+            run: self.run,
+            channel: channel.to_owned(),
+            bytes,
+        };
+        let (record, placed) = self.shared.hand_when(self.run, When::Placed, stated)?;
         // Every record handed over before the sync is with the drive when it returns.
         self.sync()?;
-        Ok(Synced { record })
+        let durable_by = (self.shared.clock)();
+        Ok(Synced {
+            tape: self.shared.tape,
+            record,
+            placed,
+            durable_by,
+        })
     }
 
     /// Return once every record handed over before this call is with the drive. The number of
@@ -534,6 +595,7 @@ pub fn open(
         queues.push((records, taken));
     }
     let shared = Arc::new(Shared {
+        tape: OPENED.fetch_add(1, Ordering::SeqCst),
         order: Mutex::new(Order {
             next: name.0 .0,
             handed: 0,

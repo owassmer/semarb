@@ -286,14 +286,73 @@ fn a_statement_stated_synced_is_on_the_tape_when_the_call_returns() {
     let (tape, _) = receipt::open(&directory, &slow, run(), clock.clone()).unwrap();
     let receipt = tape.receipt();
     receipt.state("before", Vec::new(), clock()).unwrap();
-    let synced = receipt
-        .state_synced("tie", b"a tie".to_vec(), clock())
-        .unwrap();
+    let synced = receipt.state_synced("tie", b"a tie".to_vec()).unwrap();
     assert_eq!(synced.record(), Seq(2));
     let (records, _) = read(&directory);
     assert_eq!(records.len(), 3);
     assert!(matches!(&records[2].what, What::Stated { channel, .. } if channel == "tie"));
+    // The record's stamp is the appender's reading as it took its place, and the drive
+    // confirmed it by the second reading.
+    assert_eq!(records[2].at, synced.placed());
+    assert!(synced.durable_by().monotonic_ns >= synced.placed().monotonic_ns);
+    // It is the witness of that record of this tape, and of no other record or tape.
+    assert!(synced.witnesses(&receipt, Seq(2)));
+    assert!(!synced.witnesses(&receipt, Seq(1)));
+    let elsewhere = scratch("state-synced-elsewhere");
+    let (other, _) = receipt::open(&elsewhere, &slow, run(), clock.clone()).unwrap();
+    other.receipt().state("before", Vec::new(), clock()).unwrap();
+    assert!(!synced.witnesses(&other.receipt(), Seq(2)));
+    other.close().unwrap();
     tape.close().unwrap();
+    for directory in [directory, elsewhere] {
+        fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+/// A statement stated synced that waits for room is stamped when it takes its place, after the
+/// wait the tape states, and not when its caller asked.
+#[test]
+fn a_synced_statement_is_stamped_when_it_takes_its_place() {
+    let directory = scratch("synced-placed");
+    let clock = clock();
+    let tight = Settings {
+        hold_bytes: 20_000,
+        ..settings(1)
+    };
+    let (tape, mut feeds) = receipt::open(&directory, &tight, run(), clock.clone()).unwrap();
+    let feed = feeds.pop().unwrap();
+    // A consumer that takes nothing for a quarter of a second, so the tie waits for room.
+    let consumer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(250));
+        feed.count()
+    });
+    let receipt = tape.receipt();
+    for _ in 0..4 {
+        receipt.state("load", vec![7; 4_000], clock()).unwrap();
+    }
+    let asked = clock();
+    let synced = receipt.state_synced("tie", vec![7; 8_000]).unwrap();
+    tape.close().unwrap();
+    consumer.join().unwrap();
+    let (records, _) = read(&directory);
+    let held = records
+        .iter()
+        .rev()
+        .find_map(|record| {
+            if let What::Stated { channel, bytes, .. } = &record.what {
+                if channel == HELD {
+                    // The monotonic instant at which the wait ended.
+                    return Some(u64::from_le_bytes(bytes[24..32].try_into().unwrap()));
+                }
+            }
+            None
+        })
+        .expect("the tie waited for room, and the tape says so");
+    assert!(held > asked.monotonic_ns);
+    assert!(
+        synced.placed().monotonic_ns >= held,
+        "the tie is stamped before the wait it waited"
+    );
     fs::remove_dir_all(&directory).unwrap();
 }
 
