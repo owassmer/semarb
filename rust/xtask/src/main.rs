@@ -152,9 +152,18 @@ const FORBIDDEN_STANDALONE_TOKENS: &[&str] = &[
     "Cell",
 ];
 
-/// Positive allowlist of internal workspace normal-dependency edges (`2026-12-07-lcf-kernel-spec.md` §5).
-/// Any unauthorized edge (e.g. `exact` depending on any crate, `tape` depending on `codec`,
-/// `proposer` depending on `wire`, or `reading`/`latent` depending on `wire`) fails the gate.
+/// The dependency edges among the workspace's own crates: for each crate, the crates of ours it
+/// may depend on. This is the table of `2026-12-07-lcf-kernel-spec.md`, section 5, where what a
+/// crate cannot do is a fact about what it depends on: `tape` cannot read a frame's meaning,
+/// `codec` cannot append or send, `reading` and `latent` cannot send, append, or see a record
+/// outside the permitted view, the proposer (the table's `search`) sees exact numbers and
+/// nothing of custody or the wire. `exact` depends on nothing at all and is held to that apart
+/// from this list.
+///
+/// One edge is here that the table's row for `reading` and `latent` does not name:
+/// `latent -> reading`, by which a source's amendment reaches the subjects it invalidates. It
+/// gives `latent` nothing the row forbids. A crate that is not a member today has no edge to
+/// check; its row is what it is held to on the day it is one.
 const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
     ("codec", "exact"),
     ("dataset", "exact"),
@@ -171,19 +180,19 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
     ("intake", "codec"),
     ("intake", "exact"),
     ("intake", "tape"),
-    ("latent", "codec"),
     ("latent", "dataset"),
     ("latent", "exact"),
     ("latent", "reading"),
-    ("latent", "tape"),
     ("proposer", "exact"),
     ("reading", "dataset"),
     ("reading", "exact"),
-    ("reading", "tape"),
     ("wire", "codec"),
     ("wire", "exact"),
     ("wire", "tape"),
 ];
+
+/// What the audit says of the control workspace, whose `tape` depends on its `codec`.
+const FORBIDDEN_EDGE_CONTROL: &str = "unauthorized workspace edge `tape -> codec`";
 
 const NO_OS_TARGET: &str = "aarch64-unknown-none";
 
@@ -694,12 +703,11 @@ fn verify_exact_no_os_build(paths: &Paths, scratch_root: &Path) -> Result<Value,
     }))
 }
 
-/// Gate §6.6: Audit the workspace dependency graph against the §5 positive allowlist and enforce
-/// that `exact` has zero normal dependencies (internal or external).
-fn verify_workspace_crate_graph(paths: &Paths) -> Result<Value, String> {
+/// The packages of the workspace rooted at `dir`, as `cargo metadata --no-deps` lists them.
+fn workspace_packages(paths: &Paths, dir: &Path) -> Result<Vec<Value>, String> {
     let mut meta_cmd = Command::new(&paths.cargo_bin);
     meta_cmd
-        .current_dir(&paths.rust_dir)
+        .current_dir(dir)
         .env("PATH", &paths.path_env)
         .args([
             "metadata",
@@ -708,14 +716,18 @@ fn verify_workspace_crate_graph(paths: &Paths) -> Result<Value, String> {
             "--format-version",
             "1",
         ]);
-    let raw = run_checked(&mut meta_cmd, "cargo metadata crate-graph audit")?;
+    let raw = run_checked(&mut meta_cmd, "cargo metadata")?;
     let parsed: Value = serde_json::from_str(&raw)
         .map_err(|err| format!("failed to parse cargo metadata JSON: {err}"))?;
-    let packages = match parsed.get("packages").and_then(Value::as_array) {
-        Some(arr) => arr,
-        None => return Err("cargo metadata missing `packages` array".to_owned()),
-    };
+    match parsed.get("packages").and_then(Value::as_array) {
+        Some(arr) => Ok(arr.clone()),
+        None => Err("cargo metadata missing `packages` array".to_owned()),
+    }
+}
 
+/// Hold a workspace's packages to `ALLOWED_WORKSPACE_EDGES`: every normal dependency of one of
+/// its crates on another is an edge of the table, and `exact` has no normal dependency at all.
+fn audit_crate_graph(packages: &[Value]) -> Result<Value, String> {
     let mut workspace_crates: BTreeSet<String> = BTreeSet::new();
     for pkg in packages {
         if let Some(name) = pkg.get("name").and_then(Value::as_str) {
@@ -775,6 +787,44 @@ fn verify_workspace_crate_graph(paths: &Paths) -> Result<Value, String> {
         "workspace_crates": workspace_crates.into_iter().collect::<Vec<_>>(),
         "internal_edges": observed_edges.into_iter().collect::<Vec<_>>(),
         "exact_normal_dependencies": 0
+    }))
+}
+
+/// Gate, section 6.6: the workspace's own graph is the table's, and the control's is not. The
+/// control (`controls/forbidden_edge`) is a workspace whose `tape` depends on its `codec`, by
+/// which custody would read a frame's meaning. The audit has to refuse it, and for that edge.
+fn verify_workspace_crate_graph(paths: &Paths) -> Result<Value, String> {
+    let packages = workspace_packages(paths, &paths.rust_dir)?;
+    let has_kernel = packages
+        .iter()
+        .any(|pkg| pkg.get("name").and_then(Value::as_str) == Some("exact"));
+    if !has_kernel {
+        return Err(
+            "crate-graph audit: the workspace read has no `exact`, so nothing was held".to_owned(),
+        );
+    }
+    let graph = audit_crate_graph(&packages)?;
+    let ctrl_dir = paths
+        .rust_dir
+        .join("xtask")
+        .join("controls")
+        .join("forbidden_edge");
+    let refusal = match audit_crate_graph(&workspace_packages(paths, &ctrl_dir)?) {
+        Ok(_) => {
+            return Err(
+                "control failure: `forbidden_edge` passed the crate-graph audit".to_owned(),
+            );
+        }
+        Err(msg) => msg,
+    };
+    if !refusal.contains(FORBIDDEN_EDGE_CONTROL) {
+        return Err(format!(
+            "control failure: `forbidden_edge` was refused for another reason:\n{refusal}"
+        ));
+    }
+    Ok(json!({
+        "workspace": graph,
+        "forbidden_edge_refused": true
     }))
 }
 
@@ -1101,5 +1151,44 @@ fn main() -> ExitCode {
             eprintln!("xtask FAILED:\n{err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The gate's checks that need no extraction, run on this workspace as it stands, so that
+    //! `cargo test` is a door to them as well as `xtask gate`. Each carries its control.
+
+    use std::env;
+    use std::fs;
+
+    use super::{verify_exact_no_os_build, verify_workspace_crate_graph, Paths};
+
+    fn paths() -> Paths {
+        match Paths::discover() {
+            Ok(found) => found,
+            Err(err) => panic!("{err}"),
+        }
+    }
+
+    /// The workspace's dependency edges are the table's, and a workspace whose `tape` depends on
+    /// its `codec` is refused for that edge.
+    #[test]
+    fn the_crate_graph_is_the_table_s_and_a_forbidden_edge_is_refused() {
+        let result = verify_workspace_crate_graph(&paths());
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// `exact` builds for a target with no operating system, and a crate that uses `std` does not.
+    #[test]
+    fn exact_builds_with_no_os_and_a_crate_that_uses_std_does_not() {
+        let scratch =
+            env::temp_dir().join(format!("semarb-xtask-test-noos-{}", std::process::id()));
+        let made = fs::create_dir_all(&scratch);
+        assert!(made.is_ok(), "{made:?}");
+        let result = verify_exact_no_os_build(&paths(), &scratch);
+        let removed = fs::remove_dir_all(&scratch);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(removed.is_ok(), "{removed:?}");
     }
 }
