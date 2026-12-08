@@ -34,7 +34,8 @@
 //! tape is closed, says that it stopped, which ends every stream it held.
 
 use std::fmt;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -42,6 +43,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::directory::{self, Appender};
+use crate::submission::Submissions;
 use crate::record::{Cut, Frame, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why};
 
 /// The channel of a hold. Its bytes are four little-endian 64-bit numbers: the wall and
@@ -260,6 +262,11 @@ impl Receipt {
         Seq(self.shared.order().next)
     }
 
+    /// This moment, on the clock the tape was opened with.
+    pub(crate) fn stamp(&self) -> Stamp {
+        (self.shared.clock)()
+    }
+
     /// A stream opened, at an instant: one connection of a transport to an origin, on which
     /// bytes arrive in one grammar. The transport is named as the document that defines it
     /// names it, and it says what the kinds of the stream's frames mean.
@@ -450,6 +457,7 @@ impl Drop for Feed {
 
 /// An open tape: its writer thread, for as long as this lives.
 pub struct Tape {
+    directory: PathBuf,
     receipt: Receipt,
     writer: JoinHandle<Result<Cut, Arc<directory::Error>>>,
 }
@@ -530,13 +538,26 @@ pub fn open(
     for what in beginning {
         receipt.shared.hand(name, began, what)?;
     }
-    Ok((Tape { receipt, writer }, feeds))
+    Ok((
+        Tape {
+            directory: directory.to_owned(),
+            receipt,
+            writer,
+        },
+        feeds,
+    ))
 }
 
 impl Tape {
     /// The way in, to be cloned to each thread that hands records over.
     pub fn receipt(&self) -> Receipt {
         self.receipt.clone()
+    }
+
+    /// Take statements other processes submit on these channels, each written as this writer's
+    /// record on its channel (`submission`).
+    pub fn take_submissions(&self, channels: Vec<String>) -> io::Result<Submissions> {
+        Submissions::open(&self.directory, self.receipt.clone(), channels)
     }
 
     /// Close the tape: the writer says it stopped, which ends every stream it still held, and

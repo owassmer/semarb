@@ -9,6 +9,7 @@
 //! - `directory`: the tape as a directory of segments: its one appender, and its reader.
 //! - `receipt`: the one way a record enters the tape as it happens, from any thread, and the
 //!   feed of them.
+//! - `submission`: the statements other processes on the host hand the tape's one appender.
 //! - `this_run`: what the process that writes the tape states of itself, and its clocks.
 //! - `blob`: bytes kept once under their digest beside the tape, each binding of a source to
 //!   them a statement on the tape.
@@ -20,4 +21,5 @@ pub mod encoding;
 pub mod receipt;
 pub mod record;
 pub mod segment;
+pub mod submission;
 pub mod this_run;
