@@ -195,14 +195,22 @@ struct At {
 
 impl At {
     /// The kernel's input for a frame of a flow at this record: what it is called, where it is a
-    /// statement of the desk's own, and what its codec made of its bytes.
-    fn arrived(self, flow: Flow, identity: Opt<Digest>, frame: Projected) -> Arrived {
+    /// statement of the desk's own; the public identifier of the key that authenticated its unit,
+    /// where framing read one from wire's markers; and what its codec made of its bytes.
+    fn arrived(
+        self,
+        flow: Flow,
+        identity: Opt<Digest>,
+        credential: Opt<Text>,
+        frame: Projected,
+    ) -> Arrived {
         Arrived::from_delivered(
             self.position,
             flow,
             self.stamp,
             self.writer,
             identity,
+            credential,
             frame,
         )
     }
@@ -218,19 +226,22 @@ impl At {
 /// for a frame of its flow; or what the stream carries beside its units.
 fn passed(read: Read, stream: StreamId, way: Way, kind: u8, flow: Flow, at: At) -> Passed {
     match read {
-        Read::Whole {
-            tree,
-            credential: _,
-        } => match tree {
-            Ok(root) => Passed::Arrived {
-                arrived: at.arrived(flow, Opt::None, Projected::Tree { root }),
-                not_of_its_grammar: None,
-            },
-            Err(refusal) => Passed::Arrived {
-                arrived: at.arrived(flow, Opt::None, Projected::NotOfItsGrammar),
-                not_of_its_grammar: Some(NotOfItsGrammar::Codec(refusal)),
-            },
-        },
+        Read::Whole { tree, credential } => {
+            let credential = match credential {
+                Some(value) => Opt::Some { value },
+                None => Opt::None,
+            };
+            match tree {
+                Ok(root) => Passed::Arrived {
+                    arrived: at.arrived(flow, Opt::None, credential, Projected::Tree { root }),
+                    not_of_its_grammar: None,
+                },
+                Err(refusal) => Passed::Arrived {
+                    arrived: at.arrived(flow, Opt::None, credential, Projected::NotOfItsGrammar),
+                    not_of_its_grammar: Some(NotOfItsGrammar::Codec(refusal)),
+                },
+            }
+        }
         Read::Part => Passed::Carried {
             carried: Carried::Part { stream, way },
             unframed: at.unframed(false),
@@ -391,8 +402,9 @@ fn stated(channel: &str, bytes: &[u8], at: At) -> Result<Passed, Refused> {
         let flow = Flow::Stated {
             channel: text(channel),
         };
+        // The desk's own statements are no origin's units: no key authenticated them.
         Ok(Passed::Arrived {
-            arrived: at.arrived(flow, identity, frame),
+            arrived: at.arrived(flow, identity, Opt::None, frame),
             not_of_its_grammar,
         })
     } else if channel == HELD {

@@ -46,6 +46,166 @@ pub struct Member {
     pub value: Node,
 }
 
+// A tree copied whole, and two trees compared whole. A derived copy or comparison would go over an
+// object's members and an array's items through the vector's own, which calls back into the
+// node's; these go over each by calling themselves on the rest (see `fit`).
+
+impl Clone for Node {
+    fn clone(&self) -> Node {
+        copied(self)
+    }
+}
+
+impl PartialEq for Node {
+    fn eq(&self, other: &Node) -> bool {
+        same(self, other)
+    }
+}
+
+impl Eq for Node {}
+
+/// A node, copied whole.
+fn copied(node: &Node) -> Node {
+    match node {
+        Node::Object { members } => Node::Object {
+            members: members_copied(members, 0, Vec::new()),
+        },
+        Node::Array { items } => Node::Array {
+            items: items_copied(items, 0, Vec::new()),
+        },
+        Node::Text { bytes } => Node::Text {
+            bytes: bytes.clone(),
+        },
+        Node::Number { bytes } => Node::Number {
+            bytes: bytes.clone(),
+        },
+        Node::Flag { value } => Node::Flag { value: *value },
+        Node::Null => Node::Null,
+    }
+}
+
+fn members_copied(members: &[Member], from: usize, so_far: Vec<Member>) -> Vec<Member> {
+    if from < members.len() {
+        let mut out = so_far;
+        out.push(Member {
+            key: members[from].key.clone(),
+            value: copied(&members[from].value),
+        });
+        members_copied(members, from + 1, out)
+    } else {
+        so_far
+    }
+}
+
+fn items_copied(items: &[Node], from: usize, so_far: Vec<Node>) -> Vec<Node> {
+    if from < items.len() {
+        let mut out = so_far;
+        out.push(copied(&items[from]));
+        items_copied(items, from + 1, out)
+    } else {
+        so_far
+    }
+}
+
+fn both(left: bool, right: bool) -> bool {
+    if left {
+        right
+    } else {
+        false
+    }
+}
+
+/// Whether two nodes are one tree: of one kind, with the same members in the same order, the
+/// same items, or the same token.
+fn same(left: &Node, right: &Node) -> bool {
+    match left {
+        Node::Object { members } => match right {
+            Node::Object { members: others } => both(
+                members.len() == others.len(),
+                members_same(members, others, 0),
+            ),
+            Node::Array { items: _ }
+            | Node::Text { bytes: _ }
+            | Node::Number { bytes: _ }
+            | Node::Flag { value: _ }
+            | Node::Null => false,
+        },
+        Node::Array { items } => match right {
+            Node::Array { items: others } => {
+                both(items.len() == others.len(), items_same(items, others, 0))
+            }
+            Node::Object { members: _ }
+            | Node::Text { bytes: _ }
+            | Node::Number { bytes: _ }
+            | Node::Flag { value: _ }
+            | Node::Null => false,
+        },
+        Node::Text { bytes } => match right {
+            Node::Text { bytes: others } => bytes.is(others.bytes()),
+            Node::Object { members: _ }
+            | Node::Array { items: _ }
+            | Node::Number { bytes: _ }
+            | Node::Flag { value: _ }
+            | Node::Null => false,
+        },
+        Node::Number { bytes } => match right {
+            Node::Number { bytes: others } => bytes.is(others.bytes()),
+            Node::Object { members: _ }
+            | Node::Array { items: _ }
+            | Node::Text { bytes: _ }
+            | Node::Flag { value: _ }
+            | Node::Null => false,
+        },
+        Node::Flag { value } => match right {
+            Node::Flag { value: other } => *value == *other,
+            Node::Object { members: _ }
+            | Node::Array { items: _ }
+            | Node::Text { bytes: _ }
+            | Node::Number { bytes: _ }
+            | Node::Null => false,
+        },
+        Node::Null => match right {
+            Node::Null => true,
+            Node::Object { members: _ }
+            | Node::Array { items: _ }
+            | Node::Text { bytes: _ }
+            | Node::Number { bytes: _ }
+            | Node::Flag { value: _ } => false,
+        },
+    }
+}
+
+/// Whether the members from `from` on are the same, key and node, where there are as many.
+fn members_same(left: &[Member], right: &[Member], from: usize) -> bool {
+    if from < left.len() {
+        if from < right.len() {
+            let key = left[from].key.is(right[from].key.bytes());
+            let value = same(&left[from].value, &right[from].value);
+            both(both(key, value), members_same(left, right, from + 1))
+        } else {
+            false
+        }
+    } else {
+        true
+    }
+}
+
+/// Whether the items from `from` on are the same, where there are as many.
+fn items_same(left: &[Node], right: &[Node], from: usize) -> bool {
+    if from < left.len() {
+        if from < right.len() {
+            both(
+                same(&left[from], &right[from]),
+                items_same(left, right, from + 1),
+            )
+        } else {
+            false
+        }
+    } else {
+        true
+    }
+}
+
 /// One step of a path.
 #[derive(Clone)]
 pub enum Segment {

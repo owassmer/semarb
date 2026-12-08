@@ -12,7 +12,8 @@ use std::fs;
 use std::path::Path;
 
 use common::{
-    a_fetch, catalog, clock, deliveries, desk_view, folded, full, run, scratch, settings, stated_on,
+    a_fetch, a_fetch_under, carrying, catalog, clock, deliveries, desk_view, folded, full, run,
+    scratch, settings, stated_on, ANOTHER_KEY, KEY,
 };
 use exact::instruct::Standing;
 use exact::opt::Opt;
@@ -110,24 +111,26 @@ fn a_right_is_made_of_this_tape_s_witness_and_an_eligible_verdict() {
 
 /// The right permits the write at a reading within its act's deadline and withholds it at a
 /// reading past it; a transport that cannot enter the write withholds it with its reason; and an
-/// act outside the run's scope is withheld without asking any transport. The custodian states
-/// each use, and the kernel's fold judges every one to be the use the right permits: the act sent
-/// stands attempted, its effect open, and the others stand withheld.
+/// act outside the run's scope, under a key the run has not stated it carries, is withheld without
+/// asking any transport. The custodian states each use, and the kernel's fold judges every one to be the use the right permits: the read sent
+/// stands settled, since its effect does not outlive its sending, and the others stand withheld.
 #[test]
 fn every_use_the_custodian_states_is_the_one_the_right_permits() {
     let directory = scratch("sink-uses");
     let clock = clock();
     let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
     let receipt = tape.receipt();
-    // Four acts: three due long after, and one due by reading 6,000,000 of the run's clock.
+    // The run carries PMUS under the test's key. Four acts: three due long after, and one due by
+    // reading 6,000,000 of the run's clock; the third goes under a key the run does not hold.
+    receipt.state(SENDS_ON, carrying(KEY), clock()).unwrap();
     let mut ids = Vec::new();
-    for last in [
-        1_000_000_000_000,
-        1_000_000_000_001,
-        1_000_000_000_002,
-        6_000_000,
+    for (last, key) in [
+        (1_000_000_000_000, KEY),
+        (1_000_000_000_001, KEY),
+        (1_000_000_000_002, ANOTHER_KEY),
+        (6_000_000, KEY),
     ] {
-        let instruction = statement::bytes_of(&a_fetch("boot", last));
+        let instruction = statement::bytes_of(&a_fetch_under("boot", last, key));
         ids.push(statement::identity(&instruction));
         receipt.state(INSTRUCTS_ON, instruction, clock()).unwrap();
     }
@@ -167,6 +170,7 @@ fn every_use_the_custodian_states_is_the_one_the_right_permits() {
     let (fold, count) = folded(&full(), &deliveries(&directory));
     assert_eq!(count.filed(), count.records);
     let custody = &count.flows[&stated_on(SENDS_ON)];
+    assert_eq!(custody.holdings, 1);
     assert_eq!(custody.tied.eligible, 4);
     let attempted = &custody.attempted;
     assert_eq!(
@@ -188,7 +192,7 @@ fn every_use_the_custodian_states_is_the_one_the_right_permits() {
     );
     assert!(custody.owed.is_empty(), "{:?}", custody.owed);
     let standing = |at: usize| fold.view().act(&ids[at]).map(|act| act.standing());
-    assert!(standing(0) == Some(Standing::Attempted));
+    assert!(standing(0) == Some(Standing::Settled));
     for withheld in 1..4 {
         assert!(
             standing(withheld) == Some(Standing::Withheld),

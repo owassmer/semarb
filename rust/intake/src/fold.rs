@@ -19,6 +19,7 @@ use codec::rows_description::LoadedCatalog;
 use exact::evidence::{Descriptions, Flow, Unframed};
 use exact::num::{Cmp, Mag};
 use exact::schema::Digest;
+use exact::terms::Terms;
 use exact::view::{Advanced, Applied, Gave, View};
 use tape::directory::Delivered;
 
@@ -129,14 +130,14 @@ impl Fold {
     }
 
     /// The fold at a tape's first record, by a compiled catalog: the door reads streams by its
-    /// channels, and the view is the caller's, made of its descriptions.
+    /// channels, and the view is the caller's, made under its descriptions and its terms.
     pub fn of_catalog(
         catalog: &[u8],
-        view: impl FnOnce(Descriptions) -> View,
+        view: impl FnOnce(Descriptions, Terms) -> View,
     ) -> Result<Fold, NotACatalog> {
         let door = Door::new(loaded(catalog)?);
-        let descriptions = loaded(catalog)?.into_descriptions();
-        Ok(Fold::new(door, view(descriptions)))
+        let (descriptions, terms) = loaded(catalog)?.into_descriptions_and_terms();
+        Ok(Fold::new(door, view(descriptions, terms)))
     }
 
     /// The view after every record taken.

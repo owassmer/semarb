@@ -51,6 +51,75 @@ impl Digest {
     pub fn bytes(&self) -> &[u8] {
         self.bytes.bytes()
     }
+
+    /// The digest 64 lowercase hexadecimal digits are, each byte as two digits, the high one
+    /// first; where they are that and nothing else.
+    pub fn from_lower_hex(written: &[u8]) -> Option<Digest> {
+        if written.len() != 64 {
+            return None;
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < 32 {
+            match hex_pair(written[2 * i], written[2 * i + 1]) {
+                Some(byte) => {
+                    bytes.push(byte);
+                    i += 1;
+                }
+                None => return None,
+            }
+        }
+        Digest::from_bytes(&bytes)
+    }
+
+    /// The digest's 64 lowercase hexadecimal digits, each byte as two, the high one first.
+    pub fn lower_hex(&self) -> Vec<u8> {
+        let bytes = self.bytes();
+        let mut written: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < bytes.len() {
+            written.push(hex_digit(bytes[i] / 16));
+            written.push(hex_digit(bytes[i] % 16));
+            i += 1;
+        }
+        written
+    }
+}
+
+/// The value of a lowercase hexadecimal digit.
+fn hex_value(byte: u8) -> Option<u8> {
+    if byte < 48 {
+        None
+    } else if byte <= 57 {
+        Some(byte - 48)
+    } else if byte < 97 {
+        None
+    } else if byte <= 102 {
+        Some(byte - 87)
+    } else {
+        None
+    }
+}
+
+/// The byte two hexadecimal digits are.
+fn hex_pair(high: u8, low: u8) -> Option<u8> {
+    match hex_value(high) {
+        Some(sixteens) => match hex_value(low) {
+            Some(ones) => Some(sixteens * 16 + ones),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// The lowercase hexadecimal digit of a number under sixteen. Half a byte is under sixteen, and
+/// of such a number the remainder taken here is the number.
+fn hex_digit(half: u8) -> u8 {
+    if half < 10 {
+        48 + half
+    } else {
+        87 + half % 16
+    }
 }
 
 /// One version of a source: the source, and the digest of the version's exact bytes.

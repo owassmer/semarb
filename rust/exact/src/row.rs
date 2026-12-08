@@ -35,12 +35,12 @@ use alloc::vec::Vec;
 
 use crate::amount::{ScalarExpr, Shapes};
 use crate::description::{
-    BasisAt, BasisSlot, Binding, Choice, CodeSlot, Condition, CountAt, CountSlot, Description,
-    DigestAt, DirectionAt, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant, InstantAt,
-    IssuerTemplate, KeeperTemplate, Key, KeyAt, Legs, Levels, Made, Measure, NameSlot, NamedSlot,
-    NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part, PartiesTemplate, Place,
-    ProvisionSlot, ReportTemplate, Shape, SideAt, SideSlot, StatedDimension, TargetSlot, Template,
-    TextAt, TextSlot, Token, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot,
+    BasisAt, BasisSlot, Binding, Choice, CodeSlot, Condition, Coordinate, CountAt, CountSlot,
+    Description, DigestAt, DirectionAt, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant,
+    InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt, Legs, Levels, Made, Measure, NameSlot,
+    NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part, PartiesTemplate, Place,
+    ProvisionSlot, ReportTemplate, Request, Shape, SideAt, SideSlot, StatedDimension, TargetSlot,
+    Template, TextAt, TextSlot, Token, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot,
 };
 use crate::name::{Asset, Scoped};
 use crate::opt::Opt;
@@ -197,6 +197,23 @@ fn counted_part(part: &Part, so_far: Counts) -> Counts {
             element: _,
             by: _,
         } => with_list(so_far),
+        Part::Carries { key: _, coordinate } => counted_carried(*coordinate, so_far),
+    }
+}
+
+/// What a key that carries one of the act's coordinates binds, as fitting binds it: the record
+/// is a count, the identity a digest, and a credential's token, which no tree holds, nothing.
+fn counted_carried(coordinate: Coordinate, so_far: Counts) -> Counts {
+    match coordinate {
+        Coordinate::Record => Counts {
+            counts: so_far.counts + 1,
+            ..so_far
+        },
+        Coordinate::Identity { form: _ } => Counts {
+            digests: so_far.digests + 1,
+            ..so_far
+        },
+        Coordinate::Credential => so_far,
     }
 }
 
@@ -559,6 +576,10 @@ fn part_is_sound(part: &Part, env: &[Counts]) -> bool {
             element,
             by: _,
         } => group_is_sound(element, counts_of(element), env),
+        Part::Carries {
+            key: _,
+            coordinate: _,
+        } => true,
     }
 }
 
@@ -635,12 +656,14 @@ struct Counted {
 
 /// What a name slot calls a thing by, read from the group `depth` lists from the root: the
 /// code it states, or the key binding at its place. There is no group further out than the
-/// root.
+/// root. A credential names an account and is known only of a record, so it calls nothing a
+/// number is measured in.
 fn called(slot: &NameSlot, depth: usize) -> Option<Called> {
     match slot {
         NameSlot::Stated { code } => Some(Called::Code {
             id: Scoped::of(code.registry.bytes(), code.code.bytes()),
         }),
+        NameSlot::Credential { registry: _ } => None,
         NameSlot::At { key } => {
             if key.out <= depth {
                 Some(Called::At {
@@ -842,6 +865,10 @@ fn numbers_of_part(
             element: _,
             by: _,
         } => so_far,
+        Part::Carries {
+            key: _,
+            coordinate: _,
+        } => so_far,
     }
 }
 
@@ -944,6 +971,10 @@ fn lists_of_part(part: &Part, depth: usize, so_far: Vec<Counted>) -> Vec<Counted
             so_far,
             tree_of(element, counts_of(element), Vec::new(), depth),
         ),
+        Part::Carries {
+            key: _,
+            coordinate: _,
+        } => so_far,
     }
 }
 
@@ -1055,6 +1086,7 @@ fn name_is_placed(slot: &NameSlot, env: &[Counts]) -> bool {
     match slot {
         NameSlot::At { key } => is_key(env, *key),
         NameSlot::Stated { code: _ } => true,
+        NameSlot::Credential { registry: _ } => true,
     }
 }
 
@@ -1753,15 +1785,173 @@ fn outputs_are_measured(outputs: &[Output], root: &Counted) -> bool {
     all
 }
 
+// The keys that carry the act's coordinates. These call one another, so each goes over a
+// sequence by calling itself on the rest (see `fit`).
+
+/// How many keys carry each of the act's coordinates in the root group, and how many in any
+/// group a list or a map holds.
+#[derive(Clone, Copy)]
+struct Carried {
+    records: usize,
+    identities: usize,
+    credentials: usize,
+    within_lists: usize,
+}
+
+fn with_carried(so_far: Carried, coordinate: Coordinate, within_lists: bool) -> Carried {
+    if within_lists {
+        Carried {
+            within_lists: so_far.within_lists + 1,
+            ..so_far
+        }
+    } else {
+        match coordinate {
+            Coordinate::Record => Carried {
+                records: so_far.records + 1,
+                ..so_far
+            },
+            Coordinate::Identity { form: _ } => Carried {
+                identities: so_far.identities + 1,
+                ..so_far
+            },
+            Coordinate::Credential => Carried {
+                credentials: so_far.credentials + 1,
+                ..so_far
+            },
+        }
+    }
+}
+
+fn carried_of(shape: &Shape, within_lists: bool, so_far: Carried) -> Carried {
+    match shape {
+        Shape::Object {
+            members,
+            additional: _,
+        } => carried_of_members(members, 0, within_lists, so_far),
+        Shape::Tuple { parts } => carried_of_parts(parts, 0, within_lists, so_far),
+        Shape::List { element } => carried_of(&element.shape, true, so_far),
+        Shape::Map { key: _, element } => carried_of(&element.shape, true, so_far),
+        Shape::Token {
+            read: _,
+            also: _,
+            unsaid: _,
+        }
+        | Shape::Telling
+        | Shape::NotHeld { form: _ } => so_far,
+    }
+}
+
+fn carried_of_part(part: &Part, within_lists: bool, so_far: Carried) -> Carried {
+    match part {
+        Part::Of {
+            key: _,
+            presence: _,
+            shape,
+        } => carried_of(shape, within_lists, so_far),
+        Part::ListOrNone {
+            key: _,
+            element,
+            by: _,
+        } => carried_of(&element.shape, true, so_far),
+        Part::Carries { key: _, coordinate } => with_carried(so_far, *coordinate, within_lists),
+    }
+}
+
+fn carried_of_members(
+    members: &[Part],
+    from: usize,
+    within_lists: bool,
+    so_far: Carried,
+) -> Carried {
+    if from < members.len() {
+        carried_of_members(
+            members,
+            from + 1,
+            within_lists,
+            carried_of_part(&members[from], within_lists, so_far),
+        )
+    } else {
+        so_far
+    }
+}
+
+fn carried_of_parts(parts: &[Shape], from: usize, within_lists: bool, so_far: Carried) -> Carried {
+    if from < parts.len() {
+        carried_of_parts(
+            parts,
+            from + 1,
+            within_lists,
+            carried_of(&parts[from], within_lists, so_far),
+        )
+    } else {
+        so_far
+    }
+}
+
+/// The keys that carry the act's coordinates are in the root group, since a unit is sent once
+/// and has one of each, and at most one key carries each.
+fn carried_are_sound(message: &Group) -> bool {
+    let start = Carried {
+        records: 0,
+        identities: 0,
+        credentials: 0,
+        within_lists: 0,
+    };
+    let found = carried_of(&message.shape, false, start);
+    let root_only = found.within_lists == 0;
+    let once = both(
+        found.records <= 1,
+        both(found.identities <= 1, found.credentials <= 1),
+    );
+    both(root_only, once)
+}
+
+fn optional_side_is_placed(slot: &Opt<SideSlot>, env: &[Counts]) -> bool {
+    match slot {
+        Opt::None => true,
+        Opt::Some { value } => side_is_placed(value, env),
+    }
+}
+
+/// What a row's frames ask of their origin reads places of the root group, and each of the
+/// step's named numbers is of the quantity it is named for.
+fn request_is_sound(request: &Opt<Request>, root: &Counted) -> bool {
+    match request {
+        Opt::None => true,
+        Opt::Some { value } => {
+            let around: Vec<Counts> = Vec::new();
+            let env = enclosed(&around, root.own);
+            let named = both(
+                optional_name_is_placed(&value.interest, &env),
+                both(
+                    optional_name_is_placed(&value.account, &env),
+                    optional_name_is_placed(&value.listing, &env),
+                ),
+            );
+            let sided = optional_side_is_placed(&value.side, &env);
+            let fielded = named_are_placed(&value.fields, &env);
+            let measured = named_are_measured(&value.fields, root, &around_path());
+            both(both(named, sided), both(fielded, measured))
+        }
+    }
+}
+
+/// The chain of lists to the root group: none.
+fn around_path() -> Vec<usize> {
+    Vec::new()
+}
+
 /// A description as a row, where it is one.
 pub fn compile(written: Description) -> Option<Row> {
     let around: Vec<Counts> = Vec::new();
     let own = counts_of(&written.message);
     let shaped = group_is_sound(&written.message, own, &around);
+    let carried = carried_are_sound(&written.message);
     let root = tree_of(&written.message, own, Vec::new(), 0);
     let given = outputs_are_sound(&written.outputs, &root);
     let dimensioned = outputs_are_measured(&written.outputs, &root);
-    if both(shaped, both(given, dimensioned)) {
+    let asked = request_is_sound(&written.request, &root);
+    if both(both(shaped, carried), both(both(given, dimensioned), asked)) {
         Some(Row { written })
     } else {
         None
@@ -1861,6 +2051,7 @@ mod tests {
 
     fn described(shape: Shape, instants: Vec<Instant>) -> Description {
         Description {
+            request: Opt::None,
             message: Group { shape, instants },
             outputs: Vec::new(),
         }
@@ -2021,7 +2212,7 @@ mod tests {
                 },
             ],
         };
-        match fit(&row, &frame) {
+        match fit(&row, &frame, &Opt::None) {
             Fitted::As { scope } => {
                 assert!(scope.values.counts.len() == 3 && scope.values.instants.len() == 1);
                 assert!(matches!(scope.values.instants[0], Opt::Some { .. }));
@@ -2119,6 +2310,7 @@ mod tests {
 
     fn gives(shape: Shape, outputs: Vec<Output>) -> bool {
         is_a_row(Description {
+            request: Opt::None,
             message: Group {
                 shape,
                 instants: Vec::new(),

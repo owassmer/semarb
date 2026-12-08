@@ -14,11 +14,15 @@ use std::time::Duration;
 use codec::rows_description::LoadedCatalog;
 use codec::transport::{http1, BodyEnd, Endpoints};
 use desk::Desk;
-use exact::evidence::Descriptions;
-use exact::instruct::{instruction_from, Standing};
+use exact::evidence::{BootClock, Descriptions};
+use exact::instruct::{
+    instruction_from, instruction_to, Claim, Deadline, Instruction, Intent, Standing,
+};
 use exact::num::Mag;
+use exact::opt::Opt;
+use exact::terms::Terms;
 use exact::text::Text;
-use exact::tree::Node;
+use exact::tree::{Member, Node};
 use exact::view::{writers, Desk as Channels, View};
 use intake::count::Count;
 use intake::door::{INSTRUCTS_ON, SENDS_ON};
@@ -83,51 +87,146 @@ fn settings() -> Settings {
 const PMUS: &str = "polymarket-us";
 const BALANCES: &str = "api.polymarket.us/v1/account/balances";
 
+/// The row of what the desk sends on PMUS's balances: the request of its portfolio document's
+/// `AccountService_GetAccountBalances`.
+const BALANCES_REQUEST: &str = "pmus_portfolio_openapi.AccountService_GetAccountBalances.request";
+
+/// The public identifier of the key the test's reads go under.
+const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 /// The catalog the desk reads, as committed: the publishers' schemas with the departures their
 /// own captured messages prove. It describes what the desk sends on PMUS's balances as the
-/// operation in PMUS's portfolio document states the request.
+/// operation in PMUS's portfolio document states the request, and states that read as the
+/// compiler will state every operation (`with_the_balances_read`).
 fn catalog() -> Vec<u8> {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../rows/compiled/full.json");
-    fs::read(path).unwrap()
+    with_the_balances_read(&fs::read(path).unwrap())
+}
+
+/// A catalog with PMUS's balances read stated as the compiler will state it, until it emits
+/// them: the request row holds `record` as the place framing writes, which no act holds, and says
+/// what its frames ask, the balances step of PMUS's request and reply, for the account the
+/// signing key acts for; and the terms say that step only informs, and put PMUS's request protocol
+/// under a schedule with no pay term on the step, so it costs nothing by closure. Each passage
+/// cited is the operation's own document, standing in for the passages the compiler will cite.
+fn with_the_balances_read(bytes: &[u8]) -> Vec<u8> {
+    let mut catalog: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    let protocol = serde_json::json!({"registry": "protocol", "code": "polymarket-us request"});
+    let step = serde_json::json!({
+        "registry": "polymarket-us request",
+        "code": "AccountService_GetAccountBalances"
+    });
+    let passage = {
+        let rows = catalog["rows"].as_array_mut().unwrap();
+        let row = rows
+            .iter_mut()
+            .find(|row| row["rowId"]["code"] == BALANCES_REQUEST)
+            .expect("the catalog describes what the desk sends on PMUS's balances");
+        let members = row["group"]["shape"]["members"].as_array_mut().unwrap();
+        let record = members
+            .iter_mut()
+            .find(|member| member["key"] == "record")
+            .expect("a sent request holds the record of its first part");
+        *record = serde_json::json!({
+            "kind": "carries",
+            "key": "record",
+            "coordinate": {"kind": "record"}
+        });
+        row["request"] = serde_json::json!({
+            "protocol": protocol,
+            "step": step,
+            "account": {"kind": "credential", "registry": "polymarket-us credential"},
+            "listing": null,
+            "interest": null,
+            "side": null,
+            "fields": []
+        });
+        let cited = &row["passages"][0];
+        serde_json::json!({
+            "source": cited["version"]["source"],
+            "version": cited["version"]["digest"],
+            "span": cited["span"]
+        })
+    };
+    catalog["terms"] = serde_json::json!({
+        "protocols": [{
+            "protocol": protocol,
+            "states": [{"code": "answered", "terminal": true}],
+            "steps": [{
+                "step": step,
+                "from": null,
+                "to": "answered",
+                "effect": {"kind": "informs"},
+                "passages": [passage]
+            }],
+            "passages": [passage]
+        }],
+        "schedules": [{"protocols": [protocol], "passages": [passage]}],
+        "pay": []
+    });
+    serde_json::to_vec(&catalog).unwrap()
 }
 
 /// The view of the empty prefix of a desk whose channels are the door's, under a catalog's
-/// descriptions, with no writer stated.
-fn view(descriptions: Descriptions) -> View {
+/// descriptions and terms, with no writer stated.
+fn view(descriptions: Descriptions, terms: Terms) -> View {
     let channels = Channels {
         instructs_on: Text::from_bytes(INSTRUCTS_ON.as_bytes()),
         sends_on: Text::from_bytes(SENDS_ON.as_bytes()),
     };
-    View::of_desk(descriptions, writers(Vec::new()).unwrap(), channels).unwrap()
+    View::of_desk(descriptions, writers(Vec::new()).unwrap(), terms, channels).unwrap()
 }
 
-/// The desk's instruction to fetch at a cost of at most 0 USD, resting on the law of work that
-/// costs nothing, to be committed by reading `last` of the test's clock on a boot of its host. A
-/// name is the kernel's to make, so the desk states an instruction in the kernel's form, as the
-/// tree it is; the kernel reads this one back with that deadline.
+/// The desk's instruction to read PMUS's balances under the test's key, resting on the law that a
+/// step which only informs, and which the origin's terms charge nothing for, may be taken; to be
+/// committed by reading `last` of the test's clock on a boot of its host. The desk states it as
+/// the kernel writes an instruction, and the kernel reads it back as it was.
 fn a_fetch(boot: &str, last: u64) -> Node {
-    let number = |digits: &str| Node::Number {
-        bytes: Text::from_bytes(digits.as_bytes()),
+    let text = |written: &str| Text::from_bytes(written.as_bytes());
+    let token = |written: &str| Node::Text {
+        bytes: text(written),
     };
-    let text = |written: &str| Node::Text {
-        bytes: Text::from_bytes(written.as_bytes()),
+    let member = |key: &str, value: Node| Member {
+        key: text(key),
+        value,
     };
-    let array = |items: Vec<Node>| Node::Array { items };
-    let tree = array(vec![
-        array(vec![number("0")]),
-        array(vec![
-            number("4"),
-            number("0"),
-            array(vec![text("iso4217"), text("USD")]),
-            array(vec![number("0"), number("1")]),
-        ]),
-        array(vec![number("0")]),
-        array(vec![
-            array(vec![text("host"), text(boot), text("a test's clock")]),
-            number(&last.to_string()),
-        ]),
-    ]);
-    assert!(instruction_from(&tree).is_some_and(|read| read.deadline.last == Mag::from_u64(last)));
+    let frame = Node::Object {
+        members: vec![
+            member("method", token("GET")),
+            member(
+                "path",
+                Node::Array {
+                    items: vec![token("v1"), token("account"), token("balances")],
+                },
+            ),
+            member(
+                "query",
+                Node::Object {
+                    members: Vec::new(),
+                },
+            ),
+        ],
+    };
+    let instruction = Instruction {
+        follows: Opt::None,
+        act: Intent {
+            origin: text(PMUS),
+            channel: text(BALANCES),
+            credential: Opt::Some { value: text(KEY) },
+            frame,
+        },
+        claim: Claim::Informs,
+        deadline: Deadline {
+            clock: BootClock {
+                host: text("host"),
+                boot: text(boot),
+                clock: text("a test's clock"),
+            },
+            last: Mag::from_u64(last),
+        },
+    };
+    let tree = instruction_to(&instruction);
+    assert!(instruction_from(&tree).is_some_and(|read| read == instruction));
     tree
 }
 
@@ -251,14 +350,13 @@ fn following_a_tape_as_it_is_written_reaches_what_reading_it_whole_reaches() {
     let closed = tape.close().unwrap();
     assert_eq!(desk.catch_up().unwrap(), End::Closed(closed));
 
+    let (descriptions, terms) = LoadedCatalog::from_json_bytes(&catalog)
+        .unwrap()
+        .into_descriptions_and_terms();
     let whole = Count::of(
         &directory,
         LoadedCatalog::from_json_bytes(&catalog).unwrap(),
-        view(
-            LoadedCatalog::from_json_bytes(&catalog)
-                .unwrap()
-                .into_descriptions(),
-        ),
+        view(descriptions, terms),
     )
     .unwrap();
     assert_eq!(*desk.count(), whole);

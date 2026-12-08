@@ -1,11 +1,22 @@
-//! The desk's acts: what the desk can do, its instruction of one act, the law its claim rests
-//! on, and the custodian's statements of what became of the act.
+//! The desk's acts: what an act is, its instruction, the law its claim rests on, and the
+//! custodian's statements of what became of the act.
 //!
 //! ## An act
 //!
-//! `Intent` is `Query.lean`'s, one for one, without its key: an order, a cancel, a transfer,
-//! an exercise, the desk's own paid work. It holds no instant and no identity: an act's
-//! identity is its instruction's.
+//! An act is a frame the desk sends on a flow of an origin, under the credential the origin
+//! authenticates it by, where it authenticates one (`Intent`). What the act is, the step of the
+//! origin's protocol it asks for, is read from the frame by the row that describes what the desk
+//! sends on that flow, the same way a frame the origin sends is read (`evidence::asks`). The desk
+//! asserts nothing of what its act means, what it costs, or when it is over: its row says what it
+//! asks, the origin's terms say what that costs and whether its effect outlives its sending.
+//!
+//! The places that carry the act's own coordinates are left out of its frame, and the row says
+//! where they are and who fills them: the act's identity, which the custodian writes as it encodes
+//! the unit where the protocol has a place for a key (an instruction cannot hold the digest of its
+//! own bytes); the credential's token, which the signer writes; and the record, which framing
+//! writes in the unit it reads back.
+//!
+//! An act holds no instant and no identity of its own: its identity is its instruction's.
 //!
 //! ## An instruction
 //!
@@ -21,13 +32,15 @@
 //! ## A claim
 //!
 //! A claim names the law whose hypotheses an instruction asserts of its act. The laws are a
-//! family, each a theorem of `Query.lean` or `Statement.lean`, and a member is here once what
-//! it reads is something the view holds. One is, so far:
+//! family, each a theorem of `Query.lean` or `Statement.lean`, and a member is here once what it
+//! reads is something the view holds. One is, so far:
 //!
-//! - **work that costs nothing**: the desk's own work under a ceiling of zero.
+//! - **information**: the step the act asks only informs, asking for information and asking no
+//!   change of state at the origin, and the origin's pay terms in hand fix that it costs nothing.
+//!   So its effect does not outlive its sending, and its use settles it.
 //!
-//! The laws for an act that moves cash or draws on an allowance read terms, and come with the
-//! terms. Until a law is here, no instruction of an act that needs it is admitted.
+//! The laws of an act that moves cash read its funding and its venue's fees, and come with them.
+//! Until a law is here, no instruction of an act that needs it is admitted.
 //!
 //! ## A deadline
 //!
@@ -64,22 +77,21 @@
 //! use stated by any other run is no evidence of what became of the tying run's write, and
 //! changes nothing.
 //!
-//! An attempted act's effect is open until the venue settles it: its own log under the act's
-//! key, or for a read the reply on the stream. A withheld act's is closed. Neither reading bounds
-//! how long local entry takes, which this host does not; an origin's own expiry bounds the event
-//! at the origin that its terms govern, and nothing local.
+//! An attempted act whose effect outlives its sending is open until the venue settles it: its
+//! own log under the act's key. An act whose effect does not outlive its sending is settled by its
+//! use. A withheld act's effect is closed. Neither reading bounds how long local entry takes,
+//! which this host does not; an origin's own expiry bounds the event at the origin that its terms
+//! govern, and nothing local.
 //!
 //! ## Where this differs from the Lean
 //!
-//! - `Query.lean`'s `Intent` carries an `idempotencyKey` the policy picks. Here an act's
-//!   identity is its instruction's, the SHA-256 of its bytes. A key beside it would be a second
-//!   identity of one act, under which two acts could stand.
+//! - `Query.lean`'s `Intent` holds what the act asks (`DeskEntry.requested`); here it holds the
+//!   frame, and what it asks is read from the frame by its row where it is judged.
 //! - `Act.lean`'s attempt carries `before` alone, which is all the lifecycle reads. The
 //!   statement here also carries the stream and what became of the write, from which the act's
 //!   outcome and the enclosure of its entry are read.
 //! - `Act.lean`'s withhold carries no why: the lifecycle closes the act the same way whatever
 //!   the why is. The why is for the desk's next act.
-//! - `Intent.deskWork` names no account that pays, so priced work has no law until it does.
 //!
 //! ## The form of a statement
 //!
@@ -87,70 +99,41 @@
 //! product is an array of its parts in order. A sum is an array whose first part is a number
 //! that says which, then that one's parts. A name is its registry and its code, two texts. A
 //! digest is its 32 bytes as 64 lowercase hexadecimal digits. A natural number is its decimal
-//! digits; an integer is those after a `-` where it is negative; a rational is an integer over
-//! a natural number that is not zero, so every rational has a form, which a decimal does not
-//! give it. A clock is its host, its boot and its name, three texts. Each `..._to` gives a tree
-//! and its `..._from` reads it back, and the tests hold the two to each other.
+//! digits. A clock is its host, its boot and its name, three texts. An act's frame is the tree it
+//! is. Each `..._to` gives a tree and its `..._from` reads it back, and the tests hold the two to
+//! each other.
 
 use alloc::vec::Vec;
 
 use crate::decimal::digit;
 use crate::evidence::BootClock;
-use crate::history::{DeskWorkKind, Side};
-use crate::name::{Agreement, Asset, Protocol, Scoped, Source, Step};
-use crate::num::{Cmp, DivRem, Int, Mag, PosMag, PosQ, Sign, Q};
+use crate::history::DeskEntry;
+use crate::name::Scoped;
+use crate::num::{Cmp, DivRem, Mag, PosMag};
 use crate::opt::Opt;
-use crate::schema::{Digest, ProvisionId, Route};
+use crate::schema::Digest;
+use crate::terms::{StepEffect, Terms};
 use crate::text::Text;
 use crate::tree::Node;
 
-/// One act of the desk. `Query.lean`'s `Intent`, without its key.
+/// One act of the desk: a frame it sends on a flow of an origin, `origin` and `channel` as the
+/// tape's `opened` states them, under the credential the origin authenticates it by (its public
+/// identifier), where it authenticates one. The frame leaves out every place that carries one of
+/// the act's coordinates.
 #[derive(Clone, PartialEq, Eq)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "an act is stated once, judged once and kept once"
-)]
-pub enum Intent {
-    Order {
-        route: Route,
-        protocol: Protocol,
-        step: Step,
-        listing: Agreement,
-        side: Side,
-        price: Q,
-        quantity: Q,
-    },
-    Cancel {
-        route: Route,
-        protocol: Protocol,
-        step: Step,
-        target_interest: Scoped,
-    },
-    Transfer {
-        rail: Agreement,
-        from_account: Agreement,
-        to_account: Agreement,
-        asset: Asset,
-        moved: Q,
-    },
-    Exercise {
-        account: Agreement,
-        agreement: Agreement,
-        provision: ProvisionId,
-    },
-    DeskWork {
-        kind: DeskWorkKind,
-        cost_asset: Asset,
-        max_cost: Q,
-    },
+pub struct Intent {
+    pub origin: Text,
+    pub channel: Text,
+    pub credential: Opt<Text>,
+    pub frame: Node,
 }
 
 /// What an instruction rests on: the law whose hypotheses it asserts of its act.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Claim {
-    /// The act is the desk's own work under a ceiling of zero, so nobody is paid, no pool is
-    /// drawn on and nothing can be lost.
-    CostsNothing,
+    /// The step the act asks only informs, and the origin's pay terms in hand fix that it costs
+    /// nothing.
+    Informs,
 }
 
 fn both(left: bool, right: bool) -> bool {
@@ -161,48 +144,53 @@ fn both(left: bool, right: bool) -> bool {
     }
 }
 
-/// Whether an act is the desk's own work under a ceiling of zero.
-fn costs_nothing(act: &Intent) -> bool {
-    match act {
-        Intent::DeskWork {
-            kind: _,
-            cost_asset: _,
-            max_cost,
-        } => max_cost.is_zero(),
-        Intent::Order {
-            route: _,
-            protocol: _,
-            step: _,
-            listing: _,
-            side: _,
-            price: _,
-            quantity: _,
-        }
-        | Intent::Cancel {
-            route: _,
-            protocol: _,
-            step: _,
-            target_interest: _,
-        }
-        | Intent::Transfer {
-            rail: _,
-            from_account: _,
-            to_account: _,
-            asset: _,
-            moved: _,
-        }
-        | Intent::Exercise {
-            account: _,
-            agreement: _,
-            provision: _,
-        } => false,
+/// Whether the terms say a step only informs.
+fn only_informs(effect: Opt<StepEffect>) -> bool {
+    match effect {
+        Opt::Some { value } => match value {
+            StepEffect::Informs => true,
+            StepEffect::Acts => false,
+        },
+        Opt::None => false,
     }
 }
 
-/// Whether a claim's law holds of an act.
-pub fn admits(act: &Intent, claim: &Claim) -> bool {
+/// Whether a claim's law holds of what an act asks, under the terms in force.
+pub fn admits(asked: &DeskEntry, claim: &Claim, terms_in_force: &Terms) -> bool {
     match claim {
-        Claim::CostsNothing => costs_nothing(act),
+        Claim::Informs => match asked {
+            DeskEntry::Requested {
+                protocol,
+                step,
+                interest: _,
+                account: _,
+                listing: _,
+                side: _,
+                fields,
+            } => {
+                let informs = only_informs(terms_in_force.effect(protocol, step));
+                let free = terms_in_force.charges_nothing(protocol, step, fields);
+                both(informs, free)
+            }
+        },
+    }
+}
+
+/// Whether, by the terms in force, what an act asks leaves a financial exposure after its sending,
+/// which the funding law carries until the origin settles it: every step does but one the terms say
+/// only informs. Its reply, its draw on an allowance and what its read covers are other
+/// consequences of the act, read by the laws that use them; this does not say them.
+pub fn lasts(asked: &DeskEntry, terms_in_force: &Terms) -> bool {
+    match asked {
+        DeskEntry::Requested {
+            protocol,
+            step,
+            interest: _,
+            account: _,
+            listing: _,
+            side: _,
+            fields: _,
+        } => !only_informs(terms_in_force.effect(protocol, step)),
     }
 }
 
@@ -236,48 +224,66 @@ pub struct Instruction {
     pub deadline: Deadline,
 }
 
-/// Where an act the desk's log keeps stands. `Act.lean`'s `Standing`, but for `settled`, which
-/// comes with the protocol terms that make a record of the venue's terminal for an act.
+/// Where an act the desk's log keeps stands: `Act.lean`'s `Standing`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Standing {
     /// Admitted at its record, and awaiting a tie.
     Admitted,
-    /// Not admitted: its claim's law does not hold of it.
+    /// Not admitted: its claim's law does not hold of what it asks.
     Refused,
     /// Spent by a tie whose reading was not within its deadline. Nothing was sent.
     Spent,
     /// Tied within its deadline. The custodian that holds the tie's durable witness may use the
     /// right to send it, once.
     Eligible,
-    /// The right used by entering the write. Its effect is open until the venue settles it.
+    /// The right used by entering the write, of an act whose effect outlives its sending. Its
+    /// effect is open until the venue settles it.
     Attempted,
     /// The right used without a write. Nothing was sent.
     Withheld,
+    /// The right used by entering the write, of an act whose effect does not outlive its sending:
+    /// its use settles it.
+    Settled,
 }
 
 /// What a tie binds an act to: the run that wrote the tie, by the tape's name for it (the place
-/// of the record that began the run), and the venue's key the act goes under, where it has one.
+/// of the record that began the run); the venue's key the act goes under, where it has one; and
+/// the place of the tie's own record, which names the act among those tied, since an act is tied
+/// at most once.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TiedBy {
     pub run: Mag,
     pub key: Opt<Scoped>,
+    pub at: Mag,
 }
 
-/// An act as the desk's log keeps it: what it is, its deadline, where it stands, and what its tie
+/// An act as the desk's log keeps it: what it is; what it asks of its origin, as the fold read it
+/// from the frame through its row at the instruction's record, once, where the row reads anything
+/// of it; its deadline; where it stands; whether its effect outlives its sending; and what its tie
 /// bound it to, where a tie reached it.
 pub struct Instructed {
     act: Intent,
+    asks: Opt<DeskEntry>,
     deadline: Deadline,
     standing: Standing,
+    lasting: bool,
     tied: Opt<TiedBy>,
 }
 
 impl Instructed {
-    pub(crate) fn of(act: Intent, deadline: Deadline, standing: Standing) -> Instructed {
+    pub(crate) fn of(
+        act: Intent,
+        asks: Opt<DeskEntry>,
+        deadline: Deadline,
+        standing: Standing,
+        lasting: bool,
+    ) -> Instructed {
         Instructed {
             act,
+            asks,
             deadline,
             standing,
+            lasting,
             tied: Opt::None,
         }
     }
@@ -286,12 +292,25 @@ impl Instructed {
         &self.act
     }
 
+    /// What its act asks of its origin, as read at the instruction's record: `History.lean`'s
+    /// `DeskEntry`, which `Query.lean`'s `Intent` carries as `requested`. Not said where the act's
+    /// frame is of no row that reads what it asks; such an act was refused.
+    pub fn asks(&self) -> &Opt<DeskEntry> {
+        &self.asks
+    }
+
     pub fn deadline(&self) -> &Deadline {
         &self.deadline
     }
 
     pub fn standing(&self) -> Standing {
         self.standing
+    }
+
+    /// Whether what it asks leaves a financial exposure after its sending, as the terms said at its
+    /// record (`lasts`).
+    pub fn lasting(&self) -> bool {
+        self.lasting
     }
 
     /// The run that tied it and the key it goes under, where a tie reached it.
@@ -303,14 +322,18 @@ impl Instructed {
     pub(crate) fn standing_so(self, standing: Standing) -> Instructed {
         let Instructed {
             act,
+            asks,
             deadline,
             standing: _,
+            lasting,
             tied,
         } = self;
         Instructed {
             act,
+            asks,
             deadline,
             standing,
+            lasting,
             tied,
         }
     }
@@ -319,14 +342,18 @@ impl Instructed {
     pub(crate) fn tied_so(self, standing: Standing, tied: TiedBy) -> Instructed {
         let Instructed {
             act,
+            asks,
             deadline,
             standing: _,
+            lasting,
             tied: _,
         } = self;
         Instructed {
             act,
+            asks,
             deadline,
             standing,
+            lasting,
             tied: Opt::Some { value: tied },
         }
     }
@@ -339,6 +366,17 @@ impl Instructed {
             Opt::None => false,
         };
         both(eligible, by_it)
+    }
+
+    /// Whether the run that tied it is this one, where a tie reached it.
+    pub(crate) fn tied_by(&self, run: &Opt<Mag>) -> bool {
+        match &self.tied {
+            Opt::Some { value } => match run {
+                Opt::Some { value: current } => value.run == *current,
+                Opt::None => false,
+            },
+            Opt::None => false,
+        }
     }
 }
 
@@ -392,12 +430,24 @@ pub struct Withhold {
     pub why: Why,
 }
 
-/// What the custodian states of an act on its channel.
+/// The custodian's statement that the run that writes it carries acts to an origin: under a key it
+/// holds, by the key's public identifier (the SHA-256 of its SubjectPublicKeyInfo in lowercase hex,
+/// as framing gives a unit's credential), or under none, where the origin authenticates nothing. A
+/// run states one for each origin and key it carries, at its beginning, and carries nothing it has
+/// not stated.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Holding {
+    pub origin: Text,
+    pub credential: Opt<Text>,
+}
+
+/// What the custodian states of an act on its channel, or of what its run carries.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Custody {
     Tie { tie: Tie },
     Attempt { attempt: Attempt },
     Withhold { withhold: Withhold },
+    Holding { holding: Holding },
 }
 
 // The form of a statement: reading a tree.
@@ -500,53 +550,6 @@ fn natural_from(node: &Node) -> Option<Mag> {
     }
 }
 
-/// Whether the byte at a place is a minus sign.
-fn is_minus_at(bytes: &[u8], place: usize) -> bool {
-    place < bytes.len() && bytes[place] == 45
-}
-
-fn signed(sign: Sign, size: Option<Mag>) -> Option<Int> {
-    match size {
-        Some(size) => Some(Int::of(sign, size)),
-        None => None,
-    }
-}
-
-fn integer_from(node: &Node) -> Option<Int> {
-    match number_bytes(node) {
-        Some(bytes) => {
-            if is_minus_at(bytes, 0) {
-                signed(Sign::Neg, digits_from(bytes, 1))
-            } else {
-                signed(Sign::Pos, digits_from(bytes, 0))
-            }
-        }
-        None => None,
-    }
-}
-
-fn positive_natural_from(node: &Node) -> Option<PosMag> {
-    match natural_from(node) {
-        Some(n) => PosMag::from_mag(n),
-        None => None,
-    }
-}
-
-fn rational_from(node: &Node) -> Option<Q> {
-    let items = match exactly(node, 2) {
-        Some(items) => items,
-        None => return None,
-    };
-    let numer = match integer_from(&items[0]) {
-        Some(numer) => numer,
-        None => return None,
-    };
-    match positive_natural_from(&items[1]) {
-        Some(denom) => Some(numer.to_q().over(Sign::Pos, &PosQ::whole(denom))),
-        None => None,
-    }
-}
-
 /// The small number a tree's numeral is, which is how a sum says which of its forms it is.
 fn tag_from(node: &Node) -> Option<u64> {
     match natural_from(node) {
@@ -582,54 +585,12 @@ fn kinded(node: &Node) -> Option<Kinded<'_>> {
     }
 }
 
-/// The value of a lowercase hexadecimal digit.
-fn hex_value(byte: u8) -> Option<u8> {
-    if byte < 48 {
-        None
-    } else if byte <= 57 {
-        Some(byte - 48)
-    } else if byte < 97 {
-        None
-    } else if byte <= 102 {
-        Some(byte - 87)
-    } else {
-        None
-    }
-}
-
-/// The byte two hexadecimal digits are.
-fn hex_pair(high: u8, low: u8) -> Option<u8> {
-    match hex_value(high) {
-        Some(sixteens) => match hex_value(low) {
-            Some(ones) => Some(sixteens * 16 + ones),
-            None => None,
-        },
-        None => None,
-    }
-}
-
 /// The digest 64 lowercase hexadecimal digits are.
 fn digest_from(node: &Node) -> Option<Digest> {
-    let held = match text_of(node) {
-        Some(held) => held,
-        None => return None,
-    };
-    let written = held.bytes();
-    if written.len() != 64 {
-        return None;
+    match text_of(node) {
+        Some(held) => Digest::from_lower_hex(held.bytes()),
+        None => None,
     }
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut i: usize = 0;
-    while i < 32 {
-        match hex_pair(written[2 * i], written[2 * i + 1]) {
-            Some(byte) => {
-                bytes.push(byte);
-                i += 1;
-            }
-            None => return None,
-        }
-    }
-    Digest::from_bytes(&bytes)
 }
 
 fn named_head(items: &[Node]) -> Option<Opt<Digest>> {
@@ -675,282 +636,56 @@ fn scoped_from(node: &Node) -> Option<Scoped> {
     }
 }
 
-/// A name of a kind, read as its registry and code.
-macro_rules! named {
-    ($( $read:ident, $kind:ident; )+) => {
-        $(
-            fn $read(node: &Node) -> Option<$kind> {
-                match scoped_from(node) {
-                    Some(id) => Some($kind::of(id)),
-                    None => None,
-                }
-            }
-        )+
-    };
-}
-
-named! {
-    agreement_from, Agreement;
-    asset_from, Asset;
-    protocol_from, Protocol;
-    step_from, Step;
-    source_from, Source;
-}
-
-fn provision_from(node: &Node) -> Option<ProvisionId> {
-    let items = match exactly(node, 2) {
-        Some(items) => items,
-        None => return None,
-    };
-    let source = match source_from(&items[0]) {
-        Some(source) => source,
-        None => return None,
-    };
-    match text_of(&items[1]) {
-        Some(locator) => Some(ProvisionId {
-            source,
-            locator: locator.clone(),
-        }),
-        None => None,
-    }
-}
-
-fn and_agreement(
-    so_far: Option<Vec<Agreement>>,
-    next: Option<Agreement>,
-) -> Option<Vec<Agreement>> {
-    match so_far {
-        None => None,
-        Some(held) => match next {
-            None => None,
-            Some(one) => {
-                let mut held = held;
-                held.push(one);
-                Some(held)
-            }
-        },
-    }
-}
-
-fn agreements_from(node: &Node) -> Option<Vec<Agreement>> {
-    match items_of(node) {
-        None => None,
-        Some(items) => {
-            let mut so_far: Option<Vec<Agreement>> = Some(Vec::new());
-            let mut i: usize = 0;
-            while i < items.len() {
-                so_far = and_agreement(so_far, agreement_from(&items[i]));
-                i += 1;
-            }
-            so_far
-        }
-    }
-}
-
-fn route_from(node: &Node) -> Option<Route> {
-    let items = match exactly(node, 3) {
-        Some(items) => items,
-        None => return None,
-    };
-    let account = match agreement_from(&items[0]) {
-        Some(account) => account,
-        None => return None,
-    };
-    let agreements = match agreements_from(&items[1]) {
-        Some(agreements) => agreements,
-        None => return None,
-    };
-    match agreement_from(&items[2]) {
-        Some(listing) => Some(Route {
-            account,
-            agreements,
-            listing,
-        }),
-        None => None,
-    }
-}
-
-fn work_from(node: &Node) -> Option<DeskWorkKind> {
-    match tag_from(node) {
-        Some(tag) => match tag {
-            0 => Some(DeskWorkKind::Fetch),
-            1 => Some(DeskWorkKind::Inquire),
-            2 => Some(DeskWorkKind::AcquireSource),
-            3 => Some(DeskWorkKind::Compute),
-            4 => Some(DeskWorkKind::Train),
-            _ => None,
-        },
-        None => None,
-    }
-}
-
-fn side_from(node: &Node) -> Option<Side> {
-    match tag_from(node) {
-        Some(tag) => match tag {
-            0 => Some(Side::Buy),
-            1 => Some(Side::Sell),
-            _ => None,
-        },
-        None => None,
-    }
-}
-
-fn order_from(items: &[Node]) -> Option<Intent> {
-    if items.len() != 8 {
+fn named_credential(items: &[Node]) -> Option<Opt<Text>> {
+    if items.len() != 2 {
         return None;
     }
-    let route = match route_from(&items[1]) {
-        Some(route) => route,
-        None => return None,
-    };
-    let protocol = match protocol_from(&items[2]) {
-        Some(protocol) => protocol,
-        None => return None,
-    };
-    let step = match step_from(&items[3]) {
-        Some(step) => step,
-        None => return None,
-    };
-    let listing = match agreement_from(&items[4]) {
-        Some(listing) => listing,
-        None => return None,
-    };
-    let side = match side_from(&items[5]) {
-        Some(side) => side,
-        None => return None,
-    };
-    let price = match rational_from(&items[6]) {
-        Some(price) => price,
-        None => return None,
-    };
-    match rational_from(&items[7]) {
-        Some(quantity) => Some(Intent::Order {
-            route,
-            protocol,
-            step,
-            listing,
-            side,
-            price,
-            quantity,
-        }),
+    match held_text(&items[1]) {
+        Some(value) => Some(Opt::Some { value }),
         None => None,
     }
 }
 
-fn cancel_from(items: &[Node]) -> Option<Intent> {
-    if items.len() != 5 {
-        return None;
-    }
-    let route = match route_from(&items[1]) {
-        Some(route) => route,
-        None => return None,
-    };
-    let protocol = match protocol_from(&items[2]) {
-        Some(protocol) => protocol,
-        None => return None,
-    };
-    let step = match step_from(&items[3]) {
-        Some(step) => step,
-        None => return None,
-    };
-    match scoped_from(&items[4]) {
-        Some(target_interest) => Some(Intent::Cancel {
-            route,
-            protocol,
-            step,
-            target_interest,
-        }),
-        None => None,
-    }
-}
-
-fn transfer_from(items: &[Node]) -> Option<Intent> {
-    if items.len() != 6 {
-        return None;
-    }
-    let rail = match agreement_from(&items[1]) {
-        Some(rail) => rail,
-        None => return None,
-    };
-    let from_account = match agreement_from(&items[2]) {
-        Some(from_account) => from_account,
-        None => return None,
-    };
-    let to_account = match agreement_from(&items[3]) {
-        Some(to_account) => to_account,
-        None => return None,
-    };
-    let asset = match asset_from(&items[4]) {
-        Some(asset) => asset,
-        None => return None,
-    };
-    match rational_from(&items[5]) {
-        Some(moved) => Some(Intent::Transfer {
-            rail,
-            from_account,
-            to_account,
-            asset,
-            moved,
-        }),
-        None => None,
-    }
-}
-
-fn exercise_from(items: &[Node]) -> Option<Intent> {
-    if items.len() != 4 {
-        return None;
-    }
-    let account = match agreement_from(&items[1]) {
-        Some(account) => account,
-        None => return None,
-    };
-    let agreement = match agreement_from(&items[2]) {
-        Some(agreement) => agreement,
-        None => return None,
-    };
-    match provision_from(&items[3]) {
-        Some(provision) => Some(Intent::Exercise {
-            account,
-            agreement,
-            provision,
-        }),
-        None => None,
-    }
-}
-
-fn work_intent_from(items: &[Node]) -> Option<Intent> {
-    if items.len() != 4 {
-        return None;
-    }
-    let kind = match work_from(&items[1]) {
-        Some(kind) => kind,
-        None => return None,
-    };
-    let cost_asset = match asset_from(&items[2]) {
-        Some(cost_asset) => cost_asset,
-        None => return None,
-    };
-    match rational_from(&items[3]) {
-        Some(max_cost) => Some(Intent::DeskWork {
-            kind,
-            cost_asset,
-            max_cost,
-        }),
-        None => None,
-    }
-}
-
-fn intent_from(node: &Node) -> Option<Intent> {
+/// The credential an act goes under: none, or its public identifier.
+fn credential_from(node: &Node) -> Option<Opt<Text>> {
     match kinded(node) {
         None => None,
         Some(form) => match form.tag {
-            0 => order_from(form.items),
-            1 => cancel_from(form.items),
-            2 => transfer_from(form.items),
-            3 => exercise_from(form.items),
-            4 => work_intent_from(form.items),
+            0 => {
+                if form.items.len() == 1 {
+                    Some(Opt::None)
+                } else {
+                    None
+                }
+            }
+            1 => named_credential(form.items),
             _ => None,
         },
+    }
+}
+
+/// An act: its origin, its channel, the credential it goes under, and its frame, the tree it is.
+fn intent_from(node: &Node) -> Option<Intent> {
+    let items = match exactly(node, 4) {
+        Some(items) => items,
+        None => return None,
+    };
+    let origin = match held_text(&items[0]) {
+        Some(origin) => origin,
+        None => return None,
+    };
+    let channel = match held_text(&items[1]) {
+        Some(channel) => channel,
+        None => return None,
+    };
+    match credential_from(&items[2]) {
+        Some(credential) => Some(Intent {
+            origin,
+            channel,
+            credential,
+            frame: items[3].clone(),
+        }),
+        None => None,
     }
 }
 
@@ -960,7 +695,7 @@ fn claim_from(node: &Node) -> Option<Claim> {
         Some(form) => match form.tag {
             0 => {
                 if form.items.len() == 1 {
-                    Some(Claim::CostsNothing)
+                    Some(Claim::Informs)
                 } else {
                     None
                 }
@@ -1192,6 +927,22 @@ fn withhold_from(items: &[Node]) -> Option<Custody> {
     }
 }
 
+fn holding_from(items: &[Node]) -> Option<Custody> {
+    if items.len() != 3 {
+        return None;
+    }
+    let origin = match held_text(&items[1]) {
+        Some(origin) => origin,
+        None => return None,
+    };
+    match credential_from(&items[2]) {
+        Some(credential) => Some(Custody::Holding {
+            holding: Holding { origin, credential },
+        }),
+        None => None,
+    }
+}
+
 /// The custodian's statement a tree is, where it is one.
 pub fn custody_from(node: &Node) -> Option<Custody> {
     match kinded(node) {
@@ -1200,6 +951,7 @@ pub fn custody_from(node: &Node) -> Option<Custody> {
             0 => tie_from(form.items),
             1 => attempt_from(form.items),
             2 => withhold_from(form.items),
+            3 => holding_from(form.items),
             _ => None,
         },
     }
@@ -1211,23 +963,6 @@ pub fn custody_from(node: &Node) -> Option<Custody> {
 /// of ten is less than ten, and of such a number the remainder taken here is the number.
 fn digit_byte(rem: &Mag) -> u8 {
     48 + rem.limb_at(0).to_le_bytes()[0] % 10
-}
-
-fn with_byte(so_far: Vec<u8>, byte: u8) -> Vec<u8> {
-    let mut bytes = so_far;
-    bytes.push(byte);
-    bytes
-}
-
-/// These bytes after a first one.
-fn after_byte(first: u8, rest: &[u8]) -> Vec<u8> {
-    let mut out = with_byte(Vec::new(), first);
-    let mut i: usize = 0;
-    while i < rest.len() {
-        out.push(rest[i]);
-        i += 1;
-    }
-    out
 }
 
 /// These bytes, last first.
@@ -1262,31 +997,6 @@ fn natural_to(n: &Mag) -> Node {
     }
 }
 
-fn integer_to(n: &Int) -> Node {
-    match n {
-        Int::Zero => natural_to(&Mag::zero()),
-        Int::Of { sign, mag } => match sign {
-            Sign::Pos => natural_to(mag.as_mag()),
-            Sign::Neg => Node::Number {
-                bytes: Text::of(after_byte(45, &numeral(mag.as_mag()))),
-            },
-        },
-    }
-}
-
-fn rational_to(q: &Q) -> Node {
-    match q {
-        Q::Zero => pair(natural_to(&Mag::zero()), natural_to(&Mag::one())),
-        Q::Of { sign, size } => pair(
-            integer_to(&Int::Of {
-                sign: *sign,
-                mag: size.numer().clone(),
-            }),
-            natural_to(size.denom().as_mag()),
-        ),
-    }
-}
-
 fn tag_to(tag: u64) -> Node {
     natural_to(&Mag::from_u64(tag))
 }
@@ -1297,27 +1007,9 @@ fn text_to(bytes: &[u8]) -> Node {
     }
 }
 
-/// The lowercase hexadecimal digit of a number under sixteen. Half a byte is under sixteen,
-/// and of such a number the remainder taken here is the number.
-fn hex_digit(half: u8) -> u8 {
-    if half < 10 {
-        48 + half
-    } else {
-        87 + half % 16
-    }
-}
-
 fn digest_to(digest: &Digest) -> Node {
-    let bytes = digest.bytes();
-    let mut written: Vec<u8> = Vec::new();
-    let mut i: usize = 0;
-    while i < bytes.len() {
-        written.push(hex_digit(bytes[i] / 16));
-        written.push(hex_digit(bytes[i] % 16));
-        i += 1;
-    }
     Node::Text {
-        bytes: Text::of(written),
+        bytes: Text::of(digest.lower_hex()),
     }
 }
 
@@ -1332,118 +1024,23 @@ fn scoped_to(id: &Scoped) -> Node {
     pair(text_to(id.registry()), text_to(id.code()))
 }
 
-fn provision_to(provision: &ProvisionId) -> Node {
-    pair(
-        scoped_to(provision.source.id()),
-        text_to(provision.locator.bytes()),
-    )
-}
-
-fn agreements_to(agreements: &[Agreement]) -> Node {
-    let mut items: Vec<Node> = Vec::new();
-    let mut i: usize = 0;
-    while i < agreements.len() {
-        items.push(scoped_to(agreements[i].id()));
-        i += 1;
-    }
-    array(items)
-}
-
-fn route_to(route: &Route) -> Node {
-    let items = with_item(Vec::new(), scoped_to(route.account.id()));
-    let items = with_item(items, agreements_to(&route.agreements));
-    array(with_item(items, scoped_to(route.listing.id())))
-}
-
-fn work_to(kind: DeskWorkKind) -> Node {
-    match kind {
-        DeskWorkKind::Fetch => tag_to(0),
-        DeskWorkKind::Inquire => tag_to(1),
-        DeskWorkKind::AcquireSource => tag_to(2),
-        DeskWorkKind::Compute => tag_to(3),
-        DeskWorkKind::Train => tag_to(4),
-    }
-}
-
-fn side_to(side: Side) -> Node {
-    match side {
-        Side::Buy => tag_to(0),
-        Side::Sell => tag_to(1),
+fn credential_to(credential: &Opt<Text>) -> Node {
+    match credential {
+        Opt::None => array(with_item(Vec::new(), tag_to(0))),
+        Opt::Some { value } => pair(tag_to(1), text_to(value.bytes())),
     }
 }
 
 fn intent_to(act: &Intent) -> Node {
-    match act {
-        Intent::Order {
-            route,
-            protocol,
-            step,
-            listing,
-            side,
-            price,
-            quantity,
-        } => {
-            let items = with_item(Vec::new(), tag_to(0));
-            let items = with_item(items, route_to(route));
-            let items = with_item(items, scoped_to(protocol.id()));
-            let items = with_item(items, scoped_to(step.id()));
-            let items = with_item(items, scoped_to(listing.id()));
-            let items = with_item(items, side_to(*side));
-            let items = with_item(items, rational_to(price));
-            array(with_item(items, rational_to(quantity)))
-        }
-        Intent::Cancel {
-            route,
-            protocol,
-            step,
-            target_interest,
-        } => {
-            let items = with_item(Vec::new(), tag_to(1));
-            let items = with_item(items, route_to(route));
-            let items = with_item(items, scoped_to(protocol.id()));
-            let items = with_item(items, scoped_to(step.id()));
-            array(with_item(items, scoped_to(target_interest)))
-        }
-        Intent::Transfer {
-            rail,
-            from_account,
-            to_account,
-            asset,
-            moved,
-        } => {
-            let items = with_item(Vec::new(), tag_to(2));
-            let items = with_item(items, scoped_to(rail.id()));
-            let items = with_item(items, scoped_to(from_account.id()));
-            let items = with_item(items, scoped_to(to_account.id()));
-            let items = with_item(items, scoped_to(asset.id()));
-            array(with_item(items, rational_to(moved)))
-        }
-        Intent::Exercise {
-            account,
-            agreement,
-            provision,
-        } => {
-            let items = with_item(Vec::new(), tag_to(3));
-            let items = with_item(items, scoped_to(account.id()));
-            let items = with_item(items, scoped_to(agreement.id()));
-            array(with_item(items, provision_to(provision)))
-        }
-        Intent::DeskWork {
-            kind,
-            cost_asset,
-            max_cost,
-        } => {
-            let items = with_item(Vec::new(), tag_to(4));
-            let items = with_item(items, work_to(*kind));
-            let items = with_item(items, scoped_to(cost_asset.id()));
-            array(with_item(items, rational_to(max_cost)))
-        }
-    }
+    let items = with_item(Vec::new(), text_to(act.origin.bytes()));
+    let items = with_item(items, text_to(act.channel.bytes()));
+    let items = with_item(items, credential_to(&act.credential));
+    array(with_item(items, act.frame.clone()))
 }
 
 fn claim_to(claim: &Claim) -> Node {
     match claim {
-        Claim::CostsNothing => array(with_item(Vec::new(), tag_to(0))),
+        Claim::Informs => array(with_item(Vec::new(), tag_to(0))),
     }
 }
 
@@ -1507,125 +1104,261 @@ pub fn custody_to(custody: &Custody) -> Node {
             let items = with_item(items, digest_to(&withhold.instruction));
             array(with_item(items, why_to(&withhold.why)))
         }
+        Custody::Holding { holding } => {
+            let items = with_item(Vec::new(), tag_to(3));
+            let items = with_item(items, text_to(holding.origin.bytes()));
+            array(with_item(items, credential_to(&holding.credential)))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    //! Claims about acts, the first law of the family, a deadline, and the form of an
-    //! instruction and of the custodian's statements, read back.
+    //! Claims about the law of information, a deadline, and the form of an instruction and of
+    //! the custodian's statements, read back.
 
     use super::{
-        admits, custody_from, custody_to, instruction_from, instruction_to, within, Attempt,
-        Claim, Custody, Deadline, Instruction, Intent, Returned, Tie, Why, Withhold,
+        admits, custody_from, custody_to, instruction_from, instruction_to, lasts, within, Attempt,
+        Claim, Custody, Deadline, Holding, Instruction, Intent, Returned, Tie, Why, Withhold,
     };
+    use crate::amount::ScalarExpr;
+    use crate::description::{Citation, Code};
     use crate::evidence::BootClock;
-    use crate::history::{DeskWorkKind, Side};
-    use crate::name::{Agreement, Asset, Protocol, Scoped, Source, Step};
-    use crate::num::{Mag, PosMag, Sign, Q};
+    use crate::history::{DeskEntry, NamedNumber};
+    use crate::name::{Protocol, Quantity, Scoped, Step};
+    use crate::num::{Mag, Q};
     use crate::opt::Opt;
-    use crate::schema::{Digest, ProvisionId, Route};
+    use crate::schema::{ByteSpan, Digest};
+    use crate::terms::{
+        in_force, PayWritten, ProtocolWritten, ScheduleWritten, StateWritten, StepEffect,
+        StepWritten, Terms,
+    };
     use crate::text::Text;
-    use crate::tree::Node;
+    use crate::tree::{Member, Node};
+
+    fn held(text: &str) -> Text {
+        Text::from_bytes(text.as_bytes())
+    }
+
+    fn code(registry: &str, code: &str) -> Code {
+        Code {
+            registry: held(registry),
+            code: held(code),
+        }
+    }
 
     fn scoped(code: &str) -> Scoped {
         Scoped::of(b"a registry", code.as_bytes())
     }
 
-    fn agreement(code: &str) -> Agreement {
-        Agreement::of(scoped(code))
-    }
-
-    fn usd() -> Asset {
-        Asset::of(scoped("USD"))
-    }
-
-    fn route() -> Route {
-        Route {
-            account: agreement("A"),
-            agreements: vec![agreement("A"), agreement("a clearing house")],
-            listing: agreement("a listing"),
+    fn passage() -> Citation {
+        Citation {
+            source: code("source", "a venue's API"),
+            version: Digest::from_bytes(&[3u8; 32]).expect("32 bytes are a digest"),
+            span: ByteSpan::of(Mag::from_u64(0), Mag::from_u64(10)).expect("a span"),
         }
     }
 
-    fn third() -> Q {
-        Q::from_u64_ratio(Sign::Pos, 1, PosMag::from_u64(3).expect("three"))
-    }
-
-    fn order() -> Intent {
-        Intent::Order {
-            route: route(),
-            protocol: Protocol::of(scoped("a book")),
-            step: Step::of(scoped("create")),
-            listing: agreement("a listing"),
-            side: Side::Sell,
-            price: third(),
-            quantity: Q::from_u64(7),
-        }
-    }
-
-    fn cancel() -> Intent {
-        Intent::Cancel {
-            route: route(),
-            protocol: Protocol::of(scoped("a book")),
-            step: Step::of(scoped("cancel")),
-            target_interest: scoped("an order"),
-        }
-    }
-
-    fn transfer() -> Intent {
-        Intent::Transfer {
-            rail: agreement("a rail"),
-            from_account: agreement("A"),
-            to_account: agreement("B"),
-            asset: usd(),
-            moved: Q::from_u64(5),
-        }
-    }
-
-    fn exercise() -> Intent {
-        Intent::Exercise {
-            account: agreement("A"),
-            agreement: agreement("an option"),
-            provision: ProvisionId {
-                source: Source::of(scoped("a rulebook")),
-                locator: Text::from_bytes(b"Rule 7(b)"),
-            },
-        }
-    }
-
-    fn work(kind: DeskWorkKind, max_cost: Q) -> Intent {
-        Intent::DeskWork {
-            kind,
-            cost_asset: usd(),
-            max_cost,
-        }
-    }
-
-    fn fetch() -> Intent {
-        work(DeskWorkKind::Fetch, Q::zero())
-    }
-
-    fn every_act() -> Vec<Intent> {
+    /// The venue's request-and-reply protocol, whose read only informs, and its order protocol,
+    /// whose create acts.
+    fn protocols() -> Vec<ProtocolWritten> {
+        let step = |name: &str, protocol: &str, from: Opt<Text>, to: &str, effect| StepWritten {
+            step: code(protocol, name),
+            from,
+            to: held(to),
+            effect,
+            passages: vec![passage()],
+        };
         vec![
-            order(),
-            cancel(),
-            transfer(),
-            exercise(),
-            work(DeskWorkKind::Train, third()),
-            fetch(),
+            ProtocolWritten {
+                protocol: code("protocol", "a venue request"),
+                states: vec![StateWritten {
+                    code: held("answered"),
+                    terminal: true,
+                }],
+                steps: vec![step(
+                    "GetBalances",
+                    "a venue request",
+                    Opt::None,
+                    "answered",
+                    StepEffect::Informs,
+                )],
+                passages: vec![passage()],
+            },
+            ProtocolWritten {
+                protocol: code("protocol", "a venue order"),
+                states: vec![StateWritten {
+                    code: held("resting"),
+                    terminal: false,
+                }],
+                steps: vec![step(
+                    "CreateOrder",
+                    "a venue order",
+                    Opt::None,
+                    "resting",
+                    StepEffect::Acts,
+                )],
+                passages: vec![passage()],
+            },
         ]
     }
 
-    fn digest(id: u8) -> Digest {
-        Digest::from_bytes(&[id; 32]).expect("32 bytes are a digest")
+    /// A pay term of zero on a step.
+    fn free(protocol: &str, step: &str) -> PayWritten {
+        PayWritten {
+            protocol: code("protocol", protocol),
+            step: code(protocol, step),
+            asset: code("iso4217", "USD"),
+            inputs: Vec::new(),
+            amount: ScalarExpr::Const { value: Q::zero() },
+            passages: vec![passage()],
+        }
+    }
+
+    /// A schedule that makes the pay terms of a protocol the whole of what the venue charges for
+    /// its steps.
+    fn covering(protocol: &str) -> ScheduleWritten {
+        ScheduleWritten {
+            protocols: vec![code("protocol", protocol)],
+            passages: vec![passage()],
+        }
+    }
+
+    fn terms(schedules: Vec<ScheduleWritten>, pay: Vec<PayWritten>) -> Terms {
+        in_force(protocols(), schedules, pay).expect("the terms are a set")
+    }
+
+    /// The venue's terms with both its protocols under its schedule.
+    fn scheduled(pay: Vec<PayWritten>) -> Terms {
+        let schedule = ScheduleWritten {
+            protocols: vec![
+                code("protocol", "a venue request"),
+                code("protocol", "a venue order"),
+            ],
+            passages: vec![passage()],
+        };
+        terms(vec![schedule], pay)
+    }
+
+    fn asked(protocol: &str, step: &str, fields: Vec<NamedNumber>) -> DeskEntry {
+        DeskEntry::Requested {
+            protocol: Protocol::of(Scoped::of(b"protocol", protocol.as_bytes())),
+            step: Step::of(Scoped::of(protocol.as_bytes(), step.as_bytes())),
+            interest: Opt::None,
+            account: Opt::None,
+            listing: Opt::None,
+            side: Opt::None,
+            fields,
+        }
+    }
+
+    /// The law of information holds of a step the terms say only informs, where the terms in
+    /// hand fix that it costs nothing: a schedule covers its protocol, and no pay term on it charges
+    /// anything, none at all included. So the act's effect does not outlive its sending.
+    #[test]
+    fn a_read_that_costs_nothing_informs() {
+        let read = asked("a venue request", "GetBalances", Vec::new());
+        let in_hand = scheduled(Vec::new());
+        assert!(admits(&read, &Claim::Informs, &in_hand));
+        assert!(!lasts(&read, &in_hand));
+        let with_a_zero_term = scheduled(vec![free("a venue request", "GetBalances")]);
+        assert!(admits(&read, &Claim::Informs, &with_a_zero_term));
+    }
+
+    /// It holds of no step that acts, whatever it costs, and of no step whose cost the terms in
+    /// hand do not fix: a step of a protocol no schedule covers is not free, a zero term on it
+    /// included, since nothing says its terms are all; and neither is one whose term charges
+    /// something, or reads a number the step does not say.
+    #[test]
+    fn a_step_that_acts_or_has_no_fixed_cost_does_not_inform() {
+        let order = asked("a venue order", "CreateOrder", Vec::new());
+        let in_hand = scheduled(vec![free("a venue order", "CreateOrder")]);
+        assert!(!admits(&order, &Claim::Informs, &in_hand));
+        assert!(lasts(&order, &in_hand));
+        let read = asked("a venue request", "GetBalances", Vec::new());
+        assert!(!admits(
+            &read,
+            &Claim::Informs,
+            &terms(Vec::new(), Vec::new())
+        ));
+        let unscheduled = terms(Vec::new(), vec![free("a venue request", "GetBalances")]);
+        assert!(!admits(&read, &Claim::Informs, &unscheduled));
+        let only_orders = terms(vec![covering("a venue order")], Vec::new());
+        assert!(!admits(&read, &Claim::Informs, &only_orders));
+        let mut charged = free("a venue request", "GetBalances");
+        charged.amount = ScalarExpr::Const { value: Q::one() };
+        assert!(!admits(&read, &Claim::Informs, &scheduled(vec![charged])));
+        let mut by_count = free("a venue request", "GetBalances");
+        by_count.inputs = vec![code("quantity", "count")];
+        by_count.amount = ScalarExpr::Mul {
+            a: Box::new(ScalarExpr::Input { name: 0 }),
+            b: Box::new(ScalarExpr::Const { value: Q::zero() }),
+        };
+        assert!(!admits(&read, &Claim::Informs, &scheduled(vec![by_count])));
+        let counted = asked(
+            "a venue request",
+            "GetBalances",
+            vec![NamedNumber {
+                quantity: Quantity::of(Scoped::of(b"quantity", b"count")),
+                value: Q::from_u64(3),
+            }],
+        );
+        let mut by_count = free("a venue request", "GetBalances");
+        by_count.inputs = vec![code("quantity", "count")];
+        by_count.amount = ScalarExpr::Mul {
+            a: Box::new(ScalarExpr::Input { name: 0 }),
+            b: Box::new(ScalarExpr::Const { value: Q::zero() }),
+        };
+        assert!(admits(
+            &counted,
+            &Claim::Informs,
+            &scheduled(vec![by_count])
+        ));
+        // A step the terms do not state is taken to outlive its sending.
+        let unknown = asked("a venue request", "GetPositions", Vec::new());
+        assert!(lasts(&unknown, &in_hand));
+    }
+
+    /// Terms are a set: no pay term of a step there is not, no state a step names that its
+    /// protocol lacks, no step's code outside its protocol's registry, no schedule of a protocol
+    /// there is not, no protocol under two schedules, and no term that cites no passage.
+    #[test]
+    fn terms_are_a_set() {
+        let stray_term = vec![free("a venue request", "GetPositions")];
+        assert!(in_force(protocols(), Vec::new(), stray_term).is_none());
+        let mut strays = protocols();
+        strays[0].steps[0].to = held("closed");
+        assert!(in_force(strays, Vec::new(), Vec::new()).is_none());
+        let mut misnamed = protocols();
+        misnamed[0].steps[0].step = code("another protocol", "GetBalances");
+        assert!(in_force(misnamed, Vec::new(), Vec::new()).is_none());
+        let mut twice = protocols();
+        twice.push(protocols().remove(0));
+        assert!(in_force(twice, Vec::new(), Vec::new()).is_none());
+        let of_nothing_stated = vec![covering("a venue's transfers")];
+        assert!(in_force(protocols(), of_nothing_stated, Vec::new()).is_none());
+        let under_two = vec![covering("a venue request"), covering("a venue request")];
+        assert!(in_force(protocols(), under_two, Vec::new()).is_none());
+        assert!(in_force(protocols(), vec![covering("a venue request")], Vec::new()).is_some());
+        let mut uncited_schedule = covering("a venue request");
+        uncited_schedule.passages = Vec::new();
+        assert!(in_force(protocols(), vec![uncited_schedule], Vec::new()).is_none());
+        let mut uncited_term = free("a venue request", "GetBalances");
+        uncited_term.passages = Vec::new();
+        assert!(in_force(protocols(), Vec::new(), vec![uncited_term]).is_none());
+        let mut uncited_step = protocols();
+        uncited_step[0].steps[0].passages = Vec::new();
+        assert!(in_force(uncited_step, Vec::new(), Vec::new()).is_none());
+        let mut uncited_protocol = protocols();
+        uncited_protocol[1].passages = Vec::new();
+        assert!(in_force(uncited_protocol, Vec::new(), Vec::new()).is_none());
     }
 
     fn boot(of: &str) -> BootClock {
         BootClock {
-            host: Text::from_bytes(b"a host"),
-            boot: Text::from_bytes(of.as_bytes()),
-            clock: Text::from_bytes(b"CLOCK_MONOTONIC_RAW"),
+            host: held("a host"),
+            boot: held(of),
+            clock: held("CLOCK_MONOTONIC_RAW"),
         }
     }
 
@@ -1633,6 +1366,35 @@ mod tests {
         Deadline {
             clock: boot("the first boot"),
             last: Mag::from_u64(last),
+        }
+    }
+
+    fn digest(id: u8) -> Digest {
+        Digest::from_bytes(&[id; 32]).expect("32 bytes are a digest")
+    }
+
+    /// A read of a venue's balances: its request's tree, under a credential or none.
+    fn a_read(credential: Opt<Text>) -> Intent {
+        Intent {
+            origin: held("a venue"),
+            channel: held("a venue's balances"),
+            credential,
+            frame: Node::Object {
+                members: vec![
+                    Member {
+                        key: held("method"),
+                        value: Node::Text { bytes: held("GET") },
+                    },
+                    Member {
+                        key: held("path"),
+                        value: Node::Array {
+                            items: vec![Node::Text {
+                                bytes: held("balances"),
+                            }],
+                        },
+                    },
+                ],
+            },
         }
     }
 
@@ -1647,23 +1409,8 @@ mod tests {
         Instruction {
             follows,
             act,
-            claim: Claim::CostsNothing,
+            claim: Claim::Informs,
             deadline: by(1_700_000_000_000),
-        }
-    }
-
-    /// Work that costs nothing is the desk's own work under a ceiling of zero. The law holds of
-    /// no act that moves cash, and of no work under another ceiling.
-    #[test]
-    fn work_under_a_ceiling_of_zero_costs_nothing() {
-        assert!(admits(&fetch(), &Claim::CostsNothing));
-        assert!(admits(
-            &work(DeskWorkKind::Train, Q::zero()),
-            &Claim::CostsNothing
-        ));
-        let priced = work(DeskWorkKind::Fetch, third());
-        for act in [priced, order(), cancel(), transfer(), exercise()] {
-            assert!(!admits(&act, &Claim::CostsNothing));
         }
     }
 
@@ -1679,19 +1426,24 @@ mod tests {
         let second = boot("the second boot");
         assert!(!within(&by(100), &second, &Mag::from_u64(1)));
         let other_clock = BootClock {
-            clock: Text::from_bytes(b"CLOCK_MONOTONIC"),
+            clock: held("CLOCK_MONOTONIC"),
             ..first
         };
         assert!(!within(&by(100), &other_clock, &Mag::from_u64(1)));
     }
 
-    /// Every instruction is read back from its own tree as itself, for every kind of act, first
-    /// or issued after another.
+    /// Every instruction is read back from its own tree as itself, under a credential or none,
+    /// first or issued after another, its frame whole.
     #[test]
     fn an_instruction_is_read_back_from_its_tree() {
-        for act in every_act() {
+        for credential in [
+            Opt::None,
+            Opt::Some {
+                value: held("0123abcd"),
+            },
+        ] {
             for follows in [&[][..], &[171][..]] {
-                let stated = instruction(follows, act.clone());
+                let stated = instruction(follows, a_read(credential.clone()));
                 let read = instruction_from(&instruction_to(&stated));
                 assert!(read == Some(stated));
             }
@@ -1711,41 +1463,52 @@ mod tests {
 
     fn number(digits: &str) -> Node {
         Node::Number {
-            bytes: Text::from_bytes(digits.as_bytes()),
+            bytes: held(digits),
         }
     }
 
     fn text(written: &str) -> Node {
         Node::Text {
-            bytes: Text::from_bytes(written.as_bytes()),
+            bytes: held(written),
         }
     }
 
-    /// The tree of the first instruction of this act, with one part of the act's form replaced.
-    fn with_part(act: Intent, place: usize, part: Node) -> Node {
-        let mut stated = items(instruction_to(&instruction(&[], act)));
+    /// The tree of the first instruction of a read, with one part of the act's form replaced.
+    fn with_part(place: usize, part: Node) -> Node {
+        let mut stated = items(instruction_to(&instruction(&[], a_read(Opt::None))));
         let mut form = items(stated.remove(1));
         form[place] = part;
         stated.insert(1, Node::Array { items: form });
         Node::Array { items: stated }
     }
 
-    /// A tree that is not the form of an instruction is none: a side there is not, a kind of
-    /// act there is not, a part missing or one too many, a head, a claim or a deadline there
-    /// is not.
+    /// A tree that is not the form of an instruction is none: an origin or a channel that is no
+    /// text, a credential's form there is not, a part missing or one too many, a head, a claim or
+    /// a deadline there is not.
     #[test]
     fn a_tree_that_is_not_an_instruction_s_form_is_none() {
         // The control: a part replaced by an equal one is the instruction.
         assert!(
-            instruction_from(&with_part(order(), 5, number("1")))
-                == Some(instruction(&[], order()))
+            instruction_from(&with_part(0, text("a venue")))
+                == Some(instruction(&[], a_read(Opt::None)))
         );
-        assert!(instruction_from(&with_part(order(), 5, number("2"))).is_none());
-        assert!(instruction_from(&with_part(order(), 0, number("5"))).is_none());
-        assert!(instruction_from(&with_part(order(), 6, number("1"))).is_none());
-        // An order's parts under the number of a cancel.
-        assert!(instruction_from(&with_part(order(), 0, number("1"))).is_none());
-        let whole = || items(instruction_to(&instruction(&[], fetch())));
+        assert!(instruction_from(&with_part(0, number("1"))).is_none());
+        assert!(instruction_from(&with_part(1, Node::Null)).is_none());
+        assert!(instruction_from(&with_part(
+            2,
+            Node::Array {
+                items: vec![number("2")]
+            }
+        ))
+        .is_none());
+        assert!(instruction_from(&with_part(
+            2,
+            Node::Array {
+                items: vec![number("0"), text("a key")]
+            }
+        ))
+        .is_none());
+        let whole = || items(instruction_to(&instruction(&[], a_read(Opt::None))));
         let mut too_many = whole();
         too_many.push(Node::Null);
         assert!(instruction_from(&Node::Array { items: too_many }).is_none());
@@ -1769,15 +1532,17 @@ mod tests {
             stated[3] = deadline;
             instruction_from(&Node::Array { items: stated })
         };
-        let clock = || {
-            Node::Array {
-                items: vec![text("a host"), text("the first boot"), text("CLOCK_MONOTONIC_RAW")],
-            }
+        let clock = || Node::Array {
+            items: vec![
+                text("a host"),
+                text("the first boot"),
+                text("CLOCK_MONOTONIC_RAW"),
+            ],
         };
         assert!(
             with_deadline(Node::Array {
                 items: vec![clock(), number("1700000000000")]
-            }) == Some(instruction(&[], fetch()))
+            }) == Some(instruction(&[], a_read(Opt::None)))
         );
         assert!(with_deadline(Node::Array {
             items: vec![clock(), number("-5")]
@@ -1830,21 +1595,37 @@ mod tests {
                 after: Mag::from_u64(1_040),
             }),
             attempt(Returned::Failed {
-                reason: Text::from_bytes(b"the connection was reset"),
+                reason: held("the connection was reset"),
             }),
             withhold(Why::Late {
                 before: Mag::from_u64(2_000),
             }),
             withhold(Why::Unready {
-                reason: Text::from_bytes(b"the stream ended"),
+                reason: held("the stream ended"),
             }),
             withhold(Why::OutOfScope),
+            Custody::Holding {
+                holding: Holding {
+                    origin: held("polymarket-us"),
+                    credential: Opt::Some {
+                        value: held(
+                            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                        ),
+                    },
+                },
+            },
+            Custody::Holding {
+                holding: Holding {
+                    origin: held("api.weather.gov"),
+                    credential: Opt::None,
+                },
+            },
         ]
     }
 
     /// Every statement of the custodian's is read back from its own tree as itself: a tie with
-    /// a key and without one, an attempt whose write returned whole and one that failed, and a
-    /// withhold for each of its three reasons.
+    /// a key and without one, an attempt whose write returned whole and one that failed, a
+    /// withhold for each of its three reasons, and a holding under a key and under none.
     #[test]
     fn a_custodian_s_statement_is_read_back_from_its_tree() {
         for statement in every_statement() {
@@ -1864,7 +1645,7 @@ mod tests {
         same[2] = number("42");
         assert!(read(same) == Some(every_statement()[2].clone()));
         let mut another_kind = tree_of(0);
-        another_kind[0] = number("3");
+        another_kind[0] = number("4");
         assert!(read(another_kind).is_none());
         let mut too_many = tree_of(0);
         too_many.push(Node::Null);

@@ -67,8 +67,9 @@ use alloc::vec::Vec;
 
 use crate::decimal::{read, Exponents};
 use crate::description::{
-    Additional, Binding, Choice, Code, CountAt, Direction, DirectionAt, Form, Group, Instant, Made,
-    NumberAt, OffsetFrom, Part, Presence, Shape, Telling, Token, Told, ToldByKey, Unsaid, Written,
+    Additional, Binding, Choice, Code, Coordinate, CountAt, Direction, DirectionAt, Form, Group,
+    Instant, KeyForm, Made, NumberAt, OffsetFrom, Part, Presence, Shape, Telling, Token, Told,
+    ToldByKey, Unsaid, Written,
 };
 use crate::history::{FixBasis, Side};
 use crate::instant::{civil, counted, Date, Offset, Time, TimeOfDay, UtcInstant};
@@ -94,6 +95,10 @@ pub struct Values {
     pub directions: Vec<Opt<Direction>>,
     pub digests: Vec<Opt<Digest>>,
     pub instants: Vec<Opt<UtcInstant>>,
+    /// The public identifier of the key that authenticated the unit, in the root group's values,
+    /// where the record carries one: a fact of the whole unit, so of its root group. A list's or
+    /// a map's group holds none.
+    pub credential: Opt<Text>,
 }
 
 /// What is bound in one group: its values, and for each of its lists the group of each
@@ -177,9 +182,17 @@ fn nothing_bound() -> Walking {
             directions: Vec::new(),
             digests: Vec::new(),
             instants: Vec::new(),
+            credential: Opt::None,
         },
         lists: Vec::new(),
     }
+}
+
+/// The root group before its shape is walked: nothing bound, and the unit's credential.
+fn root_bound(credential: &Opt<Text>) -> Walking {
+    let mut walking = nothing_bound();
+    walking.values.credential = credential.clone();
+    walking
 }
 
 // One more binding bound, of each type.
@@ -698,6 +711,49 @@ fn unsaid_part(part: &Part, walking: Walking) -> Walking {
             element,
             by: _,
         } => with_list(walking, element, Opt::None),
+        Part::Carries { key: _, coordinate } => unsaid_carried(*coordinate, walking),
+    }
+}
+
+/// What a key that carries one of the act's coordinates binds where its frame leaves it out: the
+/// record and the identity, each as not said. A credential's token binds nothing.
+fn unsaid_carried(coordinate: Coordinate, walking: Walking) -> Walking {
+    match coordinate {
+        Coordinate::Record => with_count(walking, Opt::None),
+        Coordinate::Identity { form: _ } => with_digest(walking, Opt::None),
+        Coordinate::Credential => walking,
+    }
+}
+
+/// The digest a key written in its form is.
+fn keyed_digest(form: KeyForm, node: &Node) -> Option<Digest> {
+    match node {
+        Node::Text { bytes } => match form {
+            KeyForm::LowerHex => Digest::from_lower_hex(bytes.bytes()),
+        },
+        Node::Number { bytes: _ }
+        | Node::Flag { value: _ }
+        | Node::Null
+        | Node::Object { members: _ }
+        | Node::Array { items: _ } => None,
+    }
+}
+
+/// What a key that carries one of the act's coordinates binds where its frame holds it: the
+/// record, where it is a natural numeral, as a count; the identity, where it is in its key's
+/// form, as a digest. No tree holds a credential's token, so a frame that holds one is not as
+/// described.
+fn fit_carried(coordinate: Coordinate, value: &Node, walking: Walking) -> Walked {
+    match coordinate {
+        Coordinate::Record => match count(Written::Number, Exponents::None, value) {
+            Some(record) => bound(with_count(walking, Opt::Some { value: record })),
+            None => not_here(),
+        },
+        Coordinate::Identity { form } => match keyed_digest(form, value) {
+            Some(identity) => bound(with_digest(walking, Opt::Some { value: identity })),
+            None => not_here(),
+        },
+        Coordinate::Credential => not_here(),
     }
 }
 
@@ -746,6 +802,7 @@ fn fit_left_out(part: &Part, walking: Walking) -> Walked {
             element,
             by: _,
         } => bound(with_list(walking, element, Opt::Some { value: Vec::new() })),
+        Part::Carries { key: _, coordinate } => bound(unsaid_carried(*coordinate, walking)),
     }
 }
 
@@ -772,6 +829,7 @@ fn fit_held(part: &Part, value: &Node, walking: Walking) -> Walked {
             element,
             by: _,
         } => fit_list(element, value, walking),
+        Part::Carries { key: _, coordinate } => fit_carried(*coordinate, value, walking),
     }
 }
 
@@ -1445,10 +1503,11 @@ fn made(walking: Walking, instants: &[Instant], around: &[Values]) -> Option<Sco
     }
 }
 
-/// Whether a frame is the message a group describes: what it binds, or that it is not. The
-/// group's places are those `compile` has established.
-pub(crate) fn fit_group(group: &Group, root: &Node) -> Fitted {
-    match fit_onto(&group.shape, root, nothing_bound()) {
+/// Whether a frame is the message a group describes: what it binds, with the unit's credential
+/// bound to its root, or that it is not. The group's places are those `compile` has
+/// established.
+pub(crate) fn fit_group(group: &Group, root: &Node, credential: &Opt<Text>) -> Fitted {
+    match fit_onto(&group.shape, root, root_bound(credential)) {
         Walked::Not { place } => Fitted::Not {
             place: from_the_root(&place),
         },
@@ -1462,11 +1521,12 @@ pub(crate) fn fit_group(group: &Group, root: &Node) -> Fitted {
     }
 }
 
-/// Whether a frame is the message a row describes: what it binds, or that it is not, with a
-/// place. Every place the row names is one its groups have, which is what makes the reading
-/// of each a reading of something that is there.
-pub fn fit(described: &Row, root: &Node) -> Fitted {
-    fit_group(&described.written().message, root)
+/// Whether a frame is the message a row describes: what it binds, with the credential that
+/// authenticated its unit bound to its root, or that it is not, with a place. Every place the
+/// row names is one its groups have, which is what makes the reading of each a reading of
+/// something that is there.
+pub fn fit(described: &Row, root: &Node, credential: &Opt<Text>) -> Fitted {
+    fit_group(&described.written().message, root, credential)
 }
 
 fn kind_among(kinds: &[Told], node: &Node) -> Entry {
@@ -1843,7 +1903,7 @@ mod tests {
     }
 
     fn as_described(group: &Group, frame: &Node) -> Scope {
-        match fit_group(group, frame) {
+        match fit_group(group, frame, &Opt::None) {
             Fitted::As { scope } => scope,
             Fitted::Not { place } => panic!("the frame is not as described at {:?}", At(place)),
         }
@@ -1851,7 +1911,7 @@ mod tests {
 
     /// The place given with the answer that a frame is not as described.
     fn not_as_described(group: &Group, frame: &Node) -> At {
-        match fit_group(group, frame) {
+        match fit_group(group, frame, &Opt::None) {
             Fitted::Not { place } => At(place),
             Fitted::As { .. } => panic!("the frame is as described"),
         }

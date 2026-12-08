@@ -8,6 +8,7 @@ use exact::instant::UtcInstant;
 use exact::name::Party;
 use exact::num::{Mag, PosMag, Sign, Q};
 use exact::opt::Opt;
+use exact::terms::Terms;
 use exact::view::{writers, Force, View};
 use latent::{Latent, LatentState, Record, Subject};
 
@@ -122,6 +123,7 @@ pub fn a_view() -> View {
     View::under(
         in_force(Vec::new(), Vec::new()).expect("a catalog of nothing is in force"),
         writers(Vec::new()).expect("no writers is a statement of writers"),
+        Terms::none(),
     )
 }
 

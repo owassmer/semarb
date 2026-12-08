@@ -8,6 +8,11 @@
 //! following the canonical traversal order at the head of [`exact::description`], then hands
 //! `(channels, descriptions)` directly to [`exact::evidence::in_force`] — the single canonical
 //! verifier of row compilation, flow distinctness, and telling-to-shape coherence.
+//!
+//! A sent row's `request` (what its frames ask of their origin: one step of one protocol, its
+//! slots read from the root group) and the catalog's `terms` (each origin's protocols and pay
+//! terms) are read here too; the terms are made the terms in force by [`exact::terms::in_force`],
+//! and a catalog that states none has none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -15,13 +20,14 @@ use std::fmt;
 use exact::amount::{Rounding, ScalarExpr};
 use exact::decimal::{read as read_decimal, Exponents};
 use exact::description::{
-    Additional, BasisAt, BasisSlot, Binding, Choice, Citation, Code, CodeSlot, Condition, CountAt,
-    CountSlot, Description, DigestAt, Direction, DirectionAt, ExerciseTemplate, FlagAt, FlagSlot,
-    Form, Group, Instant, InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt, LegSlots, Legs,
-    LevelSlots, Levels, Made, Measure, NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom,
-    Output, ParamSlot, Part, PartiesTemplate, Place, Presence, ProvisionSlot, ReportTemplate,
-    Shape, SideAt, SideSlot, StatedDimension, TargetSlot, Telling, Template, TextAt, TextSlot,
-    Token, Told, ToldByKey, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot, Written,
+    Additional, BasisAt, BasisSlot, Binding, Choice, Citation, Code, CodeSlot, Condition,
+    Coordinate, CountAt, CountSlot, Description, DigestAt, Direction, DirectionAt,
+    ExerciseTemplate, FlagAt, FlagSlot, Form, Group, Instant, InstantAt, IssuerTemplate,
+    KeeperTemplate, Key, KeyAt, KeyForm, LegSlots, Legs, LevelSlots, Levels, Made, Measure,
+    NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part,
+    PartiesTemplate, Place, Presence, ProvisionSlot, ReportTemplate, Request, Shape, SideAt,
+    SideSlot, StatedDimension, TargetSlot, Telling, Template, TextAt, TextSlot, Token, Told,
+    ToldByKey, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot, Written,
 };
 use exact::evidence::{establishes, in_force, Arrived, Channel, Descriptions, Establishes, Flow};
 use exact::history::{FixBasis, Side};
@@ -29,6 +35,9 @@ use exact::instant::{Offset, Precision};
 use exact::num::{Mag, PosMag, PosQ, Q};
 use exact::opt::Opt;
 use exact::schema::{ByteSpan, Digest};
+use exact::terms::{
+    PayWritten, ProtocolWritten, ScheduleWritten, StateWritten, StepEffect, StepWritten, Terms,
+};
 use exact::text::Text;
 use exact::tree::{held_under, Held, Member, Node, Segment};
 
@@ -118,6 +127,8 @@ pub struct LoadedCatalog {
     pub rows: Vec<RowMeta>,
     row_index_by_id: BTreeMap<String, usize>,
     descriptions: Descriptions,
+    /// The terms in force the catalog states: none where it states none.
+    terms: Terms,
 }
 
 impl LoadedCatalog {
@@ -163,13 +174,23 @@ impl LoadedCatalog {
                 Some(on) => parse_outputs(on, &labels, &format!("{rp}.outputs"))?,
                 None => Vec::new(),
             };
+            let request = match opt_member(rm, "request", &rp)? {
+                Some(Node::Null) | None => Opt::None,
+                Some(qn) => Opt::Some {
+                    value: parse_request(qn, &labels, &format!("{rp}.request"))?,
+                },
+            };
             if row_index_by_id.insert(row_id.clone(), idx).is_some() {
                 return Err(DescriptionError::new(
                     &rp,
                     format!("duplicate rowId `{row_id}`"),
                 ));
             }
-            descriptions.push(Description { message, outputs });
+            descriptions.push(Description {
+                message,
+                outputs,
+                request,
+            });
             rows.push(RowMeta {
                 row_id,
                 origin,
@@ -233,11 +254,17 @@ impl LoadedCatalog {
             ));
         };
 
+        let terms = match opt_member(root_m, "terms", "$")? {
+            Some(Node::Null) | None => Terms::none(),
+            Some(tn) => parse_terms(tn, "$.terms")?,
+        };
+
         Ok(Self {
             channels: channel_metas,
             rows,
             row_index_by_id,
             descriptions: in_force_desc,
+            terms,
         })
     }
 
@@ -246,9 +273,15 @@ impl LoadedCatalog {
         &self.descriptions
     }
 
-    /// Consume this loader and return the validated [`exact::evidence::Descriptions`].
-    pub fn into_descriptions(self) -> Descriptions {
-        self.descriptions
+    /// The terms in force the catalog states: its protocols and its pay terms.
+    pub fn terms(&self) -> &Terms {
+        &self.terms
+    }
+
+    /// Consume this loader and return what a view is made under: the validated descriptions and
+    /// the terms in force.
+    pub fn into_descriptions_and_terms(self) -> (Descriptions, Terms) {
+        (self.descriptions, self.terms)
     }
 
     /// Evaluate an [`Arrived`] record via [`exact::evidence::establishes`].
@@ -335,6 +368,17 @@ impl ScopeBuilder {
         }
         Ok(())
     }
+
+    /// A carried place, which takes its place among the group's bindings of its type as
+    /// `exact::row::compile` counts them, and has no label, since nothing of the row reads it:
+    /// the record is a count, the identity a digest, and a credential's token is no binding.
+    fn add_carried(&mut self, coordinate: Coordinate) {
+        match coordinate {
+            Coordinate::Record => self.counts += 1,
+            Coordinate::Identity { form: _ } => self.digests += 1,
+            Coordinate::Credential => {}
+        }
+    }
 }
 
 fn binding_node_type<'a>(
@@ -385,6 +429,13 @@ fn collect_shape_bindings(
                     }
                     "listOrNone" => {
                         // A ListOrNone introduces its own inner group; it adds no bindings here.
+                    }
+                    "carries" => {
+                        let coordinate = parse_coordinate(
+                            req_member(pm, "coordinate", &pp)?,
+                            &format!("{pp}.coordinate"),
+                        )?;
+                        scope.add_carried(coordinate);
                     }
                     other => {
                         return Err(DescriptionError::new(
@@ -691,22 +742,27 @@ fn parse_citation(node: &Node, path: &str) -> Result<Citation, DescriptionError>
     let m = expect_object(node, path)?;
     let source = parse_code(req_member(m, "source", path)?, &format!("{path}.source"))?;
     let version = parse_hex_digest(req_str(m, "version", path)?, &format!("{path}.version"))?;
-    let span_m = expect_object(req_member(m, "span", path)?, &format!("{path}.span"))?;
-    let start = parse_mag_node(
-        req_member(span_m, "start", &format!("{path}.span"))?,
-        &format!("{path}.span.start"),
-    )?;
-    let stop = parse_mag_node(
-        req_member(span_m, "stop", &format!("{path}.span"))?,
-        &format!("{path}.span.stop"),
-    )?;
-    let span = ByteSpan::of(start, stop)
-        .ok_or_else(|| DescriptionError::new(format!("{path}.span"), "span start > stop"))?;
+    let span = parse_span(req_member(m, "span", path)?, &format!("{path}.span"))?;
     Ok(Citation {
         source,
         version,
         span,
     })
+}
+
+fn parse_span(node: &Node, path: &str) -> Result<ByteSpan, DescriptionError> {
+    let m = expect_object(node, path)?;
+    let start = parse_mag_node(req_member(m, "start", path)?, &format!("{path}.start"))?;
+    let stop = parse_mag_node(req_member(m, "stop", path)?, &format!("{path}.stop"))?;
+    ByteSpan::of(start, stop).ok_or_else(|| DescriptionError::new(path, "span start > stop"))
+}
+
+fn parse_citations(nodes: &[Node], path: &str) -> Result<Vec<Citation>, DescriptionError> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for (i, node) in nodes.iter().enumerate() {
+        out.push(parse_citation(node, &format!("{path}[{i}]"))?);
+    }
+    Ok(out)
 }
 
 fn parse_segment(node: &Node, path: &str) -> Result<Segment, DescriptionError> {
@@ -1011,9 +1067,47 @@ fn parse_part(
                 by,
             })
         }
+        "carries" => {
+            let key = req_str(m, "key", path)?;
+            let coordinate = parse_coordinate(
+                req_member(m, "coordinate", path)?,
+                &format!("{path}.coordinate"),
+            )?;
+            Ok(Part::Carries {
+                key: Text::from_bytes(key.as_bytes()),
+                coordinate,
+            })
+        }
         other => Err(DescriptionError::new(
             format!("{path}.kind"),
             format!("unknown part kind {other:?}"),
+        )),
+    }
+}
+
+/// Which of the act's own coordinates a carried place carries.
+fn parse_coordinate(node: &Node, path: &str) -> Result<Coordinate, DescriptionError> {
+    let m = expect_object(node, path)?;
+    match req_str(m, "kind", path)? {
+        "record" => Ok(Coordinate::Record),
+        "identity" => Ok(Coordinate::Identity {
+            form: parse_key_form(req_member(m, "form", path)?, &format!("{path}.form"))?,
+        }),
+        "credential" => Ok(Coordinate::Credential),
+        other => Err(DescriptionError::new(
+            format!("{path}.kind"),
+            format!("unknown coordinate kind {other:?}"),
+        )),
+    }
+}
+
+fn parse_key_form(node: &Node, path: &str) -> Result<KeyForm, DescriptionError> {
+    let m = expect_object(node, path)?;
+    match req_str(m, "kind", path)? {
+        "lowerHex" => Ok(KeyForm::LowerHex),
+        other => Err(DescriptionError::new(
+            format!("{path}.kind"),
+            format!("unknown key form {other:?}"),
         )),
     }
 }
@@ -2042,6 +2136,9 @@ fn parse_name_slot(
         "stated" => Ok(NameSlot::Stated {
             code: parse_code(req_member(m, "code", path)?, &format!("{path}.code"))?,
         }),
+        "credential" => Ok(NameSlot::Credential {
+            registry: Text::from_bytes(req_str(m, "registry", path)?.as_bytes()),
+        }),
         other => Err(DescriptionError::new(
             format!("{path}.kind"),
             format!("unknown NameSlot kind {other:?}"),
@@ -2146,10 +2243,14 @@ fn parse_rounding_str(s: &str, path: &str) -> Result<Rounding, DescriptionError>
     }
 }
 
+/// How an expression names its inputs: what reads an input's node and gives the input's place, a
+/// number slot's by a binding's label, a pay term's by its place among the term's inputs.
+type NamesInputs<'a> = dyn FnMut(&[Member], &str) -> Result<usize, DescriptionError> + 'a;
+
+/// An expression, each of its inputs named as `input` reads the input's node.
 fn parse_scalar_expr(
     node: &Node,
-    env: &[&GroupLabels],
-    inputs: &mut Vec<NumberAt>,
+    input: &mut NamesInputs<'_>,
     path: &str,
 ) -> Result<ScalarExpr<usize>, DescriptionError> {
     let m = expect_object(node, path)?;
@@ -2170,125 +2271,100 @@ fn parse_scalar_expr(
                 value: parse_token_number(raw, &format!("{path}.value"))?,
             })
         }
-        "input" => {
-            let label = req_str(m, "binding", path)?;
-            let (out, at) = resolve_typed_in_scope(
-                env,
-                label,
-                BindingType::Number,
-                &format!("{path}.binding"),
-            )?;
-            let idx = inputs.len();
-            inputs.push(NumberAt { out, at });
-            Ok(ScalarExpr::Input { name: idx })
-        }
+        "input" => Ok(ScalarExpr::Input {
+            name: input(m, path)?,
+        }),
         "add" => Ok(ScalarExpr::Add {
             a: Box::new(parse_scalar_expr(
                 req_member(m, "a", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.a"),
             )?),
             b: Box::new(parse_scalar_expr(
                 req_member(m, "b", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.b"),
             )?),
         }),
         "mul" => Ok(ScalarExpr::Mul {
             a: Box::new(parse_scalar_expr(
                 req_member(m, "a", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.a"),
             )?),
             b: Box::new(parse_scalar_expr(
                 req_member(m, "b", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.b"),
             )?),
         }),
         "neg" => Ok(ScalarExpr::Neg {
             a: Box::new(parse_scalar_expr(
                 req_member(m, "a", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.a"),
             )?),
         }),
         "divOr" => Ok(ScalarExpr::DivOr {
             a: Box::new(parse_scalar_expr(
                 req_member(m, "a", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.a"),
             )?),
             b: Box::new(parse_scalar_expr(
                 req_member(m, "b", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.b"),
             )?),
             otherwise: Box::new(parse_scalar_expr(
                 req_member(m, "otherwise", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.otherwise"),
             )?),
         }),
         "least" => Ok(ScalarExpr::Least {
             a: Box::new(parse_scalar_expr(
                 req_member(m, "a", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.a"),
             )?),
             b: Box::new(parse_scalar_expr(
                 req_member(m, "b", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.b"),
             )?),
         }),
         "greatest" => Ok(ScalarExpr::Greatest {
             a: Box::new(parse_scalar_expr(
                 req_member(m, "a", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.a"),
             )?),
             b: Box::new(parse_scalar_expr(
                 req_member(m, "b", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.b"),
             )?),
         }),
         "ifLe" => Ok(ScalarExpr::IfLe {
             a: Box::new(parse_scalar_expr(
                 req_member(m, "a", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.a"),
             )?),
             b: Box::new(parse_scalar_expr(
                 req_member(m, "b", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.b"),
             )?),
             when_le: Box::new(parse_scalar_expr(
                 req_member(m, "whenLe", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.whenLe"),
             )?),
             otherwise: Box::new(parse_scalar_expr(
                 req_member(m, "otherwise", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.otherwise"),
             )?),
         }),
@@ -2297,8 +2373,7 @@ fn parse_scalar_expr(
             quantum: parse_pos_q(req_member(m, "quantum", path)?, &format!("{path}.quantum"))?,
             a: Box::new(parse_scalar_expr(
                 req_member(m, "a", path)?,
-                env,
-                inputs,
+                input,
                 &format!("{path}.a"),
             )?),
         }),
@@ -2315,7 +2390,17 @@ fn parse_number_slot(
     path: &str,
 ) -> Result<NumberSlot, DescriptionError> {
     let mut inputs = Vec::new();
-    let expr = parse_scalar_expr(node, env, &mut inputs, path)?;
+    let expr = parse_scalar_expr(
+        node,
+        &mut |m: &[Member], at: &str| {
+            let label = req_str(m, "binding", at)?;
+            let (out, place) =
+                resolve_typed_in_scope(env, label, BindingType::Number, &format!("{at}.binding"))?;
+            inputs.push(NumberAt { out, at: place });
+            Ok(inputs.len() - 1)
+        },
+        path,
+    )?;
     Ok(NumberSlot { inputs, expr })
 }
 
@@ -2965,5 +3050,209 @@ fn parse_template(
             format!("{path}.kind"),
             format!("unknown Template kind {other:?}"),
         )),
+    }
+}
+
+// --- What a sent row's frames ask, and the terms they are judged under ---------------------------
+
+/// What a sent row's frames ask of their origin: one step of one protocol, every slot read from
+/// the root group, since a frame asks one step.
+fn parse_request(node: &Node, root: &GroupLabels, path: &str) -> Result<Request, DescriptionError> {
+    let m = expect_object(node, path)?;
+    let env: [&GroupLabels; 1] = [root];
+    let name = |key: &str| parse_opt_slot(m, key, path, |n, p| parse_name_slot(n, &env, p));
+    Ok(Request {
+        protocol: parse_code(
+            req_member(m, "protocol", path)?,
+            &format!("{path}.protocol"),
+        )?,
+        step: parse_code(req_member(m, "step", path)?, &format!("{path}.step"))?,
+        interest: name("interest")?,
+        account: name("account")?,
+        listing: name("listing")?,
+        side: parse_opt_slot(m, "side", path, |n, p| parse_side_slot(n, &env, p))?,
+        fields: parse_named_slots(
+            req_member(m, "fields", path)?,
+            &env,
+            &format!("{path}.fields"),
+        )?,
+    })
+}
+
+/// The catalog's terms: its protocols and its pay terms, made the terms in force.
+fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
+    let m = expect_object(node, path)?;
+    let protocols_arr = req_array(m, "protocols", path)?;
+    let mut protocols = Vec::with_capacity(protocols_arr.len());
+    for (i, protocol) in protocols_arr.iter().enumerate() {
+        protocols.push(parse_protocol(protocol, &format!("{path}.protocols[{i}]"))?);
+    }
+    let schedules_arr = req_array(m, "schedules", path)?;
+    let mut schedules = Vec::with_capacity(schedules_arr.len());
+    for (i, schedule) in schedules_arr.iter().enumerate() {
+        schedules.push(parse_schedule(schedule, &format!("{path}.schedules[{i}]"))?);
+    }
+    let pay_arr = req_array(m, "pay", path)?;
+    let mut pay = Vec::with_capacity(pay_arr.len());
+    for (i, term) in pay_arr.iter().enumerate() {
+        pay.push(parse_pay(term, &format!("{path}.pay[{i}]"))?);
+    }
+    exact::terms::in_force(protocols, schedules, pay).ok_or_else(|| {
+        DescriptionError::new(
+            path,
+            "exact::terms::in_force rejected the terms: a protocol, or a state or a step of one, said twice; a step whose states are not its protocol's or whose code is not in its protocol's registry; a schedule of a protocol not stated, or a protocol under two schedules; or a pay term on no step stated, or reading past its inputs",
+        )
+    })
+}
+
+/// A schedule: the protocols whose pay terms it makes the whole of what the origin charges for
+/// their steps, under one agreement, and the passages that make it so.
+fn parse_schedule(node: &Node, path: &str) -> Result<ScheduleWritten, DescriptionError> {
+    let m = expect_object(node, path)?;
+    let protocols_arr = req_array(m, "protocols", path)?;
+    let mut protocols = Vec::with_capacity(protocols_arr.len());
+    for (i, protocol) in protocols_arr.iter().enumerate() {
+        protocols.push(parse_code(protocol, &format!("{path}.protocols[{i}]"))?);
+    }
+    let passages = parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?;
+    Ok(ScheduleWritten {
+        protocols,
+        passages,
+    })
+}
+
+fn parse_protocol(node: &Node, path: &str) -> Result<ProtocolWritten, DescriptionError> {
+    let m = expect_object(node, path)?;
+    let protocol = parse_code(
+        req_member(m, "protocol", path)?,
+        &format!("{path}.protocol"),
+    )?;
+    let states_arr = req_array(m, "states", path)?;
+    let mut states = Vec::with_capacity(states_arr.len());
+    for (i, state) in states_arr.iter().enumerate() {
+        let sp = format!("{path}.states[{i}]");
+        let sm = expect_object(state, &sp)?;
+        states.push(StateWritten {
+            code: Text::from_bytes(req_str(sm, "code", &sp)?.as_bytes()),
+            terminal: req_bool(sm, "terminal", &sp)?,
+        });
+    }
+    let steps_arr = req_array(m, "steps", path)?;
+    let mut steps = Vec::with_capacity(steps_arr.len());
+    for (i, step) in steps_arr.iter().enumerate() {
+        steps.push(parse_step(step, &format!("{path}.steps[{i}]"))?);
+    }
+    let passages = parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?;
+    Ok(ProtocolWritten {
+        protocol,
+        states,
+        steps,
+        passages,
+    })
+}
+
+/// One step of a protocol: the state it leaves (none for a step that opens an interest), the
+/// state it reaches, and what it asks of its origin.
+fn parse_step(node: &Node, path: &str) -> Result<StepWritten, DescriptionError> {
+    let m = expect_object(node, path)?;
+    let step = parse_code(req_member(m, "step", path)?, &format!("{path}.step"))?;
+    let from = match opt_member(m, "from", path)? {
+        Some(Node::Null) | None => Opt::None,
+        Some(state) => Opt::Some {
+            value: Text::from_bytes(expect_str(state, &format!("{path}.from"))?.as_bytes()),
+        },
+    };
+    let to = Text::from_bytes(req_str(m, "to", path)?.as_bytes());
+    let effect_path = format!("{path}.effect");
+    let effect_m = expect_object(req_member(m, "effect", path)?, &effect_path)?;
+    let effect = match req_str(effect_m, "kind", &effect_path)? {
+        "informs" => StepEffect::Informs,
+        "acts" => StepEffect::Acts,
+        other => {
+            return Err(DescriptionError::new(
+                format!("{effect_path}.kind"),
+                format!("unknown step effect {other:?}"),
+            ));
+        }
+    };
+    let passages = parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?;
+    Ok(StepWritten {
+        step,
+        from,
+        to,
+        effect,
+        passages,
+    })
+}
+
+/// A pay term: the step whose cause it is on, the asset it is paid in, and its amount, an
+/// expression over the quantities it names as its inputs, each read by its place among them.
+fn parse_pay(node: &Node, path: &str) -> Result<PayWritten, DescriptionError> {
+    let m = expect_object(node, path)?;
+    let cause_path = format!("{path}.cause");
+    let cause = expect_object(req_member(m, "cause", path)?, &cause_path)?;
+    let protocol = parse_code(
+        req_member(cause, "protocol", &cause_path)?,
+        &format!("{cause_path}.protocol"),
+    )?;
+    let step = parse_code(
+        req_member(cause, "step", &cause_path)?,
+        &format!("{cause_path}.step"),
+    )?;
+    let asset = parse_code(req_member(m, "asset", path)?, &format!("{path}.asset"))?;
+    let amount_path = format!("{path}.amount");
+    let amount_m = expect_object(req_member(m, "amount", path)?, &amount_path)?;
+    let inputs_arr = req_array(amount_m, "inputs", &amount_path)?;
+    let mut inputs = Vec::with_capacity(inputs_arr.len());
+    for (i, input) in inputs_arr.iter().enumerate() {
+        inputs.push(parse_code(input, &format!("{amount_path}.inputs[{i}]"))?);
+    }
+    let amount = parse_scalar_expr(
+        req_member(amount_m, "expr", &amount_path)?,
+        &mut |at_m: &[Member], at: &str| req_usize(at_m, "input", at),
+        &format!("{amount_path}.expr"),
+    )?;
+    let passages = parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?;
+    Ok(PayWritten {
+        protocol,
+        step,
+        asset,
+        inputs,
+        amount,
+        passages,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    //! The reader's own claims, where no catalog in the tree reaches them.
+
+    use super::{parse_group, BindingType, GroupBindingSlot};
+    use crate::tree::parse_json_node;
+
+    /// A carried place takes its place among its group's bindings of its type, as
+    /// `exact::row::compile` counts it: a count after a carried record is the group's second
+    /// count, and a credential's token takes no place.
+    #[test]
+    fn a_carried_place_takes_its_place_among_the_bindings() {
+        let group = parse_json_node(
+            br#"{"shape": {"kind": "object", "members": [
+                {"kind": "carries", "key": "record", "coordinate": {"kind": "record"}},
+                {"kind": "carries", "key": "jwt", "coordinate": {"kind": "credential"}},
+                {"kind": "of", "key": "n", "presence": "always", "shape": {"kind": "token",
+                    "read": {"label": "n", "kind": "count", "written": "number",
+                        "exponents": {"kind": "none"}},
+                    "also": [], "unsaid": null}}
+            ], "additional": {"kind": "absent"}}, "instants": []}"#,
+        )
+        .expect("the group is JSON");
+        let (_, labels) = parse_group(&group, None, &[], "$").expect("the group is read");
+        assert_eq!(
+            labels.bindings["n"],
+            GroupBindingSlot {
+                kind: BindingType::Count,
+                at: 1,
+            }
+        );
     }
 }

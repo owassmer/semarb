@@ -16,8 +16,8 @@ use codec::framing::SetUp;
 use codec::rows_description::LoadedCatalog;
 use codec::transport::{http1, BodyEnd, Endpoints};
 use common::{
-    a_fetch, catalog, clock, deliveries, desk_view, folded, full, pure, run, run_on, scratch,
-    settings, stated_on, the_run_s_clock,
+    a_fetch, carrying, catalog, clock, deliveries, desk_view, folded, full, pure, run, run_on,
+    scratch, settings, stated_on, the_run_s_clock, BALANCES, KEY, PMUS,
 };
 use exact::evidence::{Flow, Writer};
 use exact::instruct::{
@@ -45,8 +45,6 @@ fn the_run_s_writer() -> Writer {
     }
 }
 
-const PMUS: &str = "polymarket-us";
-const BALANCES: &str = "api.polymarket.us/v1/account/balances";
 const ENDPOINT: &str = "https://api.polymarket.us";
 
 /// The catalog the desk reads, with what the desk sends on PMUS's balances described under
@@ -69,12 +67,10 @@ fn without_balances_sent() -> Vec<u8> {
     serde_json::to_vec(&catalog).unwrap()
 }
 
-/// The view of the empty prefix under a catalog's descriptions, with no writer stated.
+/// The view of the empty prefix under a catalog's descriptions and terms, with no writer stated.
 fn view(bytes: &[u8]) -> View {
-    View::under(
-        catalog(bytes).into_descriptions(),
-        writers(Vec::new()).unwrap(),
-    )
+    let (descriptions, terms) = catalog(bytes).into_descriptions_and_terms();
+    View::under(descriptions, writers(Vec::new()).unwrap(), terms)
 }
 
 /// PMUS's reply of its balances as archived: the bytes of the fixture's payload.
@@ -358,10 +354,11 @@ fn a_record_past_the_cut_stops_the_fold() {
 /// A statement on the desk's channel or the custodian's is read by the kernel's own form, by its
 /// writer (the run that wrote it, and that run's clock): bytes of that form arrive as a tree, and
 /// bytes that are not arrive as a frame not of its grammar, with the fault. An instruction is
-/// called by the SHA-256 of its bytes, which the door gives beside it. So the desk's instruction
+/// called by the SHA-256 of its bytes, which the door gives beside it. So the custodian's
+/// statement that its run carries PMUS under the test's key is its run's; the desk's instruction
 /// to fetch, by a deadline on the clock its record is read on, is admitted; the custodian's tie
 /// of it under that name makes it eligible; and its attempt, judged at a reading within the
-/// deadline, is the use the right permits. A statement on the desk's channel that is no
+/// deadline and under what the run carries, is the use the right permits. A statement on the desk's channel that is no
 /// instruction is owed against the kernel's form. The tape's own statement of a hold is custody,
 /// with how long the hand-over waited; a writer's beginning and its stop are custody too, and
 /// only the beginning begins its run.
@@ -371,6 +368,8 @@ fn the_desk_s_acts_pass_the_door_with_their_names_and_their_clocks() {
     let clock = clock();
     let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
     let receipt = tape.receipt();
+    // The run states what it carries: PMUS, under the test's key.
+    receipt.state(SENDS_ON, carrying(KEY), clock()).unwrap();
     // The first instruction: a fetch to be committed by reading 1,000,000,000,000 of the run's
     // clock.
     let fetch = a_fetch("boot", 1_000_000_000_000);
@@ -431,7 +430,7 @@ fn the_desk_s_acts_pass_the_door_with_their_names_and_their_clocks() {
     tape.close().unwrap();
 
     let passed = passed(&directory, catalog(&full()));
-    assert_eq!(passed.len(), 8);
+    assert_eq!(passed.len(), 9);
     let the_run = the_run_s_writer();
     assert!(matches!(
         &passed[0],
@@ -439,10 +438,11 @@ fn the_desk_s_acts_pass_the_door_with_their_names_and_their_clocks() {
             if unframed.begins() && *unframed.writer() == the_run
     ));
     for (at, channel) in [
-        (1, INSTRUCTS_ON),
-        (2, SENDS_ON),
+        (1, SENDS_ON),
+        (2, INSTRUCTS_ON),
         (3, SENDS_ON),
-        (4, INSTRUCTS_ON),
+        (4, SENDS_ON),
+        (5, INSTRUCTS_ON),
     ] {
         match &passed[at] {
             Ok(Passed::Arrived {
@@ -458,7 +458,7 @@ fn the_desk_s_acts_pass_the_door_with_their_names_and_their_clocks() {
             Ok(_) | Err(_) => panic!("statement {at} arrives as its tree"),
         }
     }
-    match &passed[5] {
+    match &passed[6] {
         Ok(Passed::Arrived {
             arrived,
             not_of_its_grammar: Some(NotOfItsGrammar::Statement(Fault::Tag(6))),
@@ -471,12 +471,12 @@ fn the_desk_s_acts_pass_the_door_with_their_names_and_their_clocks() {
         Ok(_) | Err(_) => panic!("bytes of no statement arrive as a frame not of its grammar"),
     }
     assert!(matches!(
-        &passed[6],
+        &passed[7],
         Ok(Passed::Custody { custody: Custody::Held(taken), unframed })
             if *taken == held && !unframed.begins()
     ));
     assert!(matches!(
-        &passed[7],
+        &passed[8],
         Ok(Passed::Custody { custody: Custody::Stopped, unframed })
             if !unframed.begins() && *unframed.writer() == the_run
     ));
@@ -488,6 +488,7 @@ fn the_desk_s_acts_pass_the_door_with_their_names_and_their_clocks() {
     assert_eq!(instructions.instructed.admitted, 1);
     assert_eq!(instructions.owed, BTreeMap::from([(Against::Statement, 1)]));
     let custody = &count.flows[&stated_on(SENDS_ON)];
+    assert_eq!(custody.holdings, 1);
     assert_eq!(custody.tied.eligible, 1);
     assert_eq!(custody.attempted.permitted, 1);
     assert_eq!(custody.owed, BTreeMap::from([(Against::Codec, 1)]));
@@ -499,8 +500,9 @@ fn the_desk_s_acts_pass_the_door_with_their_names_and_their_clocks() {
 /// A use of the right to send counts only from the run that tied the act. The first run takes
 /// the desk's instruction and ties it, and stops before it uses the right; the run after it, on
 /// the same boot, states an attempt of the act and a withhold. Neither holds the right, so the
-/// act stays eligible, bound to the run that tied it, and its effect stays open until the venue
-/// settles it. The next run's beginning, on the same boot, expires nothing.
+/// act stays eligible, bound to the run that tied it, until its deadline is over: a read's effect
+/// does not outlive its sending, and no run uses the right once the run that tied it has ended.
+/// The next run's beginning, on the same boot, expires nothing.
 #[test]
 fn a_use_counts_only_from_the_run_that_tied_the_act() {
     let directory = scratch("tying-run");
@@ -561,11 +563,11 @@ fn a_use_counts_only_from_the_run_that_tied_the_act() {
     let act = fold
         .view()
         .act(&identity)
-        .expect("an act is kept while its effect may be open");
+        .expect("an act is kept until its deadline is over");
     assert!(act.standing() == Standing::Eligible);
     assert!(matches!(
         act.tied(),
-        Opt::Some { value: TiedBy { run, key: Opt::None } } if *run == Mag::from_u64(0)
+        Opt::Some { value: TiedBy { run, key: Opt::None, at: _ } } if *run == Mag::from_u64(0)
     ));
     fs::remove_dir_all(&directory).unwrap();
 }

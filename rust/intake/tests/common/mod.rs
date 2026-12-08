@@ -15,14 +15,19 @@ use std::time::Duration;
 
 use codec::rows_description::LoadedCatalog;
 use exact::evidence::BootClock;
-use exact::instruct::instruction_from;
+use exact::instruct::{
+    custody_to, instruction_from, instruction_to, Claim, Custody, Deadline, Holding, Instruction,
+    Intent,
+};
 use exact::num::Mag;
+use exact::opt::Opt;
 use exact::text::Text;
-use exact::tree::Node;
+use exact::tree::{Member, Node};
 use exact::view::{writers, Desk, View};
 use intake::count::{Count, FlowName, Going};
 use intake::door::{Door, INSTRUCTS_ON, SENDS_ON};
 use intake::fold::Fold;
+use intake::statement;
 use tape::directory::{Delivered, Delivery, Reader};
 use tape::receipt::{Clock, Settings};
 use tape::record::{Digest, Run, Stamp};
@@ -86,11 +91,104 @@ pub fn settings() -> Settings {
     }
 }
 
-/// The catalog the desk reads, as committed: the publishers' schemas, with the departures their
-/// own captured messages prove.
+/// PMUS's origin, and the channel its balances are read on.
+pub const PMUS: &str = "polymarket-us";
+pub const BALANCES: &str = "api.polymarket.us/v1/account/balances";
+
+/// The row of what the desk sends on PMUS's balances: the request of its portfolio document's
+/// `AccountService_GetAccountBalances`.
+const BALANCES_REQUEST: &str = "pmus_portfolio_openapi.AccountService_GetAccountBalances.request";
+
+/// The public identifier of the key the test's reads go under.
+pub const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// The public identifier of a key no run of the test's states it holds.
+pub const ANOTHER_KEY: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+/// The custodian's statement that its run carries PMUS under a key: the bytes it states on its
+/// channel.
+pub fn carrying(key: &str) -> Vec<u8> {
+    let holding = Custody::Holding {
+        holding: Holding {
+            origin: Text::from_bytes(PMUS.as_bytes()),
+            credential: Opt::Some {
+                value: Text::from_bytes(key.as_bytes()),
+            },
+        },
+    };
+    statement::bytes_of(&custody_to(&holding))
+}
+
+/// The catalog the desk reads, as committed (the publishers' schemas, with the departures their
+/// own captured messages prove), with PMUS's balances read stated as the compiler will state
+/// every operation (`with_the_balances_read`).
 pub fn full() -> Vec<u8> {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../rows/compiled/full.json");
-    fs::read(path).unwrap()
+    with_the_balances_read(&fs::read(path).unwrap())
+}
+
+/// A catalog with PMUS's balances read stated as the compiler will state it, until it emits
+/// them: the request row holds `record` as the place framing writes, which no act holds, and says
+/// what its frames ask, the balances step of PMUS's request and reply, for the account the
+/// signing key acts for; and the terms say that step only informs, and put PMUS's request protocol
+/// under a schedule with no pay term on the step, so it costs nothing by closure. Each passage
+/// cited is the operation's own document, standing in for the passages the compiler will cite.
+pub fn with_the_balances_read(bytes: &[u8]) -> Vec<u8> {
+    let mut catalog: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    let protocol = serde_json::json!({"registry": "protocol", "code": "polymarket-us request"});
+    let step = serde_json::json!({
+        "registry": "polymarket-us request",
+        "code": "AccountService_GetAccountBalances"
+    });
+    let passage = {
+        let rows = catalog["rows"].as_array_mut().unwrap();
+        let row = rows
+            .iter_mut()
+            .find(|row| row["rowId"]["code"] == BALANCES_REQUEST)
+            .expect("the catalog describes what the desk sends on PMUS's balances");
+        let members = row["group"]["shape"]["members"].as_array_mut().unwrap();
+        let record = members
+            .iter_mut()
+            .find(|member| member["key"] == "record")
+            .expect("a sent request holds the record of its first part");
+        *record = serde_json::json!({
+            "kind": "carries",
+            "key": "record",
+            "coordinate": {"kind": "record"}
+        });
+        row["request"] = serde_json::json!({
+            "protocol": protocol,
+            "step": step,
+            "account": {"kind": "credential", "registry": "polymarket-us credential"},
+            "listing": null,
+            "interest": null,
+            "side": null,
+            "fields": []
+        });
+        let cited = &row["passages"][0];
+        serde_json::json!({
+            "source": cited["version"]["source"],
+            "version": cited["version"]["digest"],
+            "span": cited["span"]
+        })
+    };
+    catalog["terms"] = serde_json::json!({
+        "protocols": [{
+            "protocol": protocol,
+            "states": [{"code": "answered", "terminal": true}],
+            "steps": [{
+                "step": step,
+                "from": null,
+                "to": "answered",
+                "effect": {"kind": "informs"},
+                "passages": [passage]
+            }],
+            "passages": [passage]
+        }],
+        "schedules": [{"protocols": [protocol], "passages": [passage]}],
+        "pay": []
+    });
+    serde_json::to_vec(&catalog).unwrap()
 }
 
 /// The publishers' schemas alone, as compiled: the measure of how faithful their documents are.
@@ -109,12 +207,8 @@ pub fn desk_view(bytes: &[u8]) -> View {
         instructs_on: Text::from_bytes(INSTRUCTS_ON.as_bytes()),
         sends_on: Text::from_bytes(SENDS_ON.as_bytes()),
     };
-    View::of_desk(
-        catalog(bytes).into_descriptions(),
-        writers(Vec::new()).unwrap(),
-        desk,
-    )
-    .unwrap()
+    let (descriptions, terms) = catalog(bytes).into_descriptions_and_terms();
+    View::of_desk(descriptions, writers(Vec::new()).unwrap(), terms, desk).unwrap()
 }
 
 /// The flow the desk's processes state on a channel of their own.
@@ -126,33 +220,61 @@ pub fn stated_on(channel: &str) -> FlowName {
     }
 }
 
-/// The desk's instruction to fetch at a cost of at most 0 USD, resting on the law of work that
-/// costs nothing, to be committed by reading `last` of the test's clock on a boot of its host. A
-/// name is the kernel's to make, so the desk states an instruction in the kernel's form, as the
-/// tree it is; the kernel reads this one back with that deadline.
+/// The desk's instruction to read PMUS's balances under the test's key, resting on the law that a
+/// step which only informs, and which the origin's terms charge nothing for, may be taken; to be
+/// committed by reading `last` of the test's clock on a boot of its host. The desk states it as
+/// the kernel writes an instruction, and the kernel reads it back as it was.
 pub fn a_fetch(boot: &str, last: u64) -> Node {
-    let number = |digits: &str| Node::Number {
-        bytes: Text::from_bytes(digits.as_bytes()),
+    a_fetch_under(boot, last, KEY)
+}
+
+/// The same read, under a key named by its public identifier.
+pub fn a_fetch_under(boot: &str, last: u64, key: &str) -> Node {
+    let text = |written: &str| Text::from_bytes(written.as_bytes());
+    let token = |written: &str| Node::Text {
+        bytes: text(written),
     };
-    let text = |written: &str| Node::Text {
-        bytes: Text::from_bytes(written.as_bytes()),
+    let member = |key: &str, value: Node| Member {
+        key: text(key),
+        value,
     };
-    let array = |items: Vec<Node>| Node::Array { items };
-    let tree = array(vec![
-        array(vec![number("0")]),
-        array(vec![
-            number("4"),
-            number("0"),
-            array(vec![text("iso4217"), text("USD")]),
-            array(vec![number("0"), number("1")]),
-        ]),
-        array(vec![number("0")]),
-        array(vec![
-            array(vec![text("host"), text(boot), text("a test's clock")]),
-            number(&last.to_string()),
-        ]),
-    ]);
-    assert!(instruction_from(&tree).is_some_and(|read| read.deadline.last == Mag::from_u64(last)));
+    let frame = Node::Object {
+        members: vec![
+            member("method", token("GET")),
+            member(
+                "path",
+                Node::Array {
+                    items: vec![token("v1"), token("account"), token("balances")],
+                },
+            ),
+            member(
+                "query",
+                Node::Object {
+                    members: Vec::new(),
+                },
+            ),
+        ],
+    };
+    let instruction = Instruction {
+        follows: Opt::None,
+        act: Intent {
+            origin: text(PMUS),
+            channel: text(BALANCES),
+            credential: Opt::Some { value: text(key) },
+            frame,
+        },
+        claim: Claim::Informs,
+        deadline: Deadline {
+            clock: BootClock {
+                host: text("host"),
+                boot: text(boot),
+                clock: text("a test's clock"),
+            },
+            last: Mag::from_u64(last),
+        },
+    };
+    let tree = instruction_to(&instruction);
+    assert!(instruction_from(&tree).is_some_and(|read| read == instruction));
     tree
 }
 

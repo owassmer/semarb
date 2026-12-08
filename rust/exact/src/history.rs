@@ -5,10 +5,11 @@
 //! rail, the keeper of an account, the issuer of a source, the parties to an agreement. These
 //! are `History.lean`'s `Mechanism`, its `EntryKey` and its entry types, one constructor for one.
 //!
-//! This file holds the entries a counterparty writes, which are what a message can establish.
-//! The desk's own (what it dispatched, what arrived, what it read) are written by the desk's
-//! statements and the tape's structure, and come with the view; so does an issuer's `issued`
-//! entry that carries a version's definitions, which is the reader's and is built of the terms.
+//! This file holds the entries a counterparty writes, which are what a message can establish,
+//! and the desk's own request, which a frame it sends establishes of what it asks. What arrived
+//! and what the desk read are written by the desk's statements and the tape's structure, and
+//! come with the view; so does an issuer's `issued` entry that carries a version's definitions,
+//! which is the reader's and is built of the terms.
 //!
 //! What the types hold:
 //!
@@ -360,15 +361,23 @@ pub enum PartiesEntry {
     },
 }
 
-/// A kind of the desk's own work, each with a cost, so that it competes with every other act
-/// under one bankroll. `History.lean`'s `DeskWorkKind`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum DeskWorkKind {
-    Fetch,
-    Inquire,
-    AcquireSource,
-    Compute,
-    Train,
+/// What the desk's log holds: what a frame the desk sends asks of its origin, as the frame's row
+/// reads it (`establish::requested`). One step of one protocol; on the interest the step acts
+/// on, where it acts on one; for the account the origin acts for, where it acts for one; on a
+/// listing and a side, where the frame names them; with the step's named numbers the frame says.
+/// `History.lean`'s `DeskEntry`. The desk's own work has no kind of entry of its own: a read, a
+/// computation bought from an origin, a transfer, are each a step of the origin's protocol.
+#[derive(Clone, PartialEq, Eq)]
+pub enum DeskEntry {
+    Requested {
+        protocol: Protocol,
+        step: Step,
+        interest: Opt<Interest>,
+        account: Opt<Agreement>,
+        listing: Opt<Agreement>,
+        side: Opt<Side>,
+        fields: Vec<NamedNumber>,
+    },
 }
 
 /// A counterparty's mechanism with an entry of its kind: `History.lean`'s `MechanismEntry`, as

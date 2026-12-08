@@ -32,7 +32,7 @@ use crate::description::{
 };
 use crate::fit::{group_at, within, Scope, Values};
 use crate::history::{
-    BookLevel, EntryKey, ExerciseEntry, FixBasis, IssuerEntry, KeeperEntry, LegDelivery,
+    BookLevel, DeskEntry, EntryKey, ExerciseEntry, FixBasis, IssuerEntry, KeeperEntry, LegDelivery,
     NamedNumber, Occurrence, PartiesEntry, ReportEntry, Reported, Side, VenueEntry, Written,
 };
 use crate::instant::UtcInstant;
@@ -255,11 +255,22 @@ fn holds(condition: &Condition, env: &[Values]) -> bool {
 
 // What a slot gives, where every binding it reads is said.
 
-/// The code a name or a reference is: a key binding's, or the one the row states.
+/// The code a name or a reference is: a key binding's, the one the row states, or the unit's
+/// credential in the slot's registry.
 fn code_of_name(slot: &NameSlot, env: &[Values]) -> Option<Scoped> {
     match slot {
         NameSlot::At { key } => key_at(env, *key),
         NameSlot::Stated { code } => Some(Scoped::of(code.registry.bytes(), code.code.bytes())),
+        NameSlot::Credential { registry } => credential_in(registry, env),
+    }
+}
+
+/// The unit's credential, as a code in a registry, where the record carries one. It is bound to
+/// the root group, which is the outermost of the groups read.
+fn credential_in(registry: &Text, env: &[Values]) -> Option<Scoped> {
+    match &group_at(env, env.len() - 1).credential {
+        Opt::Some { value } => Some(Scoped::of(registry.bytes(), value.bytes())),
+        Opt::None => None,
     }
 }
 
@@ -274,6 +285,16 @@ fn side_of(slot: &SideSlot, env: &[Values]) -> Option<Side> {
     match slot {
         SideSlot::At { side } => side_at(env, *side),
         SideSlot::Stated { side } => Some(*side),
+    }
+}
+
+fn optional_side_of(slot: &Opt<SideSlot>, env: &[Values]) -> Opt<Side> {
+    match slot {
+        Opt::None => Opt::None,
+        Opt::Some { value } => match side_of(value, env) {
+            Some(side) => Opt::Some { value: side },
+            None => Opt::None,
+        },
     }
 }
 
@@ -1012,6 +1033,35 @@ fn given_in(
     }
 }
 
+/// What a frame the desk sends asks of its origin, where its row says what its frames ask: the
+/// one step of one protocol the row names, with each part the frame says. A part the frame does
+/// not say is not said, and the request is given all the same, since it is the frame's: the
+/// claim's law reads what it needs of it.
+pub fn requested(described: &Row, bound: &Scope) -> Option<DeskEntry> {
+    match &described.written().request {
+        Opt::None => None,
+        Opt::Some { value } => {
+            let around: Vec<Values> = Vec::new();
+            let env = within(&around, &bound.values);
+            Some(DeskEntry::Requested {
+                protocol: Protocol::of(Scoped::of(
+                    value.protocol.registry.bytes(),
+                    value.protocol.code.bytes(),
+                )),
+                step: Step::of(Scoped::of(
+                    value.step.registry.bytes(),
+                    value.step.code.bytes(),
+                )),
+                interest: optional_interest_of(&value.interest, &env),
+                account: optional_agreement_of(&value.account, &env),
+                listing: optional_agreement_of(&value.listing, &env),
+                side: optional_side_of(&value.side, &env),
+                fields: named_of(&value.fields, &env),
+            })
+        }
+    }
+}
+
 /// What a message bound as its row describes establishes.
 pub fn establish(described: &Row, bound: &Scope) -> Established {
     let outputs = &described.written().outputs;
@@ -1193,7 +1243,7 @@ mod tests {
 
     fn established(written: Description, frame: &Node) -> All {
         let row = compile(written).expect("the description is a row");
-        match fit(&row, frame) {
+        match fit(&row, frame, &Opt::None) {
             Fitted::As { scope } => All {
                 given: establish(&row, &scope).entries,
             },
@@ -1249,6 +1299,7 @@ mod tests {
     /// and the no side the asks, on one scale. A side with no levels is left out.
     fn snapshot() -> Description {
         Description {
+            request: Opt::None,
             message: Group {
                 shape: of(vec![
                     always("type", Shape::Telling),
@@ -1376,6 +1427,7 @@ mod tests {
             },
         };
         Description {
+            request: Opt::None,
             message: Group {
                 shape: of(vec![
                     always("product_id", key_in("kalshi market", Written::Text)),
@@ -1511,6 +1563,7 @@ mod tests {
             },
         };
         let written = Description {
+            request: Opt::None,
             message: Group {
                 shape: of(vec![
                     always("ticker", key_in("kalshi market", Written::Text)),
@@ -1695,6 +1748,7 @@ mod tests {
             symbol,
         };
         let written = Description {
+            request: Opt::None,
             message: Group {
                 shape: of(vec![
                     always("account", key_in("account", Written::Text)),
@@ -1935,6 +1989,7 @@ mod tests {
         let term = |name: &str| named("term", name);
         let seconds = Precision::of(PosMag::from_u64(1_000_000_000).expect("not zero"));
         Description {
+            request: Opt::None,
             message: Group {
                 shape: of(vec![
                     always("product_id", key_in("a venue's product", Written::Text)),
@@ -2159,6 +2214,7 @@ mod tests {
             },
         };
         let ticker = || Description {
+            request: Opt::None,
             message: Group {
                 shape: of(vec![
                     always("market_ticker", key_in("kalshi market", Written::Text)),

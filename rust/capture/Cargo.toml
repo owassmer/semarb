@@ -12,5 +12,9 @@ exact = { path = "../exact" }
 intake = { path = "../intake" }
 tape = { path = "../tape" }
 
+[dev-dependencies]
+# A test edits the compiled catalog as the JSON it is.
+serde_json = "1"
+
 [lints]
 workspace = true

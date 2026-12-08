@@ -198,6 +198,24 @@ pub struct Description {
     pub message: Group,
     /// What a message of this kind establishes.
     pub outputs: Vec<Output>,
+    /// What a message of this kind asks of its origin, where the desk sends it: one step of one
+    /// protocol. A message the desk receives asks nothing of it.
+    pub request: Opt<Request>,
+}
+
+/// What a frame the desk sends asks of its origin: one step of one protocol, as the origin's
+/// documents name them; on the interest the step acts on, where it acts on one (a cancel's
+/// order); for the account the origin acts for, where it acts for one (named by the credential
+/// the frame goes under); on a listing and a side, where the frame names them; with the step's
+/// named numbers. Every place it reads is of the root group: a frame asks one step.
+pub struct Request {
+    pub protocol: Code,
+    pub step: Code,
+    pub interest: Opt<NameSlot>,
+    pub account: Opt<NameSlot>,
+    pub listing: Opt<NameSlot>,
+    pub side: Opt<SideSlot>,
+    pub fields: Vec<NamedSlot>,
 }
 
 // What a message establishes.
@@ -280,13 +298,25 @@ pub struct Key {
     pub seq: Opt<CountAt>,
 }
 
-/// What fills a name: a key binding, or a code the row states. The kind of thing named is the
-/// kind of the part being filled. A measure names an asset, an instrument or a quantity the
-/// same way, its place read from the binding's own group.
+/// What fills a name: a key binding, a code the row states, or the credential that authenticated
+/// the frame's unit. The kind of thing named is the kind of the part being filled. A measure
+/// names an asset, an instrument or a quantity the same way, its place read from the binding's
+/// own group.
 #[derive(Clone)]
 pub enum NameSlot {
-    At { key: KeyAt },
-    Stated { code: Code },
+    At {
+        key: KeyAt,
+    },
+    Stated {
+        code: Code,
+    },
+    /// The public identifier of the key that authenticated the frame's unit, as the record
+    /// carries it (`evidence::Arrived`), in this registry: the account an origin acts for where
+    /// its frames never name one, which is the account its signing key acts for. Said where the
+    /// record carries a credential.
+    Credential {
+        registry: Text,
+    },
 }
 
 /// What fills a number: an expression over number bindings. `Input { name: i }` is the binding
@@ -505,6 +535,30 @@ pub enum Shape {
     NotHeld { form: Form },
 }
 
+/// One of the act's own coordinates, which the desk does not write into its frame: its frame
+/// leaves the place out, and someone else fills it in the unit that is sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Coordinate {
+    /// The place on the tape of the unit's first sent part, which framing writes in the unit it
+    /// reads back. A natural numeral there.
+    Record,
+    /// The instruction's identity, the SHA-256 of its bytes, in the protocol's form of a key,
+    /// which the custodian writes as it encodes the unit: an instruction cannot hold the digest
+    /// of its own bytes.
+    Identity { form: KeyForm },
+    /// A token made under the act's credential, which the signer writes. On the tape it stands
+    /// as wire's marker, which framing reads into the record's credential and leaves out of the
+    /// tree: so no tree holds it.
+    Credential,
+}
+
+/// How a protocol writes a key: the form a digest takes there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KeyForm {
+    /// 64 lowercase hexadecimal digits, each byte as two, the high one first.
+    LowerHex,
+}
+
 /// One member of an object's shape.
 pub enum Part {
     /// A key, how its source writes it, and its shape.
@@ -520,6 +574,11 @@ pub enum Part {
         element: Group,
         by: Citation,
     },
+    /// A key that carries one of the act's coordinates, in the root group of what the desk
+    /// sends. The act the desk instructs leaves it out; the unit read back holds the record and
+    /// the identity there, each bound where it is held (a count, a digest); and no tree holds a
+    /// credential's token.
+    Carries { key: Text, coordinate: Coordinate },
 }
 
 impl Part {
@@ -535,6 +594,7 @@ impl Part {
                 element: _,
                 by: _,
             } => key,
+            Part::Carries { key, coordinate: _ } => key,
         }
     }
 }

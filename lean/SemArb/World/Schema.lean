@@ -401,9 +401,18 @@ structure ProtocolState where
   deadline : DeadlineRule
   deriving DecidableEq
 
+/-- What a step asks of its origin. `informs`: information alone, which binds the desk to nothing
+at the origin and moves no cash there, whatever the origin keeps to answer it (an HTTP request by
+a safe method, RFC 9110 §9.2.1; a subscription's commands, whose subscription lasts as long as its
+stream). `acts`: a change of state at the origin (an order placed or cancelled, a transfer). -/
+inductive StepEffect where
+  | informs
+  | acts
+  deriving DecidableEq, Repr
+
 /-- One transition step of a protocol. `fromState = none` denotes an opening step; `spawns` names
 an interest opened under another protocol when this step executes (such as an RFQ acceptance
-opening a venue-created order). -/
+opening a venue-created order); `effect` is what the step asks of its origin. -/
 structure ProtocolStep where
   step : Name .step
   fromState : Option (Name .state)
@@ -412,9 +421,14 @@ structure ProtocolStep where
   fields : List FieldSpec
   validity : AmountExpr
   spawns : Option (Name .protocol × Name .step)
+  effect : StepEffect
   deriving DecidableEq
 
-/-- Full specification of a trading protocol fixed by a source passage. -/
+/-- Full specification of a protocol, fixed by a source passage: the lifecycle of one kind of
+interest at an origin (an order, an RFQ, a subscription), named by the origin and the interest's
+kind; or an origin's request and reply, one per origin, for the requests that open no interest,
+whose one state, answered, is terminal. A protocol is not a document: one origin may state one
+protocol's steps across many. -/
 structure ProtocolSpec where
   protocol : Name .protocol
   passage : Passage

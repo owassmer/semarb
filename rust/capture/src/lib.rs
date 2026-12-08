@@ -39,6 +39,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use exact::evidence::Descriptions;
+use exact::terms::Terms;
 use exact::text::Text;
 use exact::view::{writers, Desk, View};
 use intake::door::{INSTRUCTS_ON, SENDS_ON};
@@ -48,14 +49,15 @@ use tape::receipt::{self, Clock, Feed, Polled, Receipt, Settings, Shut, Tape};
 use tape::record::{Cut, Run};
 use tape::submission::Submissions;
 
-/// The view of the empty prefix of the desk the custodian serves, whose channels are the door's.
-pub fn view(descriptions: Descriptions) -> View {
+/// The view of the empty prefix of the desk the custodian serves, under the catalog's descriptions
+/// and terms, whose channels are the door's.
+pub fn view(descriptions: Descriptions, terms: Terms) -> View {
     let desk = Desk {
         instructs_on: Text::from_bytes(INSTRUCTS_ON.as_bytes()),
         sends_on: Text::from_bytes(SENDS_ON.as_bytes()),
     };
     let writers = writers(Vec::new()).expect("no writer stated is a table of writers");
-    View::of_desk(descriptions, writers, desk).expect("the desk's two channels are two")
+    View::of_desk(descriptions, writers, terms, desk).expect("the desk's two channels are two")
 }
 
 /// Why a run of the custodian could not begin, or took its tape no further.

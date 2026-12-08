@@ -78,6 +78,7 @@ pub enum What {
     Tied,
     Attempted,
     Withheld,
+    Holding,
     Owed,
 }
 
@@ -200,11 +201,13 @@ impl Latent {
             Gave::Attempted {
                 attempt: _,
                 used: _,
+                asks: _,
             } => nothing(What::Attempted),
             Gave::Withheld {
                 withhold: _,
                 used: _,
             } => nothing(What::Withheld),
+            Gave::Holding { holding: _ } => nothing(What::Holding),
             Gave::Owed { owed } => {
                 self.widen(state, owed.flow(), owed.reading(), owed.place().len())?
             }

@@ -48,7 +48,7 @@ inductive Mechanism where
   | issuer (source : Name .source)
   /-- The constituting parties of `agreement` opening it, assigning roles, or ending it. -/
   | parties (agreement : Name .agreement)
-  /-- The desk dispatching trade/transfer intents and its own informational/compute work acts. -/
+  /-- The desk, asking its origins for steps of their protocols. -/
   | desk
   /-- The desk's receipt boundary recording record arrivals and channel coverage statements. -/
   | arrival
@@ -244,47 +244,21 @@ inductive PartiesEntry where
   | ended (effectiveAt : Instant .utc)
   deriving DecidableEq
 
-/-- Kinds of own informational, acquisition, computation, or training work the desk undertakes,
-each with an explicit cost so it competes under one bankroll objective. -/
-inductive DeskWorkKind where
-  | fetch
-  | inquire
-  | acquireSource
-  | compute
-  | train
-  deriving DecidableEq, Repr
-
-/-- What the desk writes when dispatching actions or undertaking its own work, carrying the
-authorizing mandate and exact worst-loss charge so usage and cumulative loss are derived purely
-from folded instruction entries (`2026-12-07-view-statement.md` §8 & §10.6). -/
+/-- What the desk's log holds: what a frame the desk sends asks of its origin, as the frame's row
+establishes it. One step of one protocol: on the interest the step acts on, where it acts on one
+(a cancel's order); for the account the origin acts for, where it acts for one (the account of the
+credential the frame goes under); on a listing and a side, where the step names them; with the
+step's named numbers. The desk's own work has no kind of entry of its own: a read, a computation
+bought from an origin, a transfer, are each a step of the origin's protocol under its pay terms. -/
 inductive DeskEntry where
-  | intentDispatched
-      (actionKey : ScopedName)
-      (route : Route)
+  | requested
       (protocol : Name .protocol)
       (step : Name .step)
+      (interest : Option (Name .interest))
+      (account : Option (Name .agreement))
+      (listing : Option (Name .agreement))
+      (side : Option Side)
       (fields : List (Name .quantity × ℚ))
-      (mandate : Name .agreement)
-      (worstLossCharge : ℚ)
-      (cutDigest : Digest)
-  | transferDispatched
-      (actionKey : ScopedName)
-      (rail : Name .agreement)
-      (fromAccount : Name .agreement)
-      (toAccount : Name .agreement)
-      (asset : Name .asset)
-      (amount : ℚ)
-      (mandate : Name .agreement)
-      (worstLossCharge : ℚ)
-      (cutDigest : Digest)
-  | workAct
-      (actionKey : ScopedName)
-      (kind : DeskWorkKind)
-      (costAsset : Name .asset)
-      (costAmount : ℚ)
-      (mandate : Name .agreement)
-      (worstLossCharge : ℚ)
-      (cutDigest : Digest)
   deriving DecidableEq
 
 /-- What the desk's receipt boundary records. -/

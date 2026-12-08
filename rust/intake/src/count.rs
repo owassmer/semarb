@@ -151,6 +151,8 @@ pub struct OfFlow {
     /// The custodian's attempts, and its withholds, by how the fold judged each use.
     pub attempted: Uses,
     pub withheld: Uses,
+    /// The custodian's statements of what its run carries.
+    pub holdings: u64,
 }
 
 impl OfFlow {
@@ -180,8 +182,13 @@ impl OfFlow {
                 Verdict::Late => self.tied.late += 1,
                 Verdict::NotAwaited => self.tied.not_awaited += 1,
             },
-            Gave::Attempted { attempt: _, used } => self.attempted.took(used),
+            Gave::Attempted {
+                attempt: _,
+                used,
+                asks: _,
+            } => self.attempted.took(used),
             Gave::Withheld { withhold: _, used } => self.withheld.took(used),
+            Gave::Holding { holding: _ } => self.holdings += 1,
         }
     }
 }

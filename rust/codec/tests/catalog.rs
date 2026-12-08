@@ -109,6 +109,7 @@ fn reply(
         },
         a_writer(),
         Opt::None,
+        Opt::None,
         Projected::Tree { root: node },
     ))
 }
@@ -130,6 +131,7 @@ fn sent(catalog: &LoadedCatalog, origin: &str, channel: &str, target: &str) -> E
             monotonic_ns: Mag::from_u64(0),
         },
         a_writer(),
+        Opt::None,
         Opt::None,
         Projected::Tree { root: node },
     ))
@@ -158,6 +160,7 @@ fn sent_frame(catalog: &LoadedCatalog, origin: &str, channel: &str, bytes: &[u8]
             monotonic_ns: Mag::from_u64(0),
         },
         a_writer(),
+        Opt::None,
         Opt::None,
         Projected::Tree { root: node },
     ))

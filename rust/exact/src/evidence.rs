@@ -53,9 +53,9 @@
 use alloc::vec::Vec;
 
 use crate::description::{Code, Description, Part, Presence, Shape, Telling, Told, ToldByKey};
-use crate::establish::{establish, Given};
+use crate::establish::{establish, requested, Given};
 use crate::fit::{fit, kind_of, Fitted, Kinded};
-use crate::history::Occurrence;
+use crate::history::{DeskEntry, Occurrence};
 use crate::instant::UtcInstant;
 use crate::name::{Party, Scoped};
 use crate::num::Mag;
@@ -63,7 +63,7 @@ use crate::opt::Opt;
 use crate::row::{compile, same_token, Row};
 use crate::schema::Digest;
 use crate::text::Text;
-use crate::tree::{Node, Segment};
+use crate::tree::{held_under, Held, Member, Node, Segment};
 
 /// The frames a description is of, and that a record is one of.
 #[derive(Clone)]
@@ -134,28 +134,33 @@ pub struct Writer {
 
 /// A record that arrived: its position on the tape, which is the number of records before it;
 /// the frames it is one of; when, on its writer's clocks, and which run wrote it; what it is
-/// called, where it is a statement of the desk's own (the SHA-256 of its bytes); and what its
-/// codec made of its bytes.
+/// called, where it is a statement of the desk's own (the SHA-256 of its bytes); the credential
+/// that authenticated its unit, where one did; and what its codec made of its bytes.
 pub struct Arrived {
     position: Mag,
     flow: Flow,
     stamp: Stamp,
     writer: Writer,
     identity: Opt<Digest>,
+    credential: Opt<Text>,
     frame: Projected,
 }
 
 impl Arrived {
     /// A record the tape's reader delivered: its place, its flow, its stamp, and the run that
     /// wrote it; the SHA-256 of its bytes, which the caller supplies for a statement of the
-    /// desk's own; and what the codec of its channel made of its bytes. An `Arrived` is made in
-    /// no other way.
+    /// desk's own; the public identifier of the key that authenticated its unit, as wire's marker
+    /// records it (an asymmetric key's SPKI SHA-256 in lowercase hex), which framing gives from
+    /// the exchange's request, the stream's opening or the subscription, and none where the
+    /// protocol leaves it not unique; and what the codec of its channel made of its bytes. An
+    /// `Arrived` is made in no other way.
     pub fn from_delivered(
         position: Mag,
         flow: Flow,
         stamp: Stamp,
         writer: Writer,
         identity: Opt<Digest>,
+        credential: Opt<Text>,
         frame: Projected,
     ) -> Arrived {
         Arrived {
@@ -164,8 +169,14 @@ impl Arrived {
             stamp,
             writer,
             identity,
+            credential,
             frame,
         }
+    }
+
+    /// The credential that authenticated its unit, where one did.
+    pub fn credential(&self) -> &Opt<Text> {
+        &self.credential
     }
 
     pub fn position(&self) -> &Mag {
@@ -518,6 +529,10 @@ fn under_member(part: &Part, path: &[Segment], from: usize, wanted: &Wanted) -> 
             element: _,
             by: _,
         } => false,
+        Part::Carries {
+            key: _,
+            coordinate: _,
+        } => false,
     }
 }
 
@@ -609,6 +624,10 @@ fn telling_parts_of_part(part: &Part, so_far: usize) -> usize {
             element: _,
             by: _,
         } => so_far,
+        Part::Carries {
+            key: _,
+            coordinate: _,
+        } => so_far,
     }
 }
 
@@ -643,6 +662,10 @@ fn always_there(part: &Part) -> bool {
             key: _,
             element: _,
             by: _,
+        } => false,
+        Part::Carries {
+            key: _,
+            coordinate: _,
         } => false,
     }
 }
@@ -952,7 +975,7 @@ fn of_row(
     party: &Party,
     root: &Node,
 ) -> Establishes {
-    match fit(described, root) {
+    match fit(described, root, &arrived.credential) {
         Fitted::As { scope } => Establishes::What {
             assertions: stamped(establish(described, &scope).entries, arrived, party),
         },
@@ -987,6 +1010,123 @@ impl Descriptions {
         match channel_of(&self.channels, flow) {
             Found::At { place: _ } => true,
             Found::NotYet => false,
+        }
+    }
+}
+
+// An act's frame leaves out every place that carries one of the act's coordinates. These call one
+// another, so each goes over a sequence by calling itself on the rest (see `fit`).
+
+/// Whether a node of a frame that fitted its shape holds no key that carries the record or the
+/// identity, within the root group: what the desk does not write. A credential's key is in no
+/// frame that fitted.
+fn leaves_carried(shape: &Shape, node: &Node) -> bool {
+    match shape {
+        Shape::Object {
+            members,
+            additional: _,
+        } => match node {
+            Node::Object { members: held } => members_leave_carried(members, 0, held),
+            Node::Array { items: _ }
+            | Node::Text { bytes: _ }
+            | Node::Number { bytes: _ }
+            | Node::Flag { value: _ }
+            | Node::Null => true,
+        },
+        Shape::Tuple { parts } => match node {
+            Node::Array { items } => parts_leave_carried(parts, items, 0),
+            Node::Object { members: _ }
+            | Node::Text { bytes: _ }
+            | Node::Number { bytes: _ }
+            | Node::Flag { value: _ }
+            | Node::Null => true,
+        },
+        Shape::List { element: _ }
+        | Shape::Map { key: _, element: _ }
+        | Shape::Token {
+            read: _,
+            also: _,
+            unsaid: _,
+        }
+        | Shape::Telling
+        | Shape::NotHeld { form: _ } => true,
+    }
+}
+
+fn member_leaves_carried(part: &Part, held: &[Member]) -> bool {
+    match part {
+        Part::Carries { key, coordinate: _ } => match held_under(held, key.bytes()) {
+            Held::Never => true,
+            Held::Once { value: _ } | Held::Twice => false,
+        },
+        Part::Of {
+            key,
+            presence: _,
+            shape,
+        } => match held_under(held, key.bytes()) {
+            Held::Once { value } => leaves_carried(shape, value),
+            Held::Never | Held::Twice => true,
+        },
+        Part::ListOrNone {
+            key: _,
+            element: _,
+            by: _,
+        } => true,
+    }
+}
+
+fn members_leave_carried(members: &[Part], from: usize, held: &[Member]) -> bool {
+    if from < members.len() {
+        let this = member_leaves_carried(&members[from], held);
+        let rest = members_leave_carried(members, from + 1, held);
+        both(this, rest)
+    } else {
+        true
+    }
+}
+
+fn parts_leave_carried(parts: &[Shape], items: &[Node], from: usize) -> bool {
+    if from < parts.len() {
+        let this = if from < items.len() {
+            leaves_carried(&parts[from], &items[from])
+        } else {
+            true
+        };
+        let rest = parts_leave_carried(parts, items, from + 1);
+        both(this, rest)
+    } else {
+        true
+    }
+}
+
+/// What an act's frame asks of its origin, read as a frame the desk sends on its flow, under the
+/// credential it goes under: the request its row reads of it, where the frame is as that flow's
+/// description says, leaves out every place that carries one of the act's coordinates, and is of
+/// a row that says what its frames ask. Otherwise nothing is asked that a law can read.
+pub(crate) fn asks(
+    descriptions: &Descriptions,
+    flow: &Flow,
+    credential: &Opt<Text>,
+    root: &Node,
+) -> Option<DeskEntry> {
+    match channel_of(&descriptions.channels, flow) {
+        Found::NotYet => None,
+        Found::At { place } => match kind_of(&descriptions.channels[place].telling, root) {
+            Kinded::Not { place: _ } => None,
+            Kinded::Row { row: index } => asked_of_row(&descriptions.rows[index], credential, root),
+        },
+    }
+}
+
+fn asked_of_row(described: &Row, credential: &Opt<Text>, root: &Node) -> Option<DeskEntry> {
+    match fit(described, root, credential) {
+        Fitted::Not { place: _ } => None,
+        Fitted::As { scope } => {
+            if leaves_carried(&described.written().message.shape, root) {
+                requested(described, &scope)
+            } else {
+                None
+            }
         }
     }
 }
@@ -1103,6 +1243,7 @@ mod tests {
     /// A level of a book, in an object whose first member is `kind_part`.
     fn level(kind_part: Part) -> Description {
         Description {
+            request: Opt::None,
             message: Group {
                 shape: Shape::Object {
                     members: vec![
@@ -1250,6 +1391,7 @@ mod tests {
             clocks(1_700, 9),
             the_writer(),
             Opt::None,
+            Opt::None,
             frame,
         )
     }
@@ -1359,6 +1501,7 @@ mod tests {
             Opt::Some {
                 value: Digest::from_bytes(&[7u8; 32]).expect("32 bytes are a digest"),
             },
+            Opt::None,
             tree(a_level()),
         );
         match of_the_desk.identity() {

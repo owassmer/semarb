@@ -303,6 +303,7 @@ fn establishes(catalog: &LoadedCatalog, origin: &str, channel: &str, tree: Node)
         },
         a_writer(),
         Opt::None,
+        Opt::None,
         Projected::Tree { root: tree },
     ))
 }

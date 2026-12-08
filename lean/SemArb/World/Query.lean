@@ -6,9 +6,11 @@ import SemArb.World.Witnesses
 
 Specifies the query and agency layer of SemArb (SPEC §3, Plan §1.3):
 
-1. **Intents and policies:** `Intent` carries NO instant; `Policy := View → Option Intent`. The
-   dispatcher stamps an intent against the cut it captured. Every act — orders, cancels, transfers,
-   exercises, and priced desk work — passes the exact same law; there are no exempt acts.
+1. **Intents and policies:** an `Intent` is a frame the desk sends on a flow of an origin, under a
+   credential, and what the frame's row establishes it asks (`DeskEntry.requested`). It carries NO
+   instant; `Policy := View → Option Intent`. The dispatcher stamps an intent against the cut it
+   captured. Every act — an order, a cancel, a transfer, a read — passes the exact same law; there
+   are no exempt acts.
 2. **Factor queries & generating bankroll query (`generating_factors`):** All 14 computable factor
    queries (postings due, balance, encumbrance, terms in force, role filler, interest state, book,
    admission, maintenance, constraint set, credal law, keeper difference, venue lawfulness, and
@@ -37,42 +39,19 @@ namespace World
 
 /-! ## 1. Intents (instant-free) and policies -/
 
-/-- One act proposed by a policy. Carries NO instant: the dispatcher stamps it against the cut at
-which it is sent. Every act — including cancels and closes — is an `Intent` subject to the same
-funding law (Plan §1.3). -/
-inductive Intent where
-  | order
-      (route : Route)
-      (protocol : Name .protocol)
-      (step : Name .step)
-      (listing : Name .agreement)
-      (side : Side)
-      (price : ℚ)
-      (quantity : ℚ)
-      (idempotencyKey : ScopedName)
-  | cancel
-      (route : Route)
-      (protocol : Name .protocol)
-      (step : Name .step)
-      (targetInterest : ScopedName)
-      (idempotencyKey : ScopedName)
-  | transfer
-      (rail : Name .agreement)
-      (fromAccount : Name .agreement)
-      (toAccount : Name .agreement)
-      (asset : Name .asset)
-      (amount : ℚ)
-      (idempotencyKey : ScopedName)
-  | exercise
-      (account : Name .agreement)
-      (agreement : Name .agreement)
-      (provision : ProvisionId)
-      (idempotencyKey : ScopedName)
-  | deskWork
-      (kind : DeskWorkKind)
-      (costAsset : Name .asset)
-      (maxCost : ℚ)
-      (idempotencyKey : ScopedName)
+/-- One act proposed by a policy: a frame the desk sends on a flow of an origin (`origin` and
+`channel`, as the tape names the flow), under the credential the origin authenticates it by, where
+it authenticates one (the credential's public identifier), and what the frame's row establishes
+it asks (`requested`). The frame is the realization's; what every law here reads of an act is what
+it asks. It carries NO instant: the dispatcher stamps it against the cut at which it is sent. And no
+identity: an act's identity is its instruction's, the digest of the instruction's bytes, which the
+custodian writes where the origin's protocol has a place for a key. Every act, a cancel and a read
+among them, is an `Intent` subject to the same funding law (Plan §1.3). -/
+structure Intent where
+  origin : String
+  channel : String
+  credential : Option String
+  requested : DeskEntry
   deriving DecidableEq
 
 /-- A policy maps the desk's current `View` to at most one instant-free `Intent`. -/
@@ -452,15 +431,14 @@ and policy selecting an order intent satisfies `MaySend`. -/
 theorem clean_deskSpec_satisfies_maySend (attr : WriterAttribution) :
     let acc : Name .agreement := ⟨⟨"venue", "acc"⟩⟩
     let listing : Name .agreement := ⟨⟨"venue", "m1"⟩⟩
-    let route : Route := {
-      account := acc
-      agreements := [acc]
-      listing := listing
-    }
-    let proto : Name .protocol := ⟨⟨"venue", "clob"⟩⟩
+    let proto : Name .protocol := ⟨⟨"venue", "order"⟩⟩
     let step : Name .step := ⟨⟨"venue", "create"⟩⟩
-    let idem : ScopedName := ⟨"desk", "ord-1"⟩
-    let intent : Intent := .order route proto step listing .buy (1 / 2) 2 idem
+    let intent : Intent := {
+      origin := "venue"
+      channel := "orders"
+      credential := some "a key"
+      requested := .requested proto step none (some acc) (some listing) (some .buy)
+        [(⟨⟨"venue", "price"⟩⟩, 1 / 2), (⟨⟨"venue", "count"⟩⟩, 2)] }
     let spec : DeskSpec Unit Unit := {
       sys := {
         viewOf := fun _ => emptyCutView attr
@@ -484,7 +462,7 @@ theorem clean_deskSpec_satisfies_maySend (attr : WriterAttribution) :
     }
     let policy : Policy := fun _ => some intent
     MaySend spec [] policy := by
-  intro acc listing route proto step idem intent spec policy
+  intro acc listing proto step intent spec policy
   refine ⟨intent, rfl, trivial, trivial, ?_, Or.inl ?_⟩
   · intro r hr
     simp only [spec, List.mem_singleton] at hr

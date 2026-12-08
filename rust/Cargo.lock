@@ -1142,6 +1142,7 @@ version = "0.0.0"
 dependencies = [
  "exact",
  "intake",
+ "serde_json",
  "tape",
 ]
 

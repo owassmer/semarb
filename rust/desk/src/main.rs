@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use desk::Desk;
 use exact::evidence::Descriptions;
+use exact::terms::Terms;
 use exact::text::Text;
 use exact::view::{writers, Desk as Channels, View};
 use intake::count::{Count, Uses};
@@ -39,14 +40,15 @@ const WAIT: Duration = Duration::from_millis(200);
 /// The seed of the learned state's weights, which nothing has trained yet.
 const SEED: u64 = 0;
 
-/// The view of the empty prefix of the desk, whose channels are the door's.
-fn view(descriptions: Descriptions) -> View {
+/// The view of the empty prefix of the desk, under the catalog's descriptions and terms, whose
+/// channels are the door's.
+fn view(descriptions: Descriptions, terms: Terms) -> View {
     let channels = Channels {
         instructs_on: Text::from_bytes(INSTRUCTS_ON.as_bytes()),
         sends_on: Text::from_bytes(SENDS_ON.as_bytes()),
     };
     let writers = writers(Vec::new()).expect("no writer stated is a table of writers");
-    View::of_desk(descriptions, writers, channels).expect("the desk's two channels are two")
+    View::of_desk(descriptions, writers, terms, channels).expect("the desk's two channels are two")
 }
 
 /// The desk at a tape's first record.

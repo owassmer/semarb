@@ -97,8 +97,9 @@
 //!   run, or a new clock domain, within one boot ends nothing.
 //! - **An instruction is judged once, at its record.** The same identity again is the act held.
 //!   One whose deadline is of another clock than its record's, or is already proved over, is
-//!   kept by no one. Otherwise it is admitted where its claim's law holds of its act, and
-//!   refused where it does not.
+//!   kept by no one. Otherwise it is admitted where its claim's law holds of what its act asks,
+//!   which the row of what the desk sends on the act's flow reads of its frame (`evidence::asks`)
+//!   under the terms in force, and refused where it does not.
 //! - **A tie is judged at its place.** Where its act awaits a tie, the tie makes it eligible if
 //!   its own reading is within the deadline, and spends it otherwise. A tie of an act that
 //!   awaits none changes nothing.
@@ -109,29 +110,34 @@
 //!   permits at its reading; a use that was not is the custodian's defect, and the act stands as
 //!   the use says all the same.
 //! - **An admitted act expires** at the first record that proves its deadline over, and is
-//!   given as expired there. A closed act (refused, spent, withheld) goes once its deadline is
-//!   over, since no law reads it after: until then the same bytes again are the act held. An
-//!   eligible or attempted act's effect is open, and the log keeps it until the venue settles
-//!   it, which the protocol terms say how to read.
+//!   given as expired there. A closed act (refused, spent, withheld, settled) goes once its
+//!   deadline is over, since no law reads it after: until then the same bytes again are the act
+//!   held. An act whose effect does not outlive its sending (what it asks only informs) is
+//!   settled by its use; while it is eligible it is kept for the run that tied it, so that run's
+//!   statement of its use finds it however late it is placed, and it goes once its deadline is
+//!   over and a later run's beginning proves the tying run over. An eligible or attempted act
+//!   whose effect outlives its sending is open, and the log keeps it until the venue settles it,
+//!   which the protocol terms say how to read.
 
 use alloc::vec::Vec;
 
 use crate::description::{Citation, Code};
 use crate::evidence::{
-    establishes, Arrived, Assertion, BootClock, Descriptions, Establishes, Flow, Projected,
+    asks, establishes, Arrived, Assertion, BootClock, Descriptions, Establishes, Flow, Projected,
     Reading, Unframed, Writer,
 };
-use crate::history::{EntryKey, Mechanism, Occurrence, VenueEntry, Written};
+use crate::history::{DeskEntry, EntryKey, Mechanism, Occurrence, VenueEntry, Written};
 use crate::instant::UtcInstant;
 use crate::instruct::{
-    admits, custody_from, instruction_from, numeral, within, Attempt, Custody, Deadline,
-    Instructed, Instruction, Standing, Tie, TiedBy, Why, Withhold,
+    admits, custody_from, instruction_from, lasts, numeral, within, Attempt, Custody, Deadline,
+    Holding, Instructed, Instruction, Intent, Standing, Tie, TiedBy, Why, Withhold,
 };
 use crate::name::{Party, Scoped};
 use crate::num::{Cmp, Int, Mag, Sign};
 use crate::opt::Opt;
 use crate::ordered::{first, get, put, take, take_first, Map, Taken};
 use crate::schema::Digest;
+use crate::terms::Terms;
 use crate::text::Text;
 use crate::tree::Segment;
 
@@ -756,13 +762,18 @@ struct Seen {
     due: Map<Due>,
 }
 
-/// What is the desk's own, as the view holds it: its two channels, each act its log keeps, and
-/// the clocks its records were read on.
+/// What is the desk's own, as the view holds it: its two channels, each act its log keeps, the
+/// clocks its records were read on, the run that wrote the latest record, which is the one run
+/// that can still use a right, since a tape's runs are successive, and what that run has stated it
+/// carries. A use is written by the run its record makes current, so no earlier run's holdings are
+/// read again, and a run's holdings go with it.
 struct Own {
     instructs_on: Text,
     sends_on: Text,
     acts: Map<Instructed>,
     clocks: Vec<Seen>,
+    current: Opt<Mag>,
+    holdings: Vec<Holding>,
 }
 
 /// Where an act is filed: its identity's bytes.
@@ -959,17 +970,143 @@ fn holds_right(acts: &Map<Instructed>, key: &[u8], run: &Mag) -> bool {
     }
 }
 
+/// What an act the log keeps asks of its origin, where the log keeps it and its row read that.
+fn asked_of(acts: &Map<Instructed>, key: &[u8]) -> Opt<DeskEntry> {
+    match get(acts, key) {
+        Some(entry) => entry.asks().clone(),
+        None => Opt::None,
+    }
+}
+
+/// Whether an act was tied by the record at a place.
+fn tied_there(entry: &Instructed, place: &Mag) -> bool {
+    match entry.tied() {
+        Opt::Some { value } => value.at == *place,
+        Opt::None => false,
+    }
+}
+
+/// The identity of this node's act where it was tied at the place, or else the one found below it
+/// or above it.
+fn found_among(
+    here: bool,
+    key: &[u8],
+    below: Option<Digest>,
+    above: Option<Digest>,
+) -> Option<Digest> {
+    if here {
+        Digest::from_bytes(key)
+    } else {
+        match below {
+            Some(found) => Some(found),
+            None => above,
+        }
+    }
+}
+
+/// The identity of the act the log keeps as tied by the record at a place, where it keeps one: an
+/// act is tied at most once, so at most one is.
+fn tied_at_in(acts: &Map<Instructed>, place: &Mag) -> Option<Digest> {
+    match acts {
+        Map::Empty => None,
+        Map::Node {
+            key,
+            value,
+            height: _,
+            lower,
+            higher,
+        } => {
+            let here = tied_there(value, place);
+            let below = tied_at_in(lower, place);
+            let above = tied_at_in(higher, place);
+            found_among(here, key, below, above)
+        }
+    }
+}
+
+/// Whether a holding is of this origin, under this credential or none as the act names.
+fn is_holding(holding: &Holding, origin: &Text, credential: &Opt<Text>) -> bool {
+    let of_origin = holding.origin.is(origin.bytes());
+    let under_it = holding.credential == *credential;
+    both(of_origin, under_it)
+}
+
+/// Whether a run that has stated these holdings carries an act: it has stated the act's origin,
+/// under the credential the act names, or under none where it names none.
+fn carries(holdings: &[Holding], act: &Intent) -> bool {
+    let mut found = false;
+    let mut i: usize = 0;
+    while i < holdings.len() {
+        let this = is_holding(&holdings[i], &act.origin, &act.credential);
+        found = either(found, this);
+        i += 1;
+    }
+    found
+}
+
+/// A run's holdings, as a list of their own.
+fn copied(holdings: &[Holding]) -> Vec<Holding> {
+    let mut out: Vec<Holding> = Vec::new();
+    let mut i: usize = 0;
+    while i < holdings.len() {
+        out.push(holdings[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// The current run's holdings after what a record gave: one more where the record is its statement
+/// that it carries an origin under a key or none.
+fn held_after(holdings: Vec<Holding>, gave: &Gave) -> Vec<Holding> {
+    match gave {
+        Gave::Holding { holding } => {
+            let mut out = holdings;
+            out.push(holding.clone());
+            out
+        }
+        Gave::World { held: _ } => holdings,
+        Gave::Instructed {
+            instruction: _,
+            judged: _,
+        } => holdings,
+        Gave::Tied { tie: _, verdict: _ } => holdings,
+        Gave::Attempted {
+            attempt: _,
+            used: _,
+            asks: _,
+        } => holdings,
+        Gave::Withheld {
+            withhold: _,
+            used: _,
+        } => holdings,
+        Gave::Owed { owed: _ } => holdings,
+    }
+}
+
 /// Whether an act's effect is open: it may have reached the venue, which has not settled it.
 fn is_open(standing: Standing) -> bool {
     match standing {
         Standing::Eligible | Standing::Attempted => true,
-        Standing::Admitted | Standing::Refused | Standing::Spent | Standing::Withheld => false,
+        Standing::Admitted
+        | Standing::Refused
+        | Standing::Spent
+        | Standing::Withheld
+        | Standing::Settled => false,
     }
 }
 
-fn kept_open(acts: &Map<Instructed>, key: &[u8]) -> bool {
+/// Whether a law still reads an act once its deadline is over: its effect is open, and either it
+/// outlives its sending or the run that tied it is the current one, which can still state its use.
+/// `Act.lean`'s `done`, the other way round.
+fn still_read(entry: &Instructed, current: &Opt<Mag>) -> bool {
+    let open = is_open(entry.standing());
+    let awaited = either(entry.lasting(), entry.tied_by(current));
+    both(open, awaited)
+}
+
+fn kept_open(acts: &Map<Instructed>, key: &[u8], current: &Opt<Mag>) -> bool {
     match get(acts, key) {
-        Some(entry) => is_open(entry.standing()),
+        Some(entry) => still_read(entry, current),
         None => false,
     }
 }
@@ -981,9 +1118,14 @@ struct Overdue {
     expired: Vec<Digest>,
 }
 
-fn overdue(acts: Map<Instructed>, instruction: &Digest, expired: Vec<Digest>) -> Overdue {
+fn overdue(
+    acts: Map<Instructed>,
+    instruction: &Digest,
+    expired: Vec<Digest>,
+    current: &Opt<Mag>,
+) -> Overdue {
     let key = key_of(instruction);
-    let open = kept_open(&acts, &key);
+    let open = kept_open(&acts, &key, current);
     if open {
         Overdue { acts, expired }
     } else {
@@ -1026,7 +1168,7 @@ struct Cleared {
     expired: Vec<Digest>,
 }
 
-fn cleared(seen: Seen, acts: Map<Instructed>, expired: Vec<Digest>) -> Cleared {
+fn cleared(seen: Seen, acts: Map<Instructed>, expired: Vec<Digest>, current: &Opt<Mag>) -> Cleared {
     let over_now = first_over(&seen);
     if over_now {
         let Seen {
@@ -1044,8 +1186,8 @@ fn cleared(seen: Seen, acts: Map<Instructed>, expired: Vec<Digest>) -> Cleared {
         };
         match value {
             Some(found) => {
-                let Overdue { acts, expired } = overdue(acts, &found.instruction, expired);
-                cleared(seen, acts, expired)
+                let Overdue { acts, expired } = overdue(acts, &found.instruction, expired, current);
+                cleared(seen, acts, expired, current)
             }
             None => Cleared {
                 seen,
@@ -1070,7 +1212,7 @@ struct Swept {
     expired: Vec<Digest>,
 }
 
-fn swept(clocks: Vec<Seen>, acts: Map<Instructed>) -> Swept {
+fn swept(clocks: Vec<Seen>, acts: Map<Instructed>, current: &Opt<Mag>) -> Swept {
     let mut held = acts;
     let mut expired: Vec<Digest> = Vec::new();
     let mut out: Vec<Seen> = Vec::new();
@@ -1079,7 +1221,7 @@ fn swept(clocks: Vec<Seen>, acts: Map<Instructed>) -> Swept {
             seen,
             acts,
             expired: so_far,
-        } = cleared(seen, held, expired);
+        } = cleared(seen, held, expired, current);
         held = acts;
         expired = so_far;
         out.push(seen);
@@ -1089,6 +1231,78 @@ fn swept(clocks: Vec<Seen>, acts: Map<Instructed>) -> Swept {
         acts: held,
         expired,
     }
+}
+
+/// Whether a run is the current one.
+fn is_current(current: &Opt<Mag>, run: &Mag) -> bool {
+    match current {
+        Opt::Some { value } => *value == *run,
+        Opt::None => false,
+    }
+}
+
+/// Whether an act goes once another run writes: its effect is open but no law reads it any more,
+/// since it does not outlive its sending and the run that tied it is not the current one, and the
+/// tape proves its deadline over.
+fn gone_with_its_run(entry: &Instructed, clocks: &[Seen], current: &Opt<Mag>) -> bool {
+    let open = is_open(entry.standing());
+    let read = still_read(entry, current);
+    let over = over_in(clocks, entry.deadline());
+    both(both(open, !read), over)
+}
+
+/// The places found so far, and this one after them where its act goes.
+fn with_departed(so_far: Vec<Vec<u8>>, key: &[u8], gone: bool) -> Vec<Vec<u8>> {
+    if gone {
+        let mut place: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < key.len() {
+            place.push(key[i]);
+            i += 1;
+        }
+        let mut out = so_far;
+        out.push(place);
+        out
+    } else {
+        so_far
+    }
+}
+
+/// The places of the acts that go once another run writes, after those found so far, in order.
+fn departed_of(
+    acts: &Map<Instructed>,
+    clocks: &[Seen],
+    current: &Opt<Mag>,
+    so_far: Vec<Vec<u8>>,
+) -> Vec<Vec<u8>> {
+    match acts {
+        Map::Empty => so_far,
+        Map::Node {
+            key,
+            value,
+            height: _,
+            lower,
+            higher,
+        } => {
+            let below = departed_of(lower, clocks, current, so_far);
+            let gone = gone_with_its_run(value, clocks, current);
+            let with_this = with_departed(below, key, gone);
+            departed_of(higher, clocks, current, with_this)
+        }
+    }
+}
+
+/// The acts once another run writes: each whose effect does not outlive its sending, tied by a
+/// run that is now over, goes where the tape proves its deadline over. A run that died between its
+/// tie and its statement of the use leaves nothing behind.
+fn departed(acts: Map<Instructed>, clocks: &[Seen], current: &Opt<Mag>) -> Map<Instructed> {
+    let gone = departed_of(&acts, clocks, current, Vec::new());
+    let mut out = acts;
+    for key in gone {
+        let Taken { rest, value: _ } = take(out, &key);
+        out = rest;
+    }
+    out
 }
 
 /// Whether these frames are the statements made on a channel.
@@ -1165,13 +1379,16 @@ fn heard_instruction(arrived: &Arrived) -> HeardInstruction {
     }
 }
 
-/// An instruction judged at its record, which was read on this clock.
+/// An instruction judged at its record, which was read on this clock: by what its act's frame
+/// asks, as the row of what the desk sends on its flow reads it, under the terms in force.
 fn judged_instruction(
     acts: Map<Instructed>,
     clocks: Vec<Seen>,
     instruction: Instruction,
     identity: Digest,
     clock: &BootClock,
+    descriptions: &Descriptions,
+    terms_in_force: &Terms,
 ) -> Judging {
     let key = key_of(&identity);
     let held = is_held(&acts, &key);
@@ -1203,7 +1420,22 @@ fn judged_instruction(
         claim,
         deadline,
     } = instruction;
-    let admitted = admits(&act, &claim);
+    let sent_on = Flow::Sent {
+        origin: act.origin.clone(),
+        channel: act.channel.clone(),
+    };
+    let asked = asks(descriptions, &sent_on, &act.credential, &act.frame);
+    let (admitted, lasting) = match &asked {
+        Some(request) => (
+            admits(request, &claim, terms_in_force),
+            lasts(request, terms_in_force),
+        ),
+        None => (false, true),
+    };
+    let what_it_asks = match asked {
+        Some(request) => Opt::Some { value: request },
+        None => Opt::None,
+    };
     let clocks = with_due(clocks, &deadline, &identity);
     let (standing, judged) = if admitted {
         (Standing::Admitted, Judged::Admitted)
@@ -1211,7 +1443,11 @@ fn judged_instruction(
         (Standing::Refused, Judged::Refused)
     };
     Judging {
-        acts: put(acts, key, Instructed::of(act, deadline, standing)),
+        acts: put(
+            acts,
+            key,
+            Instructed::of(act, what_it_asks, deadline, standing, lasting),
+        ),
         clocks,
         gave: Gave::Instructed {
             instruction: identity,
@@ -1220,7 +1456,13 @@ fn judged_instruction(
     }
 }
 
-fn instructed(acts: Map<Instructed>, clocks: Vec<Seen>, arrived: &Arrived) -> Judging {
+fn instructed(
+    acts: Map<Instructed>,
+    clocks: Vec<Seen>,
+    arrived: &Arrived,
+    descriptions: &Descriptions,
+    terms_in_force: &Terms,
+) -> Judging {
     match heard_instruction(arrived) {
         HeardInstruction::Nothing { of } => Judging {
             acts,
@@ -1232,7 +1474,15 @@ fn instructed(acts: Map<Instructed>, clocks: Vec<Seen>, arrived: &Arrived) -> Ju
         HeardInstruction::Instruction {
             instruction,
             identity,
-        } => judged_instruction(acts, clocks, instruction, identity, &arrived.writer().clock),
+        } => judged_instruction(
+            acts,
+            clocks,
+            instruction,
+            identity,
+            &arrived.writer().clock,
+            descriptions,
+            terms_in_force,
+        ),
     }
 }
 
@@ -1244,6 +1494,7 @@ fn tied(
     tie: Tie,
     writer: &Writer,
     reading: &Mag,
+    place: &Mag,
 ) -> Judging {
     let key = key_of(&tie.instruction);
     let awaiting = stands_as(&acts, &key, Standing::Admitted);
@@ -1260,6 +1511,7 @@ fn tied(
     let bound = TiedBy {
         run: writer.run.clone(),
         key: tie.key.clone(),
+        at: place.clone(),
     };
     let Taken { rest, value } = take(acts, &key);
     match value {
@@ -1298,38 +1550,61 @@ fn tied(
 }
 
 /// An attempt judged at its place, where the record was written by this run. Only the run that
-/// tied the act holds the right it uses.
+/// tied the act holds the right it uses. The use leaves open an act whose effect outlives its
+/// sending, and settles one whose effect does not, which then goes where its deadline is over
+/// already.
 fn attempted(
     acts: Map<Instructed>,
     clocks: Vec<Seen>,
     attempt: Attempt,
     writer: &Writer,
+    holdings: &[Holding],
 ) -> Judging {
     let key = key_of(&attempt.instruction);
     let right = holds_right(&acts, &key, &writer.run);
     if !right {
+        let asked = asked_of(&acts, &key);
         return Judging {
             acts,
             clocks,
             gave: Gave::Attempted {
                 attempt,
                 used: Used::NoRight,
+                asks: asked,
             },
         };
     }
     let Taken { rest, value } = take(acts, &key);
     match value {
         Some(entry) => {
-            let permitted = within(entry.deadline(), &writer.clock, &attempt.before);
+            let on_time = within(entry.deadline(), &writer.clock, &attempt.before);
+            let permitted = both(on_time, carries(holdings, entry.act()));
             let used = if permitted {
                 Used::Permitted
             } else {
                 Used::NotPermitted
             };
+            let asked = entry.asks().clone();
+            let lasting = entry.lasting();
+            let standing = if lasting {
+                Standing::Attempted
+            } else {
+                Standing::Settled
+            };
+            let over = over_in(&clocks, entry.deadline());
+            let kept = if both(over, !lasting) {
+                rest
+            } else {
+                put(rest, key, entry.standing_so(standing))
+            };
             Judging {
-                acts: put(rest, key, entry.standing_so(Standing::Attempted)),
+                acts: kept,
                 clocks,
-                gave: Gave::Attempted { attempt, used },
+                gave: Gave::Attempted {
+                    attempt,
+                    used,
+                    asks: asked,
+                },
             }
         }
         None => Judging {
@@ -1338,15 +1613,17 @@ fn attempted(
             gave: Gave::Attempted {
                 attempt,
                 used: Used::NoRight,
+                asks: Opt::None,
             },
         },
     }
 }
 
 /// Whether a withhold is the use the right permits: one as late is, where its reading was past
-/// the deadline; one for the transport or for the run's scope is, since the right was not
-/// judged at a reading.
-fn withhold_used(why: &Why, deadline: &Deadline, clock: &BootClock) -> Used {
+/// the deadline; one for the transport is, since the right was not judged at a reading; and one
+/// for the run's scope is, where the run has not stated that it carries the act's origin under
+/// the credential the act names.
+fn withhold_used(why: &Why, deadline: &Deadline, clock: &BootClock, carried: bool) -> Used {
     match why {
         Why::Late { before } => {
             if within(deadline, clock, before) {
@@ -1355,7 +1632,14 @@ fn withhold_used(why: &Why, deadline: &Deadline, clock: &BootClock) -> Used {
                 Used::Permitted
             }
         }
-        Why::Unready { reason: _ } | Why::OutOfScope => Used::Permitted,
+        Why::Unready { reason: _ } => Used::Permitted,
+        Why::OutOfScope => {
+            if carried {
+                Used::NotPermitted
+            } else {
+                Used::Permitted
+            }
+        }
     }
 }
 
@@ -1368,6 +1652,7 @@ fn withheld(
     clocks: Vec<Seen>,
     withhold: Withhold,
     writer: &Writer,
+    holdings: &[Holding],
 ) -> Judging {
     let key = key_of(&withhold.instruction);
     let right = holds_right(&acts, &key, &writer.run);
@@ -1384,7 +1669,8 @@ fn withheld(
     let Taken { rest, value } = take(acts, &key);
     match value {
         Some(entry) => {
-            let used = withhold_used(&withhold.why, entry.deadline(), &writer.clock);
+            let carried = carries(holdings, entry.act());
+            let used = withhold_used(&withhold.why, entry.deadline(), &writer.clock, carried);
             let over = over_in(&clocks, entry.deadline());
             let kept = if over {
                 rest
@@ -1431,7 +1717,12 @@ fn heard_custody(arrived: &Arrived) -> HeardCustody {
     }
 }
 
-fn custodied(acts: Map<Instructed>, clocks: Vec<Seen>, arrived: &Arrived) -> Judging {
+fn custodied(
+    acts: Map<Instructed>,
+    clocks: Vec<Seen>,
+    holdings: &[Holding],
+    arrived: &Arrived,
+) -> Judging {
     match heard_custody(arrived) {
         HeardCustody::Nothing { of } => Judging {
             acts,
@@ -1447,9 +1738,19 @@ fn custodied(acts: Map<Instructed>, clocks: Vec<Seen>, arrived: &Arrived) -> Jud
                 tie,
                 arrived.writer(),
                 &arrived.stamp().monotonic_ns,
+                arrived.position(),
             ),
-            Custody::Attempt { attempt } => attempted(acts, clocks, attempt, arrived.writer()),
-            Custody::Withhold { withhold } => withheld(acts, clocks, withhold, arrived.writer()),
+            Custody::Attempt { attempt } => {
+                attempted(acts, clocks, attempt, arrived.writer(), holdings)
+            }
+            Custody::Withhold { withhold } => {
+                withheld(acts, clocks, withhold, arrived.writer(), holdings)
+            }
+            Custody::Holding { holding } => Judging {
+                acts,
+                clocks,
+                gave: Gave::Holding { holding },
+            },
         },
     }
 }
@@ -1458,6 +1759,7 @@ fn custodied(acts: Map<Instructed>, clocks: Vec<Seen>, arrived: &Arrived) -> Jud
 pub struct View {
     descriptions: Descriptions,
     known: Writers,
+    terms_in_force: Terms,
     own: Opt<Own>,
     next: Mag,
     kept: Map<Entered>,
@@ -1476,10 +1778,18 @@ pub enum Gave {
     Instructed { instruction: Digest, judged: Judged },
     /// A tie of the custodian's, as the fold judged it at its place.
     Tied { tie: Tie, verdict: Verdict },
-    /// The custodian's record of a write entered, as the fold judged the use.
-    Attempted { attempt: Attempt, used: Used },
+    /// The custodian's record of a write entered, as the fold judged the use; and what the act it
+    /// names asks of its origin, where the view holds that act, whatever the verdict: a write
+    /// entered may have reached the venue whether or not the right permitted it.
+    Attempted {
+        attempt: Attempt,
+        used: Used,
+        asks: Opt<DeskEntry>,
+    },
     /// The custodian's statement of a right used without a write, as the fold judged the use.
     Withheld { withhold: Withhold, used: Used },
+    /// The custodian's statement that its run carries acts to an origin, under a key or none.
+    Holding { holding: Holding },
     /// A frame not as described: the repair owed.
     Owed { owed: Owed },
 }
@@ -1537,13 +1847,9 @@ pub enum Applied {
         expired: Vec<Digest>,
     },
     /// The record is at or before one applied.
-    NotAfter {
-        as_it_was: View,
-    },
+    NotAfter { as_it_was: View },
     /// The record is past the cut: records before it were not applied.
-    Ahead {
-        as_it_was: View,
-    },
+    Ahead { as_it_was: View },
 }
 
 /// A view extended by a record that is no frame, with each act its reading expired; or the view
@@ -1553,11 +1859,18 @@ pub enum Applied {
     reason = "one of these is made for a record and taken apart at once by the caller"
 )]
 pub enum Advanced {
-    After { now: View, expired: Vec<Digest> },
+    After {
+        now: View,
+        expired: Vec<Digest>,
+    },
     /// The record is at or before one applied.
-    NotAfter { as_it_was: View },
+    NotAfter {
+        as_it_was: View,
+    },
     /// The record is past the cut: records before it were not applied.
-    Ahead { as_it_was: View },
+    Ahead {
+        as_it_was: View,
+    },
 }
 
 /// A view extended by a record, what the record gave, and each act its reading expired.
@@ -1625,6 +1938,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
     let View {
         descriptions,
         known,
+        terms_in_force,
         own,
         next: _,
         kept,
@@ -1637,6 +1951,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                 now: View {
                     descriptions,
                     known,
+                    terms_in_force,
                     own: Opt::None,
                     next: after,
                     kept,
@@ -1651,7 +1966,13 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                 sends_on,
                 acts,
                 clocks,
+                current,
+                holdings,
             } = value;
+            let writer_run = arrived.writer().run.clone();
+            let moved_on = !is_current(&current, &writer_run);
+            let holdings = if moved_on { Vec::new() } else { holdings };
+            let current = Opt::Some { value: writer_run };
             let clocks = advanced(
                 clocks,
                 &arrived.writer().clock,
@@ -1666,7 +1987,8 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                 kept,
                 gave,
             } = if on_instructions {
-                let Judging { acts, clocks, gave } = instructed(acts, clocks, &arrived);
+                let Judging { acts, clocks, gave } =
+                    instructed(acts, clocks, &arrived, &descriptions, &terms_in_force);
                 Stepped {
                     acts,
                     clocks,
@@ -1674,7 +1996,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                     gave,
                 }
             } else if on_custody {
-                let Judging { acts, clocks, gave } = custodied(acts, clocks, &arrived);
+                let Judging { acts, clocks, gave } = custodied(acts, clocks, &holdings, &arrived);
                 Stepped {
                     acts,
                     clocks,
@@ -1694,17 +2016,26 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                 clocks,
                 acts,
                 expired,
-            } = swept(clocks, acts);
+            } = swept(clocks, acts, &current);
+            let acts = if moved_on {
+                departed(acts, &clocks, &current)
+            } else {
+                acts
+            };
+            let holdings = held_after(holdings, &gave);
             Extended {
                 now: View {
                     descriptions,
                     known,
+                    terms_in_force,
                     own: Opt::Some {
                         value: Own {
                             instructs_on,
                             sends_on,
                             acts,
                             clocks,
+                            current,
+                            holdings,
                         },
                     },
                     next: after,
@@ -1752,21 +2083,27 @@ fn awaiting_on(due: &Map<Due>, acts: &Map<Instructed>, so_far: Vec<Digest>) -> V
 }
 
 impl View {
-    /// The view of the empty prefix, under these descriptions and these writers.
-    pub fn under(descriptions: Descriptions, known: Writers) -> View {
+    /// The view of the empty prefix, under these descriptions, these writers and these terms.
+    pub fn under(descriptions: Descriptions, known: Writers, terms_in_force: Terms) -> View {
         View {
             descriptions,
             known,
+            terms_in_force,
             own: Opt::None,
             next: Mag::zero(),
             kept: Map::Empty,
         }
     }
 
-    /// The view of the empty prefix of a desk: under these descriptions and writers, with the
-    /// desk's two channels, on which nothing has been stated. None where a description is of
+    /// The view of the empty prefix of a desk: under these descriptions, writers and terms, with
+    /// the desk's two channels, on which nothing has been stated. None where a description is of
     /// either (each has one reading, the kernel's own), or where the two are one channel.
-    pub fn of_desk(descriptions: Descriptions, known: Writers, desk: Desk) -> Option<View> {
+    pub fn of_desk(
+        descriptions: Descriptions,
+        known: Writers,
+        terms_in_force: Terms,
+        desk: Desk,
+    ) -> Option<View> {
         let Desk {
             instructs_on,
             sends_on,
@@ -1785,17 +2122,38 @@ impl View {
             Some(View {
                 descriptions,
                 known,
+                terms_in_force,
                 own: Opt::Some {
                     value: Own {
                         instructs_on,
                         sends_on,
                         acts: Map::Empty,
                         clocks: Vec::new(),
+                        current: Opt::None,
+                        holdings: Vec::new(),
                     },
                 },
                 next: Mag::zero(),
                 kept: Map::Empty,
             })
+        }
+    }
+
+    /// What the run that wrote the latest record has stated it carries: each origin, under a key or
+    /// none. The desk names a credential only where it is found here.
+    pub fn holdings(&self) -> Vec<Holding> {
+        match &self.own {
+            Opt::Some { value } => copied(&value.holdings),
+            Opt::None => Vec::new(),
+        }
+    }
+
+    /// The identity of the act the desk's log keeps as tied by the record at a place, where it
+    /// keeps one: what binds the custodian's right to the act its tie made eligible.
+    pub fn tied_at(&self, place: &Mag) -> Option<Digest> {
+        match &self.own {
+            Opt::Some { value } => tied_at_in(&value.acts, place),
+            Opt::None => None,
         }
     }
 
@@ -1871,6 +2229,7 @@ impl View {
                 let View {
                     descriptions,
                     known,
+                    terms_in_force,
                     own,
                     next: _,
                     kept,
@@ -1881,6 +2240,7 @@ impl View {
                         now: View {
                             descriptions,
                             known,
+                            terms_in_force,
                             own: Opt::None,
                             next: after,
                             kept,
@@ -1893,7 +2253,13 @@ impl View {
                             sends_on,
                             acts,
                             clocks,
+                            current,
+                            holdings,
                         } = value;
+                        let writer_run = unframed.writer().run.clone();
+                        let moved_on = !is_current(&current, &writer_run);
+                        let holdings = if moved_on { Vec::new() } else { holdings };
+                        let current = Opt::Some { value: writer_run };
                         let clocks = advanced(
                             clocks,
                             &unframed.writer().clock,
@@ -1904,17 +2270,25 @@ impl View {
                             clocks,
                             acts,
                             expired,
-                        } = swept(clocks, acts);
+                        } = swept(clocks, acts, &current);
+                        let acts = if moved_on {
+                            departed(acts, &clocks, &current)
+                        } else {
+                            acts
+                        };
                         Advanced::After {
                             now: View {
                                 descriptions,
                                 known,
+                                terms_in_force,
                                 own: Opt::Some {
                                     value: Own {
                                         instructs_on,
                                         sends_on,
                                         acts,
                                         clocks,
+                                        current,
+                                        holdings,
                                     },
                                 },
                                 next: after,
@@ -1972,26 +2346,27 @@ mod tests {
     use crate::amount::ScalarExpr;
     use crate::decimal::Exponents;
     use crate::description::{
-        Additional, Binding, Citation, Code, CodeSlot, Condition, Description, Group, Key, KeyAt,
-        Measure, NameSlot, NumberAt, NumberSlot, Output, Part, Presence, Shape, SideSlot, Telling,
-        Template, TextAt, TextSlot, VenueTemplate, Written,
+        Additional, Binding, Citation, Code, CodeSlot, Condition, Coordinate, Description, Form,
+        Group, Key, KeyAt, Measure, NameSlot, NumberAt, NumberSlot, Output, Part, Presence,
+        Request, Shape, SideSlot, Telling, Template, TextAt, TextSlot, VenueTemplate, Written,
     };
     use crate::evidence::{
         in_force, Arrived, BootClock, Channel, Descriptions, Flow, Projected, Reading, Stamp,
         Unframed, Writer,
     };
-    use crate::history::{
-        DeskWorkKind, EntryKey, Mechanism, Occurrence, Side, VenueEntry, Written as Entry,
-    };
+    use crate::history::{EntryKey, Mechanism, Occurrence, Side, VenueEntry, Written as Entry};
     use crate::instruct::{
-        custody_to, instruction_to, Attempt, Claim, Custody, Deadline, Instruction, Intent,
-        Returned, Standing, Tie, Why, Withhold,
+        custody_to, instruction_to, Attempt, Claim, Custody, Deadline, Holding, Instruction,
+        Intent, Returned, Standing, Tie, Why, Withhold,
     };
-    use crate::name::{Agreement, Asset, Protocol, Scoped, Step};
+    use crate::name::{Agreement, Scoped};
     use crate::num::{Mag, PosQ, Q};
     use crate::opt::Opt;
     use crate::ordered::{height_of, Map};
-    use crate::schema::{ByteSpan, Digest, Route};
+    use crate::schema::{ByteSpan, Digest};
+    use crate::terms::{
+        PayWritten, ProtocolWritten, ScheduleWritten, StateWritten, StepEffect, StepWritten, Terms,
+    };
     use crate::text::Text;
     use crate::tree::{Member, Node};
 
@@ -2092,6 +2467,7 @@ mod tests {
                     },
                 },
             }],
+            request: Opt::None,
         }
     }
 
@@ -2137,6 +2513,39 @@ mod tests {
                     },
                 },
             }],
+            request: Opt::None,
+        }
+    }
+
+    /// A request the desk sends: its method, which no law reads, and the place of its first sent
+    /// part, which framing writes in the unit it reads back. It asks one step of a protocol.
+    fn request(protocol: &str, step: &str) -> Description {
+        Description {
+            message: Group {
+                shape: Shape::Object {
+                    members: vec![
+                        always("method", Shape::NotHeld { form: Form::Text }),
+                        Part::Carries {
+                            key: held("record"),
+                            coordinate: Coordinate::Record,
+                        },
+                    ],
+                    additional: Additional::Absent,
+                },
+                instants: Vec::new(),
+            },
+            outputs: Vec::new(),
+            request: Opt::Some {
+                value: Request {
+                    protocol: code("protocol", protocol),
+                    step: code(protocol, step),
+                    interest: Opt::None,
+                    account: Opt::None,
+                    listing: Opt::None,
+                    side: Opt::None,
+                    fields: Vec::new(),
+                },
+            },
         }
     }
 
@@ -2147,12 +2556,21 @@ mod tests {
         }
     }
 
-    /// Four channels of two rows. The venue speaks on two, its book and its refusals, and a
-    /// relay on the other two, of the same.
+    /// Four channels of two rows, and three the desk sends on. The venue speaks on two, its book
+    /// and its refusals, and a relay on the other two, of the same. The desk asks the venue for
+    /// its balances and its positions, each a read, and places orders.
     fn descriptions() -> Descriptions {
         let channel = |name: &str, party: &str, row: usize| Channel {
             flow: received(name),
             party: code("party", party),
+            telling: Telling::Row { row },
+        };
+        let sent = |name: &str, row: usize| Channel {
+            flow: Flow::Sent {
+                origin: held("an origin"),
+                channel: held(name),
+            },
+            party: code("party", "the desk"),
             telling: Telling::Row { row },
         };
         in_force(
@@ -2161,10 +2579,95 @@ mod tests {
                 channel("a relay's feed", "a relay", 0),
                 channel("the venue's refusals", "the venue", 1),
                 channel("a relay's refusals", "a relay", 1),
+                sent("the venue's balances", 2),
+                sent("the venue's positions", 3),
+                sent("the venue's orders", 4),
             ],
-            vec![level(), refusal()],
+            vec![
+                level(),
+                refusal(),
+                request("a venue request", "GetBalances"),
+                request("a venue request", "GetPositions"),
+                request("a venue order", "CreateOrder"),
+            ],
         )
         .expect("the descriptions are in force")
+    }
+
+    /// The venue's terms: its request and reply, whose two reads only inform, and its orders,
+    /// whose create acts. It charges nothing for a read of balances or for an order's create, and
+    /// 5 USD for a read of positions.
+    fn the_terms() -> Terms {
+        let step = |protocol: &str, name: &str, to: &str, effect: StepEffect| StepWritten {
+            step: code(protocol, name),
+            from: Opt::None,
+            to: held(to),
+            effect,
+            passages: vec![passage()],
+        };
+        let pay = |protocol: &str, name: &str, charge: u64| PayWritten {
+            protocol: code("protocol", protocol),
+            step: code(protocol, name),
+            asset: code("iso4217", "USD"),
+            inputs: Vec::new(),
+            amount: ScalarExpr::Const {
+                value: Q::from_u64(charge),
+            },
+            passages: vec![passage()],
+        };
+        crate::terms::in_force(
+            vec![
+                ProtocolWritten {
+                    protocol: code("protocol", "a venue request"),
+                    states: vec![StateWritten {
+                        code: held("answered"),
+                        terminal: true,
+                    }],
+                    steps: vec![
+                        step(
+                            "a venue request",
+                            "GetBalances",
+                            "answered",
+                            StepEffect::Informs,
+                        ),
+                        step(
+                            "a venue request",
+                            "GetPositions",
+                            "answered",
+                            StepEffect::Informs,
+                        ),
+                    ],
+                    passages: vec![passage()],
+                },
+                ProtocolWritten {
+                    protocol: code("protocol", "a venue order"),
+                    states: vec![StateWritten {
+                        code: held("resting"),
+                        terminal: false,
+                    }],
+                    steps: vec![step(
+                        "a venue order",
+                        "CreateOrder",
+                        "resting",
+                        StepEffect::Acts,
+                    )],
+                    passages: vec![passage()],
+                },
+            ],
+            vec![ScheduleWritten {
+                protocols: vec![
+                    code("protocol", "a venue request"),
+                    code("protocol", "a venue order"),
+                ],
+                passages: vec![passage()],
+            }],
+            vec![
+                pay("a venue request", "GetBalances", 0),
+                pay("a venue request", "GetPositions", 5),
+                pay("a venue order", "CreateOrder", 0),
+            ],
+        )
+        .expect("the terms are a set")
     }
 
     fn venue_writes(kind: LogKind) -> Writes {
@@ -2271,6 +2774,7 @@ mod tests {
             read_at(ns),
             writer,
             identity,
+            Opt::None,
             frame,
         )
     }
@@ -2326,6 +2830,7 @@ mod tests {
             | Gave::Tied { .. }
             | Gave::Attempted { .. }
             | Gave::Withheld { .. }
+            | Gave::Holding { .. }
             | Gave::Owed { .. } => panic!("the record is a frame of the world"),
         }
     }
@@ -2342,7 +2847,8 @@ mod tests {
             | Gave::Instructed { .. }
             | Gave::Tied { .. }
             | Gave::Attempted { .. }
-            | Gave::Withheld { .. } => panic!("the record owes a repair"),
+            | Gave::Withheld { .. }
+            | Gave::Holding { .. } => panic!("the record owes a repair"),
         }
     }
 
@@ -2424,7 +2930,7 @@ mod tests {
     #[test]
     fn a_statement_s_force_is_who_speaks_against_who_writes() {
         let forces_under = |known: super::Writers| {
-            let seen = View::under(descriptions(), known);
+            let seen = View::under(descriptions(), known, Terms::none());
             let (seen, venue) =
                 applied(seen, arrived(0, "the venue's feed", a_level("KXBTC", "7")));
             let (_, relay) = applied(seen, arrived(1, "a relay's feed", a_level("KXBTC", "7")));
@@ -2443,7 +2949,7 @@ mod tests {
     /// obligations and not market data.
     #[test]
     fn the_view_keeps_obligations_and_not_market_data() {
-        let seen = View::under(descriptions(), the_venue_writes_its_books());
+        let seen = View::under(descriptions(), the_venue_writes_its_books(), Terms::none());
         let (seen, level) = applied(seen, arrived(0, "the venue's feed", a_level("KXBTC", "7")));
         assert!(forces(&level) == [Force::Constitutive]);
         assert!(wants_coverage(&seen.reply(&the_level("KXBTC"))));
@@ -2460,7 +2966,7 @@ mod tests {
     /// and no range is read whole without coverage.
     #[test]
     fn one_constitutive_statement_fixes_the_read_of_its_key() {
-        let seen = View::under(descriptions(), the_venue_writes_its_books());
+        let seen = View::under(descriptions(), the_venue_writes_its_books(), Terms::none());
         let by_the_venue = a_refusal("KXBTC", "buy 1", "no funds");
         let seen = after(seen, arrived(0, "the venue's refusals", by_the_venue));
         let by_a_relay = a_refusal("KXETH", "buy 2", "no funds");
@@ -2490,7 +2996,7 @@ mod tests {
     #[test]
     fn two_statements_that_disagree_fix_nothing() {
         let twice = |second: &str| {
-            let seen = View::under(descriptions(), the_venue_writes_its_books());
+            let seen = View::under(descriptions(), the_venue_writes_its_books(), Terms::none());
             let first = a_refusal("KXBTC", "buy 1", "no funds");
             let seen = after(seen, arrived(0, "the venue's refusals", first));
             let again = a_refusal("KXBTC", "buy 1", second);
@@ -2515,7 +3021,7 @@ mod tests {
     /// leave the records before it unapplied.
     #[test]
     fn a_record_extends_the_view_only_as_the_next() {
-        let seen = View::under(descriptions(), the_venue_writes_its_books());
+        let seen = View::under(descriptions(), the_venue_writes_its_books(), Terms::none());
         let ahead = arrived(5, "the venue's feed", a_level("KXBTC", "7"));
         let seen = match seen.apply(ahead) {
             Applied::Ahead { as_it_was } => as_it_was,
@@ -2544,7 +3050,7 @@ mod tests {
     fn an_assertion_is_usable_from_the_cut_after_its_record() {
         let refused = a_refusal("KXBTC", "buy 1", "no funds");
         let (seen, gave) = applied(
-            View::under(descriptions(), the_venue_writes_its_books()),
+            View::under(descriptions(), the_venue_writes_its_books(), Terms::none()),
             arrived(0, "the venue's refusals", refused),
         );
         assert!(held_of(&gave)[0].usable_from() == Mag::from_u64(1));
@@ -2565,7 +3071,7 @@ mod tests {
             },
         };
         let (seen, gave) = applied(
-            View::under(descriptions(), the_venue_writes_its_books()),
+            View::under(descriptions(), the_venue_writes_its_books(), Terms::none()),
             arrived(0, "the venue's feed", unknown),
         );
         assert!(*owed_by(&gave).position() == Mag::zero());
@@ -2687,8 +3193,13 @@ mod tests {
     }
 
     fn a_desk_s_view() -> View {
-        View::of_desk(descriptions(), the_venue_writes_its_books(), desk())
-            .expect("no description is of the desk's channels")
+        View::of_desk(
+            descriptions(),
+            the_venue_writes_its_books(),
+            the_terms(),
+            desk(),
+        )
+        .expect("no description is of the desk's channels")
     }
 
     fn digest(id: u8) -> Digest {
@@ -2702,47 +3213,39 @@ mod tests {
         }
     }
 
-    fn usd() -> Asset {
-        Asset::of(Scoped::of(b"iso4217", b"USD"))
-    }
-
-    fn work(max_cost: u64) -> Intent {
-        Intent::DeskWork {
-            kind: DeskWorkKind::Fetch,
-            cost_asset: usd(),
-            max_cost: Q::from_u64(max_cost),
-        }
-    }
-
-    fn an_order() -> Intent {
-        let account = Agreement::of(Scoped::of(b"accounts", b"A"));
-        Intent::Order {
-            route: Route {
-                account: account.clone(),
-                agreements: vec![account],
-                listing: Agreement::of(Scoped::of(b"listing", b"KXBTC")),
+    /// What the desk sends the venue on one of its channels, as the desk instructs it: the method
+    /// alone, under no credential.
+    fn sending(channel: &str) -> Intent {
+        Intent {
+            origin: held("an origin"),
+            channel: held(channel),
+            credential: Opt::None,
+            frame: Node::Object {
+                members: vec![Member {
+                    key: held("method"),
+                    value: text("GET"),
+                }],
             },
-            protocol: Protocol::of(Scoped::of(b"protocol", b"a book")),
-            step: Step::of(Scoped::of(b"step", b"create")),
-            listing: Agreement::of(Scoped::of(b"listing", b"KXBTC")),
-            side: Side::Buy,
-            price: Q::from_u64(1),
-            quantity: Q::from_u64(1),
         }
+    }
+
+    /// A read of the venue's balances, which only informs and costs nothing.
+    fn a_read_act() -> Intent {
+        sending("the venue's balances")
     }
 
     fn instructing(act: Intent, deadline: Deadline) -> Instruction {
         Instruction {
             follows: Opt::None,
             act,
-            claim: Claim::CostsNothing,
+            claim: Claim::Informs,
             deadline,
         }
     }
 
-    /// A fetch that costs nothing, to be committed by a reading of the first boot's clock.
-    fn a_fetch(last: u64) -> Instruction {
-        instructing(work(0), on(first_boot(), last))
+    /// A read of the venue's balances, to be committed by a reading of the first boot's clock.
+    fn a_read(last: u64) -> Instruction {
+        instructing(a_read_act(), on(first_boot(), last))
     }
 
     /// The desk's instruction at a place on the tape, written by a run at `ns` on its clock,
@@ -2845,6 +3348,7 @@ mod tests {
             | Gave::Tied { .. }
             | Gave::Attempted { .. }
             | Gave::Withheld { .. }
+            | Gave::Holding { .. }
             | Gave::Owed { .. } => panic!("the record is an instruction"),
         }
     }
@@ -2856,6 +3360,7 @@ mod tests {
             | Gave::Instructed { .. }
             | Gave::Attempted { .. }
             | Gave::Withheld { .. }
+            | Gave::Holding { .. }
             | Gave::Owed { .. } => panic!("the record is a tie"),
         }
     }
@@ -2866,6 +3371,7 @@ mod tests {
             Gave::World { .. }
             | Gave::Instructed { .. }
             | Gave::Tied { .. }
+            | Gave::Holding { .. }
             | Gave::Owed { .. } => panic!("the record is a use of the right"),
         }
     }
@@ -2877,14 +3383,37 @@ mod tests {
     /// A desk's view with the act of digest 11 admitted at reading 100, to be committed by
     /// reading 1,000 of the first boot's clock.
     fn admitted() -> View {
-        let (seen, gave) = applied(a_desk_s_view(), instructed(0, 100, 11, &a_fetch(1_000)));
+        let (seen, gave) = applied(a_desk_s_view(), instructed(0, 100, 11, &a_read(1_000)));
         assert!(matches!(judged(&gave), Judged::Admitted));
         seen
     }
 
-    /// The same, and tied at reading 500.
+    /// The same, and tied at reading 500, by a run that has not stated what it carries.
     fn eligible() -> View {
         let (seen, gave) = applied(admitted(), custody(1, 500, first_boot(), a_tie(11)));
+        assert!(matches!(verdict(&gave), Verdict::Eligible { .. }));
+        seen
+    }
+
+    /// What the tape's first run states it carries: the test's origin, under no credential.
+    fn the_holding() -> Holding {
+        Holding {
+            origin: held("an origin"),
+            credential: Opt::None,
+        }
+    }
+
+    /// The act of digest 11 made eligible by a run that has stated it carries the act's origin:
+    /// the holding at the tape's first record, the instruction at reading 100, and the tie at
+    /// reading 500.
+    fn eligible_and_carried() -> View {
+        let holding = Custody::Holding {
+            holding: the_holding(),
+        };
+        let seen = after(a_desk_s_view(), custody(0, 50, first_boot(), holding));
+        let (seen, gave) = applied(seen, instructed(1, 100, 11, &a_read(1_000)));
+        assert!(matches!(judged(&gave), Judged::Admitted));
+        let (seen, gave) = applied(seen, custody(2, 500, first_boot(), a_tie(11)));
         assert!(matches!(verdict(&gave), Verdict::Eligible { .. }));
         seen
     }
@@ -2897,17 +3426,32 @@ mod tests {
         let seen = admitted();
         assert!(standing(&seen, 11) == Some(Standing::Admitted));
         assert!(seen.awaiting() == vec![digest(11)]);
-        let (seen, gave) = applied(seen, instructed(1, 110, 11, &a_fetch(1_000)));
+        let (seen, gave) = applied(seen, instructed(1, 110, 11, &a_read(1_000)));
         assert!(matches!(judged(&gave), Judged::Again));
-        let (seen, gave) = applied(seen, instructed(2, 120, 12, &a_fetch(1_000)));
+        let (seen, gave) = applied(seen, instructed(2, 120, 12, &a_read(1_000)));
         assert!(matches!(judged(&gave), Judged::Admitted));
         assert!(seen.awaiting() == vec![digest(11), digest(12)]);
-        // Work that may cost, and an order, are refused by the one law there is.
-        let priced = instructing(work(5), on(first_boot(), 1_000));
+        // A read the terms charge for, an order, which acts, a frame that writes a place the
+        // desk does not write, and a frame of a flow no description is of, are each refused by
+        // the one law there is.
+        let by = || on(first_boot(), 1_000);
+        let priced = instructing(sending("the venue's positions"), by());
         let (seen, gave) = applied(seen, instructed(3, 130, 13, &priced));
         assert!(matches!(judged(&gave), Judged::Refused));
-        let order = instructing(an_order(), on(first_boot(), 1_000));
+        let order = instructing(sending("the venue's orders"), by());
         let (seen, gave) = applied(seen, instructed(4, 140, 14, &order));
+        assert!(matches!(judged(&gave), Judged::Refused));
+        let mut recorded = a_read_act();
+        if let Node::Object { members } = &mut recorded.frame {
+            members.push(Member {
+                key: held("record"),
+                value: Node::Number { bytes: held("5") },
+            });
+        }
+        let (seen, gave) = applied(seen, instructed(5, 150, 15, &instructing(recorded, by())));
+        assert!(matches!(judged(&gave), Judged::Refused));
+        let undescribed = instructing(sending("the venue's trades"), by());
+        let (seen, gave) = applied(seen, instructed(6, 160, 16, &undescribed));
         assert!(matches!(judged(&gave), Judged::Refused));
         assert!(standing(&seen, 13) == Some(Standing::Refused));
         assert!(seen.awaiting() == vec![digest(11), digest(12)]);
@@ -2917,16 +3461,16 @@ mod tests {
     /// already proves over at its record, is kept by no one: no tie can ever make it eligible.
     #[test]
     fn an_instruction_that_cannot_be_met_is_kept_by_no_one() {
-        let elsewhere = instructing(work(0), on(clock_of("a host", "another boot"), 1_000));
+        let elsewhere = instructing(a_read_act(), on(clock_of("a host", "another boot"), 1_000));
         let (seen, gave) = applied(a_desk_s_view(), instructed(0, 100, 11, &elsewhere));
         assert!(matches!(judged(&gave), Judged::Unmeetable));
         assert!(seen.act(&digest(11)).is_none());
         // A record read at 2,000 is placed first; the instruction, read at 1,500, after it.
         let seen = after(a_desk_s_view(), world_at(0, 2_000, first_boot()));
-        let (seen, gave) = applied(seen, instructed(1, 1_500, 12, &a_fetch(1_999)));
+        let (seen, gave) = applied(seen, instructed(1, 1_500, 12, &a_read(1_999)));
         assert!(matches!(judged(&gave), Judged::Unmeetable));
         // The control: a deadline the tape does not prove over.
-        let (seen, gave) = applied(seen, instructed(2, 1_500, 13, &a_fetch(2_000)));
+        let (seen, gave) = applied(seen, instructed(2, 1_500, 13, &a_read(2_000)));
         assert!(matches!(judged(&gave), Judged::Admitted));
         assert!(seen.act(&digest(12)).is_none() && seen.act(&digest(13)).is_some());
     }
@@ -2976,7 +3520,7 @@ mod tests {
         let (seen, gave) = applied(seen, custody(3, 900, first_boot(), a_tie(11)));
         assert!(matches!(verdict(&gave), Verdict::NotAwaited));
         // The same bytes again are kept by no one, since the tape proves their deadline over.
-        let (_, gave) = applied(seen, instructed(4, 950, 11, &a_fetch(1_000)));
+        let (_, gave) = applied(seen, instructed(4, 950, 11, &a_read(1_000)));
         assert!(matches!(judged(&gave), Judged::Unmeetable));
     }
 
@@ -3012,7 +3556,7 @@ mod tests {
             clock: held(clock),
         };
         let native = domain("B", "CLOCK_BOOTTIME");
-        let fetch = instructing(work(0), on(native.clone(), 1_000_000));
+        let fetch = instructing(a_read_act(), on(native.clone(), 1_000_000));
         let seen = after(
             a_desk_s_view(),
             instructed_by(0, 100, run_on(1, native), 11, &fetch),
@@ -3027,7 +3571,7 @@ mod tests {
         assert!(seen.act(&digest(11)).is_none());
         // The new boot's own clock is not ended by its beginning: an instruction on it, at its
         // next record, is admitted.
-        let on_c = instructing(work(0), on(domain("C", "CLOCK_BOOTTIME"), 1_000));
+        let on_c = instructing(a_read_act(), on(domain("C", "CLOCK_BOOTTIME"), 1_000));
         let (_, gave) = applied(seen, instructed_by(3, 10, next_boot, 12, &on_c));
         assert!(matches!(judged(&gave), Judged::Admitted));
     }
@@ -3056,9 +3600,10 @@ mod tests {
         ));
     }
 
-    /// A use counts only from the run that tied the act. Where the tying run entered the write and
-    /// died before stating it, its successor's withhold or attempt holds no right and changes
-    /// nothing: the effect stays open past its deadline, until the venue settles it.
+    /// A use counts only from the run that tied the act. Where the tying run died before stating
+    /// its use, its successor's withhold or attempt holds no right and changes nothing. A read's
+    /// effect does not outlive its sending, so once the tying run is over and the tape proves its
+    /// deadline over, no law reads it, and it goes: `act_that_does_not_last_goes`.
     #[test]
     fn a_use_counts_only_from_the_run_that_tied_the_act() {
         let seen = eligible();
@@ -3074,51 +3619,138 @@ mod tests {
         let (seen, gave) = applied(seen, custody_by(3, 610, successor.clone(), out_of_scope));
         assert!(matches!(used(&gave), Used::NoRight));
         assert!(standing(&seen, 11) == Some(Standing::Eligible));
-        let (seen, gave) = applied(seen, custody_by(4, 620, successor, an_attempt(11, 620)));
+        let (seen, gave) = applied(
+            seen,
+            custody_by(4, 620, successor.clone(), an_attempt(11, 620)),
+        );
         assert!(matches!(used(&gave), Used::NoRight));
-        let seen = after(seen, world_at(5, 9_000, first_boot()));
         assert!(standing(&seen, 11) == Some(Standing::Eligible));
+        let past = record(
+            5,
+            received("the venue's feed"),
+            9_000,
+            successor,
+            Opt::None,
+            a_level("KXBTC", "7"),
+        );
+        let (seen, _, expired) = stepped(seen, past);
+        assert!(expired.is_empty());
+        assert!(seen.act(&digest(11)).is_none());
+        // The successor's first record, where the deadline is over already, is where it goes.
+        let seen = after(eligible(), world_at(2, 5_000, first_boot()));
+        assert!(standing(&seen, 11) == Some(Standing::Eligible));
+        let (seen, _) = advanced_by(seen, unframed(3, 5_001, run_on(3, first_boot()), true));
+        assert!(seen.act(&digest(11)).is_none());
     }
 
-    /// `eligible_never_expires`, and an open effect is kept: an eligible act, and an attempted
-    /// one, are kept past their deadline, since their effect may have reached the venue.
+    /// `eligible_never_expires` and `tying_run_finds_its_act`: an eligible act is kept past its
+    /// deadline while the run that tied it writes, so that run's statement of its use, placed
+    /// after records that proved the deadline over, finds it. And
+    /// `use_settles_an_act_that_does_not_last`: the use of a read settles it, and a settled act
+    /// goes once its deadline is over.
     #[test]
-    fn an_open_effect_is_kept_past_its_deadline() {
-        let (seen, _, expired) = stepped(eligible(), world_at(2, 5_000, first_boot()));
+    fn an_eligible_act_is_kept_for_its_tying_run_and_settled_by_its_use() {
+        let (seen, _, expired) = stepped(eligible_and_carried(), world_at(3, 5_000, first_boot()));
         assert!(expired.is_empty());
         assert!(standing(&seen, 11) == Some(Standing::Eligible));
-        let (seen, gave) = applied(seen, custody(3, 5_001, first_boot(), an_attempt(11, 900)));
+        let (seen, gave) = applied(seen, custody(4, 5_001, first_boot(), an_attempt(11, 900)));
         assert!(matches!(used(&gave), Used::Permitted));
-        let seen = after(seen, world_at(4, 9_000, first_boot()));
-        assert!(standing(&seen, 11) == Some(Standing::Attempted));
+        assert!(seen.act(&digest(11)).is_none());
+        // Within its deadline, the use settles it, and it is kept until the deadline is over.
+        let (seen, gave) = applied(
+            eligible_and_carried(),
+            custody(3, 950, first_boot(), an_attempt(11, 900)),
+        );
+        assert!(matches!(used(&gave), Used::Permitted));
+        assert!(standing(&seen, 11) == Some(Standing::Settled));
+        let seen = after(seen, world_at(4, 1_001, first_boot()));
+        assert!(seen.act(&digest(11)).is_none());
+    }
+
+    /// `permitted_attempt_under_a_held_key`, `held_after_step` and `holds_grow`: a run carries
+    /// what it has stated it carries, and nothing else. An attempt is the use the right permits
+    /// only under the origin and credential the tying run stated, since a run cannot sign under a
+    /// key it does not hold, and a withhold for the run's scope only outside them. The view gives
+    /// the current run's holdings, and a new run holds nothing until it states. The tie's place
+    /// names the act it tied, and an attempt gives what its act asks.
+    #[test]
+    fn a_use_is_judged_against_what_the_run_carries() {
+        let use_of = |seen: View, position: u64, statement: Custody| {
+            let (seen, gave) = applied(seen, custody(position, 950, first_boot(), statement));
+            (matches!(used(&gave), Used::Permitted), standing(&seen, 11))
+        };
+        let attempt = || an_attempt(11, 900);
+        let out_of_scope = || a_withhold(11, Why::OutOfScope);
+        let carried = eligible_and_carried;
+        assert!(use_of(carried(), 3, attempt()) == (true, Some(Standing::Settled)));
+        assert!(use_of(carried(), 3, out_of_scope()) == (false, Some(Standing::Withheld)));
+        assert!(use_of(eligible(), 2, attempt()) == (false, Some(Standing::Settled)));
+        assert!(use_of(eligible(), 2, out_of_scope()) == (true, Some(Standing::Withheld)));
+        // The origin under a key carries nothing of an act under none.
+        let under_a_key = Custody::Holding {
+            holding: Holding {
+                origin: held("an origin"),
+                credential: Opt::Some {
+                    value: held("a key"),
+                },
+            },
+        };
+        let seen = after(a_desk_s_view(), custody(0, 50, first_boot(), under_a_key));
+        let seen = after(seen, instructed(1, 100, 11, &a_read(1_000)));
+        let seen = after(seen, custody(2, 500, first_boot(), a_tie(11)));
+        assert!(use_of(seen, 3, attempt()) == (false, Some(Standing::Settled)));
+        // What the current run carries, the act its tie names, and what the attempt asks.
+        let seen = carried();
+        assert!(seen.holdings() == vec![the_holding()]);
+        assert!(seen.tied_at(&Mag::from_u64(2)) == Some(digest(11)));
+        assert!(seen.tied_at(&Mag::from_u64(1)).is_none());
+        let (seen, gave) = applied(seen, custody(3, 950, first_boot(), attempt()));
+        assert!(matches!(
+            &gave,
+            Gave::Attempted {
+                asks: Opt::Some { .. },
+                ..
+            }
+        ));
+        let (seen, _) = advanced_by(seen, unframed(4, 960, run_on(4, first_boot()), true));
+        assert!(seen.holdings().is_empty());
     }
 
     /// `right_used_at_most_once` and `withheld_never_attempted`: the first use of the right is
     /// the one, and each use is judged at its reading.
     #[test]
     fn the_right_is_used_once_and_judged_at_its_reading() {
-        let (seen, gave) = applied(eligible(), custody(2, 950, first_boot(), an_attempt(11, 900)));
+        let (seen, gave) = applied(
+            eligible_and_carried(),
+            custody(3, 950, first_boot(), an_attempt(11, 900)),
+        );
         assert!(matches!(used(&gave), Used::Permitted));
-        assert!(standing(&seen, 11) == Some(Standing::Attempted));
+        assert!(standing(&seen, 11) == Some(Standing::Settled));
         let (seen, gave) = applied(
             seen,
-            custody(3, 960, first_boot(), a_withhold(11, Why::OutOfScope)),
+            custody(4, 960, first_boot(), a_withhold(11, Why::OutOfScope)),
         );
         assert!(matches!(used(&gave), Used::NoRight));
-        assert!(standing(&seen, 11) == Some(Standing::Attempted));
+        assert!(standing(&seen, 11) == Some(Standing::Settled));
         // A use of an act that awaits a tie still holds no right.
-        let (seen, gave) = applied(admitted(), custody(1, 500, first_boot(), an_attempt(11, 500)));
+        let (seen, gave) = applied(
+            admitted(),
+            custody(1, 500, first_boot(), an_attempt(11, 500)),
+        );
         assert!(matches!(used(&gave), Used::NoRight));
         assert!(standing(&seen, 11) == Some(Standing::Admitted));
         // Each use against the reading it was judged at.
         let use_of = |statement: Custody| {
-            let (seen, gave) = applied(eligible(), custody(2, 950, first_boot(), statement));
+            let (seen, gave) = applied(
+                eligible_and_carried(),
+                custody(3, 950, first_boot(), statement),
+            );
             (matches!(used(&gave), Used::Permitted), standing(&seen, 11))
         };
         let late = |before: u64| Why::Late {
             before: Mag::from_u64(before),
         };
-        assert!(use_of(an_attempt(11, 1_001)) == (false, Some(Standing::Attempted)));
+        assert!(use_of(an_attempt(11, 1_001)) == (false, Some(Standing::Settled)));
         assert!(use_of(a_withhold(11, late(1_001))) == (true, Some(Standing::Withheld)));
         assert!(use_of(a_withhold(11, late(1_000))) == (false, Some(Standing::Withheld)));
         let unready = Why::Unready {
@@ -3131,7 +3763,7 @@ mod tests {
     /// the same bytes again are the act held, and then it goes.
     #[test]
     fn a_closed_act_is_kept_until_its_deadline_is_over() {
-        let priced = instructing(work(5), on(first_boot(), 1_000));
+        let priced = instructing(sending("the venue's positions"), on(first_boot(), 1_000));
         let (seen, _) = applied(a_desk_s_view(), instructed(0, 100, 13, &priced));
         let (seen, _, expired) = stepped(seen, world_at(1, 1_000, first_boot()));
         assert!(standing(&seen, 13) == Some(Standing::Refused));
@@ -3168,7 +3800,7 @@ mod tests {
         assert!(!may(&seen, clock_of("a host", "a later boot"), 5));
         assert!(!seen.may_still_send(&digest(12), &first_boot(), &Mag::from_u64(5)));
         assert!(!may(&eligible(), first_boot(), 600));
-        let no_desk = View::under(descriptions(), the_venue_writes_its_books());
+        let no_desk = View::under(descriptions(), the_venue_writes_its_books(), Terms::none());
         assert!(!no_desk.may_still_send(&digest(11), &first_boot(), &Mag::from_u64(5)));
         assert!(no_desk.awaiting().is_empty());
     }
@@ -3176,10 +3808,10 @@ mod tests {
     /// What awaits a tie is given in the order it falls due: by deadline, then by identity.
     #[test]
     fn acts_await_a_tie_in_the_order_they_fall_due() {
-        let seen = after(a_desk_s_view(), instructed(0, 100, 11, &a_fetch(3_000)));
-        let seen = after(seen, instructed(1, 110, 12, &a_fetch(1_000)));
-        let seen = after(seen, instructed(2, 120, 13, &a_fetch(20_000)));
-        let seen = after(seen, instructed(3, 130, 10, &a_fetch(3_000)));
+        let seen = after(a_desk_s_view(), instructed(0, 100, 11, &a_read(3_000)));
+        let seen = after(seen, instructed(1, 110, 12, &a_read(1_000)));
+        let seen = after(seen, instructed(2, 120, 13, &a_read(20_000)));
+        let seen = after(seen, instructed(3, 130, 10, &a_read(3_000)));
         assert!(seen.awaiting() == vec![digest(12), digest(10), digest(11), digest(13)]);
     }
 
@@ -3202,15 +3834,14 @@ mod tests {
             .expect("the descriptions are in force")
         };
         let known = || the_venue_writes_its_books();
-        assert!(View::of_desk(with_a_row_of("the desk's instructions"), known(), desk()).is_none());
-        assert!(
-            View::of_desk(with_a_row_of("the custodian's statements"), known(), desk()).is_none()
-        );
+        let of_desk = |descriptions, desk| View::of_desk(descriptions, known(), the_terms(), desk);
+        assert!(of_desk(with_a_row_of("the desk's instructions"), desk()).is_none());
+        assert!(of_desk(with_a_row_of("the custodian's statements"), desk()).is_none());
         let one_channel = Desk {
             instructs_on: held("one"),
             sends_on: held("one"),
         };
-        assert!(View::of_desk(descriptions(), known(), one_channel).is_none());
+        assert!(of_desk(descriptions(), one_channel).is_none());
         let seen = a_desk_s_view();
         let on_instructions = |position: u64, identity: Opt<Digest>, frame: Projected| {
             record(
@@ -3230,7 +3861,7 @@ mod tests {
         );
         assert!(matches!(owed_by(&gave).reading(), Reading::Statement));
         let unnamed = Projected::Tree {
-            root: instruction_to(&a_fetch(1_000)),
+            root: instruction_to(&a_read(1_000)),
         };
         let (seen, gave) = applied(seen, on_instructions(1, Opt::None, unnamed));
         assert!(matches!(owed_by(&gave).reading(), Reading::Statement));

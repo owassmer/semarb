@@ -45,6 +45,7 @@ pub mod opt;
 mod ordered;
 pub mod row;
 pub mod schema;
+pub mod terms;
 pub mod text;
 pub mod tree;
 pub mod unit;

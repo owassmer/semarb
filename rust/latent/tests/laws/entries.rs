@@ -265,7 +265,7 @@ pub fn output(registry: &str, key: usize, valid: Opt<InstantAt>, written: Templa
 /// The description is a row: one that is not is a defect of the test that wrote it.
 pub fn established(described: Description, frame: &Node) -> Result<Vec<Given>, usize> {
     let row = compile(described).expect("the description is a row");
-    match fit(&row, frame) {
+    match fit(&row, frame, &Opt::None) {
         Fitted::As { scope } => Ok(establish(&row, &scope).entries),
         Fitted::Not { place } => Err(place.len()),
     }
@@ -339,6 +339,7 @@ fn publisher() -> (Description, Node) {
         )
     };
     let described = Description {
+        request: Opt::None,
         message: Group {
             shape: object(vec![
                 always("id", key("pub.id")),
@@ -420,6 +421,7 @@ fn power() -> (Description, Node) {
         )
     };
     let described = Description {
+        request: Opt::None,
         message: Group {
             shape: object(vec![
                 always("mkt", key("kalshi.mkt")),
@@ -547,6 +549,7 @@ fn venue_with(market: &str, trade: &str) -> (Description, Node) {
         count: CountAt { out: 0, at: 0 },
     };
     let described = Description {
+        request: Opt::None,
         message: group(object(vec![
             // The keys: the listing, then the trade. The numbers: a price, a quantity, a change
             // of quantity, a step's limit price, the volume the venue states.
@@ -774,6 +777,7 @@ pub fn terms(market: &str, quantity: &str, expiry: &str, expiry_first: bool) -> 
         vec![underlying, fixes_at]
     };
     let described = Description {
+        request: Opt::None,
         message: Group {
             shape: object(vec![
                 always("mkt", key("kalshi.mkt")),
@@ -802,6 +806,7 @@ pub fn terms(market: &str, quantity: &str, expiry: &str, expiry_first: bool) -> 
 /// count of seconds.
 pub fn report_at(party: &str, quantity: &str, value: &str, seconds: &str) -> Vec<Given> {
     let described = Description {
+        request: Opt::None,
         message: Group {
             shape: object(vec![
                 always("id", key("pub.id")),
@@ -859,6 +864,7 @@ pub fn keeper(posted_in: Measure) -> Description {
         )
     };
     Description {
+        request: Opt::None,
         message: group(object(vec![
             always("acct", key("account")),
             always("cause", key("cause")),
@@ -928,6 +934,7 @@ fn issuer() -> (Description, Node) {
         )
     };
     let described = Description {
+        request: Opt::None,
         message: Group {
             shape: object(vec![
                 always("src", key("source")),
@@ -980,6 +987,7 @@ fn parties() -> (Description, Node) {
         )
     };
     let described = Description {
+        request: Opt::None,
         message: Group {
             shape: object(vec![
                 always("ag", key("agreement")),
