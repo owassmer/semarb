@@ -353,7 +353,7 @@ inductive history.DeskWorkKind where
 | Train : history.DeskWorkKind
 
 /-- [exact::authority::ActScope]
-    Source: 'exact/src/authority.rs', lines 96:0-121:1
+    Source: 'exact/src/authority.rs', lines 97:0-122:1
     Visibility: public -/
 @[discriminant isize]
 inductive authority.ActScope where
@@ -377,7 +377,7 @@ inductive authority.ActScope where
 | DeskWork : history.DeskWorkKind → name.Asset → authority.ActScope
 
 /-- [exact::authority::ClaimBasis]
-    Source: 'exact/src/authority.rs', lines 126:0-129:1
+    Source: 'exact/src/authority.rs', lines 127:0-130:1
     Visibility: public -/
 @[discriminant isize]
 inductive authority.ClaimBasis where
@@ -385,7 +385,7 @@ inductive authority.ClaimBasis where
 | RiskBudgeted : num.Q → authority.ClaimBasis
 
 /-- [exact::authority::Admits]
-    Source: 'exact/src/authority.rs', lines 134:0-137:1
+    Source: 'exact/src/authority.rs', lines 135:0-138:1
     Visibility: public -/
 @[discriminant isize]
 inductive authority.Admits where
@@ -413,7 +413,7 @@ structure instant.UtcInstant where
   precision : instant.Precision
 
 /-- [exact::authority::MandateBounds]
-    Source: 'exact/src/authority.rs', lines 142:0-149:1
+    Source: 'exact/src/authority.rs', lines 143:0-150:1
     Visibility: public -/
 structure authority.MandateBounds where
   max_loss : num.Q
@@ -424,14 +424,14 @@ structure authority.MandateBounds where
   admits : authority.Admits
 
 /-- [exact::authority::Mandate]
-    Source: 'exact/src/authority.rs', lines 202:0-205:1
+    Source: 'exact/src/authority.rs', lines 203:0-206:1
     Visibility: public -/
 structure authority.Mandate where
   covered_acts : alloc.vec.Vec authority.ActScope
   bounds : authority.MandateBounds
 
 /-- [exact::authority::StopScope]
-    Source: 'exact/src/authority.rs', lines 209:0-213:1
+    Source: 'exact/src/authority.rs', lines 210:0-214:1
     Visibility: public -/
 @[discriminant isize]
 inductive authority.StopScope where
@@ -440,7 +440,7 @@ inductive authority.StopScope where
 | Route : schema.Route → authority.StopScope
 
 /-- [exact::authority::RecoveryMandate]
-    Source: 'exact/src/authority.rs', lines 218:0-223:1
+    Source: 'exact/src/authority.rs', lines 219:0-224:1
     Visibility: public -/
 structure authority.RecoveryMandate where
   account : name.Agreement
@@ -449,7 +449,7 @@ structure authority.RecoveryMandate where
   valid_until : instant.UtcInstant
 
 /-- [exact::authority::Said]
-    Source: 'exact/src/authority.rs', lines 268:0-272:1
+    Source: 'exact/src/authority.rs', lines 269:0-273:1
     Visibility: public -/
 @[discriminant isize]
 inductive authority.Said where
@@ -472,7 +472,7 @@ inductive opt.Opt (T : Type _) where
 | Some : T → opt.Opt T
 
 /-- [exact::authority::Statement]
-    Source: 'exact/src/authority.rs', lines 277:0-280:1
+    Source: 'exact/src/authority.rs', lines 278:0-281:1
     Visibility: public -/
 structure authority.Statement where
   follows : opt.Opt schema.Digest
@@ -485,14 +485,14 @@ structure name.Party where
   id : name.Scoped
 
 /-- [exact::evidence::Attested]
-    Source: 'exact/src/evidence.rs', lines 129:0-132:1
+    Source: 'exact/src/evidence.rs', lines 122:0-125:1
     Visibility: public -/
 structure evidence.Attested where
   party : name.Party
   digest : schema.Digest
 
 /-- [exact::authority::Issued]
-    Source: 'exact/src/authority.rs', lines 285:0-289:1
+    Source: 'exact/src/authority.rs', lines 286:0-290:1
     Visibility: public -/
 structure authority.Issued where
   stated : authority.Statement
@@ -500,14 +500,14 @@ structure authority.Issued where
   after : num.Mag
 
 /-- [exact::authority::Charge]
-    Source: 'exact/src/authority.rs', lines 306:0-309:1
+    Source: 'exact/src/authority.rs', lines 307:0-310:1
     Visibility: public -/
 structure authority.Charge where
   mandate : schema.Digest
   worst_loss : num.Q
 
 /-- [exact::authority::AuthorityState]
-    Source: 'exact/src/authority.rs', lines 313:0-317:1
+    Source: 'exact/src/authority.rs', lines 314:0-318:1
     Visibility: public -/
 structure authority.AuthorityState where
   principal : name.Party
@@ -515,7 +515,7 @@ structure authority.AuthorityState where
   charges : alloc.vec.Vec authority.Charge
 
 /-- [exact::authority::Dispatch]
-    Source: 'exact/src/authority.rs', lines 321:0-326:1
+    Source: 'exact/src/authority.rs', lines 322:0-327:1
     Visibility: public -/
 structure authority.Dispatch where
   act : authority.ActScope
@@ -524,7 +524,7 @@ structure authority.Dispatch where
   basis : authority.ClaimBasis
 
 /-- [exact::authority::Reduction]
-    Source: 'exact/src/authority.rs', lines 329:0-333:1
+    Source: 'exact/src/authority.rs', lines 330:0-334:1
     Visibility: public -/
 structure authority.Reduction where
   account : name.Agreement
@@ -581,7 +581,7 @@ structure decimal.Digit where
   count : Std.Usize
 
 /-- [exact::authority::Kinded]
-    Source: 'exact/src/authority.rs', lines 1122:0-1125:1 -/
+    Source: 'exact/src/authority.rs', lines 1123:0-1126:1 -/
 structure authority.Kinded where
   tag : Std.U64
   items : Slice tree.Node
@@ -1936,58 +1936,50 @@ structure evidence.Descriptions where
   channels : alloc.vec.Vec evidence.Channel
 
 /-- [exact::evidence::Projected]
-    Source: 'exact/src/evidence.rs', lines 95:0-98:1
+    Source: 'exact/src/evidence.rs', lines 97:0-100:1
     Visibility: public -/
 @[discriminant isize]
 inductive evidence.Projected where
 | Tree : tree.Node → evidence.Projected
 | NotOfItsGrammar : evidence.Projected
 
-/-- [exact::evidence::Taken]
-    Source: 'exact/src/evidence.rs', lines 105:0-108:1
-    Visibility: public -/
-@[discriminant isize]
-inductive evidence.Taken where
-| AtReceipt : evidence.Taken
-| Imported : evidence.Taken
-
 /-- [exact::evidence::Stamp]
-    Source: 'exact/src/evidence.rs', lines 114:0-117:1
+    Source: 'exact/src/evidence.rs', lines 107:0-110:1
     Visibility: public -/
 structure evidence.Stamp where
   wall_ns : num.Mag
   monotonic_ns : num.Mag
 
 /-- [exact::evidence::Signed]
-    Source: 'exact/src/evidence.rs', lines 121:0-124:1
+    Source: 'exact/src/evidence.rs', lines 114:0-117:1
     Visibility: public -/
 structure evidence.Signed where
   signer : description.Code
   digest : schema.Digest
 
 /-- [exact::evidence::Arrived]
-    Source: 'exact/src/evidence.rs', lines 151:0-158:1
+    Source: 'exact/src/evidence.rs', lines 144:0-150:1
     Visibility: public -/
 structure evidence.Arrived where
   position : num.Mag
   flow : evidence.Flow
-  taken : evidence.Taken
   stamp : evidence.Stamp
   attested : opt.Opt evidence.Attested
   frame : evidence.Projected
 
 /-- [exact::evidence::Assertion]
-    Source: 'exact/src/evidence.rs', lines 228:0-234:1
+    Source: 'exact/src/evidence.rs', lines 211:0-218:1
     Visibility: public -/
 structure evidence.Assertion where
   occurrence : history.Occurrence
   valid : opt.Opt instant.UtcInstant
   position : num.Mag
+  flow : evidence.Flow
   stamp : evidence.Stamp
   party : name.Party
 
 /-- [exact::evidence::Reading]
-    Source: 'exact/src/evidence.rs', lines 260:0-269:1
+    Source: 'exact/src/evidence.rs', lines 249:0-260:1
     Visibility: public -/
 @[discriminant isize]
 inductive evidence.Reading where
@@ -1997,7 +1989,7 @@ inductive evidence.Reading where
 | Statement : evidence.Reading
 
 /-- [exact::evidence::Establishes]
-    Source: 'exact/src/evidence.rs', lines 272:0-275:1
+    Source: 'exact/src/evidence.rs', lines 263:0-266:1
     Visibility: public -/
 @[discriminant isize]
 inductive evidence.Establishes where
@@ -2008,28 +2000,28 @@ inductive evidence.Establishes where
   evidence.Establishes
 
 /-- [exact::evidence::Found]
-    Source: 'exact/src/evidence.rs', lines 411:0-414:1 -/
+    Source: 'exact/src/evidence.rs', lines 402:0-405:1 -/
 @[discriminant isize]
 inductive evidence.Found where
 | NotYet : evidence.Found
 | At : Std.Usize → evidence.Found
 
 /-- [exact::evidence::Wanted]
-    Source: 'exact/src/evidence.rs', lines 442:0-445:1 -/
+    Source: 'exact/src/evidence.rs', lines 433:0-436:1 -/
 @[discriminant isize]
 inductive evidence.Wanted where
 | TellingPart : evidence.Wanted
 | Holding : alloc.vec.Vec text.Text → Std.Usize → evidence.Wanted
 
 /-- [exact::evidence::Keyed]
-    Source: 'exact/src/evidence.rs', lines 691:0-695:1 -/
+    Source: 'exact/src/evidence.rs', lines 682:0-686:1 -/
 structure evidence.Keyed where
   path : alloc.vec.Vec tree.Segment
   keys : alloc.vec.Vec text.Text
   chosen : Std.Usize
 
 /-- [exact::evidence::Routes]
-    Source: 'exact/src/evidence.rs', lines 686:0-689:1 -/
+    Source: 'exact/src/evidence.rs', lines 677:0-680:1 -/
 structure evidence.Routes where
   tokens : alloc.vec.Vec (alloc.vec.Vec tree.Segment)
   keyed : alloc.vec.Vec evidence.Keyed
@@ -2278,6 +2270,96 @@ inductive history.Mechanism where
 | Arrival : history.Mechanism
 | Reader : history.Mechanism
 
+/-- [exact::instruct::Intent]
+    Source: 'exact/src/instruct.rs', lines 121:0-154:1
+    Visibility: public -/
+@[discriminant isize]
+inductive instruct.Intent where
+| Order :
+  schema.Route →
+  name.Protocol →
+  name.Step →
+  name.Agreement →
+  history.Side →
+  num.Q →
+  num.Q →
+  instruct.Intent
+| Cancel :
+  schema.Route →
+  name.Protocol →
+  name.Step →
+  name.Scoped →
+  instruct.Intent
+| Transfer :
+  name.Agreement →
+  name.Agreement →
+  name.Agreement →
+  name.Asset →
+  num.Q →
+  instruct.Intent
+| Exercise :
+  name.Agreement →
+  name.Agreement →
+  schema.ProvisionId →
+  instruct.Intent
+| DeskWork : history.DeskWorkKind → name.Asset → num.Q → instruct.Intent
+
+/-- [exact::instruct::Claim]
+    Source: 'exact/src/instruct.rs', lines 217:0-221:1
+    Visibility: public -/
+@[discriminant isize]
+inductive instruct.Claim where
+| CostsNothing : instruct.Claim
+
+/-- [exact::instruct::Instruction]
+    Source: 'exact/src/instruct.rs', lines 227:0-232:1
+    Visibility: public -/
+structure instruct.Instruction where
+  follows : opt.Opt schema.Digest
+  act : instruct.Intent
+  mandate : schema.Digest
+  claim : instruct.Claim
+
+/-- [exact::instruct::Bound]
+    Source: 'exact/src/instruct.rs', lines 236:0-240:1
+    Visibility: public -/
+structure instruct.Bound where
+  notional : num.Q
+  worst_loss : num.Q
+  basis : authority.ClaimBasis
+
+/-- [exact::instruct::Instructed]
+    Source: 'exact/src/instruct.rs', lines 335:0-340:1
+    Visibility: public -/
+structure instruct.Instructed where
+  stated : instruct.Instruction
+  position : num.Mag
+  attested : opt.Opt evidence.Attested
+  admitted : Bool
+
+/-- [exact::instruct::Handoff]
+    Source: 'exact/src/instruct.rs', lines 407:0-412:1
+    Visibility: public -/
+structure instruct.Handoff where
+  act : instruct.Intent
+  mandate : schema.Digest
+  instruction : schema.Digest
+  instructed_at : num.Mag
+
+/-- [exact::instruct::Tie]
+    Source: 'exact/src/instruct.rs', lines 448:0-451:1
+    Visibility: public -/
+structure instruct.Tie where
+  instruction : schema.Digest
+  key : name.Scoped
+
+/-- [exact::instruct::WallClock]
+    Source: 'exact/src/instruct.rs', lines 488:0-491:1
+    Visibility: public -/
+structure instruct.WallClock where
+  clock : description.Code
+  within_ns : num.Mag
+
 /-- [exact::name::Occurrence]
     Source: 'exact/src/name.rs', lines 55:12-57:13; this code is generated from a macro invocation at: 'exact/src/name.rs', lines 82:0-111:1
     Visibility: public -/
@@ -2305,7 +2387,7 @@ inductive unit.Sized where
 | Pure : unit.Sized
 
 /-- [exact::view::LogKind]
-    Source: 'exact/src/view.rs', lines 89:0-102:1
+    Source: 'exact/src/view.rs', lines 137:0-150:1
     Visibility: public -/
 @[discriminant isize]
 inductive view.LogKind where
@@ -2317,7 +2399,7 @@ inductive view.LogKind where
 | Parties : view.LogKind
 
 /-- [exact::view::Writes]
-    Source: 'exact/src/view.rs', lines 106:0-111:1
+    Source: 'exact/src/view.rs', lines 154:0-159:1
     Visibility: public -/
 structure view.Writes where
   kind : view.LogKind
@@ -2326,13 +2408,13 @@ structure view.Writes where
   «by» : description.Citation
 
 /-- [exact::view::Writers]
-    Source: 'exact/src/view.rs', lines 115:0-117:1
+    Source: 'exact/src/view.rs', lines 163:0-165:1
     Visibility: public -/
 structure view.Writers where
   stated : alloc.vec.Vec view.Writes
 
 /-- [exact::view::Force]
-    Source: 'exact/src/view.rs', lines 238:0-243:1
+    Source: 'exact/src/view.rs', lines 286:0-291:1
     Visibility: public -/
 @[discriminant isize]
 inductive view.Force where
@@ -2340,15 +2422,14 @@ inductive view.Force where
 | Reportive : view.Force
 
 /-- [exact::view::Held]
-    Source: 'exact/src/view.rs', lines 266:0-270:1
+    Source: 'exact/src/view.rs', lines 313:0-316:1
     Visibility: public -/
 structure view.Held where
   stated : evidence.Assertion
   force : view.Force
-  usable_from : opt.Opt num.Mag
 
 /-- [exact::view::Owed]
-    Source: 'exact/src/view.rs', lines 290:0-295:1
+    Source: 'exact/src/view.rs', lines 336:0-341:1
     Visibility: public -/
 structure view.Owed where
   position : num.Mag
@@ -2357,14 +2438,14 @@ structure view.Owed where
   place : alloc.vec.Vec tree.Segment
 
 /-- [exact::view::Range]
-    Source: 'exact/src/view.rs', lines 318:0-321:1
+    Source: 'exact/src/view.rs', lines 364:0-367:1
     Visibility: public -/
 structure view.Range where
   registry : text.Text
   through : opt.Opt instant.UtcInstant
 
 /-- [exact::view::Read]
-    Source: 'exact/src/view.rs', lines 325:0-330:1
+    Source: 'exact/src/view.rs', lines 371:0-376:1
     Visibility: public -/
 @[discriminant isize]
 inductive view.Read where
@@ -2372,7 +2453,7 @@ inductive view.Read where
 | Whole : history.Mechanism → view.Range → view.Read
 
 /-- [exact::view::Wanted]
-    Source: 'exact/src/view.rs', lines 333:0-339:1
+    Source: 'exact/src/view.rs', lines 379:0-384:1
     Visibility: public -/
 @[discriminant isize]
 inductive view.Wanted where
@@ -2380,7 +2461,7 @@ inductive view.Wanted where
 | Coverage : view.Read → view.Wanted
 
 /-- [exact::view::Reply]
-    Source: 'exact/src/view.rs', lines 346:0-351:1
+    Source: 'exact/src/view.rs', lines 391:0-396:1
     Visibility: public -/
 @[discriminant isize]
 inductive view.Reply where
@@ -2388,14 +2469,14 @@ inductive view.Reply where
 | NotFixed : view.Wanted → view.Reply
 
 /-- [exact::view::Asked]
-    Source: 'exact/src/view.rs', lines 354:0-357:1
+    Source: 'exact/src/view.rs', lines 399:0-402:1
     Visibility: public -/
 structure view.Asked where
   read : view.Read
   reply : view.Reply
 
 /-- [exact::view::Answer]
-    Source: 'exact/src/view.rs', lines 361:0-370:1
+    Source: 'exact/src/view.rs', lines 406:0-415:1
     Visibility: public -/
 @[discriminant isize]
 inductive view.Answer (A : Type _) where
@@ -2406,50 +2487,142 @@ inductive view.Answer (A : Type _) where
   view.Answer A
 
 /-- [exact::view::Principal]
-    Source: 'exact/src/view.rs', lines 373:0-376:1
+    Source: 'exact/src/view.rs', lines 418:0-421:1
     Visibility: public -/
 structure view.Principal where
   party : description.Code
   states_on : text.Text
 
+/-- [exact::view::Desk]
+    Source: 'exact/src/view.rs', lines 426:0-432:1
+    Visibility: public -/
+structure view.Desk where
+  party : description.Code
+  principal : view.Principal
+  instructs_on : text.Text
+  sends_on : text.Text
+  wall : instruct.WallClock
+
 /-- [exact::view::Own]
-    Source: 'exact/src/view.rs', lines 380:0-383:1 -/
+    Source: 'exact/src/view.rs', lines 438:0-447:1 -/
 structure view.Own where
+  party : name.Party
   states_on : text.Text
+  instructs_on : text.Text
+  sends_on : text.Text
+  wall : instruct.WallClock
   state : authority.AuthorityState
+  instructed : alloc.vec.Vec instruct.Instructed
+  tied : alloc.vec.Vec instruct.Tie
+
+/-- [exact::view::Entered]
+    Source: 'exact/src/view.rs', lines 459:0-462:1 -/
+@[discriminant isize]
+inductive view.Entered where
+| One : history.Occurrence → view.Entered
+| Two : view.Entered
+
+/-- [exact::view::Kept]
+    Source: 'exact/src/view.rs', lines 470:0-479:1 -/
+@[discriminant isize]
+inductive view.Kept where
+| Empty : view.Kept
+| Node :
+  alloc.vec.Vec Std.U8 →
+  view.Entered →
+  Std.Usize →
+  view.Kept →
+  view.Kept →
+  view.Kept
+
+/-- [exact::view::Under]
+    Source: 'exact/src/view.rs', lines 704:0-708:1 -/
+@[discriminant isize]
+inductive view.Under where
+| Nothing : view.Under
+| One : history.Occurrence → view.Under
+| Two : view.Under
 
 /-- [exact::view::View]
-    Source: 'exact/src/view.rs', lines 386:0-393:1
+    Source: 'exact/src/view.rs', lines 986:0-992:1
     Visibility: public -/
 structure view.View where
   descriptions : evidence.Descriptions
   known : view.Writers
   own : opt.Opt view.Own
   next : num.Mag
-  held : alloc.vec.Vec view.Held
-  owed : alloc.vec.Vec view.Owed
+  kept : view.Kept
+
+/-- [exact::view::Gave]
+    Source: 'exact/src/view.rs', lines 999:0-1011:1
+    Visibility: public -/
+@[discriminant isize]
+inductive view.Gave where
+| World : alloc.vec.Vec view.Held → view.Gave
+| Stated : view.Gave
+| Instructed : opt.Opt instruct.Handoff → view.Gave
+| Tied : instruct.Tie → view.Gave
+| Owed : view.Owed → view.Gave
 
 /-- [exact::view::Applied]
-    Source: 'exact/src/view.rs', lines 396:0-399:1
+    Source: 'exact/src/view.rs', lines 1019:0-1022:1
     Visibility: public -/
 @[discriminant isize]
 inductive view.Applied where
-| After : view.View → view.Applied
+| After : view.View → view.Gave → view.Applied
 | NotAfter : view.View → view.Applied
 
+/-- [exact::view::Extended]
+    Source: 'exact/src/view.rs', lines 1025:0-1028:1 -/
+structure view.Extended where
+  now : view.View
+  gave : view.Gave
+
 /-- [exact::view::Heard]
-    Source: 'exact/src/view.rs', lines 502:0-505:1 -/
+    Source: 'exact/src/view.rs', lines 1106:0-1109:1 -/
 @[discriminant isize]
 inductive view.Heard where
 | Statement : authority.Statement → view.Heard
 | Nothing : evidence.Reading → view.Heard
 
-/-- [exact::view::Under]
-    Source: 'exact/src/view.rs', lines 624:0-628:1 -/
+/-- [exact::view::Told]
+    Source: 'exact/src/view.rs', lines 1135:0-1138:1 -/
+structure view.Told where
+  state : authority.AuthorityState
+  gave : view.Gave
+
+/-- [exact::view::HeardAct]
+    Source: 'exact/src/view.rs', lines 1204:0-1207:1 -/
 @[discriminant isize]
-inductive view.Under where
-| Nothing : view.Under
-| One : history.Occurrence → view.Under
-| Two : view.Under
+inductive view.HeardAct where
+| Instruction : instruct.Instruction → view.HeardAct
+| Nothing : evidence.Reading → view.HeardAct
+
+/-- [exact::view::TakenUp]
+    Source: 'exact/src/view.rs', lines 1229:0-1233:1 -/
+structure view.TakenUp where
+  state : authority.AuthorityState
+  instructed : alloc.vec.Vec instruct.Instructed
+  released : opt.Opt instruct.Handoff
+
+/-- [exact::view::Acted]
+    Source: 'exact/src/view.rs', lines 1280:0-1284:1 -/
+structure view.Acted where
+  state : authority.AuthorityState
+  instructed : alloc.vec.Vec instruct.Instructed
+  gave : view.Gave
+
+/-- [exact::view::HeardTie]
+    Source: 'exact/src/view.rs', lines 1421:0-1424:1 -/
+@[discriminant isize]
+inductive view.HeardTie where
+| Tie : instruct.Tie → view.HeardTie
+| Nothing : evidence.Reading → view.HeardTie
+
+/-- [exact::view::Tying]
+    Source: 'exact/src/view.rs', lines 1445:0-1448:1 -/
+structure view.Tying where
+  tied : alloc.vec.Vec instruct.Tie
+  gave : view.Gave
 
 end exact
