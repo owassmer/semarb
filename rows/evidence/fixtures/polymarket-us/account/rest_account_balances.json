@@ -1,35 +1,47 @@
 {
-  "fixture_id": "polymarket-us/account/rest_account_balances",
-  "origin": "polymarket-us",
-  "channel": "polymarket-us/v1/rest",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "GET https://api.polymarket.us/v1/account/balances (live read-only capture)",
+  "channel": "pmus/v1/account/balances",
   "coordinate_basis": "Live PMUS account balances attestation",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/account/rest_account_balances",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/v1/account/balances"
+  },
+  "origin": "polymarket-us",
   "payload": {
     "balances": [
       {
-        "currentBalance": 155.4499,
-        "currency": "USD",
-        "lastUpdated": null,
-        "buyingPower": 155.4499,
-        "assetNotional": 0,
         "assetAvailable": 0,
-        "pendingCredit": 0,
-        "openOrders": 0,
-        "unsettledFunds": 0,
-        "pendingWithdrawals": [],
-        "marginRequirement": 0,
-        "balanceReservation": 0,
-        "depositReservation": 0,
-        "bonusReservation": 0,
-        "displayedBonus": 0,
-        "displayedAvailableSoon": 0,
-        "displayedCash": 155.4499,
+        "assetNotional": 0,
         "availableToWithdraw": 155.44,
+        "balanceReservation": 0,
         "bonusHold": 0,
-        "bonusPositions": null
+        "bonusPositions": null,
+        "bonusReservation": 0,
+        "buyingPower": 155.4499,
+        "currency": "USD",
+        "currentBalance": 155.4499,
+        "depositReservation": 0,
+        "displayedAvailableSoon": 0,
+        "displayedBonus": 0,
+        "displayedCash": 155.4499,
+        "lastUpdated": null,
+        "marginRequirement": 0,
+        "openOrders": 0,
+        "pendingCredit": 0,
+        "pendingWithdrawals": [],
+        "unsettledFunds": 0
       }
     ]
-  }
+  },
+  "payload_sha256": "b0f05e328c0525a384fc7d0c015e384f0c09b0b90aa8751d901af7eb35ee286e",
+  "source_ref": "GET https://api.polymarket.us/v1/account/balances (live read-only capture)"
 }

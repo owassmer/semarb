@@ -1,21 +1,22 @@
 {
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "channel": "kalshi/trade-api/ws/v2",
+  "coordinate_basis": "Kalshi authenticated WS order_group_updates rolling-limit entitlement frame",
+  "encoding": "json",
   "fixture_id": "kalshi/account/ws_order_group_update",
   "origin": "kalshi",
-  "channel": "kalshi/trade-api/ws/v2",
-  "encoding": "json",
-  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "docs.kalshi.com/websockets/order-group-updates.md (archived primary AsyncAPI example)",
-  "coordinate_basis": "Kalshi authenticated WS order_group_updates rolling-limit entitlement frame",
   "payload": {
-    "type": "order_group_updates",
-    "sending_ts_ms": 1733047200123,
-    "sid": 21,
-    "seq": 7,
     "msg": {
+      "contracts_limit_fp": "150.00",
       "event_type": "limit_updated",
       "order_group_id": "og_123",
-      "contracts_limit_fp": "150.00",
       "ts_ms": 1733047200000
-    }
-  }
+    },
+    "sending_ts_ms": 1733047200123,
+    "seq": 7,
+    "sid": 21,
+    "type": "order_group_updates"
+  },
+  "payload_sha256": "49720802baff80fb8df7eefddd1dfe2b3109c180a65f2edb5dd6cca8593e7804",
+  "source_ref": "docs.kalshi.com/websockets/order-group-updates.md (archived primary AsyncAPI example)"
 }

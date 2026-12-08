@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T03:20:40.212386+00:00",
-  "channel": "ws:public",
+  "channel": "coinbase/advanced-trade/ws/public",
   "coordinate_basis": "Initial recent trade print snapshot with microsecond trade time",
   "encoding": "json",
   "fixture_id": "coinbase/ws_market_trades_snapshot",

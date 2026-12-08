@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T01:58:43.073261+00:00",
-  "channel": "ws/v2:market_lifecycle_v2",
+  "channel": "kalshi/trade-api/ws/v2",
   "coordinate_basis": "External milestone status report (open provider status string, us timestamp)",
   "encoding": "json",
   "fixture_id": "kalshi/lifecycle_milestone_updated",

@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T01:58:43.067496+00:00",
-  "channel": "ws/v2:market_lifecycle_v2",
+  "channel": "kalshi/trade-api/ws/v2",
   "coordinate_basis": "Event-level lifecycle publication",
   "encoding": "json",
   "fixture_id": "kalshi/lifecycle_event_lifecycle",

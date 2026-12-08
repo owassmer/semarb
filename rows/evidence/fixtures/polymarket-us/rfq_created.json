@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T02:01:56.142208+00:00",
-  "channel": "ws/private:rfq",
+  "channel": "polymarket-us/v1/ws/private",
   "coordinate_basis": "Private RFQ creation notification with comboLegs and cashOrderQty/qtyDecimal",
   "encoding": "json",
   "fixture_id": "polymarket-us/rfq_created",

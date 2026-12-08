@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T03:22:34.909569+00:00",
-  "channel": "tws:session",
+  "channel": "ibkr/tws-api",
   "coordinate_basis": "TWS v228 protobuf frame wireMsgId=209 (canonical=9)",
   "decoded_wire_fields": {
     "canonicalMsgId": 9,

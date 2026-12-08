@@ -108,7 +108,6 @@ pub fn project_ntp_v4_node(bytes: &[u8]) -> Result<Node, Refusal> {
             member(b"originTs", node_num(origin_ts)),
             member(b"receiveTs", node_num(receive_ts)),
             member(b"transmitTs", node_num(transmit_ts)),
-            member(b"raw_len", node_num(bytes.len())),
         ],
     })
 }

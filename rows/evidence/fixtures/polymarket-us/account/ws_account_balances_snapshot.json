@@ -1,22 +1,23 @@
 {
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "channel": "polymarket-us/v1/ws/private",
+  "coordinate_basis": "PMUS private WS accountBalancesSnapshot attestation",
+  "encoding": "json",
   "fixture_id": "polymarket-us/account/ws_account_balances_snapshot",
   "origin": "polymarket-us",
-  "channel": "polymarket-us/v1/ws/private",
-  "encoding": "json",
-  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "docs.polymarket.us/api-reference/websocket/private.md (archived primary example)",
-  "coordinate_basis": "PMUS private WS accountBalancesSnapshot attestation",
   "payload": {
-    "requestId": "balance-sub-1",
-    "subscriptionType": "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE",
     "accountBalancesSnapshot": {
       "balances": [
         {
-          "currentBalance": 1000.0,
+          "buyingPower": 850.0,
           "currency": "USD",
-          "buyingPower": 850.0
+          "currentBalance": 1000.0
         }
       ]
-    }
-  }
+    },
+    "requestId": "balance-sub-1",
+    "subscriptionType": "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE"
+  },
+  "payload_sha256": "431380e8fac9d4d15eecd68249366c302cd08c7698d6d334bd31bf449e5a07cb",
+  "source_ref": "docs.polymarket.us/api-reference/websocket/private.md (archived primary example)"
 }

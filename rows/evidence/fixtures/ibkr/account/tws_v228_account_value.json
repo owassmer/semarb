@@ -1,22 +1,22 @@
 {
-  "fixture_id": "ibkr/account/tws_v228_account_value",
-  "origin": "ibkr",
-  "channel": "ibkr/tws-api",
-  "encoding": "tws_proto",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "interactivebrokers.github.io/tws-api/account_summary.html (TWS v228 canonicalMsgId=6 AccountValue)",
+  "channel": "ibkr/tws-api",
   "coordinate_basis": "IBKR TWS v228 AccountValue attestation protobuf frame",
-  "payload_len": 48,
-  "payload_sha256": "4c4ef881ab7172054242ee4e37796658f64db200b915939ab7f22dff283a40f5",
-  "payload_b64": "AAAAzgoOTmV0TGlxdWlkYXRpb24SCjEwMDAwMDAuMDAaA1VTRCIJRFVSNDE2MDE1",
   "decoded_wire_fields": {
-    "handshake": false,
-    "wireMsgId": 206,
-    "canonicalMsgId": 6,
-    "isProtobuf": true,
     "account": "DUR416015",
+    "canonicalMsgId": 6,
+    "currency": "USD",
+    "handshake": false,
+    "isProtobuf": true,
     "key": "NetLiquidation",
     "value": "1000000.00",
-    "currency": "USD"
-  }
+    "wireMsgId": 206
+  },
+  "encoding": "tws_proto",
+  "fixture_id": "ibkr/account/tws_v228_account_value",
+  "origin": "ibkr",
+  "payload_b64": "AAAAzgoOTmV0TGlxdWlkYXRpb24SCjEwMDAwMDAuMDAaA1VTRCIJRFVSNDE2MDE1",
+  "payload_len": 48,
+  "payload_sha256": "4c4ef881ab7172054242ee4e37796658f64db200b915939ab7f22dff283a40f5",
+  "source_ref": "interactivebrokers.github.io/tws-api/account_summary.html (TWS v228 canonicalMsgId=6 AccountValue)"
 }

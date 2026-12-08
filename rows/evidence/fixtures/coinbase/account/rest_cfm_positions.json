@@ -1,12 +1,24 @@
 {
-  "fixture_id": "coinbase/account/rest_cfm_positions",
-  "origin": "coinbase",
-  "channel": "coinbase/api/v3/brokerage",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "GET https://api.coinbase.com/api/v3/brokerage/cfm/positions (live read-only capture)",
+  "channel": "coinbase/api/v3/brokerage/cfm/positions",
   "coordinate_basis": "Live Coinbase CFM/CDE US derivatives positions read-back",
+  "encoding": "json",
+  "fixture_id": "coinbase/account/rest_cfm_positions",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/api/v3/brokerage/cfm/positions"
+  },
+  "origin": "coinbase",
   "payload": {
     "positions": []
-  }
+  },
+  "payload_sha256": "d8cedd173ff8b87aae0b72ac5c624e11abb467a487432d4bf8574995e0330ad2",
+  "source_ref": "GET https://api.coinbase.com/api/v3/brokerage/cfm/positions (live read-only capture)"
 }

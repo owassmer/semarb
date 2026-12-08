@@ -1696,7 +1696,7 @@ pub fn default_plan() -> CapturePlan {
             PlanEntry {
                 id: "kalshi_ws_ob_cohort".to_owned(),
                 origin: "kalshi".to_owned(),
-                channel: codec::kalshi_ws_v2::GRAMMAR.to_owned(),
+                channel: "kalshi/trade-api/ws/v2;use_yes_price=true".to_owned(),
                 form: StreamForm::NumberedPerSubscription,
                 transport: TransportKind::WebSocketTls,
                 endpoint: "wss://api.elections.kalshi.com/trade-api/ws/v2".to_owned(),
@@ -1720,10 +1720,10 @@ pub fn default_plan() -> CapturePlan {
                 subscription_mode: SubscriptionMode::SubjectScoped,
                 subprotocol: None,
                 request_headers: BTreeMap::new(),
-                grammar_params: BTreeMap::from([(
-                    "update_interval_ms".to_owned(),
-                    serde_json::json!(100),
-                )]),
+                grammar_params: BTreeMap::from([
+                    ("update_interval_ms".to_owned(), serde_json::json!(100)),
+                    ("use_yes_price".to_owned(), serde_json::json!(true)),
+                ]),
             },
             PlanEntry {
                 id: "kalshi_ws_mve_lifecycle".to_owned(),

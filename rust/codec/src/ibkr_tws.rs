@@ -15,7 +15,8 @@
 //! - Legacy NUL-delimited ASCII frames (`v100..187`).
 
 use crate::tree::{
-    member, node_flag, node_num, node_number_bytes, node_text, validate_exact_decimal, Member, Node,
+    member, node_flag, node_num, node_number_bytes, node_text, slice_ibkr_datetime_node,
+    validate_exact_decimal, Member, Node,
 };
 use crate::{NormalizedOperationKind, Refusal, SourceInstant, SubjectKey};
 
@@ -1727,6 +1728,18 @@ fn is_handshake_payload(payload: &[u8]) -> Option<(u32, String)> {
     Some((server_version, fields[1].to_owned()))
 }
 
+/// Slice a comma-separated IBKR `accountsList` string (grammar-level list encoding) into
+/// a `Node::Array` of non-empty account ID `Node::Text` tokens.
+fn push_accounts_array(members: &mut Vec<Member>, raw: &str) {
+    let items: Vec<Node> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| node_text(s.as_bytes()))
+        .collect();
+    members.push(member(b"accounts", Node::Array { items }));
+}
+
 fn project_v187_text_node(payload: &[u8]) -> Result<Node, Refusal> {
     let fields = split_nul_fields(payload)?;
     let Some(&first) = fields.first() else {
@@ -1746,8 +1759,8 @@ fn project_v187_text_node(payload: &[u8]) -> Result<Node, Refusal> {
         });
     }
     let mut members = vec![
-        member(b"raw_len", node_num(payload.len())),
         member(b"handshake", node_flag(false)),
+        member(b"isProtobuf", node_flag(false)),
         member(b"msgId", node_num(msg_id)),
         member(
             b"fields",
@@ -1759,7 +1772,7 @@ fn project_v187_text_node(payload: &[u8]) -> Result<Node, Refusal> {
     match msg_id {
         15 => {
             if let Some(accts) = fields.get(2) {
-                push_text(&mut members, b"accountsList", accts);
+                push_accounts_array(&mut members, accts);
             }
         }
         9 => {
@@ -1791,6 +1804,37 @@ fn project_v187_text_node(payload: &[u8]) -> Result<Node, Refusal> {
         _ => {}
     }
     Ok(Node::Object { members })
+}
+
+struct ExecutionDetailsFields<'a> {
+    req_id: Option<i32>,
+    con_id: Option<i32>,
+    symbol: Option<&'a str>,
+    sec_type: Option<&'a str>,
+    last_trade_date: Option<&'a str>,
+    strike: Option<f64>,
+    right: Option<&'a str>,
+    multiplier: Option<&'a str>,
+    contract_exchange: Option<&'a str>,
+    currency: Option<&'a str>,
+    local_symbol: Option<&'a str>,
+    trading_class: Option<&'a str>,
+    order_id: Option<i32>,
+    exec_id: Option<&'a str>,
+    time: Option<&'a str>,
+    account: Option<&'a str>,
+    exec_exchange: Option<&'a str>,
+    side: Option<&'a str>,
+    shares: Option<&'a str>,
+    price: Option<f64>,
+    perm_id: Option<i64>,
+    client_id: Option<i32>,
+    liquidation: Option<i32>,
+    cum_qty: Option<&'a str>,
+    avg_price: Option<f64>,
+    order_ref: Option<&'a str>,
+    last_liquidity: Option<i32>,
+    pending_price_revision: Option<bool>,
 }
 
 enum TwsProtoFields<'a> {
@@ -1829,13 +1873,7 @@ enum TwsProtoFields<'a> {
         currency: Option<&'a str>,
         account: Option<&'a str>,
     },
-    ExecutionDetails {
-        req_id: Option<i32>,
-        order_id: Option<i32>,
-        exec_id: Option<&'a str>,
-        time: Option<&'a str>,
-        account: Option<&'a str>,
-    },
+    ExecutionDetails(Box<ExecutionDetailsFields<'a>>),
     MarketDepth {
         req_id: Option<i32>,
         position: Option<i32>,
@@ -2057,13 +2095,70 @@ fn parse_v228_proto_fields<'a>(
         }
         11 => {
             let mut req_id = None;
+            let mut con_id = None;
+            let mut symbol = None;
+            let mut sec_type = None;
+            let mut last_trade_date = None;
+            let mut strike = None;
+            let mut right = None;
+            let mut multiplier = None;
+            let mut contract_exchange = None;
+            let mut currency = None;
+            let mut local_symbol = None;
+            let mut trading_class = None;
             let mut order_id = None;
             let mut exec_id = None;
             let mut time = None;
             let mut account = None;
+            let mut exec_exchange = None;
+            let mut side = None;
+            let mut shares = None;
+            let mut price = None;
+            let mut perm_id = None;
+            let mut client_id = None;
+            let mut liquidation = None;
+            let mut cum_qty = None;
+            let mut avg_price = None;
+            let mut order_ref = None;
+            let mut last_liquidity = None;
+            let mut pending_price_revision = None;
             while let Some((f, v)) = r.next_field()? {
                 match f {
                     1 => req_id = Some(pb_as_i32(v, "ExecutionDetails.reqId")?),
+                    2 => {
+                        if let PbValue::Bytes(raw) = v {
+                            let mut cr = PbReader::new(raw);
+                            while let Some((cf, cv)) = cr.next_field()? {
+                                match cf {
+                                    1 => con_id = Some(pb_as_i32(cv, "Contract.conId")?),
+                                    2 => symbol = Some(pb_as_str(cv, "Contract.symbol")?),
+                                    3 => sec_type = Some(pb_as_str(cv, "Contract.secType")?),
+                                    4 => {
+                                        last_trade_date = Some(pb_as_str(
+                                            cv,
+                                            "Contract.lastTradeDateOrContractMonth",
+                                        )?)
+                                    }
+                                    5 => strike = Some(pb_as_f64(cv, "Contract.strike")?),
+                                    6 => right = Some(pb_as_str(cv, "Contract.right")?),
+                                    7 => multiplier = Some(pb_as_str(cv, "Contract.multiplier")?),
+                                    8 => {
+                                        contract_exchange =
+                                            Some(pb_as_str(cv, "Contract.exchange")?)
+                                    }
+                                    9 => currency = Some(pb_as_str(cv, "Contract.currency")?),
+                                    10 => {
+                                        local_symbol = Some(pb_as_str(cv, "Contract.localSymbol")?)
+                                    }
+                                    11 => {
+                                        trading_class =
+                                            Some(pb_as_str(cv, "Contract.tradingClass")?)
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                     3 => {
                         if let PbValue::Bytes(raw) = v {
                             let mut er = PbReader::new(raw);
@@ -2073,6 +2168,27 @@ fn parse_v228_proto_fields<'a>(
                                     2 => exec_id = Some(pb_as_str(ev, "Execution.execId")?),
                                     3 => time = Some(pb_as_str(ev, "Execution.time")?),
                                     4 => account = Some(pb_as_str(ev, "Execution.account")?),
+                                    5 => exec_exchange = Some(pb_as_str(ev, "Execution.exchange")?),
+                                    6 => side = Some(pb_as_str(ev, "Execution.side")?),
+                                    7 => shares = Some(pb_as_str(ev, "Execution.shares")?),
+                                    8 => price = Some(pb_as_f64(ev, "Execution.price")?),
+                                    9 => perm_id = Some(pb_as_i64(ev, "Execution.permId")?),
+                                    10 => client_id = Some(pb_as_i32(ev, "Execution.clientId")?),
+                                    11 => {
+                                        liquidation = Some(pb_as_i32(ev, "Execution.liquidation")?)
+                                    }
+                                    12 => cum_qty = Some(pb_as_str(ev, "Execution.cumQty")?),
+                                    13 => avg_price = Some(pb_as_f64(ev, "Execution.avgPrice")?),
+                                    14 => order_ref = Some(pb_as_str(ev, "Execution.orderRef")?),
+                                    18 => {
+                                        last_liquidity =
+                                            Some(pb_as_i32(ev, "Execution.lastLiquidity")?)
+                                    }
+                                    19 => {
+                                        pending_price_revision = Some(
+                                            pb_as_i32(ev, "Execution.pendingPriceRevision")? != 0,
+                                        )
+                                    }
                                     _ => {}
                                 }
                             }
@@ -2081,13 +2197,38 @@ fn parse_v228_proto_fields<'a>(
                     _ => {}
                 }
             }
-            Ok(TwsProtoFields::ExecutionDetails {
-                req_id,
-                order_id,
-                exec_id,
-                time,
-                account,
-            })
+            Ok(TwsProtoFields::ExecutionDetails(Box::new(
+                ExecutionDetailsFields {
+                    req_id,
+                    con_id,
+                    symbol,
+                    sec_type,
+                    last_trade_date,
+                    strike,
+                    right,
+                    multiplier,
+                    contract_exchange,
+                    currency,
+                    local_symbol,
+                    trading_class,
+                    order_id,
+                    exec_id,
+                    time,
+                    account,
+                    exec_exchange,
+                    side,
+                    shares,
+                    price,
+                    perm_id,
+                    client_id,
+                    liquidation,
+                    cum_qty,
+                    avg_price,
+                    order_ref,
+                    last_liquidity,
+                    pending_price_revision,
+                },
+            )))
         }
         12 | 13 => {
             let mut req_id = None;
@@ -2361,7 +2502,6 @@ pub fn project_node(payload: &[u8]) -> Result<Node, Refusal> {
     if let Some((server_version, connection_time)) = is_handshake_payload(payload) {
         return Ok(Node::Object {
             members: vec![
-                member(b"raw_len", node_num(payload.len())),
                 member(b"handshake", node_flag(true)),
                 member(b"serverVersion", node_num(server_version)),
                 member(b"connectionTime", node_text(connection_time.as_bytes())),
@@ -2395,7 +2535,6 @@ pub fn project_node(payload: &[u8]) -> Result<Node, Refusal> {
     let parsed = parse_v228_proto_fields(canonical_id, &payload[4..])?;
 
     let mut members = vec![
-        member(b"raw_len", node_num(payload.len())),
         member(b"handshake", node_flag(false)),
         member(b"wireMsgId", node_num(wire_id)),
         member(b"canonicalMsgId", node_num(canonical_id)),
@@ -2405,7 +2544,7 @@ pub fn project_node(payload: &[u8]) -> Result<Node, Refusal> {
     match parsed {
         TwsProtoFields::ManagedAccounts { accounts_list } => {
             if let Some(s) = accounts_list {
-                push_text(&mut members, b"accountsList", s);
+                push_accounts_array(&mut members, s);
             }
         }
         TwsProtoFields::NextValidId { order_id } => {
@@ -2523,27 +2662,128 @@ pub fn project_node(payload: &[u8]) -> Result<Node, Refusal> {
                 push_text(&mut members, b"account", s);
             }
         }
-        TwsProtoFields::ExecutionDetails {
-            req_id,
-            order_id,
-            exec_id,
-            time,
-            account,
-        } => {
+        TwsProtoFields::ExecutionDetails(ed) => {
+            let ExecutionDetailsFields {
+                req_id,
+                con_id,
+                symbol,
+                sec_type,
+                last_trade_date,
+                strike,
+                right,
+                multiplier,
+                contract_exchange,
+                currency,
+                local_symbol,
+                trading_class,
+                order_id,
+                exec_id,
+                time,
+                account,
+                exec_exchange,
+                side,
+                shares,
+                price,
+                perm_id,
+                client_id,
+                liquidation,
+                cum_qty,
+                avg_price,
+                order_ref,
+                last_liquidity,
+                pending_price_revision,
+            } = *ed;
             if let Some(v) = req_id {
                 push_num(&mut members, b"reqId", v);
             }
+            let mut cm = Vec::new();
+            if let Some(v) = con_id {
+                push_num(&mut cm, b"conId", v);
+            }
+            if let Some(s) = symbol {
+                push_text(&mut cm, b"symbol", s);
+            }
+            if let Some(s) = sec_type {
+                push_text(&mut cm, b"secType", s);
+            }
+            if let Some(s) = last_trade_date {
+                push_text(&mut cm, b"lastTradeDateOrContractMonth", s);
+            }
+            if let Some(v) = strike {
+                push_fixed64(&mut cm, b"strike", v)?;
+            }
+            if let Some(s) = right {
+                push_text(&mut cm, b"right", s);
+            }
+            if let Some(s) = multiplier {
+                push_text(&mut cm, b"multiplier", s);
+            }
+            if let Some(s) = contract_exchange {
+                push_text(&mut cm, b"exchange", s);
+            }
+            if let Some(s) = currency {
+                push_text(&mut cm, b"currency", s);
+            }
+            if let Some(s) = local_symbol {
+                push_text(&mut cm, b"localSymbol", s);
+            }
+            if let Some(s) = trading_class {
+                push_text(&mut cm, b"tradingClass", s);
+            }
+            if !cm.is_empty() {
+                members.push(member(b"contract", Node::Object { members: cm }));
+            }
+            let mut em = Vec::new();
             if let Some(v) = order_id {
-                push_num(&mut members, b"orderId", v);
+                push_num(&mut em, b"orderId", v);
             }
             if let Some(s) = exec_id {
-                push_text(&mut members, b"execId", s);
+                push_text(&mut em, b"execId", s);
             }
             if let Some(s) = time {
-                push_text(&mut members, b"time", s);
+                em.push(member(b"time", slice_ibkr_datetime_node(s)?));
             }
             if let Some(s) = account {
-                push_text(&mut members, b"account", s);
+                push_text(&mut em, b"account", s);
+            }
+            if let Some(s) = exec_exchange {
+                push_text(&mut em, b"exchange", s);
+            }
+            if let Some(s) = side {
+                push_text(&mut em, b"side", s);
+            }
+            if let Some(s) = shares {
+                push_text(&mut em, b"shares", s);
+            }
+            if let Some(v) = price {
+                push_fixed64(&mut em, b"price", v)?;
+            }
+            if let Some(v) = perm_id {
+                push_num(&mut em, b"permId", v);
+            }
+            if let Some(v) = client_id {
+                push_num(&mut em, b"clientId", v);
+            }
+            if let Some(v) = liquidation {
+                push_num(&mut em, b"liquidation", v);
+            }
+            if let Some(s) = cum_qty {
+                push_text(&mut em, b"cumQty", s);
+            }
+            if let Some(v) = avg_price {
+                push_fixed64(&mut em, b"avgPrice", v)?;
+            }
+            if let Some(s) = order_ref {
+                push_text(&mut em, b"orderRef", s);
+            }
+            if let Some(v) = last_liquidity {
+                push_num(&mut em, b"lastLiquidity", v);
+            }
+            if let Some(v) = pending_price_revision {
+                em.push(member(b"pendingPriceRevision", node_flag(v)));
+            }
+            if !em.is_empty() {
+                members.push(member(b"execution", Node::Object { members: em }));
             }
         }
         TwsProtoFields::MarketDepth {

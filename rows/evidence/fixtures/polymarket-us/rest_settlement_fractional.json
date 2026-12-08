@@ -1,9 +1,20 @@
 {
   "captured_utc": "2026-12-07T03:21:06.967595+00:00",
-  "channel": "rest:market_settlement",
+  "channel": "pmus/v1/markets/{slug}/settlement",
   "coordinate_basis": "Authoritative retail fractional settlement value response (0.57)",
   "encoding": "json",
   "fixture_id": "polymarket-us/rest_settlement_fractional",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/v1/markets/aec-ufc-israde-shamag-2026-12-05/settlement"
+  },
   "origin": "polymarket-us",
   "payload": {
     "settlement": 0.57,

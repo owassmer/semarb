@@ -1,9 +1,20 @@
 {
   "captured_utc": "2026-12-07T03:21:06.440973+00:00",
-  "channel": "rest:market_slug",
+  "channel": "pmus/v1/market/slug/{slug}",
   "coordinate_basis": "Authoritative retail market lifecycle status MARKET_STATUS_RESOLVED (final settlement published)",
   "encoding": "json",
   "fixture_id": "polymarket-us/rest_market_slug_resolved",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/v1/market/slug/cpc-btc-updown-15m-2026-12-07-0045z"
+  },
   "origin": "polymarket-us",
   "payload": {
     "market": {

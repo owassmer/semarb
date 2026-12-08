@@ -1,119 +1,112 @@
 {
-  "fixture_id": "sources/nws_knyc_observation",
-  "origin": "nws",
-  "channel": "nws/api",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "GET https://api.weather.gov/stations/KNYC/observations/latest (live read-only capture)",
+  "channel": "nws/api/stations/{station_id}/observations/latest",
   "coordinate_basis": "Live NOAA/NWS Central Park (KNYC) GeoJSON weather observation",
+  "encoding": "json",
+  "fixture_id": "sources/nws_knyc_observation",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/geo+json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/stations/KNYC/observations/latest"
+  },
+  "origin": "nws",
   "payload": {
     "@context": [
       "https://geojson.org/geojson-ld/geojson-context.jsonld",
       {
         "@version": "1.1",
-        "wx": "https://api.weather.gov/ontology#",
-        "s": "https://schema.org/",
-        "geo": "http://www.opengis.net/ont/geosparql#",
-        "unit": "http://codes.wmo.int/common/unit/",
         "@vocab": "https://api.weather.gov/ontology#",
-        "geometry": {
-          "@id": "s:GeoCoordinates",
-          "@type": "geo:wktLiteral"
+        "bearing": {
+          "@type": "s:QuantitativeValue"
         },
         "city": "s:addressLocality",
-        "state": "s:addressRegion",
+        "county": {
+          "@type": "@id"
+        },
         "distance": {
           "@id": "s:Distance",
           "@type": "s:QuantitativeValue"
         },
-        "bearing": {
-          "@type": "s:QuantitativeValue"
-        },
-        "value": {
-          "@id": "s:value"
-        },
-        "unitCode": {
-          "@id": "s:unitCode",
+        "forecastGridData": {
           "@type": "@id"
         },
         "forecastOffice": {
           "@type": "@id"
         },
-        "forecastGridData": {
-          "@type": "@id"
+        "geo": "http://www.opengis.net/ont/geosparql#",
+        "geometry": {
+          "@id": "s:GeoCoordinates",
+          "@type": "geo:wktLiteral"
         },
         "publicZone": {
           "@type": "@id"
         },
-        "county": {
+        "s": "https://schema.org/",
+        "state": "s:addressRegion",
+        "unit": "http://codes.wmo.int/common/unit/",
+        "unitCode": {
+          "@id": "s:unitCode",
           "@type": "@id"
-        }
+        },
+        "value": {
+          "@id": "s:value"
+        },
+        "wx": "https://api.weather.gov/ontology#"
       }
     ],
-    "id": "https://api.weather.gov/stations/KNYC/observations/2026-12-07T15:51:00+00:00",
-    "type": "Feature",
     "geometry": {
-      "type": "Point",
       "coordinates": [
         -73.98,
         40.77
-      ]
+      ],
+      "type": "Point"
     },
+    "id": "https://api.weather.gov/stations/KNYC/observations/2026-12-07T15:51:00+00:00",
     "properties": {
       "@id": "https://api.weather.gov/stations/KNYC/observations/2026-12-07T15:51:00+00:00",
       "@type": "wx:ObservationStation",
+      "barometricPressure": {
+        "qualityControl": "Z",
+        "unitCode": "wmoUnit:Pa",
+        "value": null
+      },
+      "cloudLayers": [
+        {
+          "amount": "BKN",
+          "base": {
+            "unitCode": "wmoUnit:m",
+            "value": 1190
+          }
+        },
+        {
+          "amount": "BKN",
+          "base": {
+            "unitCode": "wmoUnit:m",
+            "value": 1460
+          }
+        }
+      ],
+      "dewpoint": {
+        "qualityControl": "Z",
+        "unitCode": "wmoUnit:degC",
+        "value": null
+      },
       "elevation": {
         "unitCode": "wmoUnit:m",
         "value": 27
       },
-      "station": "https://api.weather.gov/stations/KNYC",
-      "stationId": "KNYC",
-      "stationName": "New York City, Central Park",
-      "timestamp": "2026-12-07T15:51:00+00:00",
-      "rawMessage": "KNYC 071551Z AUTO 10SM BKN039 BKN048 19/13 A2954 RMK AO2 PK WND 23029/1525 SLP993 T01940128 $",
-      "textDescription": "Mostly Cloudy",
+      "heatIndex": {
+        "qualityControl": "Z",
+        "unitCode": "wmoUnit:degC",
+        "value": null
+      },
       "icon": "https://api.weather.gov/icons/land/day/bkn?size=medium",
-      "presentWeather": [],
-      "temperature": {
-        "unitCode": "wmoUnit:degC",
-        "value": null,
-        "qualityControl": "Z"
-      },
-      "dewpoint": {
-        "unitCode": "wmoUnit:degC",
-        "value": null,
-        "qualityControl": "Z"
-      },
-      "windDirection": {
-        "unitCode": "wmoUnit:degree_(angle)",
-        "value": null,
-        "qualityControl": "Z"
-      },
-      "windSpeed": {
-        "unitCode": "wmoUnit:km_h-1",
-        "value": null,
-        "qualityControl": "Z"
-      },
-      "windGust": {
-        "unitCode": "wmoUnit:km_h-1",
-        "value": null,
-        "qualityControl": "Z"
-      },
-      "barometricPressure": {
-        "unitCode": "wmoUnit:Pa",
-        "value": null,
-        "qualityControl": "Z"
-      },
-      "seaLevelPressure": {
-        "unitCode": "wmoUnit:Pa",
-        "value": null,
-        "qualityControl": "Z"
-      },
-      "visibility": {
-        "unitCode": "wmoUnit:m",
-        "value": 16090,
-        "qualityControl": "C"
-      },
       "maxTemperatureLast24Hours": {
         "unitCode": "wmoUnit:degC",
         "value": null
@@ -122,52 +115,71 @@
         "unitCode": "wmoUnit:degC",
         "value": null
       },
-      "precipitationLastHour": {
-        "unitCode": "wmoUnit:mm",
-        "value": null,
-        "qualityControl": "Z"
-      },
       "precipitationLast3Hours": {
+        "qualityControl": "Z",
         "unitCode": "wmoUnit:mm",
-        "value": null,
-        "qualityControl": "Z"
+        "value": null
       },
       "precipitationLast6Hours": {
+        "qualityControl": "Z",
         "unitCode": "wmoUnit:mm",
-        "value": null,
-        "qualityControl": "Z"
+        "value": null
       },
+      "precipitationLastHour": {
+        "qualityControl": "Z",
+        "unitCode": "wmoUnit:mm",
+        "value": null
+      },
+      "presentWeather": [],
+      "rawMessage": "KNYC 071551Z AUTO 10SM BKN039 BKN048 19/13 A2954 RMK AO2 PK WND 23029/1525 SLP993 T01940128 $",
       "relativeHumidity": {
+        "qualityControl": "Z",
         "unitCode": "wmoUnit:percent",
-        "value": null,
-        "qualityControl": "Z"
+        "value": null
+      },
+      "seaLevelPressure": {
+        "qualityControl": "Z",
+        "unitCode": "wmoUnit:Pa",
+        "value": null
+      },
+      "station": "https://api.weather.gov/stations/KNYC",
+      "stationId": "KNYC",
+      "stationName": "New York City, Central Park",
+      "temperature": {
+        "qualityControl": "Z",
+        "unitCode": "wmoUnit:degC",
+        "value": null
+      },
+      "textDescription": "Mostly Cloudy",
+      "timestamp": "2026-12-07T15:51:00+00:00",
+      "visibility": {
+        "qualityControl": "C",
+        "unitCode": "wmoUnit:m",
+        "value": 16090
       },
       "windChill": {
+        "qualityControl": "Z",
         "unitCode": "wmoUnit:degC",
-        "value": null,
-        "qualityControl": "Z"
+        "value": null
       },
-      "heatIndex": {
-        "unitCode": "wmoUnit:degC",
-        "value": null,
-        "qualityControl": "Z"
+      "windDirection": {
+        "qualityControl": "Z",
+        "unitCode": "wmoUnit:degree_(angle)",
+        "value": null
       },
-      "cloudLayers": [
-        {
-          "base": {
-            "unitCode": "wmoUnit:m",
-            "value": 1190
-          },
-          "amount": "BKN"
-        },
-        {
-          "base": {
-            "unitCode": "wmoUnit:m",
-            "value": 1460
-          },
-          "amount": "BKN"
-        }
-      ]
-    }
-  }
+      "windGust": {
+        "qualityControl": "Z",
+        "unitCode": "wmoUnit:km_h-1",
+        "value": null
+      },
+      "windSpeed": {
+        "qualityControl": "Z",
+        "unitCode": "wmoUnit:km_h-1",
+        "value": null
+      }
+    },
+    "type": "Feature"
+  },
+  "payload_sha256": "471920181389e9c4da3cc31b0618c779dadb505f1bc70fc7398343e160ba9cee",
+  "source_ref": "GET https://api.weather.gov/stations/KNYC/observations/latest (live read-only capture)"
 }

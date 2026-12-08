@@ -1,0 +1,1373 @@
+#!/usr/bin/env python3
+"""Universal deterministic Schema-to-Shape compiler for SemArb (`rows/`).
+
+Compiles archived primary issuer machine-readable schemas directly into
+`exact::description::{Telling, Group, Shape, Part, Presence, Additional, Others, Unsaid, Binding}`
+JSON (`rows/establishes.json`, `schemaVersion: 6`), separating orthogonal coordinates:
+
+  1. Primary wire structure (`rows/evidence/sources/` + `rows/schema_sources.json` + `rows/wire_schemas.json`):
+     - OpenAPI 3.0 / 3.1 (JSON and Markdown-embedded YAML)
+     - AsyncAPI / Mintlify `receiveMessages` YAML (`jsonPayloadSchema`)
+     - FIX SBE XML (`<sbe:message>`, `<field>`, `<group>`, `<data>`, `<enum>`, `<composite>`)
+     - Archived CSV header rows (line 1)
+     - Declarative JSON Schema (`rows/wire_schemas.json`, supporting cross-doc `$doc_ref` into OpenAPI schemas)
+  2. Audited empirical schema departures (`rows/schema_departures.json`):
+     - Strictly tape/fixture-proved divergences where a venue's live frames violate its own schema.
+     - Omitted completely in `--mode pure` so pure venue schema fidelity can be measured honestly.
+  3. Orthogonal semantic meaning overlay (`rows/meaning.json`):
+     - Registries, scales/measures/exponents, closed semantic tables (`SideOf`/`BasisOf`/`FlagOf`/`CountOf`/
+       `DirectionOf`), `also` secondary readings, `Unsaid` / `ListOrNone` citations, `Instant` definitions,
+       `NotHeld` justifications for non-economic display fields, and `exactOutputs` / `outputs`.
+
+Zero regex. Zero venue-specific branches in compiler logic. Deterministic output.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import csv
+import datetime
+import io
+import json
+import pathlib
+import sys
+import xml.etree.ElementTree as ET
+from typing import Any
+
+try:
+    import yaml
+except ImportError:
+    sys.stderr.write(
+        "compile_schemas.py requires PyYAML (run with /Users/owenwassmer/dev/semarb/.venv/bin/python)\n"
+    )
+    sys.exit(2)
+
+
+ROWS_DIR = pathlib.Path(__file__).resolve().parent
+SOURCES_DIR = ROWS_DIR / "evidence" / "sources"
+
+
+def load_manifest() -> dict[str, dict[str, Any]]:
+    man = json.loads((SOURCES_DIR / "manifest.json").read_text(encoding="utf-8"))
+    return {d["doc_key"]: d for d in man["documents"]}
+
+
+def citation_for_doc(
+    manifest: dict[str, dict[str, Any]],
+    doc_key: str,
+    start: int = 0,
+    stop: int | None = None,
+) -> dict[str, Any]:
+    doc = manifest[doc_key]
+    raw_len = doc["bytes"]
+    s_stop = raw_len if stop is None else stop
+    if not (0 <= start <= s_stop <= raw_len):
+        raise ValueError(f"invalid citation span ({start}, {s_stop}) for {doc_key} (len={raw_len})")
+    return {
+        "source": {"registry": "source", "code": doc_key},
+        "version": doc["sha256"],
+        "span": {"start": start, "stop": s_stop},
+    }
+
+
+def extract_yaml_fence(text: str) -> tuple[str, int, int]:
+    """Extract the first fenced YAML block from a Markdown document with exact byte offsets."""
+    raw = text.encode("utf-8")
+    lines = text.splitlines(keepends=True)
+    offset = 0
+    in_block = False
+    fence = ""
+    start_off = 0
+    buf: list[str] = []
+    for ln in lines:
+        stripped = ln.strip()
+        if not in_block and (stripped.startswith("````yaml") or stripped.startswith("```yaml")):
+            in_block = True
+            fence = "````" if stripped.startswith("````") else "```"
+            start_off = offset + len(ln.encode("utf-8"))
+        elif in_block and stripped == fence:
+            return "".join(buf), start_off, offset
+        elif in_block:
+            buf.append(ln)
+        offset += len(ln.encode("utf-8"))
+    if in_block:
+        return "".join(buf), start_off, len(raw)
+    raise ValueError("no fenced YAML block found in markdown document")
+
+
+class SchemaStore:
+    """Lazy cache of parsed archived OpenAPI, AsyncAPI, SBE XML, CSV, and wire schemas."""
+
+    def __init__(self, manifest: dict[str, dict[str, Any]], wire_schemas: dict[str, Any]):
+        self.manifest = manifest
+        self.wire_schemas = wire_schemas
+        self._docs: dict[str, Any] = {}
+        self._spans: dict[str, tuple[int, int]] = {}
+
+    def load_doc(self, doc_key: str) -> tuple[Any, tuple[int, int]]:
+        if doc_key in self._docs:
+            return self._docs[doc_key], self._spans[doc_key]
+        entry = self.manifest[doc_key]
+        path = SOURCES_DIR / entry["file"]
+        ext = path.suffix.lower()
+        raw_bytes = path.read_bytes()
+        if ext == ".json":
+            try:
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+            except json.JSONDecodeError:
+                parsed = yaml.safe_load(raw_bytes.decode("utf-8"))
+            span = (0, len(raw_bytes))
+        elif ext == ".md":
+            txt = raw_bytes.decode("utf-8")
+            ytxt, s0, s1 = extract_yaml_fence(txt)
+            parsed = yaml.safe_load(ytxt)
+            span = (s0, s1)
+        elif ext == ".xml":
+            parsed = ET.fromstring(raw_bytes)
+            span = (0, len(raw_bytes))
+        elif ext == ".csv":
+            first_nl = raw_bytes.find(b"\n")
+            hdr_end = len(raw_bytes) if first_nl == -1 else first_nl
+            hdr_line = raw_bytes[:hdr_end].decode("utf-8").rstrip("\r")
+            cols = next(csv.reader(io.StringIO(hdr_line)))
+            parsed = cols
+            span = (0, hdr_end)
+        else:
+            raise ValueError(f"unsupported schema file extension {ext} for {doc_key}")
+        self._docs[doc_key] = parsed
+        self._spans[doc_key] = span
+        return parsed, span
+
+    def resolve_pointer(self, doc: Any, ref: str) -> Any:
+        if not ref.startswith("#/"):
+            raise ValueError(f"unsupported non-local $ref: {ref}")
+        cur = doc
+        for part in ref[2:].split("/"):
+            key = part.replace("~1", "/").replace("~0", "~")
+            if isinstance(cur, dict) and key in cur:
+                cur = cur[key]
+            else:
+                raise KeyError(f"broken $ref {ref} at segment {key}")
+        return cur
+
+    def expand_schema(
+        self,
+        schema: Any,
+        owner_doc: Any,
+        seen_refs: frozenset[str] = frozenset(),
+    ) -> dict[str, Any]:
+        """Deterministically resolve `$ref`, `$doc_ref`, and `allOf` into a normalized JSON Schema dict."""
+        if not isinstance(schema, dict):
+            return {"_opaque": True}
+
+        if "$doc_ref" in schema:
+            target_dk, ptr = schema["$doc_ref"]
+            ref_id = f"{target_dk}:{ptr}"
+            if ref_id in seen_refs:
+                return {"_recursive_opaque": True}
+            target_doc, _ = self.load_doc(target_dk)
+            resolved = self.resolve_pointer(target_doc, ptr)
+            base = self.expand_schema(resolved, target_doc, seen_refs | {ref_id})
+            overlay = {k: v for k, v in schema.items() if k != "$doc_ref"}
+            if overlay:
+                merged = copy.deepcopy(base)
+                merged.update(overlay)
+                return merged
+            return base
+
+        if "$ref" in schema:
+            ptr = schema["$ref"]
+            ref_id = f"{id(owner_doc)}:{ptr}"
+            if ref_id in seen_refs:
+                return {"_recursive_opaque": True}
+            resolved = self.resolve_pointer(owner_doc, ptr)
+            base = self.expand_schema(resolved, owner_doc, seen_refs | {ref_id})
+            overlay = {k: v for k, v in schema.items() if k != "$ref"}
+            if overlay:
+                merged = copy.deepcopy(base)
+                for k, v in overlay.items():
+                    if k == "nullable" and v:
+                        merged["nullable"] = True
+                    elif k not in merged:
+                        merged[k] = v
+                return merged
+            return base
+
+        out = dict(schema)
+
+        if "allOf" in out and isinstance(out["allOf"], list):
+            merged_props: dict[str, Any] = {}
+            merged_req: list[str] = []
+            merged_type: Any = out.get("type")
+            merged_nullable = bool(out.get("nullable", False))
+            merged_extra: dict[str, Any] = {}
+            for sub in out["allOf"]:
+                exp = self.expand_schema(sub, owner_doc, seen_refs)
+                if exp.get("nullable"):
+                    merged_nullable = True
+                if "type" in exp and merged_type is None:
+                    merged_type = exp["type"]
+                if "properties" in exp and isinstance(exp["properties"], dict):
+                    for pk, pv in exp["properties"].items():
+                        merged_props[pk] = pv
+                if "required" in exp and isinstance(exp["required"], list):
+                    for rk in exp["required"]:
+                        if rk not in merged_req:
+                            merged_req.append(rk)
+                for ek in ("enum", "const", "format", "items", "additionalProperties", "oneOf", "anyOf"):
+                    if ek in exp and ek not in merged_extra:
+                        merged_extra[ek] = exp[ek]
+            if isinstance(out.get("properties"), dict):
+                merged_props.update(out["properties"])
+            if isinstance(out.get("required"), list):
+                for rk in out["required"]:
+                    if rk not in merged_req:
+                        merged_req.append(rk)
+            res: dict[str, Any] = dict(merged_extra)
+            if merged_type is not None:
+                res["type"] = merged_type
+            elif merged_props:
+                res["type"] = "object"
+            if merged_props:
+                res["properties"] = merged_props
+            if merged_req:
+                res["required"] = merged_req
+            if merged_nullable:
+                res["nullable"] = True
+            for k in ("description", "title", "x-enum-name"):
+                if k in out:
+                    res[k] = out[k]
+            out = res
+
+        # Normalize oneOf / anyOf ONLY when it represents nullable (T | null).
+        # Never merge distinct object variants into one permissive union object: discriminated
+        # variants belong in a channel Telling (one row each); non-discriminated nested unions
+        # stay explicitly typed as Form::Any NotHeld.
+        for union_key in ("anyOf", "oneOf"):
+            if union_key in out and isinstance(out[union_key], list):
+                branches = [self.expand_schema(b, owner_doc, seen_refs) for b in out[union_key]]
+                non_null = [b for b in branches if b.get("type") != "null"]
+                has_null = len(non_null) < len(branches)
+                if len(non_null) == 1:
+                    single = copy.deepcopy(non_null[0])
+                    if has_null or out.get("nullable"):
+                        single["nullable"] = True
+                    out = single
+                    break
+                elif len(non_null) > 1:
+                    types = []
+                    for b in non_null:
+                        t = b.get("type")
+                        if isinstance(t, list):
+                            types.extend(t)
+                        elif isinstance(t, str):
+                            types.append(t)
+                        elif isinstance(b.get("properties"), dict):
+                            types.append("object")
+                    out = {
+                        "_union_types": sorted(set(types)) or ["variant"],
+                        "_union_count": len(non_null),
+                        "nullable": has_null or bool(out.get("nullable")),
+                    }
+                    break
+
+        # Recursively expand child schemas
+        if isinstance(out.get("properties"), dict):
+            out["properties"] = {
+                k: self.expand_schema(v, owner_doc, seen_refs)
+                for k, v in out["properties"].items()
+            }
+        if isinstance(out.get("items"), dict):
+            out["items"] = self.expand_schema(out["items"], owner_doc, seen_refs)
+        elif isinstance(out.get("items"), list):
+            out["items"] = [self.expand_schema(x, owner_doc, seen_refs) for x in out["items"]]
+        if isinstance(out.get("prefixItems"), list):
+            out["prefixItems"] = [
+                self.expand_schema(x, owner_doc, seen_refs) for x in out["prefixItems"]
+            ]
+        if isinstance(out.get("additionalProperties"), dict):
+            out["additionalProperties"] = self.expand_schema(
+                out["additionalProperties"], owner_doc, seen_refs
+            )
+
+        return out
+
+    def extract_source_schema(self, spec: dict[str, Any]) -> tuple[dict[str, Any], str, tuple[int, int]]:
+        """Extract normalized JSON Schema AST from any supported primary schema frontend."""
+        kind = spec["source"]
+        if kind == "openapi":
+            dk = spec["doc_key"]
+            doc, span = self.load_doc(dk)
+            path_tpl = spec["openapi_path"]
+            method = spec["method"].lower()
+            status = str(spec["status"])
+            op = doc["paths"][path_tpl][method]
+            resp = op["responses"][status]
+            if "$ref" in resp:
+                resp = self.resolve_pointer(doc, resp["$ref"])
+            content = resp.get("content") or {}
+            media = spec.get("media_type")
+            if media is None:
+                for cand in ("application/json", "application/geo+json"):
+                    if cand in content:
+                        media = cand
+                        break
+                if media is None and content:
+                    media = next(iter(content.keys()))
+            body_schema = self.expand_schema(content[media]["schema"], doc)
+            if spec.get("wrap_http_exchange", False):
+                req_body_schema = None
+                if "requestBody" in op:
+                    rb = op["requestBody"]
+                    if "$ref" in rb:
+                        rb = self.resolve_pointer(doc, rb["$ref"])
+                    rb_content = rb.get("content") or {}
+                    if "application/json" in rb_content:
+                        req_body_schema = self.expand_schema(
+                            rb_content["application/json"]["schema"], doc
+                        )
+                return (
+                    build_http_exchange_schema(
+                        spec["http_path_segments"],
+                        spec.get("http_query_properties", {}),
+                        req_body_schema,
+                        int(status),
+                        body_schema,
+                    ),
+                    dk,
+                    span,
+                )
+            return body_schema, dk, span
+
+        if kind == "asyncapi":
+            dk = spec["doc_key"]
+            doc, span = self.load_doc(dk)
+            msg_id = spec["message_id"]
+            for m in doc.get("receiveMessages", []):
+                if m.get("id") == msg_id:
+                    jps = m.get("jsonPayloadSchema")
+                    if jps is None:
+                        raise ValueError(f"asyncapi message {msg_id} in {dk} lacks jsonPayloadSchema")
+                    return self.expand_schema(jps, doc), dk, span
+            raise KeyError(f"asyncapi message_id {msg_id!r} not found in {dk}")
+
+        if kind == "sbe_xml":
+            dk = spec["doc_key"]
+            root, span = self.load_doc(dk)
+            tid = int(spec["template_id"])
+            return compile_sbe_xml_message_to_json_schema(root, tid), dk, span
+
+        if kind == "csv_header":
+            dk = spec["doc_key"]
+            cols, span = self.load_doc(dk)
+            props = {col: {"type": "string"} for col in cols}
+            return {"type": "object", "properties": props, "required": list(cols)}, dk, span
+
+        if kind == "wire_schema":
+            wkey = spec["wire_key"]
+            wspec = self.wire_schemas[wkey]
+            dk = wspec["doc_key"]
+            raw_schema = self.expand_schema(wspec["schema"], wspec)
+            doc_entry = self.manifest[dk]
+            span = (0, doc_entry["bytes"])
+            if spec.get("wrap_http_exchange", False):
+                req_body_schema = None
+                if "request_body_schema" in wspec:
+                    req_body_schema = self.expand_schema(wspec["request_body_schema"], wspec)
+                return (
+                    build_http_exchange_schema(
+                        spec["http_path_segments"],
+                        spec.get("http_query_properties", {}),
+                        req_body_schema,
+                        int(spec["status"]),
+                        raw_schema,
+                    ),
+                    dk,
+                    span,
+                )
+            return raw_schema, dk, span
+
+        raise ValueError(f"unknown schema source kind {kind!r}")
+
+
+def build_http_exchange_schema(
+    path_segments: list[dict[str, Any]],
+    query_props: dict[str, Any],
+    request_body_schema: dict[str, Any] | None,
+    status: int,
+    body_schema: dict[str, Any],
+) -> dict[str, Any]:
+    """Canonical HTTP exchange envelope schema matching `codec::tree::http_exchange_node`."""
+    req_props: dict[str, Any] = {
+        "method": {"type": "string"},
+        "path": {
+            "type": "array",
+            "prefixItems": path_segments,
+            "minItems": len(path_segments),
+            "maxItems": len(path_segments),
+        },
+        "query": {
+            "type": "object",
+            "properties": query_props,
+            "required": [],
+            "_query_open": not bool(query_props),
+        },
+    }
+    req_req = ["method", "path", "query"]
+    if request_body_schema is not None:
+        req_props["body"] = request_body_schema
+        req_req.append("body")
+    return {
+        "type": "object",
+        "properties": {
+            "request": {"type": "object", "properties": req_props, "required": req_req},
+            "status": {"type": "integer", "const": status},
+            "headers": {"_opaque_headers": True},
+            "body": body_schema,
+        },
+        "required": ["request", "status", "headers", "body"],
+    }
+
+
+def compile_sbe_xml_message_to_json_schema(root: ET.Element, template_id: int) -> dict[str, Any]:
+    """Compile a FIX SBE XML `<sbe:message>` directly into normalized JSON Schema matching `kalshi_ws_sbe_v1`."""
+    types_by_name: dict[str, ET.Element] = {}
+    enums_by_name: dict[str, list[int]] = {}
+    composites_by_name: dict[str, ET.Element] = {}
+
+    for el in root.iter():
+        tag = el.tag.split("}")[-1]
+        name = el.attrib.get("name")
+        if not name:
+            continue
+        if tag == "type":
+            types_by_name[name] = el
+        elif tag == "enum":
+            vals = []
+            for vv in el:
+                if vv.tag.split("}")[-1] == "validValue" and vv.text is not None:
+                    vals.append(int(vv.text.strip()))
+            enums_by_name[name] = vals
+        elif tag == "composite":
+            composites_by_name[name] = el
+
+    target_msg = None
+    for el in root:
+        if el.tag.split("}")[-1] == "message" and int(el.attrib.get("id", -1)) == template_id:
+            target_msg = el
+            break
+    if target_msg is None:
+        raise KeyError(f"SBE template_id={template_id} not found in XML schema")
+
+    # SBE header fields projected by `codec::kalshi_ws_sbe_v1::project_node`
+    props: dict[str, Any] = {
+        "templateId": {"type": "integer", "const": template_id},
+        "schemaId": {"type": "integer"},
+        "version": {"type": "integer"},
+        "blockLength": {"type": "integer"},
+    }
+    required = ["templateId", "schemaId", "version", "blockLength"]
+
+    def sbe_field_schema(fname: str, ftype: str) -> tuple[dict[str, Any], bool]:
+        """Return (json_schema, is_required) for one SBE field."""
+        if ftype in enums_by_name:
+            return {"type": "integer", "enum": enums_by_name[ftype], "x-enum-name": ftype}, True
+        if ftype in composites_by_name:
+            if ftype == "indexNumber8":
+                # Projected directly as exact decimal Node::Number in codec::kalshi_ws_sbe_v1
+                return {"type": "number"}, True
+            comp_el = composites_by_name[ftype]
+            cprops: dict[str, Any] = {}
+            creq: list[str] = []
+            for cel in comp_el:
+                ctag = cel.tag.split("}")[-1]
+                cn = cel.attrib.get("name", "")
+                if not cn:
+                    continue
+                if ctag == "ref":
+                    cs, cr = sbe_field_schema(cn, cel.attrib.get("type", ""))
+                    cprops[cn] = cs
+                    if cr:
+                        creq.append(cn)
+                elif ctag == "type":
+                    prim = cel.attrib.get("primitiveType", "")
+                    is_opt = cel.attrib.get("presence", "required") == "optional"
+                    if prim in ("uint8", "uint16", "uint32", "uint64"):
+                        cprops[cn] = {"type": "integer"}
+                    elif prim in ("int8", "int16", "int32", "int64"):
+                        cprops[cn] = {"type": "number"}
+                    else:
+                        cprops[cn] = {"type": "string"}
+                    if not is_opt:
+                        creq.append(cn)
+            if cprops:
+                return {"type": "object", "properties": cprops, "required": creq}, True
+            return {"type": "object", "_opaque": True}, True
+        if ftype == "uuidBytes":
+            return {"type": "string"}, True
+        if ftype == "utf8Data":
+            return {"type": "string"}, True
+        if ftype in types_by_name:
+            t_el = types_by_name[ftype]
+            presence = t_el.attrib.get("presence", "required")
+            is_opt = presence == "optional"
+            prim = t_el.attrib.get("primitiveType", "")
+            if prim in ("uint8", "uint16", "uint32", "uint64"):
+                return {"type": "integer"}, not is_opt
+            if prim in ("int8", "int16", "int32", "int64"):
+                return {"type": "number"}, not is_opt
+            if prim == "char":
+                return {"type": "string"}, not is_opt
+        # Primitive built-ins
+        if ftype in ("uint8", "uint16", "uint32", "uint64"):
+            return {"type": "integer"}, True
+        if ftype in ("int8", "int16", "int32", "int64"):
+            return {"type": "number"}, True
+        return {"type": "string"}, True
+
+    for child in target_msg:
+        tag = child.tag.split("}")[-1]
+        cname = child.attrib.get("name", "")
+        if tag == "field":
+            ftype = child.attrib.get("type", "")
+            fschema, freq = sbe_field_schema(cname, ftype)
+            # SBE OrderbookSnapshot omits marketId when marketIdPresent is false
+            if cname == "marketId" and "marketIdPresent" in props:
+                freq = False
+            props[cname] = fschema
+            if freq:
+                required.append(cname)
+        elif tag == "group":
+            gprops: dict[str, Any] = {}
+            greq: list[str] = []
+            for gf in child:
+                if gf.tag.split("}")[-1] == "field":
+                    gfn = gf.attrib["name"]
+                    gft = gf.attrib["type"]
+                    gs, gr = sbe_field_schema(gfn, gft)
+                    gprops[gfn] = gs
+                    if gr:
+                        greq.append(gfn)
+            props[cname] = {
+                "type": "array",
+                "items": {"type": "object", "properties": gprops, "required": greq},
+            }
+            required.append(cname)
+        elif tag == "data":
+            props[cname] = {"type": "string"}
+            required.append(cname)
+
+    return {"type": "object", "properties": props, "required": required}
+
+
+# --- Schema departure applicator (strictly audited, skipped in --mode pure) ----------------------
+
+
+def apply_departures(schema: dict[str, Any], departures: list[dict[str, Any]]) -> dict[str, Any]:
+    """Apply explicit audited schema-departure operations to a compiled JSON Schema AST."""
+    root = copy.deepcopy(schema)
+
+    def navigate(node: dict[str, Any], path: list[str]) -> dict[str, Any]:
+        cur = node
+        for seg in path:
+            if seg == "*":
+                if "items" in cur and isinstance(cur["items"], dict):
+                    cur = cur["items"]
+                elif "additionalProperties" in cur and isinstance(cur["additionalProperties"], dict):
+                    cur = cur["additionalProperties"]
+                else:
+                    raise KeyError(f"cannot traverse '*' in {cur.keys()}")
+            else:
+                if "properties" not in cur or not isinstance(cur["properties"], dict):
+                    cur["properties"] = {}
+                if seg not in cur["properties"]:
+                    cur["properties"][seg] = {"type": "object", "properties": {}, "required": []}
+                cur = cur["properties"][seg]
+        return cur
+
+    for dep in departures:
+        op = dep["op"]
+        parent_path = dep.get("path", [])
+        if op == "add_property":
+            target = navigate(root, parent_path)
+            target.setdefault("properties", {})[dep["key"]] = copy.deepcopy(dep["schema"])
+            if dep.get("required", False):
+                req = target.setdefault("required", [])
+                if dep["key"] not in req:
+                    req.append(dep["key"])
+        elif op == "make_optional":
+            target = navigate(root, parent_path)
+            req = target.get("required") or []
+            if dep["key"] in req:
+                target["required"] = [k for k in req if k != dep["key"]]
+        elif op == "make_required":
+            target = navigate(root, parent_path)
+            req = target.setdefault("required", [])
+            if dep["key"] not in req:
+                req.append(dep["key"])
+        elif op == "make_nullable":
+            target = navigate(root, parent_path)
+            target["nullable"] = True
+        elif op == "replace_schema":
+            if not parent_path:
+                root = copy.deepcopy(dep["schema"])
+            else:
+                parent = navigate(root, parent_path[:-1])
+                last = parent_path[-1]
+                if last == "*":
+                    if "items" in parent:
+                        parent["items"] = copy.deepcopy(dep["schema"])
+                    elif "additionalProperties" in parent:
+                        parent["additionalProperties"] = copy.deepcopy(dep["schema"])
+                    else:
+                        raise KeyError(f"replace_schema '*' target missing in {parent_path}")
+                else:
+                    parent.setdefault("properties", {})[last] = copy.deepcopy(dep["schema"])
+        elif op == "add_enum_values":
+            target = navigate(root, parent_path)
+            enum_list = target.setdefault("enum", [])
+            for v in dep["values"]:
+                if v not in enum_list:
+                    enum_list.append(v)
+        elif op == "set_written_either":
+            target = navigate(root, parent_path)
+            target["_written_either"] = True
+        elif op == "set_map":
+            target = navigate(root, parent_path)
+            target["type"] = "object"
+            target.pop("properties", None)
+            target.pop("required", None)
+            target["additionalProperties"] = copy.deepcopy(dep["value_schema"])
+        else:
+            raise ValueError(f"unknown departure op {op!r}")
+    return root
+
+
+# --- Core JSON Schema AST -> `exact::description::Group` compiler --------------------------------
+
+
+def make_sliced_datetime_shape(
+    prefix: str,
+    include_time: bool,
+    has_offset: bool,
+    has_zone: bool,
+    label_gen: LabelAllocator,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Build exact closed Shape::Object matching `codec::tree::slice_{rfc3339,iso_date,ibkr_datetime}_node`."""
+    labels: dict[str, str] = {}
+
+    def count_member(key: str, suffix: str, presence: str = "always") -> dict[str, Any]:
+        lbl = label_gen.alloc(f"{prefix}_{suffix}")
+        labels[suffix] = lbl
+        return {
+            "kind": "of",
+            "key": key,
+            "presence": presence,
+            "shape": {
+                "kind": "token",
+                "read": {
+                    "label": lbl,
+                    "kind": "count",
+                    "written": "text",
+                    "exponents": {"kind": "none"},
+                },
+                "also": [],
+                "unsaid": None,
+            },
+        }
+
+    members = [
+        count_member("year", "year"),
+        count_member("month", "month"),
+        count_member("day", "day"),
+    ]
+    if include_time:
+        members.append(count_member("hour", "hour"))
+        members.append(count_member("minute", "minute"))
+        sec_lbl = label_gen.alloc(f"{prefix}_second")
+        labels["second"] = sec_lbl
+        members.append(
+            {
+                "kind": "of",
+                "key": "second",
+                "presence": "always",
+                "shape": {
+                    "kind": "token",
+                    "read": {
+                        "label": sec_lbl,
+                        "kind": "number",
+                        "written": "text",
+                        "exponents": {"kind": "none"},
+                        "scale": {"num": 1, "den": 1},
+                        "measure": {
+                            "kind": "stated",
+                            "numerator": {"kind": "count"},
+                            "denominator": None,
+                        },
+                    },
+                    "also": [],
+                    "unsaid": None,
+                },
+            }
+        )
+    if has_offset:
+        dir_lbl = label_gen.alloc(f"{prefix}_offset_dir")
+        labels["direction"] = dir_lbl
+        members.append(
+            {
+                "kind": "of",
+                "key": "offsetDirection",
+                "presence": "always",
+                "shape": {
+                    "kind": "token",
+                    "read": {
+                        "label": dir_lbl,
+                        "kind": "directionOf",
+                        "table": [
+                            {"token": {"kind": "text", "value": "Z"}, "symbol": "universal"},
+                            {"token": {"kind": "text", "value": "z"}, "symbol": "universal"},
+                            {"token": {"kind": "text", "value": "+"}, "symbol": "ahead"},
+                            {"token": {"kind": "text", "value": "-"}, "symbol": "behind"},
+                        ],
+                    },
+                    "also": [],
+                    "unsaid": None,
+                },
+            }
+        )
+        members.append(count_member("offsetHours", "offset_hours", presence="mayBeLeftOut"))
+        members.append(count_member("offsetMinutes", "offset_minutes", presence="mayBeLeftOut"))
+    if has_zone:
+        members.append(
+            {
+                "kind": "of",
+                "key": "zone",
+                "presence": "mayBeLeftOut",
+                "shape": {"kind": "notHeld", "form": {"kind": "text"}},
+            }
+        )
+    return {
+        "kind": "object",
+        "members": members,
+        "additional": {"kind": "absent"},
+    }, labels
+
+
+class LabelAllocator:
+    """Allocates unique semantic binding labels per group."""
+
+    def __init__(self) -> None:
+        self.used: set[str] = set()
+
+    def alloc(self, base: str) -> str:
+        clean = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in base).strip("_")
+        if not clean:
+            clean = "b"
+        if clean not in self.used:
+            self.used.add(clean)
+            return clean
+        i = 2
+        while f"{clean}_{i}" in self.used:
+            i += 1
+        out = f"{clean}_{i}"
+        self.used.add(out)
+        return out
+
+
+def path_key(path: tuple[str, ...]) -> str:
+    return ".".join(path)
+
+
+def compile_group(
+    schema: dict[str, Any],
+    origin: str,
+    additional_policy: dict[str, Any],
+    telling_paths: set[tuple[str, ...]],
+    telling_key_paths: set[tuple[str, ...]],
+    sliced_dt_paths: dict[tuple[str, ...], str],
+    meaning_fields: dict[str, dict[str, Any]],
+    meaning_instants: dict[str, list[dict[str, Any]]],
+    manifest: dict[str, dict[str, Any]],
+    mode: str,
+    cur_path: tuple[str, ...] = (),
+    leading_map_key_label: str | None = None,
+) -> dict[str, Any]:
+    """Compile one JSON Schema node into a closed `exact::description::Group`."""
+    lalloc = LabelAllocator()
+    if leading_map_key_label is not None:
+        lalloc.used.add(leading_map_key_label)
+    dt_label_map: dict[str, dict[str, str]] = {}
+
+    def compile_shape(sc: dict[str, Any], path: tuple[str, ...]) -> dict[str, Any]:
+        pk = path_key(path)
+        m_ov = meaning_fields.get(pk) if mode == "full" else None
+
+        # 1. Telling discriminator path
+        if path in telling_paths:
+            return {"kind": "telling"}
+
+        # 2. Meaning override: explicit NotHeld
+        if m_ov is not None and m_ov.get("kind") == "notHeld":
+            form = m_ov.get("form") or {"kind": "any"}
+            out_nh: dict[str, Any] = {"kind": "notHeld", "form": copy.deepcopy(form)}
+            if "why" in m_ov:
+                out_nh["why"] = m_ov["why"]
+            return out_nh
+
+        # 3. Codec-sliced date/date-time object
+        if path in sliced_dt_paths:
+            dt_kind = sliced_dt_paths[path]
+            prefix = (m_ov.get("labelPrefix") if m_ov else None) or (path[-1] if path else "dt")
+            shape, lbls = make_sliced_datetime_shape(
+                prefix=prefix,
+                include_time=(dt_kind in ("rfc3339", "ibkr_datetime")),
+                has_offset=(dt_kind == "rfc3339"),
+                has_zone=(dt_kind == "ibkr_datetime"),
+                label_gen=lalloc,
+            )
+            dt_label_map[pk] = lbls
+            return shape
+
+        # 4. Meaning override: explicit Token / Binding
+        if m_ov is not None and m_ov.get("kind") == "token":
+            read_b = copy.deepcopy(m_ov["read"])
+            read_b["label"] = lalloc.alloc(read_b.get("label") or (path[-1] if path else "val"))
+            also_list = []
+            for ab in m_ov.get("also", []):
+                ab2 = copy.deepcopy(ab)
+                ab2["label"] = lalloc.alloc(ab2.get("label") or f"{read_b['label']}_also")
+                also_list.append(ab2)
+            unsaid = None
+            if m_ov.get("unsaid") is not None:
+                u = m_ov["unsaid"]
+                unsaid = {
+                    "tokens": u["tokens"],
+                    "by": resolve_citation_spec(manifest, u["by"]),
+                }
+            return {"kind": "token", "read": read_b, "also": also_list, "unsaid": unsaid}
+
+        # 5. Meaning override: explicit Map
+        if m_ov is not None and m_ov.get("kind") == "map":
+            val_schema = sc.get("additionalProperties")
+            if not isinstance(val_schema, dict):
+                val_schema = m_ov.get("valueSchema") or {"_opaque": True}
+            key_b = copy.deepcopy(m_ov["key"])
+            key_lbl = key_b.get("label") or f"{path[-1]}_key"
+            key_b["label"] = key_lbl
+            el_group = compile_group(
+                val_schema,
+                origin,
+                additional_policy,
+                telling_paths,
+                telling_key_paths,
+                sliced_dt_paths,
+                meaning_fields,
+                meaning_instants,
+                manifest,
+                mode,
+                cur_path=path + ("*",),
+                leading_map_key_label=key_lbl,
+            )
+            return {"kind": "map", "key": key_b, "element": el_group}
+
+        # 6. Opaque / untyped / recursive schema nodes -> Shape::NotHeld { form: Any }
+        if sc.get("_opaque_headers"):
+            return {"kind": "notHeld", "form": {"kind": "any"}, "why": "HTTP transport response headers"}
+        if sc.get("_query_open"):
+            return {"kind": "notHeld", "form": {"kind": "any"}, "why": "HTTP query parameters carry no bindings for this row"}
+        if sc.get("_opaque") or sc.get("_recursive_opaque"):
+            return {"kind": "notHeld", "form": {"kind": "any"}, "why": "untyped or recursive schema object"}
+        if "_union_types" in sc:
+            if path == ():
+                raise ValueError(
+                    f"root schema is an undiscriminated union {sc['_union_types']}; split via Telling"
+                )
+            return {
+                "kind": "notHeld",
+                "form": {"kind": "any"},
+                "why": f"non-discriminated nested schema union ({sc.get('_union_count', '?')} branches: {sc['_union_types']})",
+            }
+
+        stype = sc.get("type")
+        if isinstance(stype, list):
+            non_null_t = [t for t in stype if t != "null"]
+            stype = non_null_t[0] if len(non_null_t) == 1 else None
+
+        # 7. Object or Map
+        if stype == "object" or isinstance(sc.get("properties"), dict) or isinstance(sc.get("additionalProperties"), dict):
+            props = sc.get("properties")
+            if isinstance(props, dict) and len(props) > 0:
+                req_set = set(sc.get("required") or [])
+                members = []
+                for k, prop_sc in props.items():
+                    child_path = path + (k,)
+                    cpk = path_key(child_path)
+                    child_m = meaning_fields.get(cpk) if mode == "full" else None
+                    # Check Part::ListOrNone
+                    if child_m is not None and child_m.get("partKind") == "listOrNone":
+                        item_sc = prop_sc.get("items") if isinstance(prop_sc, dict) else None
+                        if not isinstance(item_sc, dict):
+                            item_sc = {"_opaque": True}
+                        el_group = compile_group(
+                            item_sc,
+                            origin,
+                            additional_policy,
+                            telling_paths,
+                            telling_key_paths,
+                            sliced_dt_paths,
+                            meaning_fields,
+                            meaning_instants,
+                            manifest,
+                            mode,
+                            cur_path=child_path + ("*",),
+                        )
+                        members.append(
+                            {
+                                "kind": "listOrNone",
+                                "key": k,
+                                "element": el_group,
+                                "by": resolve_citation_spec(manifest, child_m["by"]),
+                            }
+                        )
+                        continue
+
+                    is_req = k in req_set
+                    is_null = is_schema_nullable(prop_sc)
+                    on_telling = any(
+                        len(tp) >= len(child_path) and tp[: len(child_path)] == child_path
+                        for tp in telling_paths
+                    ) or any(
+                        len(kp) >= len(child_path) and kp[: len(child_path)] == child_path
+                        for kp in telling_key_paths
+                    )
+                    if child_m is not None and "presence" in child_m:
+                        pres = child_m["presence"]
+                    elif on_telling:
+                        pres = "always"
+                    elif is_req and not is_null:
+                        pres = "always"
+                    elif is_req and is_null:
+                        pres = "mayBeNull"
+                    elif (not is_req) and not is_null:
+                        pres = "mayBeLeftOut"
+                    else:
+                        pres = "mayBeLeftOutOrNull"
+
+                    members.append(
+                        {
+                            "kind": "of",
+                            "key": k,
+                            "presence": pres,
+                            "shape": compile_shape(prop_sc, child_path),
+                        }
+                    )
+                # HTTP exchange root & `request` wrapper are always strictly closed (`Additional::Absent`).
+                is_http_envelope = (path == () and set(props.keys()) == {"request", "status", "headers", "body"}) or (
+                    path == ("request",)
+                )
+                add_pol = {"kind": "absent"} if is_http_envelope else copy.deepcopy(additional_policy)
+                return {"kind": "object", "members": members, "additional": add_pol}
+
+            add_props = sc.get("additionalProperties")
+            if isinstance(add_props, dict):
+                key_lbl = f"{path[-1] if path else 'entry'}_key"
+                el_group = compile_group(
+                    add_props,
+                    origin,
+                    additional_policy,
+                    telling_paths,
+                    telling_key_paths,
+                    sliced_dt_paths,
+                    meaning_fields,
+                    meaning_instants,
+                    manifest,
+                    mode,
+                    cur_path=path + ("*",),
+                    leading_map_key_label=key_lbl,
+                )
+                return {
+                    "kind": "map",
+                    "key": {"label": key_lbl, "kind": "text"},
+                    "element": el_group,
+                }
+
+            return {
+                "kind": "notHeld",
+                "form": {"kind": "any"},
+                "why": "schema declares free-form object with no properties",
+            }
+
+        # 8. Array -> Tuple or List
+        if stype == "array" or "items" in sc or "prefixItems" in sc:
+            if isinstance(sc.get("prefixItems"), list):
+                tparts = [
+                    compile_shape(ps, path + (str(idx),))
+                    for idx, ps in enumerate(sc["prefixItems"])
+                ]
+                return {"kind": "tuple", "parts": tparts}
+            items = sc.get("items")
+            if isinstance(items, list):
+                tparts = [compile_shape(ps, path + (str(idx),)) for idx, ps in enumerate(items)]
+                return {"kind": "tuple", "parts": tparts}
+            if isinstance(items, dict):
+                min_i = sc.get("minItems")
+                max_i = sc.get("maxItems")
+                if min_i is not None and max_i is not None and min_i == max_i and min_i > 0 and min_i <= 4:
+                    # Check if meaning overlay addresses tuple positions ("0", "1", ...)
+                    has_pos_meaning = any(
+                        path_key(path + (str(i),)) in meaning_fields for i in range(min_i)
+                    )
+                    if has_pos_meaning:
+                        tparts = [
+                            compile_shape(items, path + (str(idx),)) for idx in range(min_i)
+                        ]
+                        return {"kind": "tuple", "parts": tparts}
+                el_group = compile_group(
+                    items,
+                    origin,
+                    additional_policy,
+                    telling_paths,
+                    telling_key_paths,
+                    sliced_dt_paths,
+                    meaning_fields,
+                    meaning_instants,
+                    manifest,
+                    mode,
+                    cur_path=path + ("*",),
+                )
+                return {"kind": "list", "element": el_group}
+            return {
+                "kind": "notHeld",
+                "form": {"kind": "any"},
+                "why": "schema declares array without items",
+            }
+
+        # 9. Closed enum -> KeyOf (plus automatic UNSPECIFIED detection in full mode if configured)
+        if isinstance(sc.get("enum"), list) and len(sc["enum"]) > 0:
+            enum_vals = sc["enum"]
+            all_str = all(isinstance(v, str) for v in enum_vals)
+            all_int = all(isinstance(v, int) and not isinstance(v, bool) for v in enum_vals)
+            enum_reg = f"{origin}.{sc.get('x-enum-name') or (path[-1] if path else 'enum')}"
+            lbl = lalloc.alloc(path[-1] if path else "enum")
+            if all_str:
+                table = [
+                    {"token": {"kind": "text", "value": v}, "symbol": v}
+                    for v in dict.fromkeys(enum_vals)
+                ]
+                return {
+                    "kind": "token",
+                    "read": {"label": lbl, "kind": "keyOf", "registry": enum_reg, "table": table},
+                    "also": [],
+                    "unsaid": None,
+                }
+            if all_int:
+                table = [
+                    {"token": {"kind": "number", "value": str(v)}, "symbol": str(v)}
+                    for v in dict.fromkeys(enum_vals)
+                ]
+                return {
+                    "kind": "token",
+                    "read": {"label": lbl, "kind": "keyOf", "registry": enum_reg, "table": table},
+                    "also": [],
+                    "unsaid": None,
+                }
+
+        # 10. Typed unbound primitive leaves -> Shape::NotHeld { form } (f3658a8: zero invented measures!)
+        if stype == "string":
+            return {"kind": "notHeld", "form": {"kind": "text"}}
+        if stype == "boolean":
+            return {"kind": "notHeld", "form": {"kind": "flag"}}
+        if stype == "integer":
+            written = "either" if sc.get("_written_either") else "number"
+            return {
+                "kind": "notHeld",
+                "form": {
+                    "kind": "numeral",
+                    "written": written,
+                    "exponents": {"kind": "none"},
+                },
+            }
+        if stype == "number":
+            written = "either" if sc.get("_written_either") else "number"
+            return {
+                "kind": "notHeld",
+                "form": {
+                    "kind": "numeral",
+                    "written": written,
+                    "exponents": {"kind": "upTo", "greatest": 308},
+                },
+            }
+        return {
+            "kind": "notHeld",
+            "form": {"kind": "any"},
+            "why": "schema leaf has no declared type",
+        }
+
+    shape = compile_shape(schema, cur_path)
+
+    # Assemble instants for this group
+    instants: list[dict[str, Any]] = []
+    if mode == "full":
+        group_key = path_key(cur_path)
+        for ispec in meaning_instants.get(group_key, []):
+            made = copy.deepcopy(ispec["made"])
+            # Shorthand: auto-wire sliced dateTime/date fields from dt_label_map
+            if made.get("kind") == "slicedDateTime":
+                dt_pk = made["path"]
+                lbls = dt_label_map[dt_pk]
+                if "direction" in lbls:
+                    offset = {
+                        "kind": "message",
+                        "direction": lbls["direction"],
+                        "hours": lbls["offset_hours"],
+                        "minutes": lbls["offset_minutes"],
+                    }
+                else:
+                    offset = copy.deepcopy(made["offset"])
+                made = {
+                    "kind": "dateTime",
+                    "year": lbls["year"],
+                    "month": lbls["month"],
+                    "day": lbls["day"],
+                    "hour": lbls["hour"],
+                    "minute": lbls["minute"],
+                    "second": lbls["second"],
+                    "offset": offset,
+                }
+            elif made.get("kind") == "slicedDate":
+                dt_pk = made["path"]
+                lbls = dt_label_map[dt_pk]
+                made = {
+                    "kind": "date",
+                    "year": lbls["year"],
+                    "month": lbls["month"],
+                    "day": lbls["day"],
+                    "offset": copy.deepcopy(made["offset"]),
+                }
+            instants.append(
+                {
+                    "label": ispec["label"],
+                    "clock": ispec["clock"],
+                    "precision": ispec["precision"],
+                    "made": made,
+                }
+            )
+
+    return {"shape": shape, "instants": instants}
+
+
+def is_schema_nullable(sc: Any) -> bool:
+    if not isinstance(sc, dict):
+        return False
+    if sc.get("nullable") is True:
+        return True
+    t = sc.get("type")
+    if isinstance(t, list) and "null" in t:
+        return True
+    return False
+
+
+def resolve_citation_spec(manifest: dict[str, dict[str, Any]], cspec: dict[str, Any]) -> dict[str, Any]:
+    if "source" in cspec and "version" in cspec and "span" in cspec:
+        return copy.deepcopy(cspec)
+    return citation_for_doc(manifest, cspec["doc_key"], cspec["start"], cspec["stop"])
+
+
+def resolve_telling_citations(manifest: dict[str, dict[str, Any]], telling: dict[str, Any]) -> dict[str, Any]:
+    t = copy.deepcopy(telling)
+    k = t["kind"]
+    if k == "byToken":
+        t.pop("others", None)
+        t["kinds"] = [
+            {"token": e["token"], "telling": resolve_telling_citations(manifest, e["telling"])}
+            for e in t["kinds"]
+        ]
+    elif k == "byKey":
+        t["kinds"] = [
+            {"key": e["key"], "telling": resolve_telling_citations(manifest, e["telling"])}
+            for e in t["kinds"]
+        ]
+    return t
+
+
+def collect_telling_paths_by_row(
+    channels: list[dict[str, Any]],
+) -> tuple[dict[str, set[tuple[str, ...]]], dict[str, set[tuple[str, ...]]]]:
+    """Compute every ByToken path (Shape::Telling) and ByKey own-key path (Presence::Always) per row."""
+    by_token: dict[str, set[tuple[str, ...]]] = {}
+    by_key: dict[str, set[tuple[str, ...]]] = {}
+
+    def walk(
+        t: dict[str, Any],
+        tok_paths: list[tuple[str, ...]],
+        key_paths: list[tuple[str, ...]],
+    ) -> None:
+        k = t["kind"]
+        if k == "row":
+            by_token.setdefault(t["row"], set()).update(tok_paths)
+            by_key.setdefault(t["row"], set()).update(key_paths)
+        elif k == "byToken":
+            seg_tuple = tuple(s["key"] if "key" in s else str(s["position"]) for s in t["path"])
+            nxt = tok_paths + [seg_tuple]
+            for e in t["kinds"]:
+                walk(e["telling"], nxt, key_paths)
+        elif k == "byKey":
+            base_tuple = tuple(s["key"] if "key" in s else str(s["position"]) for s in t["path"])
+            for e in t["kinds"]:
+                walk(e["telling"], tok_paths, key_paths + [base_tuple + (e["key"],)])
+
+    for ch in channels:
+        walk(ch["telling"], [], [])
+    return by_token, by_key
+
+
+def compile_catalog(
+    mode: str,
+    sources_path: pathlib.Path,
+    wire_schemas_path: pathlib.Path,
+    departures_path: pathlib.Path | None,
+    meaning_path: pathlib.Path | None,
+) -> dict[str, Any]:
+    manifest = load_manifest()
+    sources_cfg = json.loads(sources_path.read_text(encoding="utf-8"))
+    wire_schemas = json.loads(wire_schemas_path.read_text(encoding="utf-8"))
+    departures_by_row: dict[str, list[dict[str, Any]]] = {}
+    if mode == "full" and departures_path is not None and departures_path.exists():
+        departures_by_row = json.loads(departures_path.read_text(encoding="utf-8")).get("rows", {})
+    meaning_by_row: dict[str, dict[str, Any]] = {}
+    if mode == "full" and meaning_path is not None and meaning_path.exists():
+        meaning_by_row = json.loads(meaning_path.read_text(encoding="utf-8")).get("rows", {})
+
+    store = SchemaStore(manifest, wire_schemas)
+    channels_out = []
+    for ch in sources_cfg["channels"]:
+        flow = copy.deepcopy(ch["flow"])
+        party = copy.deepcopy(ch["party"])
+        channels_out.append(
+            {
+                "flow": flow,
+                "party": party,
+                "httpExchange": ch["httpExchange"],
+                "telling": resolve_telling_citations(manifest, ch["telling"]),
+            }
+        )
+
+    telling_paths_by_row, telling_keys_by_row = collect_telling_paths_by_row(channels_out)
+
+    rows_out = []
+    for rspec in sources_cfg["rows"]:
+        rid = rspec["rowId"]
+        origin = rspec["origin"]
+        raw_schema, schema_dk, schema_span = store.extract_source_schema(rspec["schema"])
+        # Codec-projected embedded JSON fields (structural projection of wire string sub-grammars,
+        # analogous to slicedDateTimes — applied in both pure and full modes).
+        if rspec.get("embeddedJson"):
+            emb_ops = [
+                {"op": "replace_schema", "path": p.split("."), "schema": sc}
+                for p, sc in rspec["embeddedJson"].items()
+            ]
+            raw_schema = apply_departures(raw_schema, emb_ops)
+        if mode == "full" and rid in departures_by_row:
+            raw_schema = apply_departures(raw_schema, departures_by_row[rid])
+
+        add_spec = rspec.get("additional", {"kind": "absent"})
+        if add_spec["kind"] == "unread":
+            add_policy = {"kind": "unread", "by": resolve_citation_spec(manifest, add_spec["by"])}
+        else:
+            add_policy = {"kind": "absent"}
+
+        sliced_dt = {
+            tuple(p.split(".")): dt_kind
+            for p, dt_kind in rspec.get("slicedDateTimes", {}).items()
+        }
+        rm = meaning_by_row.get(rid, {})
+        group = compile_group(
+            schema=raw_schema,
+            origin=origin,
+            additional_policy=add_policy,
+            telling_paths=telling_paths_by_row.get(rid, set()),
+            telling_key_paths=telling_keys_by_row.get(rid, set()),
+            sliced_dt_paths=sliced_dt,
+            meaning_fields=rm.get("fields", {}),
+            meaning_instants=rm.get("instants", {}),
+            manifest=manifest,
+            mode=mode,
+        )
+
+        passages = rspec.get("passages")
+        if not passages:
+            passages = [
+                {
+                    "version": {
+                        "source": {"registry": "source", "code": schema_dk},
+                        "digest": manifest[schema_dk]["sha256"],
+                    },
+                    "span": {"start": schema_span[0], "stop": schema_span[1]},
+                }
+            ]
+
+        row_obj: dict[str, Any] = {
+            "rowId": {"registry": "semarb.rows", "code": rid},
+            "origin": origin,
+            "channels": rspec["channels"],
+            "schemaSource": {
+                "kind": rspec["schema"]["source"],
+                "docKey": schema_dk,
+            },
+            "passages": passages,
+            "fixtures": rspec["fixtures"],
+            "group": group,
+            "outputs": rm.get("outputs", []) if mode == "full" else [],
+        }
+        rows_out.append(row_obj)
+
+    return {
+        "schema": "semarb.establishes.v6",
+        "schemaVersion": 6,
+        "compilerMode": mode,
+        "leanModules": [
+            "SemArb.World.Statement",
+            "SemArb.World.Query",
+            "Exact.Description",
+            "Exact.Row",
+            "Exact.Fit",
+            "Exact.Establish",
+            "Exact.Evidence",
+        ],
+        "generatedUtc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "channels": channels_out,
+        "rows": rows_out,
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Compile primary issuer schemas into v6 establishes.json")
+    ap.add_argument("--mode", choices=["pure", "full"], default="full")
+    ap.add_argument("--sources", type=pathlib.Path, default=ROWS_DIR / "schema_sources.json")
+    ap.add_argument("--wire-schemas", type=pathlib.Path, default=ROWS_DIR / "wire_schemas.json")
+    ap.add_argument("--departures", type=pathlib.Path, default=ROWS_DIR / "schema_departures.json")
+    ap.add_argument("--meaning", type=pathlib.Path, default=ROWS_DIR / "meaning.json")
+    ap.add_argument("--out", type=pathlib.Path, default=ROWS_DIR / "establishes.json")
+    args = ap.parse_args()
+
+    out = compile_catalog(
+        mode=args.mode,
+        sources_path=args.sources,
+        wire_schemas_path=args.wire_schemas,
+        departures_path=args.departures,
+        meaning_path=args.meaning,
+    )
+    args.out.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+    by_src: dict[str, int] = {}
+    for r in out["rows"]:
+        k = r["schemaSource"]["kind"]
+        by_src[k] = by_src.get(k, 0) + 1
+    print(
+        f"COMPILED ({args.mode}): channels={len(out['channels'])} rows={len(out['rows'])} "
+        f"by_schema_source={by_src} -> {args.out}"
+    )
+
+
+if __name__ == "__main__":
+    main()

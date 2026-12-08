@@ -1,21 +1,22 @@
 {
+  "captured_utc": "2026-12-07T22:01:50Z",
+  "channel": "kalshi/trade-api/ws/v2",
+  "coordinate_basis": "Live Kalshi-relayed Pyth value JSON update (reportive force derived from origin=kalshi != publisher=pyth)",
+  "encoding": "json",
   "fixture_id": "kalshi/catalog/ws_pyth_value",
   "origin": "kalshi",
-  "channel": "kalshi/trade-api/ws/v2",
-  "encoding": "json",
-  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "docs.kalshi.com/websockets/pyth-value.md (archived primary AsyncAPI example)",
-  "coordinate_basis": "Kalshi-relayed Pyth value update (reportive force derived from origin=kalshi != publisher=pyth)",
   "payload": {
-    "type": "pyth_value",
-    "sending_ts_ms": 1669149841234,
-    "sid": 1,
-    "seq": 42,
     "msg": {
-      "underlying_ticker": "Commodities.Index.PYTHOIL/USD",
-      "value_usd": "82.12345000",
-      "source_ts_ms": 1710000000100,
-      "received_at": 1710000000123
-    }
-  }
+      "received_at": 1796680910361,
+      "source_ts_ms": 1796680910000,
+      "underlying_ticker": "Commodities.Index.BRENT/USD",
+      "value_usd": "89.37992000"
+    },
+    "sending_ts_ms": 1796680910364,
+    "seq": 1,
+    "sid": 1,
+    "type": "pyth_value"
+  },
+  "payload_sha256": "92da19fd9f09ead105de69b734bc144ded2c625934688224f452cfb93e3d1e25",
+  "source_ref": "wss://api.elections.kalshi.com/trade-api/ws/v2"
 }

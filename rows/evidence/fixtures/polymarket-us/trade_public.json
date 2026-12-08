@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T01:58:40.252358+00:00",
-  "channel": "ws/markets:trades",
+  "channel": "polymarket-us/v1/ws/markets",
   "coordinate_basis": "Public trade print on ws/markets:trades (price USD/contract, quantity in contracts)",
   "encoding": "json",
   "fixture_id": "polymarket-us/trade_public",

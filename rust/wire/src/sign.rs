@@ -12,9 +12,6 @@
 //!   `Authorization: Bearer <jwt>` for REST and redacted JSON-injectable JWTs for authenticated WS.
 //! - **[`ApiKeyHeaderSigner`] & [`user_agent_header`]**: Redacted static API-key / Bearer headers
 //!   and explicit plain `User-Agent` headers for external primary sources (e.g. SEC EDGAR, NOAA/NWS, FRED).
-//!
-//! Thin compatibility aliases (`KalshiSigner`, `PolymarketUsSigner`, `CoinbaseCdpSigner`) delegate
-//! directly to these orthogonal signers for existing callers until Wave 2 finishes migration.
 
 use std::fmt;
 
@@ -329,114 +326,6 @@ pub fn user_agent_header(value: impl Into<String>) -> Header {
     Header::plain("User-Agent", value)
 }
 
-/// Compatibility wrapper over [`TimestampMethodPathSigner`] for Polymarket US `X-PM-*` headers.
-pub struct PolymarketUsSigner {
-    inner: TimestampMethodPathSigner,
-    pub_bytes: Vec<u8>,
-}
-
-impl fmt::Debug for PolymarketUsSigner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PolymarketUsSigner")
-            .field("inner", &self.inner)
-            .finish()
-    }
-}
-
-impl PolymarketUsSigner {
-    pub fn new(
-        key_id: impl Into<String>,
-        secret_key: &str,
-        credential_version: impl Into<String>,
-    ) -> Result<Self, SignError> {
-        let inner = TimestampMethodPathSigner::new(key_id, secret_key, credential_version)?;
-        let pub_bytes = inner.public_key_bytes()?;
-        Ok(Self { inner, pub_bytes })
-    }
-
-    /// Public key bytes (for verification tests).
-    pub fn public_key_bytes(&self) -> &[u8] {
-        &self.pub_bytes
-    }
-
-    /// Build authorized `X-PM-*` headers for `"{timestamp_ms}{METHOD}{clean_path}"`.
-    pub fn sign_headers(&self, method: &str, path: &str, timestamp_ms: u64) -> Vec<Header> {
-        self.inner
-            .sign_custom_headers(
-                "X-PM-Access-Key",
-                "X-PM-Timestamp",
-                "X-PM-Signature",
-                "PMUS",
-                method,
-                path,
-                timestamp_ms,
-            )
-            .expect("ed25519 signing is infallible")
-    }
-}
-
-/// Compatibility wrapper over [`TimestampMethodPathSigner`] for Kalshi `KALSHI-ACCESS-*` headers.
-#[derive(Debug)]
-pub struct KalshiSigner {
-    inner: TimestampMethodPathSigner,
-}
-
-impl KalshiSigner {
-    pub fn new(
-        key_id: impl Into<String>,
-        private_key_text: &str,
-        credential_version: impl Into<String>,
-    ) -> Result<Self, SignError> {
-        Ok(Self {
-            inner: TimestampMethodPathSigner::new(key_id, private_key_text, credential_version)?,
-        })
-    }
-
-    pub fn public_key_bytes(&self) -> Result<Vec<u8>, SignError> {
-        self.inner.public_key_bytes()
-    }
-
-    /// Build authorized `KALSHI-ACCESS-*` headers for `"{timestamp_ms}{METHOD}{clean_path}"`.
-    pub fn sign_headers(
-        &self,
-        method: &str,
-        path: &str,
-        timestamp_ms: u64,
-    ) -> Result<Vec<Header>, SignError> {
-        self.inner.sign_custom_headers(
-            "KALSHI-ACCESS-KEY",
-            "KALSHI-ACCESS-TIMESTAMP",
-            "KALSHI-ACCESS-SIGNATURE",
-            "KALSHI",
-            method,
-            path,
-            timestamp_ms,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn sign_custom_headers(
-        &self,
-        key_header: &str,
-        timestamp_header: &str,
-        signature_header: &str,
-        scheme_prefix: &str,
-        method: &str,
-        path: &str,
-        timestamp_ms: u64,
-    ) -> Result<Vec<Header>, SignError> {
-        self.inner.sign_custom_headers(
-            key_header,
-            timestamp_header,
-            signature_header,
-            scheme_prefix,
-            method,
-            path,
-            timestamp_ms,
-        )
-    }
-}
-
 enum JwtKey {
     Ed25519(Ed25519KeyPair),
     Es256(EcdsaKeyPair),
@@ -449,9 +338,6 @@ pub struct JwtBearerSigner {
     key: JwtKey,
     rng: SystemRandom,
 }
-
-/// Compatibility alias preserving existing `CoinbaseCdpSigner` imports until Wave 2 migration.
-pub type CoinbaseCdpSigner = JwtBearerSigner;
 
 impl fmt::Debug for JwtBearerSigner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -681,14 +567,24 @@ mod tests {
     }
 
     #[test]
-    fn pmus_ed25519_signer_verifies_and_redacts() {
+    fn ed25519_timestamp_method_path_signer_verifies_and_redacts() {
         let seed = [0x42u8; 32];
         let b64_seed = base64::engine::general_purpose::STANDARD.encode(seed);
-        let signer =
-            PolymarketUsSigner::new("pm-key-secret-id", &b64_seed, "pmus-v1").expect("pmus signer");
+        let signer = TimestampMethodPathSigner::new("pm-key-secret-id", &b64_seed, "pmus-v1")
+            .expect("ed25519 signer");
         assert!(!format!("{signer:?}").contains("pm-key-secret-id"));
 
-        let hdrs = signer.sign_headers("GET", "/v1/ws/markets?foo=bar", 1_796_620_000_123);
+        let hdrs = signer
+            .sign_custom_headers(
+                "X-PM-Access-Key",
+                "X-PM-Timestamp",
+                "X-PM-Signature",
+                "PMUS",
+                "GET",
+                "/v1/ws/markets?foo=bar",
+                1_796_620_000_123,
+            )
+            .expect("sign");
         assert_eq!(hdrs.len(), 3);
         assert_eq!(hdrs[0].name, "X-PM-Access-Key");
         assert!(matches!(hdrs[0].value, HeaderValue::Secret(_)));
@@ -699,22 +595,32 @@ mod tests {
         let sig_bytes = base64::engine::general_purpose::STANDARD
             .decode(hdrs[2].wire_value().as_bytes())
             .expect("sig b64");
-        let pubkey = UnparsedPublicKey::new(&ED25519, signer.public_key_bytes());
+        let pub_bytes = signer.public_key_bytes().expect("public key");
+        let pubkey = UnparsedPublicKey::new(&ED25519, &pub_bytes);
         pubkey
             .verify(b"1796620000123GET/v1/ws/markets", &sig_bytes)
-            .expect("valid PMUS Ed25519 signature");
+            .expect("valid Ed25519 signature");
     }
 
     #[test]
-    fn kalshi_rsa_pss_signer_verifies_and_redacts() {
+    fn rsa_pss_timestamp_method_path_signer_verifies_and_redacts() {
         let rsa_kp = RsaKeyPair::generate(KeySize::Rsa2048).expect("gen rsa2048");
         let pkcs8: Pkcs8V1Der<'_> = rsa_kp.as_der().expect("rsa pkcs8");
         let pem = to_pem("PRIVATE KEY", pkcs8.as_ref());
-        let signer = KalshiSigner::new("kalshi-key-secret", &pem, "kalshi-v1").expect("kalshi");
+        let signer = TimestampMethodPathSigner::new("kalshi-key-secret", &pem, "kalshi-v1")
+            .expect("rsa signer");
         assert!(!format!("{signer:?}").contains("kalshi-key-secret"));
 
         let hdrs = signer
-            .sign_headers("GET", "/trade-api/ws/v2?ignored=1", 1_796_620_000_456)
+            .sign_custom_headers(
+                "KALSHI-ACCESS-KEY",
+                "KALSHI-ACCESS-TIMESTAMP",
+                "KALSHI-ACCESS-SIGNATURE",
+                "KALSHI",
+                "GET",
+                "/trade-api/ws/v2?ignored=1",
+                1_796_620_000_456,
+            )
             .expect("sign");
         assert_eq!(hdrs[0].name, "KALSHI-ACCESS-KEY");
         assert!(!hdrs[0].tape_value().contains("kalshi-key-secret"));
@@ -727,17 +633,17 @@ mod tests {
         let pubkey = UnparsedPublicKey::new(&RSA_PSS_2048_8192_SHA256, &pub_der);
         pubkey
             .verify(b"1796620000456GET/trade-api/ws/v2", &sig_bytes)
-            .expect("valid Kalshi RSA-PSS-SHA256 signature");
+            .expect("valid RSA-PSS-SHA256 signature");
     }
 
     #[test]
-    fn coinbase_cdp_es256_and_eddsa_signers_verify_and_redact() {
+    fn es256_and_eddsa_jwt_bearer_signers_verify_and_redact() {
         // 1. ES256 P-256
         let ec_doc =
             EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
                 .expect("gen p256");
         let ec_pem = to_pem("PRIVATE KEY", ec_doc.as_ref());
-        let ec_signer = CoinbaseCdpSigner::new(
+        let ec_signer = JwtBearerSigner::new(
             "organizations/org/apiKeys/secret-kid",
             &ec_pem,
             "cdp-es256-v1",
@@ -773,7 +679,7 @@ mod tests {
         let seed = [0x99u8; 32];
         let b64_seed = base64::engine::general_purpose::STANDARD.encode(seed);
         let ed_signer =
-            CoinbaseCdpSigner::new("organizations/org/apiKeys/ed-kid", &b64_seed, "cdp-ed-v1")
+            JwtBearerSigner::new("organizations/org/apiKeys/ed-kid", &b64_seed, "cdp-ed-v1")
                 .expect("cdp ed");
         let (wire_json, tape_json) = ed_signer
             .build_ws_subscribe_with_redaction("user", &["BTC-USD"], 1_796_620_000, 120)

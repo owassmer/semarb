@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T01:20:21.088376+00:00",
-  "channel": "ws/v2:multivariate_market_lifecycle",
+  "channel": "kalshi/trade-api/ws/v2",
   "coordinate_basis": "Multivariate market close schedule revision",
   "encoding": "json",
   "fixture_id": "kalshi/mve_lifecycle_close_date_updated",

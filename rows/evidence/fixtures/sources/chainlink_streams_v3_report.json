@@ -1,20 +1,32 @@
 {
-  "fixture_id": "sources/chainlink_streams_v3_report",
-  "origin": "chainlink",
-  "channel": "chainlink/streams",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "docs.chain.link/data-streams/reference/report-schema-v3 (archived primary V3 report schema)",
+  "channel": "chainlink/streams/v3/reports",
   "coordinate_basis": "Chainlink Data Streams V3 verified quote report (price, bid, ask, observationsTimestamp)",
+  "encoding": "json",
+  "fixture_id": "sources/chainlink_streams_v3_report",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/api/v1/reports?feedID=0x00037da06d56d083fe599397a4769a042d63aa73dc4ef57709d31e9971a5b439"
+  },
+  "origin": "chainlink",
   "payload": {
-    "feedId": "0x00037da06d56d083fe599397a4769a042d63aa73dc4ef57709d31e9971a5b439",
-    "validFromTimestamp": 1796662800,
-    "observationsTimestamp": 1796662801,
-    "nativeFee": "100000000000000",
-    "linkFee": "5000000000000000",
-    "expiresAt": 1796749201,
-    "price": "3788640000000000000000",
+    "ask": "3788780000000000000000",
     "bid": "3788500000000000000000",
-    "ask": "3788780000000000000000"
-  }
+    "expiresAt": 1796749201,
+    "feedId": "0x00037da06d56d083fe599397a4769a042d63aa73dc4ef57709d31e9971a5b439",
+    "linkFee": "5000000000000000",
+    "nativeFee": "100000000000000",
+    "observationsTimestamp": 1796662801,
+    "price": "3788640000000000000000",
+    "validFromTimestamp": 1796662800
+  },
+  "payload_sha256": "ef2902dd179b5f36663b616d5db277fbd4db1a0b4d66237612331dc8284e6740",
+  "source_ref": "docs.chain.link/data-streams/reference/report-schema-v3 (archived primary V3 report schema)"
 }

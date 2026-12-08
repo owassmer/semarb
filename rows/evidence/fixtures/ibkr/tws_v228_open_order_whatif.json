@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T03:22:53.395481+00:00",
-  "channel": "tws:whatif",
+  "channel": "ibkr/tws-api",
   "coordinate_basis": "Live Paper DUR416015 whatIfOrder balance transition (canonical msgId=5)",
   "decoded_wire_fields": {
     "canonicalMsgId": 5,

@@ -1,15 +1,27 @@
 {
-  "fixture_id": "polymarket-us/account/rest_portfolio_positions",
-  "origin": "polymarket-us",
-  "channel": "polymarket-us/v1/rest",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "GET https://api.polymarket.us/v1/portfolio/positions (live read-only capture)",
+  "channel": "pmus/v1/portfolio/positions",
   "coordinate_basis": "Live PMUS portfolio positions read-back with nextCursor and eof",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/account/rest_portfolio_positions",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/v1/portfolio/positions"
+  },
+  "origin": "polymarket-us",
   "payload": {
-    "positions": {},
-    "nextCursor": "",
+    "availablePositions": [],
     "eof": true,
-    "availablePositions": []
-  }
+    "nextCursor": "",
+    "positions": {}
+  },
+  "payload_sha256": "abf4cf559acdb984dc80a46d9bbdf024b7e160976ce9af1393120908a29d94d6",
+  "source_ref": "GET https://api.polymarket.us/v1/portfolio/positions (live read-only capture)"
 }

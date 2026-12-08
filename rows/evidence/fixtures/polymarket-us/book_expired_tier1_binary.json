@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T02:02:55.416044+00:00",
-  "channel": "ws/markets:leg-books",
+  "channel": "polymarket-us/v1/ws/markets",
   "coordinate_basis": "Expired market book carrying EVENT_TIER_1 endpoint settlement price",
   "encoding": "json",
   "fixture_id": "polymarket-us/book_expired_tier1_binary",

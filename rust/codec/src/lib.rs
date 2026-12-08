@@ -34,6 +34,7 @@ pub mod kalshi_ws_v2;
 pub mod pmus_rest_retail;
 pub mod pmus_ws_retail;
 pub mod primary_sources;
+pub mod rows_description;
 pub mod tree;
 
 use std::fmt;
@@ -304,11 +305,117 @@ pub fn project_wire_node(encoding: &str, bytes: &[u8]) -> Result<exact::tree::No
     }
 }
 
+/// Return the base grammar channel before any canonical `;name=value` parameters.
+pub fn channel_base(channel: &str) -> &str {
+    match channel.split_once(';') {
+        Some((base, _)) => base,
+        None => channel,
+    }
+}
+
+/// Strictly parse canonical `;name=value` parameters carried on a channel name
+/// (e.g., `kalshi/trade-api/ws/v2;use_yes_price=true;key=<id>`).
+///
+/// Refuses empty bases, empty names or values, segments lacking `=`, whitespace, or duplicate
+/// parameter names.
+pub fn channel_params(channel: &str) -> Result<Vec<(&str, &str)>, Refusal> {
+    let mut parts = channel.split(';');
+    let Some(base) = parts.next() else {
+        return Err(Refusal::BadFraming {
+            part: "channel_name",
+            detail: "empty channel".to_owned(),
+        });
+    };
+    if base.is_empty() || base.bytes().any(|b| b.is_ascii_whitespace() || b == b'=') {
+        return Err(Refusal::BadFraming {
+            part: "channel_name",
+            detail: format!("invalid channel base {base:?}"),
+        });
+    }
+    let mut out: Vec<(&str, &str)> = Vec::new();
+    for seg in parts {
+        let Some((name, value)) = seg.split_once('=') else {
+            return Err(Refusal::BadFraming {
+                part: "channel_param",
+                detail: format!("channel parameter segment {seg:?} missing '='"),
+            });
+        };
+        if name.is_empty()
+            || value.is_empty()
+            || name.bytes().any(|b| b.is_ascii_whitespace() || b == b'=')
+            || value.bytes().any(|b| b.is_ascii_whitespace() || b == b'=')
+        {
+            return Err(Refusal::BadFraming {
+                part: "channel_param",
+                detail: format!("invalid channel parameter {seg:?}"),
+            });
+        }
+        if out.iter().any(|(existing, _)| *existing == name) {
+            return Err(Refusal::BadFraming {
+                part: "channel_param",
+                detail: format!("duplicate channel parameter {name:?}"),
+            });
+        }
+        out.push((name, value));
+    }
+    Ok(out)
+}
+
+/// Build canonical channel bytes (`base` followed by `;name=value` in the grammar's declared order).
+pub fn canonical_channel(base: &str, params: &[(&str, &str)]) -> Result<String, Refusal> {
+    if base.is_empty()
+        || base
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b == b';' || b == b'=')
+    {
+        return Err(Refusal::BadFraming {
+            part: "channel_name",
+            detail: format!("invalid base channel {base:?}"),
+        });
+    }
+    let mut out = base.to_owned();
+    let mut seen: Vec<&str> = Vec::with_capacity(params.len());
+    for &(name, value) in params {
+        if name.is_empty()
+            || value.is_empty()
+            || name
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b == b';' || b == b'=')
+            || value
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b == b';' || b == b'=')
+        {
+            return Err(Refusal::BadFraming {
+                part: "channel_param",
+                detail: format!("invalid canonical channel param ({name:?}, {value:?})"),
+            });
+        }
+        if seen.contains(&name) {
+            return Err(Refusal::BadFraming {
+                part: "channel_param",
+                detail: format!("duplicate canonical channel param {name:?}"),
+            });
+        }
+        seen.push(name);
+        out.push(';');
+        out.push_str(name);
+        out.push('=');
+        out.push_str(value);
+    }
+    Ok(out)
+}
+
 /// Project one raw wire frame directly into a whole [`exact::tree::Node`] using its origin grammar
 /// channel (`Opened.channel`), applying that grammar's own date-time token slicing (§3.3 & §9), or
 /// return [`Refusal`] when the frame is not of that channel's grammar.
+///
+/// Accepts canonical meaning-bearing channel parameters (`;use_yes_price=true`, `;key=<id>`) and
+/// one-channel-per-endpoint REST channel identifiers (`kalshi/trade-api/v2/...`, `pmus/v1/...`,
+/// `coinbase/api/v3/...`, etc.).
 pub fn project_channel_node(channel: &str, bytes: &[u8]) -> Result<exact::tree::Node, Refusal> {
-    match channel {
+    let _ = channel_params(channel)?;
+    let base = channel_base(channel);
+    match base {
         kalshi_ws_v2::GRAMMAR => kalshi_ws_v2::project_node(bytes),
         kalshi_ws_sbe_v1::GRAMMAR => kalshi_ws_sbe_v1::project_node(bytes),
         kalshi_rest_v2::GRAMMAR => kalshi_rest_v2::project_node(bytes),
@@ -334,6 +441,21 @@ pub fn project_channel_node(channel: &str, bytes: &[u8]) -> Result<exact::tree::
         }
         primary_sources::GRAMMAR_HTTP_DOCUMENT => {
             Ok(primary_sources::project_opaque_bytes_node(bytes))
+        }
+        other if other.starts_with("kalshi/trade-api/v2/") => kalshi_rest_v2::project_node(bytes),
+        other if other.starts_with("pmus/v1/") => pmus_rest_retail::project_node(bytes),
+        other if other.starts_with("coinbase/api/v3/") => coinbase_rest_v3::project_node(bytes),
+        other if other.starts_with("forecastex/public-s3/") => {
+            catalog_sources::project_forecastex_node(bytes)
+        }
+        other if other.starts_with("nws/api/") => primary_sources::project_nws_node(bytes),
+        other
+            if other.starts_with("sec/edgar/")
+                || other.starts_with("bls/api_v2/")
+                || other.starts_with("pyth/hermes/")
+                || other.starts_with("chainlink/streams/") =>
+        {
+            primary_sources::project_json_source_node(bytes)
         }
         other => Err(Refusal::UnknownVariant {
             field: "channel_grammar",

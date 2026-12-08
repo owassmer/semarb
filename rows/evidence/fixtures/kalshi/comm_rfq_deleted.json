@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T03:20:40.053537+00:00",
-  "channel": "ws/v2:communications",
+  "channel": "kalshi/trade-api/ws/v2",
   "coordinate_basis": "Kalshi RFQ deletion/cancellation event on communications channel",
   "encoding": "json",
   "fixture_id": "kalshi/comm_rfq_deleted",

@@ -1,0 +1,333 @@
+<!-- HTML header for doxygen 1.8.4-->
+<!DOCTYPE html
+    PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+    <meta http-equiv="Content-Type" content="text/xhtml;charset=UTF-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=9" />
+    <meta name="generator" content="Doxygen 1.8.4" />
+    <title>TWS API v9.72+: Execution Class Reference</title>
+    <script type="text/javascript" src="jquery.js"></script>
+    <script type="text/javascript" src="dynsections.js"></script>
+    <link href="https://www.interactivebrokers.com/favicon.ico" rel="shortcut icon">
+    <script>
+        $(document).ready(function () {
+            var picked = getCookie("picked");
+            if (picked != "") {
+                if (!$(this).hasClass("active")) {
+                    var tabNum = $(this).index();
+                    var nthChild = picked;
+                    $("ul#tabs li.active").removeClass("active");
+                    $(this).addClass("active");
+                    $("ul#tab li.active").removeClass("active");
+                    $("ul#tab li:nth-child(" + nthChild + ")").addClass("active");
+                    $("ul#tabs li:nth-child(" + nthChild + ")").addClass("active");
+                    setCookie("picked", nthChild, 1);
+                }
+            }
+            $("ul#tabs li").click(function (e) {
+                if (!$(this).hasClass("active")) {
+                    var tabNum = $(this).index();
+                    var nthChild = tabNum + 1;
+                    $("ul#tabs li.active").removeClass("active");
+                    $(this).addClass("active");
+                    $("ul#tab li.active").removeClass("active");
+                    $("ul#tab li:nth-child(" + nthChild + ")").addClass("active");
+                    setCookie("picked", nthChild, 1);
+                }
+            });
+        });
+        function setCookie(cname, cvalue, exdays) {
+            var d = new Date();
+            d.setTime(d.getTime() + (exdays * 24 * 60 * 60 * 1000));
+            var expires = "expires=" + d.toUTCString();
+            document.cookie = cname + "=" + cvalue + "; " + expires;
+        }
+        function getCookie(cname) {
+            var name = cname + "=";
+            var ca = document.cookie.split(';');
+            for (var i = 0; i < ca.length; i++) {
+                var c = ca[i];
+                while (c.charAt(0) == ' ') c = c.substring(1);
+                if (c.indexOf(name) == 0) return c.substring(name.length, c.length);
+            }
+            return "";
+        }
+        function checkCookie() {
+            var picked = getCookie("picked");
+            if (picked != "") {
+                alert("Welcome again " + picked);
+            } else {
+                //username = prompt("Please enter your name:", "");
+                if (picked != "" && picked != null) {
+                    setCookie("picked", 1, 365);
+                }
+            }
+        }
+    </script>
+    <link href="navtree.css" rel="stylesheet" type="text/css"/>
+<script type="text/javascript" src="resize.js"></script>
+<script type="text/javascript" src="navtree.js"></script>
+<script type="text/javascript">
+  $(document).ready(initResizable);
+  $(window).load(resizeHeight);
+</script>
+    <link href="doxygen.css" rel="stylesheet" type="text/css" />
+    <link href="ib_theme.css" rel="stylesheet" type="text/css"/>
+</head>
+<body>
+    <div id="top"><!-- do not remove this div, it is closed by doxygen! -->
+        <div id="titlearea" style="background-color:black;">
+            <table cellspacing="0" cellpadding="0">
+                <tbody>
+                    <tr>
+                        <td id="projectlogo"><img alt="Logo" src="nav_iblogo.png" /></a></td>
+                        <td style="padding: 0 0 0 1em;">
+                            <ul id="tabs">
+                                <li class="active">C#</li>
+                                <li>Java</li>
+                                <li>VB</li>
+                                <li>C++</li>
+                                <li>Python</li>
+                            </ul>
+                        </td>
+                        <!--BEGIN SS360 SEARCH-->
+                        <td>
+                            <div id="site-search-360" align="right" style="padding-left: 1em;">
+                                <input id="searchBox" type="search" placeholder="Search..." />
+                                <input id="ss360SearchButton" type="submit" />
+                            </div>
+                        </td>
+                        <!--END SS360 SEARCH-->
+                        <div id="contact-us" align="right">
+                            <td><a href="https://www.interactivebrokers.com/en/index.php?f=customerService&p=email"
+                                    style="color:#C7C7C7;font-weight:bold;padding: 0 0 0 1em;">Contact us
+                                </a>
+                            </td>
+                        </div>
+                        <td>
+                            <div id="Banner"
+                                style="background-color:#ffc107; margin-inline: 1rem; padding-inline: 1rem; ">
+                                <p style="color: black; font-size: 14px;">This documentation is now deprecated. Please
+                                    switch to the <a href="https://ibkrcampus.com/ibkr-api-page/trader-workstation-api/" style="font-weight: bold;"
+                                        target="_blank">IBKR Campus</a> for up-to-date information regarding IBKR's API
+                                    solutions.</p>
+                            </div>
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+        <!-- end header part -->
+<!-- Generated by Doxygen 1.8.4 -->
+</div><!-- top -->
+<div id="side-nav" class="ui-resizable side-nav-resizable">
+  <div id="nav-tree">
+    <div id="nav-tree-contents">
+      <div id="nav-sync" class="sync"></div>
+    </div>
+  </div>
+  <div id="splitbar" style="-moz-user-select:none;" 
+       class="ui-resizable-handle">
+  </div>
+</div>
+<script type="text/javascript">
+$(document).ready(function(){initNavTree('classIBApi_1_1Execution.html','');});
+</script>
+<div id="doc-content">
+<div class="header">
+  <div class="summary">
+<a href="#pub-methods">Public Member Functions</a> &#124;
+<a href="#properties">Properties</a> &#124;
+<a href="classIBApi_1_1Execution-members.html">List of all members</a>  </div>
+  <div class="headertitle">
+<div class="title">Execution Class Reference</div>  </div>
+</div><!--header-->
+<div class="contents">
+
+<p>Class describing an order's execution.  
+ <a href="classIBApi_1_1Execution.html#details">More...</a></p>
+<table class="memberdecls">
+<tr class="heading"><td colspan="2"><h2 class="groupheader"><a name="pub-methods"></a>
+Public Member Functions</h2></td></tr>
+<tr class="memitem:ac759e6d001d6f32cc1b30925c36b2541"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="ac759e6d001d6f32cc1b30925c36b2541"></a>
+&#160;</td><td class="memItemRight" valign="bottom"><b>Execution</b> (int orderId, int clientId, string execId, string time, string acctNumber, string exchange, string side, decimal shares, double price, int permId, int liquidation, decimal cumQty, double avgPrice, string orderRef, string evRule, double evMultiplier, string modelCode, <a class="el" href="classIBApi_1_1Liquidity.html">Liquidity</a> lastLiquidity, bool pendingPriceRevision)</td></tr>
+<tr class="separator:ac759e6d001d6f32cc1b30925c36b2541"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a747f280ae04d2b5a40ab04a319e12bf8"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a747f280ae04d2b5a40ab04a319e12bf8"></a>
+override bool&#160;</td><td class="memItemRight" valign="bottom"><b>Equals</b> (object p_other)</td></tr>
+<tr class="separator:a747f280ae04d2b5a40ab04a319e12bf8"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a77e1afa2b6dee1ed3640da81d7407b42"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a77e1afa2b6dee1ed3640da81d7407b42"></a>
+override int&#160;</td><td class="memItemRight" valign="bottom"><b>GetHashCode</b> ()</td></tr>
+<tr class="separator:a77e1afa2b6dee1ed3640da81d7407b42"><td class="memSeparator" colspan="2">&#160;</td></tr>
+</table><table class="memberdecls">
+<tr class="heading"><td colspan="2"><h2 class="groupheader"><a name="properties"></a>
+Properties</h2></td></tr>
+<tr class="memitem:ac2926db25ae147030a1cf519c07d86a6"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="ac2926db25ae147030a1cf519c07d86a6"></a>
+int&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#ac2926db25ae147030a1cf519c07d86a6">OrderId</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:ac2926db25ae147030a1cf519c07d86a6"><td class="mdescLeft">&#160;</td><td class="mdescRight">The API client's order Id. May not be unique to an account. <br/></td></tr>
+<tr class="separator:ac2926db25ae147030a1cf519c07d86a6"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a776a8855d7e7ba3b6401d3db760a0f54"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a776a8855d7e7ba3b6401d3db760a0f54"></a>
+int&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#a776a8855d7e7ba3b6401d3db760a0f54">ClientId</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:a776a8855d7e7ba3b6401d3db760a0f54"><td class="mdescLeft">&#160;</td><td class="mdescRight">The API client identifier which placed the order which originated this execution. <br/></td></tr>
+<tr class="separator:a776a8855d7e7ba3b6401d3db760a0f54"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a6d4e55a65837dbaccb20000206d1c4d8"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a6d4e55a65837dbaccb20000206d1c4d8"></a>
+string&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#a6d4e55a65837dbaccb20000206d1c4d8">ExecId</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:a6d4e55a65837dbaccb20000206d1c4d8"><td class="mdescLeft">&#160;</td><td class="mdescRight">The execution's identifier. Each partial fill has a separate ExecId. A correction is indicated by an ExecId which differs from a previous ExecId in only the digits after the final period, e.g. an ExecId ending in ".02" would be a correction of a previous execution with an ExecId ending in ".01". <br/></td></tr>
+<tr class="separator:a6d4e55a65837dbaccb20000206d1c4d8"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a2e05cace0aa52d809654c7248e052ef2"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a2e05cace0aa52d809654c7248e052ef2"></a>
+string&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#a2e05cace0aa52d809654c7248e052ef2">Time</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:a2e05cace0aa52d809654c7248e052ef2"><td class="mdescLeft">&#160;</td><td class="mdescRight">The execution's server time. <br/></td></tr>
+<tr class="separator:a2e05cace0aa52d809654c7248e052ef2"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a3970a8aa1e351737e4244bb921a542f6"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a3970a8aa1e351737e4244bb921a542f6"></a>
+string&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#a3970a8aa1e351737e4244bb921a542f6">AcctNumber</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:a3970a8aa1e351737e4244bb921a542f6"><td class="mdescLeft">&#160;</td><td class="mdescRight">The account to which the order was allocated. <br/></td></tr>
+<tr class="separator:a3970a8aa1e351737e4244bb921a542f6"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a529401ecdd1b9f7f8a3b42c25dccdf5c"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a529401ecdd1b9f7f8a3b42c25dccdf5c"></a>
+string&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#a529401ecdd1b9f7f8a3b42c25dccdf5c">Exchange</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:a529401ecdd1b9f7f8a3b42c25dccdf5c"><td class="mdescLeft">&#160;</td><td class="mdescRight">The exchange where the execution took place. <br/></td></tr>
+<tr class="separator:a529401ecdd1b9f7f8a3b42c25dccdf5c"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a000e865f732f758ba9c1814d0595c88f"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a000e865f732f758ba9c1814d0595c88f"></a>
+string&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#a000e865f732f758ba9c1814d0595c88f">Side</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:a000e865f732f758ba9c1814d0595c88f"><td class="mdescLeft">&#160;</td><td class="mdescRight">Specifies if the transaction was buy or sale BOT for bought, SLD for sold. <br/></td></tr>
+<tr class="separator:a000e865f732f758ba9c1814d0595c88f"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a3b6691165f7a2ca9ebc670c9f2168a5a"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a3b6691165f7a2ca9ebc670c9f2168a5a"></a>
+decimal&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#a3b6691165f7a2ca9ebc670c9f2168a5a">Shares</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:a3b6691165f7a2ca9ebc670c9f2168a5a"><td class="mdescLeft">&#160;</td><td class="mdescRight">The number of shares filled. <br/></td></tr>
+<tr class="separator:a3b6691165f7a2ca9ebc670c9f2168a5a"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:aca7cab88f4bd1723a1439cef22aec340"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="aca7cab88f4bd1723a1439cef22aec340"></a>
+double&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#aca7cab88f4bd1723a1439cef22aec340">Price</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:aca7cab88f4bd1723a1439cef22aec340"><td class="mdescLeft">&#160;</td><td class="mdescRight">The order's execution price excluding commissions. <br/></td></tr>
+<tr class="separator:aca7cab88f4bd1723a1439cef22aec340"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a2984c9020c667823c4ae4de995372f76"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a2984c9020c667823c4ae4de995372f76"></a>
+int&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#a2984c9020c667823c4ae4de995372f76">PermId</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:a2984c9020c667823c4ae4de995372f76"><td class="mdescLeft">&#160;</td><td class="mdescRight">The TWS order identifier. The PermId can be 0 for trades originating outside IB. <br/></td></tr>
+<tr class="separator:a2984c9020c667823c4ae4de995372f76"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:aa48677df68c8f131cb4fa257ec15a88e"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="aa48677df68c8f131cb4fa257ec15a88e"></a>
+int&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#aa48677df68c8f131cb4fa257ec15a88e">Liquidation</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:aa48677df68c8f131cb4fa257ec15a88e"><td class="mdescLeft">&#160;</td><td class="mdescRight">Identifies whether an execution occurred because of an IB-initiated liquidation. <br/></td></tr>
+<tr class="separator:aa48677df68c8f131cb4fa257ec15a88e"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a5708b38f8d89d3c64e650f8d07a0af8d"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a5708b38f8d89d3c64e650f8d07a0af8d"></a>
+decimal&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#a5708b38f8d89d3c64e650f8d07a0af8d">CumQty</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:a5708b38f8d89d3c64e650f8d07a0af8d"><td class="mdescLeft">&#160;</td><td class="mdescRight">Cumulative quantity. Used in regular trades, combo trades and legs of the combo. <br/></td></tr>
+<tr class="separator:a5708b38f8d89d3c64e650f8d07a0af8d"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a3a7969b6c97d13c269de61ea89b7feac"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a3a7969b6c97d13c269de61ea89b7feac"></a>
+double&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#a3a7969b6c97d13c269de61ea89b7feac">AvgPrice</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:a3a7969b6c97d13c269de61ea89b7feac"><td class="mdescLeft">&#160;</td><td class="mdescRight">Average price. Used in regular trades, combo trades and legs of the combo. Does not include commissions. <br/></td></tr>
+<tr class="separator:a3a7969b6c97d13c269de61ea89b7feac"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a9aa003d6c9f80b79d822a426e0fd5f5b"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a9aa003d6c9f80b79d822a426e0fd5f5b"></a>
+string&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#a9aa003d6c9f80b79d822a426e0fd5f5b">OrderRef</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:a9aa003d6c9f80b79d822a426e0fd5f5b"><td class="mdescLeft">&#160;</td><td class="mdescRight">The OrderRef is a user-customizable string that can be set from the API or TWS and will be associated with an order for its lifetime. <br/></td></tr>
+<tr class="separator:a9aa003d6c9f80b79d822a426e0fd5f5b"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a1d9a590a4c9d90758cb9a3f43f354023"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a1d9a590a4c9d90758cb9a3f43f354023"></a>
+string&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#a1d9a590a4c9d90758cb9a3f43f354023">EvRule</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:a1d9a590a4c9d90758cb9a3f43f354023"><td class="mdescLeft">&#160;</td><td class="mdescRight">The Economic Value Rule name and the respective optional argument. The two values should be separated by a colon. For example, aussieBond:YearsToExpiration=3. When the optional argument is not present, the first value will be followed by a colon. <br/></td></tr>
+<tr class="separator:a1d9a590a4c9d90758cb9a3f43f354023"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a7f2d7928c93dfdff59059c5920923586"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a7f2d7928c93dfdff59059c5920923586"></a>
+double&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#a7f2d7928c93dfdff59059c5920923586">EvMultiplier</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:a7f2d7928c93dfdff59059c5920923586"><td class="mdescLeft">&#160;</td><td class="mdescRight">Tells you approximately how much the market value of a contract would change if the price were to change by 1. It cannot be used to get market value by multiplying the price by the approximate multiplier. <br/></td></tr>
+<tr class="separator:a7f2d7928c93dfdff59059c5920923586"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a031f8f6bc60928a3f0f94b7ba6f3b927"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a031f8f6bc60928a3f0f94b7ba6f3b927"></a>
+string&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#a031f8f6bc60928a3f0f94b7ba6f3b927">ModelCode</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:a031f8f6bc60928a3f0f94b7ba6f3b927"><td class="mdescLeft">&#160;</td><td class="mdescRight">model code <br/></td></tr>
+<tr class="separator:a031f8f6bc60928a3f0f94b7ba6f3b927"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:a5238bc5069cc02b64379aa2eb17b5243"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="a5238bc5069cc02b64379aa2eb17b5243"></a>
+<a class="el" href="classIBApi_1_1Liquidity.html">Liquidity</a>&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#a5238bc5069cc02b64379aa2eb17b5243">LastLiquidity</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:a5238bc5069cc02b64379aa2eb17b5243"><td class="mdescLeft">&#160;</td><td class="mdescRight">The liquidity type of the execution. Requires TWS 968+ and API v973.05+. Python API specifically requires API v973.06+. <br/></td></tr>
+<tr class="separator:a5238bc5069cc02b64379aa2eb17b5243"><td class="memSeparator" colspan="2">&#160;</td></tr>
+<tr class="memitem:ab9cf427b5f6e974f4bb4ac75ca89e89e"><td class="memItemLeft" align="right" valign="top"><a class="anchor" id="ab9cf427b5f6e974f4bb4ac75ca89e89e"></a>
+bool&#160;</td><td class="memItemRight" valign="bottom"><a class="el" href="classIBApi_1_1Execution.html#ab9cf427b5f6e974f4bb4ac75ca89e89e">PendingPriceRevision</a><code> [get, set]</code></td></tr>
+<tr class="memdesc:ab9cf427b5f6e974f4bb4ac75ca89e89e"><td class="mdescLeft">&#160;</td><td class="mdescRight">pending price revision <br/></td></tr>
+<tr class="separator:ab9cf427b5f6e974f4bb4ac75ca89e89e"><td class="memSeparator" colspan="2">&#160;</td></tr>
+</table>
+<a name="details" id="details"></a><h2 class="groupheader">Detailed Description</h2>
+<div class="textblock"><p>Class describing an order's execution. </p>
+<dl class="section see"><dt>See Also</dt><dd><a class="el" href="classIBApi_1_1ExecutionFilter.html" title="when requesting executions, a filter can be specified to receive only a subset of them ...">ExecutionFilter</a>, <a class="el" href="classIBApi_1_1CommissionReport.html" title="class representing the commissions generated by an execution. ">CommissionReport</a> </dd></dl>
+</div></div><!-- contents -->
+</div><!-- doc-content -->
+<!-- HTML footer for doxygen 1.8.4-->
+<!-- start footer part -->
+<div id="nav-path" class="navpath"><!-- id is needed for treeview function! -->
+  <ul>
+    <li class="navelem"><a class="el" href="namespaceIBApi.html">IBApi</a></li><li class="navelem"><a class="el" href="classIBApi_1_1Execution.html">Execution</a></li>
+    <li class="footer">This website uses cookies. By navigating through it you agree to the use of cookies. Copyright Interactive Brokers 2016 </li>
+  </ul>
+</div>
+<!--BEGIN !SS360 SEARCH-->
+<script>
+var ss360Config = {
+    /********* General *********/
+    siteId: 'tws-api-doc',
+    animationSpeed: 250,
+    themeColor: '#A02424',
+    showErrors: false,
+    /********* Search Box *********/
+    searchBoxSelector: '#searchBox',
+    searchBoxStyle: {
+        text: {
+            color: '#ffffff',
+            size: '12px',
+        },
+        background: {
+            color: '#000000',
+        },
+        padding: '8px',        
+        icon: {
+            image: undefined,
+        },
+        border: {
+            color: '#464646',
+            radius: '7px',
+        },
+        button: {
+            text: ' ',
+            icon: 'magnifier'
+        }
+    },
+    placeholder: 'Search...',
+    searchButton: '#ss360SearchButton',
+    /********* Search Suggestions *********/
+    showSearchSuggestions: true,
+    suggestionsStyle: {
+        text: {
+            color: '#333333',
+        },
+        background: {
+            color: '#ffffff'
+        },
+        padding: '10px',
+        distanceFromTop: '7px',
+        border: {
+            color: '#dddddd',
+            radius: '7px',
+        },
+    },
+    showImagesSuggestions: true,
+    numSuggestions: 6,
+    maxQuerySuggestions: 3,
+    minChars: 3,
+    highlight: true,
+    /********* Search Results *********/
+    searchResults: undefined,
+    searchResultsCaption: 'We found #COUNT# results for your query "#QUERY#"',
+    numResults: 50,
+    navigation: 'top',
+    highlightQueryTerms: true,
+    showImagesResults: true,
+    showResultLink: true,
+    resultLinksOpenNewTab: false,
+    queryCorrectionText: 'Did you mean "#CORRECTION#"?',
+    noResultsText: 'Sorry, we have not found any matches for your query.',
+    otherContentGroupName: 'Other',
+    ignoreOtherContentGroup: false,
+    moreResultsButton: undefined,
+    moreResultsPagingSize: 50,
+    groupResults: true,
+    loader: {
+        type: 'circle'
+    }
+}
+</script>
+<script src="https://sitesearch360.com/cdn/sitesearch360-v10.min.js"></script>
+<!--END !SS360 SEARCH-->
+</body>
+</html>

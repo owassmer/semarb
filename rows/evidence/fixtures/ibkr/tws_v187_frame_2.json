@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T03:22:34.860127+00:00",
-  "channel": "tws:session",
+  "channel": "ibkr/tws-api",
   "coordinate_basis": "TWS v187 NUL-delimited text frame msgId=4",
   "decoded_wire_fields": {
     "fields": [

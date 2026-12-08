@@ -1,0 +1,12 @@
+{
+  "captured_utc": "2026-12-07T22:01:39Z",
+  "channel": "kalshi.predictions.sbe.v1;use_yes_price=true",
+  "coordinate_basis": "Live binary SBE v1 OrderbookDelta NO side (templateId=2, blockLength=75) with use_yes_price=true (YES-scale ask price)",
+  "encoding": "sbe",
+  "fixture_id": "kalshi/sbe_orderbook_delta_no",
+  "origin": "kalshi",
+  "payload_b64": "SwACAAEAAQABAAAAAAAAAAMAAAAAAAAAU9uGUqIBAAAAAAAAAAAAAKyX8/EHAAAAAaJNKcGjfR6XPFChEivJlCQT2PX///////8CU9uGUqIBAAAXAAAAS1hCVEMxNU0tMjZERUMwNzE3MTUtMTU=",
+  "payload_len": 110,
+  "payload_sha256": "c62ca502b0e52883800abda8bdbfbe1771bec546fd4df0a50f8197797d1364db",
+  "source_ref": "wss://api.elections.kalshi.com/trade-api/ws/v2 (kalshi.predictions.sbe.v1)"
+}

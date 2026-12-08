@@ -1,31 +1,32 @@
 {
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "channel": "polymarket-us/v1/ws/private",
+  "coordinate_basis": "PMUS private WS orderSubscriptionUpdate execution posting",
+  "encoding": "json",
   "fixture_id": "polymarket-us/account/ws_order_update",
   "origin": "polymarket-us",
-  "channel": "polymarket-us/v1/ws/private",
-  "encoding": "json",
-  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "docs.polymarket.us/api-reference/websocket/private.md (archived primary example)",
-  "coordinate_basis": "PMUS private WS orderSubscriptionUpdate execution posting",
   "payload": {
-    "requestId": "order-sub-1",
-    "subscriptionType": "SUBSCRIPTION_TYPE_ORDER",
     "orderSubscriptionUpdate": {
       "execution": {
         "id": "exec-456",
-        "order": {
-          "id": "order-123",
-          "marketSlug": "market-slug-1",
-          "state": "ORDER_STATE_PARTIALLY_FILLED",
-          "leavesQuantity": 0.25
+        "lastPx": {
+          "currency": "USD",
+          "value": "0.555"
         },
         "lastShares": "0.25",
-        "lastPx": {
-          "value": "0.555",
-          "currency": "USD"
+        "order": {
+          "id": "order-123",
+          "leavesQuantity": 0.25,
+          "marketSlug": "market-slug-1",
+          "state": "ORDER_STATE_PARTIALLY_FILLED"
         },
-        "type": "EXECUTION_TYPE_PARTIAL_FILL",
-        "tradeId": "trade-789"
+        "tradeId": "trade-789",
+        "type": "EXECUTION_TYPE_PARTIAL_FILL"
       }
-    }
-  }
+    },
+    "requestId": "order-sub-1",
+    "subscriptionType": "SUBSCRIPTION_TYPE_ORDER"
+  },
+  "payload_sha256": "645c947d49c923b1cb1ee343645aff963ac7440500903b502b013c9decce77d2",
+  "source_ref": "docs.polymarket.us/api-reference/websocket/private.md (archived primary example)"
 }

@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T03:20:40.255645+00:00",
-  "channel": "ws:public",
+  "channel": "coinbase/advanced-trade/ws/public",
   "coordinate_basis": "Incremental L2 orderbook price-level update with per-level event_time",
   "encoding": "json",
   "fixture_id": "coinbase/ws_l2_update_cde",

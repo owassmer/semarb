@@ -1,11 +1,21 @@
 {
-  "fixture_id": "kalshi/account/rest_portfolio_balance",
-  "origin": "kalshi",
-  "channel": "kalshi/trade-api/v2",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "GET https://api.elections.kalshi.com/trade-api/v2/portfolio/balance (live read-only capture)",
+  "channel": "kalshi/trade-api/v2/portfolio/balance",
   "coordinate_basis": "Live Kalshi shard-disaggregated balance_breakdown attestation",
+  "encoding": "json",
+  "fixture_id": "kalshi/account/rest_portfolio_balance",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/trade-api/v2/portfolio/balance"
+  },
+  "origin": "kalshi",
   "payload": {
     "balance": 2269,
     "balance_breakdown": [
@@ -30,5 +40,7 @@
     "portfolio_value": 0,
     "portfolio_value_dollars": "0.0000",
     "updated_ts": 1796662804
-  }
+  },
+  "payload_sha256": "523157ad124da7a2c1b3d49cfb79bd2285dd0f29e9b7032e404f133e1b2e3ab2",
+  "source_ref": "GET https://api.elections.kalshi.com/trade-api/v2/portfolio/balance (live read-only capture)"
 }

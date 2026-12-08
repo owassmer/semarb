@@ -152,6 +152,96 @@ pub fn validate_exact_decimal(raw: &str, field: &'static str) -> Result<(), Refu
     Ok(())
 }
 
+/// Build an owned [`Node`] representing a paired HTTP exchange (`request`, `status`, `headers`,
+/// `body`) matching `exact::description` (§5 of the settled exchange-tree contract).
+///
+/// - `request`: `{ method: Text, path: Array<Text>, query: Object<Text>, body?: Node }`
+///   (`path` holds each percent-decoded non-empty path segment; `query` holds every parameter as
+///   written so a repeated query key is held twice and detected by `exact::tree`; `body` is
+///   included iff a request body tree was sent).
+/// - `status`: numeric HTTP status code.
+/// - `headers`: lowercased response headers object.
+/// - `body`: projected response body tree.
+pub fn http_exchange_node(
+    method: &str,
+    target: &str,
+    request_body: Option<Node>,
+    status: u16,
+    headers: &[(String, String)],
+    body: Node,
+) -> Result<Node, Refusal> {
+    let (raw_path, raw_query) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    let mut path_items = Vec::new();
+    for seg in raw_path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        let decoded = crate::percent_decode(seg)?;
+        path_items.push(node_text(decoded.as_bytes()));
+    }
+    let mut query_members = Vec::new();
+    if let Some(q) = raw_query {
+        for (k, v) in crate::parse_query(q)? {
+            query_members.push(member(k.as_bytes(), node_text(v.as_bytes())));
+        }
+    }
+    let mut req_members = vec![
+        member(b"method", node_text(method.as_bytes())),
+        member(b"path", Node::Array { items: path_items }),
+        member(
+            b"query",
+            Node::Object {
+                members: query_members,
+            },
+        ),
+    ];
+    if let Some(rb) = request_body {
+        req_members.push(member(b"body", rb));
+    }
+
+    let mut grouped: Vec<(String, Vec<&str>)> = Vec::new();
+    for (name, val) in headers {
+        let lower = name.to_ascii_lowercase();
+        match grouped.iter_mut().find(|(k, _)| k == &lower) {
+            Some((_, vals)) => vals.push(val.as_str()),
+            None => grouped.push((lower, vec![val.as_str()])),
+        }
+    }
+    let mut header_members = Vec::with_capacity(grouped.len());
+    for (k, vals) in grouped {
+        let value = if vals.len() == 1 {
+            node_text(vals[0].as_bytes())
+        } else {
+            Node::Array {
+                items: vals.into_iter().map(|v| node_text(v.as_bytes())).collect(),
+            }
+        };
+        header_members.push(member(k.as_bytes(), value));
+    }
+
+    Ok(Node::Object {
+        members: vec![
+            member(
+                b"request",
+                Node::Object {
+                    members: req_members,
+                },
+            ),
+            member(b"status", node_num(status)),
+            member(
+                b"headers",
+                Node::Object {
+                    members: header_members,
+                },
+            ),
+            member(b"body", body),
+        ],
+    })
+}
+
 /// Build an owned [`Node`] representing an HTTP response (`status`, `headers`, `body`).
 ///
 /// Header names are lowercased into unique keys (repeated headers emit as an array) so status
@@ -722,10 +812,11 @@ pub fn slice_rfc3339_node(raw: &str) -> Result<Node, Refusal> {
     }
 
     let rest = &b[11..];
-    let (time_part, off_dir, off_h, off_m): (&[u8], &[u8], &[u8], &[u8]) =
-        if matches!(rest.last(), Some(b'Z' | b'z')) {
+    let (time_part, off_dir, off_hm) = if matches!(rest.last(), Some(b'Z' | b'z')) {
+            // `Z`/`z` writes universal time directly; omit offsetHours/offsetMinutes (zero
+            // synthesized `"00"` tokens; matches `exact::fit` `Direction::Universal`).
             let dir = &rest[rest.len() - 1..];
-            (&rest[..rest.len() - 1], dir, b"00", b"00")
+            (&rest[..rest.len() - 1], dir, None)
         } else if rest.len() >= 6
             && matches!(rest[rest.len() - 6], b'+' | b'-')
             && rest[rest.len() - 3] == b':'
@@ -739,7 +830,7 @@ pub fn slice_rfc3339_node(raw: &str) -> Result<Node, Refusal> {
                     detail: "offset_digits".to_owned(),
                 });
             }
-            (&rest[..dir_idx], &rest[dir_idx..dir_idx + 1], oh, om)
+            (&rest[..dir_idx], &rest[dir_idx..dir_idx + 1], Some((oh, om)))
         } else {
             return Err(Refusal::BadFraming {
                 part: "rfc3339_syntax",
@@ -770,19 +861,21 @@ pub fn slice_rfc3339_node(raw: &str) -> Result<Node, Refusal> {
         });
     }
 
-    Ok(Node::Object {
-        members: vec![
-            member(b"year", node_text(year)),
-            member(b"month", node_text(month)),
-            member(b"day", node_text(day)),
-            member(b"hour", node_text(hour)),
-            member(b"minute", node_text(minute)),
-            member(b"second", node_text(second)),
-            member(b"offsetDirection", node_text(off_dir)),
-            member(b"offsetHours", node_text(off_h)),
-            member(b"offsetMinutes", node_text(off_m)),
-        ],
-    })
+    let mut members = vec![
+        member(b"year", node_text(year)),
+        member(b"month", node_text(month)),
+        member(b"day", node_text(day)),
+        member(b"hour", node_text(hour)),
+        member(b"minute", node_text(minute)),
+        member(b"second", node_text(second)),
+        member(b"offsetDirection", node_text(off_dir)),
+    ];
+    if let Some((off_h, off_m)) = off_hm {
+        members.push(member(b"offsetHours", node_text(off_h)));
+        members.push(member(b"offsetMinutes", node_text(off_m)));
+    }
+
+    Ok(Node::Object { members })
 }
 
 /// Slice an ISO `YYYY-MM-DD` date token into verbatim `{year, month, day}` tokens (zero arithmetic).

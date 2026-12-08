@@ -1,19 +1,19 @@
 {
-  "fixture_id": "ntp/cloudflare_ntpv4_reply",
-  "origin": "cloudflare_ntp",
-  "channel": "ntp/v4",
-  "encoding": "binary",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "udp://162.159.200.123:123 (live read-only NTPv4 exchange)",
+  "channel": "ntp/v4",
   "coordinate_basis": "Live 48-byte Cloudflare NTPv4 server datagram establishing authenticated host-UTC clock bridge bounds",
-  "payload_len": 48,
-  "payload_sha256": "6b91a02c7722c243c065e6d2332437e6d229239a634b38ea52d0ab06270290dd",
-  "payload_b64": "JAMA5wAAAk4AAAAnCoIIBO7BZBipLGD+7sFkSS8fNibuwWRJPpCeGe7BZEk+m2LC",
   "decoded_wire_fields": {
+    "len": 48,
     "li": 0,
-    "version": 4,
     "mode": 4,
     "stratum": 3,
-    "len": 48
-  }
+    "version": 4
+  },
+  "encoding": "binary",
+  "fixture_id": "ntp/cloudflare_ntpv4_reply",
+  "origin": "cloudflare_ntp",
+  "payload_b64": "JAMA5wAAAk4AAAAnCoIIBO7BZBipLGD+7sFkSS8fNibuwWRJPpCeGe7BZEk+m2LC",
+  "payload_len": 48,
+  "payload_sha256": "6b91a02c7722c243c065e6d2332437e6d229239a634b38ea52d0ab06270290dd",
+  "source_ref": "udp://162.159.200.123:123 (live read-only NTPv4 exchange)"
 }

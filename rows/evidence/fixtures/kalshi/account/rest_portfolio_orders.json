@@ -1,11 +1,21 @@
 {
-  "fixture_id": "kalshi/account/rest_portfolio_orders",
-  "origin": "kalshi",
-  "channel": "kalshi/trade-api/v2",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "GET https://api.elections.kalshi.com/trade-api/v2/portfolio/orders?limit=2 (live read-only capture)",
+  "channel": "kalshi/trade-api/v2/portfolio/orders",
   "coordinate_basis": "Live Kalshi paginated portfolio orders read-back",
+  "encoding": "json",
+  "fixture_id": "kalshi/account/rest_portfolio_orders",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/trade-api/v2/portfolio/orders?limit=2"
+  },
+  "origin": "kalshi",
   "payload": {
     "cursor": "EhIKEAGiPX7g2H75mwZcyb0HZ-MaDAj3lMfYBhCwgoz0AQ",
     "orders": [
@@ -62,5 +72,7 @@
         "yes_price_dollars": "0.5200"
       }
     ]
-  }
+  },
+  "payload_sha256": "33efef54202ca16e3f474bc3021741f6b0b76caf82eb0a9fa21fc1f2e3e59ffd",
+  "source_ref": "GET https://api.elections.kalshi.com/trade-api/v2/portfolio/orders?limit=2 (live read-only capture)"
 }

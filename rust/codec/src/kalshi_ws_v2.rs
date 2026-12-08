@@ -85,12 +85,34 @@ pub enum IndexSelection {
     Specific(Vec<String>),
 }
 
+/// Build canonical channel bytes for Kalshi Predictions WebSocket (JSON or SBE) in the grammar's
+/// declared parameter order: `use_yes_price` (when explicit on orderbook streams), then `key`
+/// (public API key identifier on authenticated sessions).
+pub fn canonical_channel_for(
+    base: &str,
+    use_yes_price: Option<bool>,
+    key_id: Option<&str>,
+) -> Result<String, Refusal> {
+    let mut params: Vec<(&str, &str)> = Vec::new();
+    if let Some(flag) = use_yes_price {
+        params.push(("use_yes_price", if flag { "true" } else { "false" }));
+    }
+    if let Some(key) = key_id {
+        params.push(("key", key));
+    }
+    crate::canonical_channel(base, &params)
+}
+
 /// Closed specification of a single Kalshi WS v2 channel subscription.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChannelSpec {
     OrderbookDelta {
         market_tickers: Vec<String>,
         update_interval_ms: UpdateIntervalMs,
+        /// Explicit Kalshi `use_yes_price` subscribe parameter (`orderbook_responses.md`,
+        /// `binary-data.md`). Always written on the wire so the `sent` record holds the capture
+        /// to the channel's canonical `;use_yes_price=<bool>` declaration.
+        use_yes_price: bool,
     },
     Trade {
         market_tickers: Option<Vec<String>>,
@@ -113,7 +135,7 @@ pub enum ChannelSpec {
         indices: IndexSelection,
     },
     PythValue {
-        symbols: Option<Vec<String>>,
+        underlying_tickers: Option<Vec<String>>,
     },
     Fill {
         market_tickers: Option<Vec<String>>,
@@ -223,6 +245,7 @@ impl Request {
                     ChannelSpec::OrderbookDelta {
                         market_tickers,
                         update_interval_ms,
+                        use_yes_price,
                     } => {
                         validate_nonempty_tickers("market_tickers", market_tickers, max_subjects)?;
                         params.insert(
@@ -233,6 +256,7 @@ impl Request {
                             "update_interval_ms".to_owned(),
                             Value::from(update_interval_ms.as_u64()),
                         );
+                        params.insert("use_yes_price".to_owned(), Value::Bool(*use_yes_price));
                         "orderbook_delta"
                     }
                     ChannelSpec::Trade { market_tickers } => {
@@ -282,9 +306,12 @@ impl Request {
                         params.insert("index_ids".to_owned(), indices_to_json_array(indices)?);
                         "cfbenchmarks_value_5hz"
                     }
-                    ChannelSpec::PythValue { symbols } => {
-                        if let Some(list) = symbols {
-                            params.insert("symbols".to_owned(), strings_to_json_array(list));
+                    ChannelSpec::PythValue { underlying_tickers } => {
+                        if let Some(list) = underlying_tickers {
+                            params.insert(
+                                "underlying_tickers".to_owned(),
+                                strings_to_json_array(list),
+                            );
                         }
                         "pyth_value"
                     }
@@ -960,12 +987,23 @@ pub fn extract_index_list(bytes: &[u8]) -> Result<Vec<String>, Refusal> {
     Ok(out)
 }
 
-/// Project one Kalshi WS v2 JSON frame into the canonical §2 [`exact::tree::Node`], slicing
-/// Kalshi's RFC 3339 communication timestamps (`msg.created_ts`, `msg.deleted_ts`) into verbatim
-/// calendar field tokens (§3.3).
+/// Project one Kalshi WS v2 JSON frame into the canonical §2 [`exact::tree::Node`]:
+/// - Parses embedded JSON text inside `msg.data` on `cfbenchmarks_value` and
+///   `cfbenchmarks_value_5hz` (grammar-level nested encoding).
+/// - Slices Kalshi's RFC 3339 timestamps (`msg.ts` when text, `msg.time`, `msg.created_ts`,
+///   `msg.deleted_ts`, `msg.created_time`, `msg.last_update_time`, `msg.expiration_time`,
+///   `msg.updated_ts`, and milestone dates) into verbatim calendar field tokens (§3.3).
 pub fn project_node(bytes: &[u8]) -> Result<crate::tree::Node, Refusal> {
-    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
+    use crate::tree::{slice_datetime_fields, DateTimeGrammar, Node, SliceStep};
     const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
+        (
+            &[SliceStep::Key(b"msg"), SliceStep::Key(b"ts")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[SliceStep::Key(b"msg"), SliceStep::Key(b"time")],
+            DateTimeGrammar::Rfc3339,
+        ),
         (
             &[SliceStep::Key(b"msg"), SliceStep::Key(b"created_ts")],
             DateTimeGrammar::Rfc3339,
@@ -974,8 +1012,109 @@ pub fn project_node(bytes: &[u8]) -> Result<crate::tree::Node, Refusal> {
             &[SliceStep::Key(b"msg"), SliceStep::Key(b"deleted_ts")],
             DateTimeGrammar::Rfc3339,
         ),
+        (
+            &[SliceStep::Key(b"msg"), SliceStep::Key(b"created_time")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[SliceStep::Key(b"msg"), SliceStep::Key(b"last_update_time")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[SliceStep::Key(b"msg"), SliceStep::Key(b"expiration_time")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[SliceStep::Key(b"msg"), SliceStep::Key(b"updated_ts")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"msg"),
+                SliceStep::Key(b"milestone"),
+                SliceStep::Key(b"last_updated_ts"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"msg"),
+                SliceStep::Key(b"milestone"),
+                SliceStep::Key(b"start_date"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"msg"),
+                SliceStep::Key(b"milestone"),
+                SliceStep::Key(b"end_date"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"msg"),
+                SliceStep::Key(b"milestone"),
+                SliceStep::Key(b"details"),
+                SliceStep::Key(b"away_last_games"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"date"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"msg"),
+                SliceStep::Key(b"milestone"),
+                SliceStep::Key(b"details"),
+                SliceStep::Key(b"home_last_games"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"date"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
     ];
     let mut node = crate::tree::parse_json_node(bytes)?;
+    // Grammar-level nested JSON slicing: on `cfbenchmarks_value` / `cfbenchmarks_value_5hz`,
+    // `msg.data` carries an embedded UTF-8 JSON object string.
+    if let Node::Object { members } = &mut node {
+        let is_cfb = members.iter().any(|m| {
+            m.key.is(b"type")
+                && matches!(
+                    &m.value,
+                    Node::Text { bytes }
+                        if bytes.is(b"cfbenchmarks_value") || bytes.is(b"cfbenchmarks_value_5hz")
+                )
+        });
+        if is_cfb {
+            let msg_count = members.iter().filter(|m| m.key.is(b"msg")).count();
+            if msg_count == 1 {
+                for m in members.iter_mut() {
+                    if m.key.is(b"msg") {
+                        if let Node::Object {
+                            members: msg_members,
+                        } = &mut m.value
+                        {
+                            let data_count =
+                                msg_members.iter().filter(|mm| mm.key.is(b"data")).count();
+                            if data_count == 1 {
+                                for mm in msg_members.iter_mut() {
+                                    if mm.key.is(b"data") {
+                                        if let Node::Text { bytes: inner } = &mm.value {
+                                            mm.value = crate::tree::parse_json_node(inner.bytes())?;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
     slice_datetime_fields(&mut node, DT_PATHS)?;
     Ok(node)
 }

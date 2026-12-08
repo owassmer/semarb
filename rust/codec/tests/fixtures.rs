@@ -996,23 +996,45 @@ fn unified_request_forms_encode_and_refuse_bound_violations() {
 
     let pyth_bytes = kalshi_ws_v2::Request::Subscribe {
         id: one,
-        channel: KChannel::PythValue { symbols: None },
+        channel: KChannel::PythValue {
+            underlying_tickers: Some(vec!["all".to_owned()]),
+        },
     }
     .to_json_bytes()
     .expect("pyth_value subscribe");
-    assert!(std::str::from_utf8(&pyth_bytes)
-        .expect("utf8")
-        .contains("pyth_value"));
+    let pyth_str = std::str::from_utf8(&pyth_bytes).expect("utf8");
+    assert!(pyth_str.contains("pyth_value"));
+    assert!(pyth_str.contains("underlying_tickers"));
 
     assert!(kalshi_ws_v2::Request::Subscribe {
         id: one,
         channel: KChannel::OrderbookDelta {
             market_tickers: Vec::new(),
             update_interval_ms: UpdateIntervalMs::Ms100,
+            use_yes_price: true,
         },
     }
     .to_json_bytes()
     .is_err());
+
+    let ob_yes = kalshi_ws_v2::Request::Subscribe {
+        id: one,
+        channel: KChannel::OrderbookDelta {
+            market_tickers: vec!["KXBTC15M-TEST".to_owned()],
+            update_interval_ms: UpdateIntervalMs::Ms0,
+            use_yes_price: true,
+        },
+    }
+    .to_json_bytes()
+    .expect("orderbook_delta subscribe");
+    assert_eq!(
+        parse_object(&ob_yes)
+            .expect("json")
+            .req_obj("params")
+            .expect("params")
+            .req_bool("use_yes_price"),
+        Ok(true)
+    );
 
     let upd_bytes = kalshi_ws_v2::Request::UpdateSubscription {
         id: one,
@@ -1604,12 +1626,12 @@ fn negative_controls_fail_for_their_stated_reasons() {
             ..
         })
     ));
-    let mut bad_ob_group = vec![0u8; 40];
-    bad_ob_group[0..2].copy_from_slice(&32u16.to_le_bytes());
+    let mut bad_ob_group = vec![0u8; 8 + 57];
+    bad_ob_group[0..2].copy_from_slice(&57u16.to_le_bytes()); // blockLength=57 (OrderbookSnapshot)
     bad_ob_group[2..4].copy_from_slice(&1u16.to_le_bytes()); // templateId=1 OrderbookSnapshot
     bad_ob_group[4..6].copy_from_slice(&1u16.to_le_bytes());
     bad_ob_group[6..8].copy_from_slice(&1u16.to_le_bytes());
-    // yes_levels group header: gbl=4 (< 10), gcnt=1, plus 4 payload bytes.
+    // yesLevels group header: gbl=4 (< 10), gcnt=1, plus 4 payload bytes.
     bad_ob_group.extend_from_slice(&4u16.to_le_bytes());
     bad_ob_group.extend_from_slice(&1u32.to_le_bytes());
     bad_ob_group.extend_from_slice(&[0u8; 4]);
@@ -1620,4 +1642,77 @@ fn negative_controls_fail_for_their_stated_reasons() {
             ..
         })
     ));
+
+    // 9. RFC 3339 universal (`Z`) omits offsetHours/offsetMinutes (zero invented `"00"`), while
+    //    explicit `+05:30` / `-04:00` keeps them verbatim.
+    let z_dt = codec::tree::slice_rfc3339_node("2026-12-07T22:00:31.746Z").expect("valid Z");
+    assert!(matches!(
+        z_dt.follow(&[Segment::Key {
+            name: Text::from_bytes(b"offsetDirection")
+        }]),
+        Some(Node::Text { bytes }) if bytes.is(b"Z")
+    ));
+    assert!(z_dt
+        .follow(&[Segment::Key {
+            name: Text::from_bytes(b"offsetHours")
+        }])
+        .is_none());
+    assert!(z_dt
+        .follow(&[Segment::Key {
+            name: Text::from_bytes(b"offsetMinutes")
+        }])
+        .is_none());
+    let off_dt = codec::tree::slice_rfc3339_node("2026-12-07T17:00:31-05:00").expect("valid offset");
+    assert!(matches!(
+        off_dt.follow(&[Segment::Key {
+            name: Text::from_bytes(b"offsetHours")
+        }]),
+        Some(Node::Text { bytes }) if bytes.is(b"05")
+    ));
+    assert!(matches!(
+        off_dt.follow(&[Segment::Key {
+            name: Text::from_bytes(b"offsetMinutes")
+        }]),
+        Some(Node::Text { bytes }) if bytes.is(b"00")
+    ));
+
+    // 10. HTTP exchange tree (`{request: {method, path, query, body?}, status, headers, body}`)
+    //     preserves repeated query keys verbatim for `exact::tree` duplicate-key detection.
+    let exch = codec::tree::http_exchange_node(
+        "GET",
+        "/trade-api/v2/markets/KXBTC-TEST?status=open&ticker=A&ticker=B",
+        None,
+        200,
+        &[("Content-Type".to_owned(), "application/json".to_owned())],
+        Node::Object {
+            members: Vec::new(),
+        },
+    )
+    .expect("valid exchange node");
+    assert!(matches!(
+        exch.follow(&[
+            Segment::Key {
+                name: Text::from_bytes(b"request")
+            },
+            Segment::Key {
+                name: Text::from_bytes(b"path")
+            },
+            Segment::Position { position: 3 },
+        ]),
+        Some(Node::Text { bytes }) if bytes.is(b"KXBTC-TEST")
+    ));
+    let Some(Node::Object {
+        members: query_members,
+    }) = exch.follow(&[
+        Segment::Key {
+            name: Text::from_bytes(b"request"),
+        },
+        Segment::Key {
+            name: Text::from_bytes(b"query"),
+        },
+    ])
+    else {
+        panic!("expected request.query object");
+    };
+    assert!(matches!(held_under(query_members, b"ticker"), Held::Twice));
 }

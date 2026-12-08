@@ -1039,7 +1039,7 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
         );
 
         let mut kalshi_entry = entry_for(
-            kalshi_ws_v2::GRAMMAR,
+            "kalshi/trade-api/ws/v2;use_yes_price=true",
             TransportKind::WebSocketTls,
             StreamForm::NumberedPerSubscription,
             RootRule::Whole,
@@ -1048,6 +1048,9 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
         kalshi_entry
             .grammar_params
             .insert("update_interval_ms".to_owned(), serde_json::json!(0));
+        kalshi_entry
+            .grammar_params
+            .insert("use_yes_price".to_owned(), serde_json::json!(true));
         let mut kalshi_proj = projector_for_entry(&kalshi_entry).expect("kalshi ms0");
         let k_out = kalshi_proj
             .encode_intent(&ActIntent::Subscribe {
@@ -1066,6 +1069,17 @@ fn wave2_grammar_fixes_primary_sources_and_ftp_nlst_loopback() {
                 .and_then(Value::as_u64),
             Some(0)
         );
+        assert_eq!(
+            k_json
+                .get("params")
+                .and_then(|p| p.get("use_yes_price"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        // Missing `;use_yes_price=...` on an orderbook_delta entry MUST be refused at preflight.
+        let mut unannotated_ob = kalshi_entry.clone();
+        unannotated_ob.channel = kalshi_ws_v2::GRAMMAR.to_owned();
+        assert!(projector_for_entry(&unannotated_ob).is_err());
         // Kalshi 1000ms is also valid:
         kalshi_entry
             .grammar_params

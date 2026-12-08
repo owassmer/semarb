@@ -51,22 +51,40 @@ pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>,
         | RootRule::RotatingSlots { .. } => None,
     };
 
-    match entry.channel.as_str() {
+    let ch_params = codec::channel_params(&entry.channel).map_err(|err| {
+        format!(
+            "entry {:?} invalid channel {:?}: {err}",
+            entry.id, entry.channel
+        )
+    })?;
+    let base_channel = codec::channel_base(&entry.channel);
+
+    match base_channel {
         kalshi_ws_v2::GRAMMAR => Ok(Box::new(KalshiWsV2Projector::new(
+            kalshi_ws_v2::GRAMMAR,
+            &entry.channel,
+            &ch_params,
             key_domain,
             entry.root_rule.clone(),
             entry.feed.clone(),
             entry.grammar_param_u64("update_interval_ms")?,
+            entry.grammar_param_bool("use_yes_price")?,
             entry.max_subjects_per_connection,
         )?)),
         kalshi_ws_sbe_v1::GRAMMAR => Ok(Box::new(KalshiWsSbeV1Projector::new(
+            &entry.channel,
+            &ch_params,
             key_domain,
             entry.root_rule.clone(),
             entry.feed.clone(),
             entry.grammar_param_u64("update_interval_ms")?,
+            entry.grammar_param_bool("use_yes_price")?,
             entry.max_subjects_per_connection,
         )?)),
         kalshi_rest_v2::GRAMMAR => Ok(Box::new(KalshiRestV2Projector::new())),
+        other if other.starts_with("kalshi/trade-api/v2/") => {
+            Ok(Box::new(KalshiRestV2Projector::new()))
+        }
         pmus_ws_retail::GRAMMAR_MARKETS => Ok(Box::new(PmusWsRetailProjector::new(
             false,
             key_domain,
@@ -82,6 +100,7 @@ pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>,
             entry.max_subjects_per_connection,
         ))),
         pmus_rest_retail::GRAMMAR => Ok(Box::new(PmusRestRetailProjector::new())),
+        other if other.starts_with("pmus/v1/") => Ok(Box::new(PmusRestRetailProjector::new())),
         ibkr_tws::GRAMMAR => {
             let _ = entry.grammar_param_str("version_range")?;
             Ok(Box::new(IbkrTwsProjector::new(
@@ -111,6 +130,9 @@ pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>,
             entry.grammar_param_u64("jwt_ttl_secs")?,
         )?)),
         coinbase_rest_v3::GRAMMAR => Ok(Box::new(CoinbaseRestV3Projector::new())),
+        other if other.starts_with("coinbase/api/v3/") => {
+            Ok(Box::new(CoinbaseRestV3Projector::new()))
+        }
         catalog_sources::GRAMMAR_FORECASTEX_S3 => {
             Ok(Box::new(ForecastExS3Projector::new(entry.endpoint.clone())))
         }
@@ -124,6 +146,15 @@ pub fn projector_for_entry(entry: &PlanEntry) -> Result<Box<dyn FrameProjector>,
         | primary_sources::GRAMMAR_PYTH_HERMES
         | primary_sources::GRAMMAR_CHAINLINK_STREAMS
         | primary_sources::GRAMMAR_HTTP_DOCUMENT => Ok(Box::new(WholePassThroughProjector)),
+        other
+            if other.starts_with("nws/api/")
+                || other.starts_with("sec/edgar/")
+                || other.starts_with("bls/api_v2/")
+                || other.starts_with("pyth/hermes/")
+                || other.starts_with("chainlink/streams/") =>
+        {
+            Ok(Box::new(WholePassThroughProjector))
+        }
         other => Err(format!(
             "unregistered capture grammar channel {other:?} on entry {:?}",
             entry.id
@@ -137,7 +168,7 @@ pub fn validate_cross_entry_grammars(plan: &CapturePlan) -> Result<(), String> {
     let mut ibkr_clients: BTreeSet<(String, i32)> = BTreeSet::new();
     for entry in &plan.entries {
         let _ = entry.validated_request_headers()?;
-        if entry.channel == ibkr_tws::GRAMMAR {
+        if codec::channel_base(&entry.channel) == ibkr_tws::GRAMMAR {
             let explicit = entry.grammar_param_i32("client_id")?;
             let resolved = IbkrTwsProjector::resolve_client_id(&entry.id, explicit);
             if !ibkr_clients.insert((entry.connect_addr.clone(), resolved)) {
@@ -282,6 +313,7 @@ pub struct KalshiWsV2Projector {
     root_rule: RootRule,
     feed: Option<String>,
     update_interval_ms: kalshi_ws_v2::UpdateIntervalMs,
+    use_yes_price: Option<bool>,
     max_subjects: Option<usize>,
     next_cmd_id: u64,
     active_sid: Option<u64>,
@@ -289,11 +321,16 @@ pub struct KalshiWsV2Projector {
 }
 
 impl KalshiWsV2Projector {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
+        base: &str,
+        raw_channel: &str,
+        channel_params: &[(&str, &str)],
         key_domain: Option<String>,
         root_rule: RootRule,
         feed: Option<String>,
         update_interval_ms: Option<u64>,
+        use_yes_price_param: Option<bool>,
         max_subjects: Option<usize>,
     ) -> Result<Self, String> {
         let interval = match update_interval_ms {
@@ -306,11 +343,68 @@ impl KalshiWsV2Projector {
                 ));
             }
         };
+        let mut ch_use_yes_price: Option<bool> = None;
+        let mut ch_key: Option<&str> = None;
+        for &(name, val) in channel_params {
+            match name {
+                "use_yes_price" => match val {
+                    "true" => ch_use_yes_price = Some(true),
+                    "false" => ch_use_yes_price = Some(false),
+                    other => {
+                        return Err(format!(
+                            "Kalshi channel param use_yes_price must be true or false, got {other:?}"
+                        ));
+                    }
+                },
+                "key" => ch_key = Some(val),
+                other => {
+                    return Err(format!(
+                        "unsupported Kalshi WS channel parameter {other:?} in {raw_channel:?}"
+                    ));
+                }
+            }
+        }
+        let is_orderbook = matches!(feed.as_deref(), Some("orderbook_delta"));
+        let resolved_use_yes_price = match (is_orderbook, ch_use_yes_price, use_yes_price_param) {
+            (true, Some(c), Some(p)) if c == p => Some(c),
+            (true, Some(c), Some(p)) => {
+                return Err(format!(
+                    "Kalshi orderbook_delta channel use_yes_price={c} conflicts with grammar_params use_yes_price={p}"
+                ));
+            }
+            (true, None, _) | (true, _, None) => {
+                return Err(format!(
+                    "Kalshi orderbook_delta requires explicit use_yes_price in both grammar_params and canonical channel bytes (got {raw_channel:?})"
+                ));
+            }
+            (false, Some(c), Some(p)) if c == p => Some(c),
+            (false, Some(c), None) => Some(c),
+            (false, None, Some(p)) => {
+                return Err(format!(
+                    "Kalshi grammar_params use_yes_price={p} must also appear canonically on channel {raw_channel:?}"
+                ));
+            }
+            (false, Some(c), Some(p)) => {
+                return Err(format!(
+                    "Kalshi channel use_yes_price={c} conflicts with grammar_params use_yes_price={p}"
+                ));
+            }
+            (false, None, None) => None,
+        };
+        let expected_channel =
+            kalshi_ws_v2::canonical_channel_for(base, resolved_use_yes_price, ch_key)
+                .map_err(|err| err.to_string())?;
+        if raw_channel != expected_channel {
+            return Err(format!(
+                "Kalshi WS channel {raw_channel:?} is not in canonical parameter order; expected {expected_channel:?}"
+            ));
+        }
         Ok(Self {
             key_domain,
             root_rule,
             feed,
             update_interval_ms: interval,
+            use_yes_price: resolved_use_yes_price,
             max_subjects,
             next_cmd_id: 1,
             active_sid: None,
@@ -354,7 +448,7 @@ impl KalshiWsV2Projector {
                 Ok(kalshi_ws_v2::ChannelSpec::CfBenchmarksValue5Hz { indices })
             }
             Some("pyth_value") => Ok(kalshi_ws_v2::ChannelSpec::PythValue {
-                symbols: opt_tickers,
+                underlying_tickers: opt_tickers,
             }),
             Some("communications") => {
                 let shard = match &self.root_rule {
@@ -372,10 +466,18 @@ impl KalshiWsV2Projector {
                     user_filter: kalshi_ws_v2::UserFilter::AllUsers,
                 })
             }
-            Some("orderbook_delta") => Ok(kalshi_ws_v2::ChannelSpec::OrderbookDelta {
-                market_tickers: subjects.to_vec(),
-                update_interval_ms: self.update_interval_ms,
-            }),
+            Some("orderbook_delta") => {
+                let Some(use_yes_price) = self.use_yes_price else {
+                    return Err(
+                        "Kalshi orderbook_delta requires explicit use_yes_price".to_owned()
+                    );
+                };
+                Ok(kalshi_ws_v2::ChannelSpec::OrderbookDelta {
+                    market_tickers: subjects.to_vec(),
+                    update_interval_ms: self.update_interval_ms,
+                    use_yes_price,
+                })
+            }
             Some("fill") => Ok(kalshi_ws_v2::ChannelSpec::Fill {
                 market_tickers: opt_tickers,
             }),
@@ -402,9 +504,15 @@ impl KalshiWsV2Projector {
                     if subjects.is_empty() {
                         Ok(kalshi_ws_v2::ChannelSpec::MarketLifecycleV2)
                     } else {
+                        let Some(use_yes_price) = self.use_yes_price else {
+                            return Err(
+                                "Kalshi orderbook_delta requires explicit use_yes_price".to_owned()
+                            );
+                        };
                         Ok(kalshi_ws_v2::ChannelSpec::OrderbookDelta {
                             market_tickers: subjects.to_vec(),
                             update_interval_ms: self.update_interval_ms,
+                            use_yes_price,
                         })
                     }
                 }
@@ -587,19 +695,27 @@ pub struct KalshiWsSbeV1Projector {
 }
 
 impl KalshiWsSbeV1Projector {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
+        raw_channel: &str,
+        channel_params: &[(&str, &str)],
         key_domain: Option<String>,
         root_rule: RootRule,
         feed: Option<String>,
         update_interval_ms: Option<u64>,
+        use_yes_price_param: Option<bool>,
         max_subjects: Option<usize>,
     ) -> Result<Self, String> {
         Ok(Self {
             json_control: KalshiWsV2Projector::new(
+                kalshi_ws_sbe_v1::GRAMMAR,
+                raw_channel,
+                channel_params,
                 key_domain,
                 root_rule,
                 feed,
                 update_interval_ms,
+                use_yes_price_param,
                 max_subjects,
             )?,
         })

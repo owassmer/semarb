@@ -1,33 +1,34 @@
 {
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "channel": "coinbase/advanced-trade/ws/user",
+  "coordinate_basis": "Coinbase authenticated WS user orders/positions snapshot/update",
+  "encoding": "json",
   "fixture_id": "coinbase/account/ws_user_orders",
   "origin": "coinbase",
-  "channel": "coinbase/advanced-trade/ws/user",
-  "encoding": "json",
-  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "docs.cdp.coinbase.com/api-reference/advanced-trade-api/websocket/user.md (archived AsyncAPI schema)",
-  "coordinate_basis": "Coinbase authenticated WS user orders/positions snapshot/update",
   "payload": {
     "channel": "user",
     "client_id": "",
-    "timestamp": "2026-12-07T16:50:00.123456Z",
-    "sequence_num": 1,
     "events": [
       {
-        "type": "snapshot",
         "orders": [
           {
-            "order_id": "cb-order-001",
-            "client_order_id": "semarb-cb-001",
-            "product_id": "BIP-20DEC30-CDE",
-            "order_side": "BUY",
-            "status": "OPEN",
-            "cumulative_quantity": "0",
-            "leaves_quantity": "1",
             "avg_price": "0",
-            "filled_value": "0"
+            "client_order_id": "semarb-cb-001",
+            "cumulative_quantity": "0",
+            "filled_value": "0",
+            "leaves_quantity": "1",
+            "order_id": "cb-order-001",
+            "order_side": "BUY",
+            "product_id": "BIP-20DEC30-CDE",
+            "status": "OPEN"
           }
-        ]
+        ],
+        "type": "snapshot"
       }
-    ]
-  }
+    ],
+    "sequence_num": 1,
+    "timestamp": "2026-12-07T16:50:00.123456Z"
+  },
+  "payload_sha256": "4f06f2231313ab69b1eb01316c87c2ae7696e6ed5f0bf72e0c73b9a975d11746",
+  "source_ref": "docs.cdp.coinbase.com/api-reference/advanced-trade-api/websocket/user.md (archived AsyncAPI schema)"
 }

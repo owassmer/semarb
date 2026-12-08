@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T02:02:55.374355+00:00",
-  "channel": "ws/markets:leg-books",
+  "channel": "polymarket-us/v1/ws/markets",
   "coordinate_basis": "Open two-sided book snapshot without settlement mark",
   "encoding": "json",
   "fixture_id": "polymarket-us/book_open_no_settlement",

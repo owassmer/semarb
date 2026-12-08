@@ -1,0 +1,26 @@
+{
+  "captured_utc": "2026-12-07T22:00:31Z",
+  "channel": "kalshi/trade-api/ws/v2;use_yes_price=true",
+  "coordinate_basis": "Live incremental L2 orderbook NO-side delta with use_yes_price=true (YES-scale ask price)",
+  "encoding": "json",
+  "fixture_id": "kalshi/orderbook_delta_no",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "clock": 34123693360,
+      "delta_fp": "1.00",
+      "market_id": "01a24d29-c1a3-7d1e-973c-50a1122bc994",
+      "market_ticker": "KXBTC15M-26DEC071715-15",
+      "price_dollars": "0.3700",
+      "side": "no",
+      "ts": "2026-12-07T22:00:31.742Z",
+      "ts_ms": 1796680831742
+    },
+    "sending_ts_ms": 1796680831742,
+    "seq": 3,
+    "sid": 1,
+    "type": "orderbook_delta"
+  },
+  "payload_sha256": "14e3d6ceb9396684916eb00e78282303c5a96a7ee6aa4d07ad10f41343084038",
+  "source_ref": "wss://api.elections.kalshi.com/trade-api/ws/v2"
+}
