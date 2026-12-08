@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T03:22:53.395337+00:00",
-  "channel": "tws:mkt_data",
+  "channel": "ibkr/tws-api",
   "coordinate_basis": "In-band MarketDataType=3 (Delayed) attestation (canonical msgId=58)",
   "decoded_wire_fields": {
     "canonicalMsgId": 58,

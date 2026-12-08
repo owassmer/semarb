@@ -1,97 +1,260 @@
 {
-  "captured_utc": "2026-12-07T03:20:39.226195+00:00",
-  "channel": "rest:markets",
-  "coordinate_basis": "Kalshi REST market contract specification record",
+  "captured_utc": "2026-12-07T22:29:27.963094+00:00",
+  "channel": "kalshi/trade-api/v2/markets",
+  "coordinate_basis": "Kalshi REST GET /trade-api/v2/markets live wire response (MVE page)",
   "encoding": "json",
   "fixture_id": "kalshi/rest_market_catalog",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/trade-api/v2/markets?status=open&limit=2"
+  },
   "origin": "kalshi",
   "payload": {
-    "allowed_leg_misses": 0,
-    "can_close_early": true,
-    "close_time": "2026-12-09T01:20:00Z",
-    "created_time": "2026-12-07T03:20:09.238394Z",
-    "custom_strike": {
-      "Associated Events": "KXNFLGAME-26DEC06HOUPIT,KXNFLPASSYDS-26DEC06HOUPIT,KXNFLRECYDS-26DEC06HOUPIT,KXNFLRSHYDS-26DEC06HOUPIT",
-      "Associated Market Sides": "yes,yes,yes,yes",
-      "Associated Markets": "KXNFLGAME-26DEC06HOUPIT-PIT,KXNFLPASSYDS-26DEC06HOUPIT-PITMRUDOLPH2-275,KXNFLRECYDS-26DEC06HOUPIT-PITDMETCALF4-60,KXNFLRSHYDS-26DEC06HOUPIT-PITJWARREN30-50",
-      "Multivariate Event Ticker": "KXMVECROSSCATEGORY-S2026PYE32FAENWBODORD"
-    },
-    "event_ticker": "KXMVECROSSCATEGORY-S2026PYE32FAENWBODORD",
-    "exchange_index": 1,
-    "expected_expiration_time": "2026-12-07T07:20:00Z",
-    "expiration_value": "",
-    "is_provisional": true,
-    "last_price_dollars": "0.0000",
-    "latest_expiration_time": "2026-12-09T01:20:00Z",
-    "market_type": "binary",
-    "mve_collection_ticker": "KXMVECROSSCATEGORY-R",
-    "mve_selected_legs": [
+    "cursor": "CgsIxubc2AYQuI_xdBIyS1hNVkVDUk9TU0NBVEVHT1JZLVMyMDI2R0FKTUtCWkJSQTJFMlBBTS1UR0hDNkxNMkQ",
+    "markets": [
       {
-        "event_ticker": "KXNFLGAME-26DEC06HOUPIT",
-        "market_ticker": "KXNFLGAME-26DEC06HOUPIT-PIT",
-        "side": "yes"
+        "allowed_leg_misses": 0,
+        "can_close_early": true,
+        "close_time": "2026-12-10T00:30:00Z",
+        "created_time": "2026-12-07T22:29:26.248865Z",
+        "custom_strike": {
+          "Associated Events": "KXNBA3PT-26DEC07MIAIND,KXNBA3PT-26DEC07MIAIND,KXNBA3PT-26DEC07MIAIND,KXNBAPTS-26DEC07CHATOR,KXNBAPTS-26DEC07CHATOR,KXNBAPTS-26DEC07CHATOR,KXNBAPTS-26DEC07CHATOR,KXNBAPTS-26DEC07MIAIND,KXNBAPTS-26DEC07MIAIND,KXNBAPTS-26DEC07MIAIND,KXNBAPTS-26DEC07MIAIND,KXNBAPTS-26DEC07MIAIND,KXNBAREB-26DEC07MIAIND,KXNBAREB-26DEC07MIAIND",
+          "Associated Market Sides": "yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes",
+          "Associated Markets": "KXNBA3PT-26DEC07MIAIND-INDPSIAKAM43-1,KXNBA3PT-26DEC07MIAIND-INDTHALIBURTON0-2,KXNBA3PT-26DEC07MIAIND-MIAKTHOMPSON11-2,KXNBAPTS-26DEC07CHATOR-CHABMILLER24-15,KXNBAPTS-26DEC07CHATOR-TORIQUICKLEY5-10,KXNBAPTS-26DEC07CHATOR-TORRBARRETT9-15,KXNBAPTS-26DEC07CHATOR-TORSBARNES4-15,KXNBAPTS-26DEC07MIAIND-INDPSIAKAM43-15,KXNBAPTS-26DEC07MIAIND-INDTHALIBURTON0-10,KXNBAPTS-26DEC07MIAIND-MIADMITCHELL2-10,KXNBAPTS-26DEC07MIAIND-MIAGANTETOKOUNMPO7-20,KXNBAPTS-26DEC07MIAIND-MIAKTHOMPSON11-10,KXNBAREB-26DEC07MIAIND-MIABADEBAYO13-6,KXNBAREB-26DEC07MIAIND-MIAGANTETOKOUNMPO7-8",
+          "Multivariate Event Ticker": "KXMVECROSSCATEGORY-S2026KDPHYX54DEPMG2E7"
+        },
+        "event_ticker": "KXMVECROSSCATEGORY-S2026KDPHYX54DEPMG2E7",
+        "exchange_index": 1,
+        "expected_expiration_time": "2026-12-08T03:30:00Z",
+        "expiration_value": "",
+        "is_provisional": true,
+        "last_price_dollars": "0.0000",
+        "latest_expiration_time": "2026-12-10T00:30:00Z",
+        "market_type": "binary",
+        "mve_collection_ticker": "KXMVECROSSCATEGORY-R",
+        "mve_selected_legs": [
+          {
+            "event_ticker": "KXNBA3PT-26DEC07MIAIND",
+            "market_ticker": "KXNBA3PT-26DEC07MIAIND-INDPSIAKAM43-1",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNBA3PT-26DEC07MIAIND",
+            "market_ticker": "KXNBA3PT-26DEC07MIAIND-INDTHALIBURTON0-2",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNBA3PT-26DEC07MIAIND",
+            "market_ticker": "KXNBA3PT-26DEC07MIAIND-MIAKTHOMPSON11-2",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNBAPTS-26DEC07CHATOR",
+            "market_ticker": "KXNBAPTS-26DEC07CHATOR-CHABMILLER24-15",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNBAPTS-26DEC07CHATOR",
+            "market_ticker": "KXNBAPTS-26DEC07CHATOR-TORIQUICKLEY5-10",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNBAPTS-26DEC07CHATOR",
+            "market_ticker": "KXNBAPTS-26DEC07CHATOR-TORRBARRETT9-15",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNBAPTS-26DEC07CHATOR",
+            "market_ticker": "KXNBAPTS-26DEC07CHATOR-TORSBARNES4-15",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNBAPTS-26DEC07MIAIND",
+            "market_ticker": "KXNBAPTS-26DEC07MIAIND-INDPSIAKAM43-15",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNBAPTS-26DEC07MIAIND",
+            "market_ticker": "KXNBAPTS-26DEC07MIAIND-INDTHALIBURTON0-10",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNBAPTS-26DEC07MIAIND",
+            "market_ticker": "KXNBAPTS-26DEC07MIAIND-MIADMITCHELL2-10",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNBAPTS-26DEC07MIAIND",
+            "market_ticker": "KXNBAPTS-26DEC07MIAIND-MIAGANTETOKOUNMPO7-20",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNBAPTS-26DEC07MIAIND",
+            "market_ticker": "KXNBAPTS-26DEC07MIAIND-MIAKTHOMPSON11-10",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNBAREB-26DEC07MIAIND",
+            "market_ticker": "KXNBAREB-26DEC07MIAIND-MIABADEBAYO13-6",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNBAREB-26DEC07MIAIND",
+            "market_ticker": "KXNBAREB-26DEC07MIAIND-MIAGANTETOKOUNMPO7-8",
+            "side": "yes"
+          }
+        ],
+        "no_ask_dollars": "1.0000",
+        "no_bid_dollars": "1.0000",
+        "no_sub_title": "yes Pascal Siakam: 1+,yes Tyrese Haliburton: 2+,yes Klay Thompson: 2+,yes Brandon Miller: 15+,yes Immanuel Quickley: 10+,yes RJ Barrett: 15+,yes Scottie Barnes: 15+,yes Pascal Siakam: 15+,yes Tyrese Haliburton: 10+,yes Davion Mitchell: 10+,yes Giannis Antetokounmpo: 20+,yes Klay Thompson: 10+,yes Bam Adebayo: 6+,yes Giannis Antetokounmpo: 8+",
+        "notional_value_dollars": "1.0000",
+        "open_interest_fp": "0.00",
+        "open_time": "2026-12-07T22:29:26Z",
+        "previous_price_dollars": "0.0000",
+        "previous_yes_ask_dollars": "0.0000",
+        "previous_yes_bid_dollars": "0.0000",
+        "price_level_structure": "center_deci_edge_centi_cent",
+        "price_ranges": [
+          {
+            "end": "0.0100",
+            "start": "0.0000",
+            "step": "0.0001"
+          },
+          {
+            "end": "0.9900",
+            "start": "0.0100",
+            "step": "0.0010"
+          },
+          {
+            "end": "1.0000",
+            "start": "0.9900",
+            "step": "0.0001"
+          }
+        ],
+        "result": "",
+        "rules_primary": "",
+        "rules_secondary": "Kalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Governing League. All trademarks, logos, and brand names are the property of their respective owners.",
+        "settlement_bounds_type": "default",
+        "settlement_timer_seconds": 5,
+        "status": "active",
+        "strike_type": "custom",
+        "ticker": "KXMVECROSSCATEGORY-S2026KDPHYX54DEPMG2E7-7U2M4XVA5",
+        "title": "yes Pascal Siakam: 1+,yes Tyrese Haliburton: 2+,yes Klay Thompson: 2+,yes Brandon Miller: 15+,yes Immanuel Quickley: 10+,yes RJ Barrett: 15+,yes Scottie Barnes: 15+,yes Pascal Siakam: 15+,yes Tyrese Haliburton: 10+,yes Davion Mitchell: 10+,yes Giannis Antetokounmpo: 20+,yes Klay Thompson: 10+,yes Bam Adebayo: 6+,yes Giannis Antetokounmpo: 8+",
+        "updated_time": "2026-12-07T22:29:27.248141Z",
+        "volume_24h_fp": "0.00",
+        "volume_fp": "0.00",
+        "yes_ask_dollars": "0.0000",
+        "yes_ask_size_fp": "0.00",
+        "yes_bid_dollars": "0.0000",
+        "yes_bid_size_fp": "0.00",
+        "yes_sub_title": "yes Pascal Siakam: 1+,yes Tyrese Haliburton: 2+,yes Klay Thompson: 2+,yes Brandon Miller: 15+,yes Immanuel Quickley: 10+,yes RJ Barrett: 15+,yes Scottie Barnes: 15+,yes Pascal Siakam: 15+,yes Tyrese Haliburton: 10+,yes Davion Mitchell: 10+,yes Giannis Antetokounmpo: 20+,yes Klay Thompson: 10+,yes Bam Adebayo: 6+,yes Giannis Antetokounmpo: 8+"
       },
       {
-        "event_ticker": "KXNFLPASSYDS-26DEC06HOUPIT",
-        "market_ticker": "KXNFLPASSYDS-26DEC06HOUPIT-PITMRUDOLPH2-275",
-        "side": "yes"
-      },
-      {
-        "event_ticker": "KXNFLRECYDS-26DEC06HOUPIT",
-        "market_ticker": "KXNFLRECYDS-26DEC06HOUPIT-PITDMETCALF4-60",
-        "side": "yes"
-      },
-      {
-        "event_ticker": "KXNFLRSHYDS-26DEC06HOUPIT",
-        "market_ticker": "KXNFLRSHYDS-26DEC06HOUPIT-PITJWARREN30-50",
-        "side": "yes"
+        "allowed_leg_misses": 0,
+        "can_close_early": true,
+        "close_time": "2026-12-10T01:15:00Z",
+        "created_time": "2026-12-07T22:29:26.245123Z",
+        "custom_strike": {
+          "Associated Events": "KXNFLRECPROT-26DEC07DALSEA,KXNFLRECYDSPROT-26DEC07DALSEA,KXNFLRECYDSPROT-26DEC07DALSEA,KXNFLRECYDSPROT-26DEC07DALSEA,KXNFLRECYDSPROT-26DEC07DALSEA,KXNFLRECYDSPROT-26DEC07DALSEA",
+          "Associated Market Sides": "yes,yes,yes,yes,yes,yes",
+          "Associated Markets": "KXNFLRECPROT-26DEC07DALSEA-DALJWILLIAMS33-2,KXNFLRECYDSPROT-26DEC07DALSEA-DALCLAMB88-40,KXNFLRECYDSPROT-26DEC07DALSEA-DALGPICKENS3-30,KXNFLRECYDSPROT-26DEC07DALSEA-SEAABARNER88-10,KXNFLRECYDSPROT-26DEC07DALSEA-SEACKUPP10-10,KXNFLRECYDSPROT-26DEC07DALSEA-SEAJSMITHNJIGBA11-60",
+          "Multivariate Event Ticker": "KXMVECROSSCATEGORY-S2026GAJMKBZBRA2E2PAM"
+        },
+        "event_ticker": "KXMVECROSSCATEGORY-S2026GAJMKBZBRA2E2PAM",
+        "exchange_index": 1,
+        "expected_expiration_time": "2026-12-08T04:15:00Z",
+        "expiration_value": "",
+        "is_provisional": true,
+        "last_price_dollars": "0.0000",
+        "latest_expiration_time": "2026-12-10T01:15:00Z",
+        "market_type": "binary",
+        "mve_collection_ticker": "KXMVECROSSCATEGORY-R",
+        "mve_selected_legs": [
+          {
+            "event_ticker": "KXNFLRECPROT-26DEC07DALSEA",
+            "market_ticker": "KXNFLRECPROT-26DEC07DALSEA-DALJWILLIAMS33-2",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNFLRECYDSPROT-26DEC07DALSEA",
+            "market_ticker": "KXNFLRECYDSPROT-26DEC07DALSEA-DALCLAMB88-40",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNFLRECYDSPROT-26DEC07DALSEA",
+            "market_ticker": "KXNFLRECYDSPROT-26DEC07DALSEA-DALGPICKENS3-30",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNFLRECYDSPROT-26DEC07DALSEA",
+            "market_ticker": "KXNFLRECYDSPROT-26DEC07DALSEA-SEAABARNER88-10",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNFLRECYDSPROT-26DEC07DALSEA",
+            "market_ticker": "KXNFLRECYDSPROT-26DEC07DALSEA-SEACKUPP10-10",
+            "side": "yes"
+          },
+          {
+            "event_ticker": "KXNFLRECYDSPROT-26DEC07DALSEA",
+            "market_ticker": "KXNFLRECYDSPROT-26DEC07DALSEA-SEAJSMITHNJIGBA11-60",
+            "side": "yes"
+          }
+        ],
+        "no_ask_dollars": "1.0000",
+        "no_bid_dollars": "1.0000",
+        "no_sub_title": "yes Javonte Williams: 2+,yes CeeDee Lamb: 40+,yes George Pickens: 30+,yes AJ Barner: 10+,yes Cooper Kupp: 10+,yes Jaxon Smith-Njigba: 60+",
+        "notional_value_dollars": "1.0000",
+        "open_interest_fp": "0.00",
+        "open_time": "2026-12-07T22:29:26Z",
+        "previous_price_dollars": "0.0000",
+        "previous_yes_ask_dollars": "0.0000",
+        "previous_yes_bid_dollars": "0.0000",
+        "price_level_structure": "center_deci_edge_centi_cent",
+        "price_ranges": [
+          {
+            "end": "0.0100",
+            "start": "0.0000",
+            "step": "0.0001"
+          },
+          {
+            "end": "0.9900",
+            "start": "0.0100",
+            "step": "0.0010"
+          },
+          {
+            "end": "1.0000",
+            "start": "0.9900",
+            "step": "0.0001"
+          }
+        ],
+        "result": "",
+        "rules_primary": "",
+        "rules_secondary": "Kalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Governing League. All trademarks, logos, and brand names are the property of their respective owners.",
+        "settlement_bounds_type": "default",
+        "settlement_timer_seconds": 5,
+        "status": "active",
+        "strike_type": "custom",
+        "ticker": "KXMVECROSSCATEGORY-S2026GAJMKBZBRA2E2PAM-TGHC6LM2D",
+        "title": "yes Javonte Williams: 2+,yes CeeDee Lamb: 40+,yes George Pickens: 30+,yes AJ Barner: 10+,yes Cooper Kupp: 10+,yes Jaxon Smith-Njigba: 60+",
+        "updated_time": "2026-12-07T22:29:27.248141Z",
+        "volume_24h_fp": "0.00",
+        "volume_fp": "0.00",
+        "yes_ask_dollars": "0.0000",
+        "yes_ask_size_fp": "0.00",
+        "yes_bid_dollars": "0.0000",
+        "yes_bid_size_fp": "0.00",
+        "yes_sub_title": "yes Javonte Williams: 2+,yes CeeDee Lamb: 40+,yes George Pickens: 30+,yes AJ Barner: 10+,yes Cooper Kupp: 10+,yes Jaxon Smith-Njigba: 60+"
       }
-    ],
-    "no_ask_dollars": "1.0000",
-    "no_bid_dollars": "1.0000",
-    "no_sub_title": "yes Pittsburgh,yes Mason Rudolph: 275+,yes DK Metcalf: 60+,yes Jaylen Warren: 50+",
-    "notional_value_dollars": "1.0000",
-    "open_interest_fp": "0.00",
-    "open_time": "2026-12-07T03:20:09Z",
-    "previous_price_dollars": "0.0000",
-    "previous_yes_ask_dollars": "0.0000",
-    "previous_yes_bid_dollars": "0.0000",
-    "price_level_structure": "center_deci_edge_centi_cent",
-    "price_ranges": [
-      {
-        "end": "0.0100",
-        "start": "0.0000",
-        "step": "0.0001"
-      },
-      {
-        "end": "0.9900",
-        "start": "0.0100",
-        "step": "0.0010"
-      },
-      {
-        "end": "1.0000",
-        "start": "0.9900",
-        "step": "0.0001"
-      }
-    ],
-    "result": "",
-    "rules_primary": "",
-    "rules_secondary": "Kalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Governing League. All trademarks, logos, and brand names are the property of their respective owners.",
-    "settlement_bounds_type": "default",
-    "settlement_timer_seconds": 5,
-    "status": "active",
-    "strike_type": "custom",
-    "ticker": "KXMVECROSSCATEGORY-S2026PYE32FAENWBODORD-HUDZU3LWM",
-    "title": "yes Pittsburgh,yes Mason Rudolph: 275+,yes DK Metcalf: 60+,yes Jaylen Warren: 50+",
-    "updated_time": "2026-12-07T03:20:09.962835Z",
-    "volume_24h_fp": "0.00",
-    "volume_fp": "0.00",
-    "yes_ask_dollars": "0.0000",
-    "yes_ask_size_fp": "0.00",
-    "yes_bid_dollars": "0.0000",
-    "yes_bid_size_fp": "0.00",
-    "yes_sub_title": "yes Pittsburgh,yes Mason Rudolph: 275+,yes DK Metcalf: 60+,yes Jaylen Warren: 50+"
+    ]
   },
-  "payload_sha256": "f9679a925720d9b441004621a6806c29cb8b1ab337d5d786e118cb7d71c4f8d5",
-  "source_ref": "https://api.elections.kalshi.com/trade-api/v2/markets?status=open&limit=20"
+  "payload_sha256": "8514fd25d2fac0f363d3e23433d5719c8670426d598ca0bf42f18211e754f7f9",
+  "source_ref": "GET https://api.elections.kalshi.com/trade-api/v2/markets?status=open&limit=2 (live read-only capture)"
 }

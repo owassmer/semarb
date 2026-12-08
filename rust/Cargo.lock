@@ -142,8 +142,8 @@ name = "codec"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "exact",
  "serde_json",
- "tape",
 ]
 
 [[package]]
@@ -224,28 +224,6 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
-
-[[package]]
-name = "desk"
-version = "0.0.0"
-dependencies = [
- "aws-lc-rs",
- "base64",
- "codec",
- "dataset",
- "exact",
- "latent",
- "rcgen",
- "reading",
- "rustix",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tape",
- "wire",
-]
 
 [[package]]
 name = "digest"

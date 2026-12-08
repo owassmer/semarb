@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 
 use crate::json::parse_object;
-use crate::{HttpGetRequest, PullReference, Refusal, SourceInstant, SubjectKey};
+use crate::tree::{member, node_flag, node_text, parse_json_node, Node};
+use crate::{EncodedHttpRequest, PullReference, Refusal, SourceInstant, SubjectKey};
 
 pub const GRAMMAR_FORECASTEX_S3: &str = "forecastex/public-s3";
 pub const GRAMMAR_CME_FTP: &str = "cmegroup/fprf-ftp";
@@ -27,56 +28,83 @@ fn validate_yyyymmdd(date: &str) -> Result<(), Refusal> {
 /// Typed read-only HTTP GET requests for ForecastEx public S3 artifacts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForecastExRequest {
-    DailyPrices { date_yyyymmdd: String },
-    DailySummary { date_yyyymmdd: String },
-    Pairs { date_yyyymmdd: String },
+    DailyPrices {
+        date_yyyymmdd: String,
+    },
+    DailySummary {
+        date_yyyymmdd: String,
+    },
+    Pairs {
+        date_yyyymmdd: String,
+    },
     ProductFilingsIndex,
+    ListPrefix {
+        prefix: String,
+        continuation_token: Option<String>,
+    },
     RulebookPdf,
-    ObjectPath { key: String },
+    ObjectPath {
+        key: String,
+    },
 }
 
 impl ForecastExRequest {
-    pub fn to_http_get(&self) -> Result<HttpGetRequest, Refusal> {
+    pub fn to_http(&self) -> Result<EncodedHttpRequest, Refusal> {
         match self {
             ForecastExRequest::DailyPrices { date_yyyymmdd } => {
                 validate_yyyymmdd(date_yyyymmdd)?;
-                Ok(HttpGetRequest {
-                    host: FORECASTEX_S3_HOST,
-                    path: format!("/prices/daily_prices_{date_yyyymmdd}.csv"),
-                    query: None,
-                    auth_required: false,
-                })
+                Ok(EncodedHttpRequest::get(
+                    FORECASTEX_S3_HOST,
+                    format!("/prices/daily_prices_{date_yyyymmdd}.csv"),
+                    None,
+                    false,
+                ))
             }
             ForecastExRequest::DailySummary { date_yyyymmdd } => {
                 validate_yyyymmdd(date_yyyymmdd)?;
-                Ok(HttpGetRequest {
-                    host: FORECASTEX_S3_HOST,
-                    path: format!("/daily_summary/daily_summary_{date_yyyymmdd}.csv"),
-                    query: None,
-                    auth_required: false,
-                })
+                Ok(EncodedHttpRequest::get(
+                    FORECASTEX_S3_HOST,
+                    format!("/daily_summary/daily_summary_{date_yyyymmdd}.csv"),
+                    None,
+                    false,
+                ))
             }
             ForecastExRequest::Pairs { date_yyyymmdd } => {
                 validate_yyyymmdd(date_yyyymmdd)?;
-                Ok(HttpGetRequest {
-                    host: FORECASTEX_S3_HOST,
-                    path: format!("/pairs/pairs_{date_yyyymmdd}.csv"),
-                    query: None,
-                    auth_required: false,
-                })
+                Ok(EncodedHttpRequest::get(
+                    FORECASTEX_S3_HOST,
+                    format!("/pairs/pairs_{date_yyyymmdd}.csv"),
+                    None,
+                    false,
+                ))
             }
-            ForecastExRequest::ProductFilingsIndex => Ok(HttpGetRequest {
-                host: FORECASTEX_S3_HOST,
-                path: "/".to_owned(),
-                query: Some("list-type=2&prefix=product_filings/".to_owned()),
-                auth_required: false,
-            }),
-            ForecastExRequest::RulebookPdf => Ok(HttpGetRequest {
-                host: FORECASTEX_S3_HOST,
-                path: "/regulatory/ForecastEx_LLC_Rulebook.pdf".to_owned(),
-                query: None,
-                auth_required: false,
-            }),
+            ForecastExRequest::ProductFilingsIndex => Ok(EncodedHttpRequest::get(
+                FORECASTEX_S3_HOST,
+                "/",
+                Some("list-type=2&prefix=product_filings/".to_owned()),
+                false,
+            )),
+            ForecastExRequest::ListPrefix {
+                prefix,
+                continuation_token,
+            } => {
+                let mut pairs = vec![("list-type", "2".to_owned()), ("prefix", prefix.clone())];
+                if let Some(tok) = continuation_token {
+                    pairs.push(("continuation-token", tok.clone()));
+                }
+                Ok(EncodedHttpRequest::get(
+                    FORECASTEX_S3_HOST,
+                    "/",
+                    crate::encode_query(&pairs),
+                    false,
+                ))
+            }
+            ForecastExRequest::RulebookPdf => Ok(EncodedHttpRequest::get(
+                FORECASTEX_S3_HOST,
+                "/regulatory/ForecastEx_LLC_Rulebook.pdf",
+                None,
+                false,
+            )),
             ForecastExRequest::ObjectPath { key } => {
                 if key.is_empty() || key.contains("..") {
                     return Err(Refusal::RequestBound {
@@ -89,12 +117,12 @@ impl ForecastExRequest {
                 } else {
                     format!("/{key}")
                 };
-                Ok(HttpGetRequest {
-                    host: FORECASTEX_S3_HOST,
+                Ok(EncodedHttpRequest::get(
+                    FORECASTEX_S3_HOST,
                     path,
-                    query: None,
-                    auth_required: false,
-                })
+                    None,
+                    false,
+                ))
             }
         }
     }
@@ -374,4 +402,307 @@ pub fn project_cme_event_contract(
 pub fn decode_cme_event_contract_json(bytes: &[u8]) -> Result<CmeEventContractRow, Refusal> {
     let map = decode_row_map(bytes)?;
     project_cme_event_contract(&map)
+}
+
+/// Decode XML character entities inside an S3 `<Key>` element without regex.
+fn decode_xml_entities(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(stripped) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = stripped;
+        } else if let Some(stripped) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = stripped;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parsed S3 `ListBucketResult` XML response (keys + optional pagination `NextContinuationToken`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3ListBucketResult {
+    pub keys: Vec<String>,
+    pub is_truncated: bool,
+    pub next_continuation_token: Option<String>,
+}
+
+/// Extract `<Key>`, `<IsTruncated>`, and `<NextContinuationToken>` from an S3 XML listing
+/// response without regex.
+pub fn parse_s3_list_bucket_xml(bytes: &[u8]) -> Result<S3ListBucketResult, Refusal> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
+    if !text.contains("<ListBucketResult") {
+        return Err(Refusal::BadFraming {
+            part: "s3_xml",
+            detail: "missing <ListBucketResult root element".to_owned(),
+        });
+    }
+    let mut keys = Vec::new();
+    let mut cursor = text;
+    while let Some(open) = cursor.find("<Key>") {
+        let after_open = &cursor[open + 5..];
+        let close = after_open
+            .find("</Key>")
+            .ok_or_else(|| Refusal::BadFraming {
+                part: "s3_xml_key",
+                detail: "unterminated <Key> element".to_owned(),
+            })?;
+        let key = decode_xml_entities(&after_open[..close]);
+        if !key.is_empty() {
+            keys.push(key);
+        }
+        cursor = &after_open[close + 6..];
+    }
+
+    let is_truncated = match text.find("<IsTruncated>") {
+        Some(open) => {
+            let after = &text[open + 13..];
+            match after.find("</IsTruncated>") {
+                Some(close) => after[..close].trim().eq_ignore_ascii_case("true"),
+                None => false,
+            }
+        }
+        None => false,
+    };
+
+    let next_continuation_token = match text.find("<NextContinuationToken>") {
+        Some(open) => {
+            let after = &text[open + 23..];
+            let close =
+                after
+                    .find("</NextContinuationToken>")
+                    .ok_or_else(|| Refusal::BadFraming {
+                        part: "s3_xml_token",
+                        detail: "unterminated <NextContinuationToken> element".to_owned(),
+                    })?;
+            let tok = decode_xml_entities(after[..close].trim());
+            if tok.is_empty() {
+                None
+            } else {
+                Some(tok)
+            }
+        }
+        None => None,
+    };
+
+    Ok(S3ListBucketResult {
+        keys,
+        is_truncated,
+        next_continuation_token,
+    })
+}
+
+/// Parse an FTP `NLST` directory listing into clean non-empty entry names (zero regex).
+pub fn parse_ftp_nlst_entries(bytes: &[u8]) -> Result<Vec<String>, Refusal> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            entries.push(trimmed.to_owned());
+        }
+    }
+    Ok(entries)
+}
+
+/// Select the latest `CME.EventContracts.YYYYMMDD.csv` file from an FTP `NLST` directory listing.
+pub fn select_latest_cme_event_contracts(entries: &[String]) -> Option<String> {
+    let mut best: Option<(&str, &str)> = None;
+    for entry in entries {
+        let basename = match entry.rsplit_once('/') {
+            Some((_, tail)) => tail,
+            None => entry.as_str(),
+        };
+        let rest = match basename.strip_prefix("CME.EventContracts.") {
+            Some(r) => r,
+            None => continue,
+        };
+        let date = match rest.strip_suffix(".csv") {
+            Some(d) if d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit()) => d,
+            Some(_) | None => continue,
+        };
+        match best {
+            None => best = Some((date, entry.as_str())),
+            Some((best_date, _)) if date > best_date => best = Some((date, entry.as_str())),
+            Some(_) => {}
+        }
+    }
+    best.map(|(_, entry)| entry.to_owned())
+}
+
+/// Project one parsed CSV row `(headers, values)` directly into [`Node`].
+pub fn csv_row_to_node(headers: &[String], values: &[String]) -> Result<Node, Refusal> {
+    if headers.len() != values.len() {
+        return Err(Refusal::BadFraming {
+            part: "csv_row",
+            detail: format!(
+                "column count mismatch: header has {}, row has {}",
+                headers.len(),
+                values.len()
+            ),
+        });
+    }
+    let members = headers
+        .iter()
+        .zip(values.iter())
+        .map(|(h, v)| member(h.as_bytes(), node_text(v.as_bytes())))
+        .collect();
+    Ok(Node::Object { members })
+}
+
+/// Project a complete UTF-8 RFC 4180 CSV document (`headers` + `rows` array) directly into [`Node`].
+pub fn project_csv_node(bytes: &[u8]) -> Result<Node, Refusal> {
+    let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let Some(header_line) = lines.next() else {
+        return Err(Refusal::BadFraming {
+            part: "csv",
+            detail: "empty CSV document".to_owned(),
+        });
+    };
+    let headers = parse_csv_line(header_line)?;
+    let mut row_nodes = Vec::new();
+    for line in lines {
+        let vals = parse_csv_line(line)?;
+        row_nodes.push(csv_row_to_node(&headers, &vals)?);
+    }
+    let header_items = headers.iter().map(|h| node_text(h.as_bytes())).collect();
+    Ok(Node::Object {
+        members: vec![
+            member(
+                b"headers",
+                Node::Array {
+                    items: header_items,
+                },
+            ),
+            member(b"rows", Node::Array { items: row_nodes }),
+        ],
+    })
+}
+
+/// Project an S3 `ListObjectsV2` XML response directly into [`Node`].
+pub fn project_s3_list_xml_node(bytes: &[u8]) -> Result<Node, Refusal> {
+    let list = parse_s3_list_bucket_xml(bytes)?;
+    let mut members = vec![member(b"isTruncated", node_flag(list.is_truncated))];
+    if let Some(ref tok) = list.next_continuation_token {
+        members.push(member(b"nextContinuationToken", node_text(tok.as_bytes())));
+    }
+    members.push(member(
+        b"keys",
+        Node::Array {
+            items: list.keys.iter().map(|k| node_text(k.as_bytes())).collect(),
+        },
+    ));
+    Ok(Node::Object { members })
+}
+
+/// Project an RFC 959 FTP `NLST` directory listing directly into [`Node`].
+pub fn project_ftp_nlst_node(bytes: &[u8]) -> Result<Node, Refusal> {
+    let entries = parse_ftp_nlst_entries(bytes)?;
+    Ok(Node::Object {
+        members: vec![member(
+            b"entries",
+            Node::Array {
+                items: entries.iter().map(|e| node_text(e.as_bytes())).collect(),
+            },
+        )],
+    })
+}
+
+/// Project a JSON-encoded catalog row directly into [`Node`], slicing ForecastEx RFC 3339
+/// timestamps (`expiration_date`, `pair_time`) into verbatim calendar field tokens (§3.3).
+pub fn project_json_node(bytes: &[u8]) -> Result<Node, Refusal> {
+    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
+    const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
+        (
+            &[SliceStep::Key(b"expiration_date")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (&[SliceStep::Key(b"pair_time")], DateTimeGrammar::Rfc3339),
+    ];
+    let mut node = parse_json_node(bytes)?;
+    slice_datetime_fields(&mut node, DT_PATHS)?;
+    Ok(node)
+}
+
+/// Project one ForecastEx public S3 wire payload (S3 `ListObjectsV2` XML, RFC 4180 CSV with
+/// RFC 3339 `expiration_date`/`pair_time` slicing on every row, or a JSON-encoded catalog row)
+/// directly into a whole [`Node`].
+pub fn project_forecastex_node(bytes: &[u8]) -> Result<Node, Refusal> {
+    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
+    let Some(first) = bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) else {
+        return Err(Refusal::BadFraming {
+            part: "forecastex_s3",
+            detail: "empty payload".to_owned(),
+        });
+    };
+    if first == b'<' {
+        return project_s3_list_xml_node(bytes);
+    }
+    if first == b'{' || first == b'[' {
+        return project_json_node(bytes);
+    }
+    const CSV_DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
+        (
+            &[
+                SliceStep::Key(b"rows"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"expiration_date"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"rows"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"pair_time"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+    ];
+    let mut node = project_csv_node(bytes)?;
+    slice_datetime_fields(&mut node, CSV_DT_PATHS)?;
+    Ok(node)
+}
+
+/// Project one CME Group FTP wire payload (JSON catalog row, RFC 4180 CSV, or RFC 959 `NLST`
+/// directory listing) directly into a whole [`Node`].
+pub fn project_cme_ftp_node(bytes: &[u8]) -> Result<Node, Refusal> {
+    let Some(first) = bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) else {
+        return Err(Refusal::BadFraming {
+            part: "cme_ftp",
+            detail: "empty payload".to_owned(),
+        });
+    };
+    if first == b'{' || first == b'[' {
+        return parse_json_node(bytes);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
+    let Some(first_line) = text.lines().find(|l| !l.trim().is_empty()) else {
+        return Err(Refusal::BadFraming {
+            part: "cme_ftp",
+            detail: "empty payload".to_owned(),
+        });
+    };
+    if first_line.contains(',') {
+        project_csv_node(bytes)
+    } else {
+        project_ftp_nlst_node(bytes)
+    }
 }

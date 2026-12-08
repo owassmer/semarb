@@ -1,8 +1,16 @@
-//! Coinbase Advanced Trade REST v3 session grammar (`coinbase/api/v3/brokerage`, read-only
-//! GET requests and product catalog projections for Spot and CFTC-regulated CDE futures).
+//! Coinbase Advanced Trade REST v3 session grammar (`coinbase/api/v3/brokerage`).
+//!
+//! ONE unified [`Request`] enum covering every operation Coinbase Advanced Trade REST v3 admits
+//! (Spot + US CFTC-regulated CDE product catalog reads, accounts/transaction_summary/CFM balance
+//! and position reads, and order preview/create/edit/batch_cancel writes), all encoding to
+//! [`EncodedHttpRequest`].
 
 use crate::json::{parse_object, JsonObject};
-use crate::{encode_query, percent_encode, HttpGetRequest, PullReference, Refusal, SubjectKey};
+use crate::tree::{parse_json_node, validate_exact_decimal, Node};
+use crate::{
+    encode_query, percent_encode, EncodedHttpRequest, NormalizedOperationKind, PullReference,
+    Refusal, SubjectKey,
+};
 
 /// Grammar identifier and default host.
 pub const GRAMMAR: &str = "coinbase/api/v3/brokerage";
@@ -35,7 +43,41 @@ impl ProductType {
     }
 }
 
-/// Typed read-only GET requests on Coinbase Advanced Trade REST v3.
+/// Order side on Coinbase Advanced Trade (`BUY` or `SELL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderSide {
+    Buy,
+    Sell,
+}
+
+impl OrderSide {
+    fn as_str(self) -> &'static str {
+        match self {
+            OrderSide::Buy => "BUY",
+            OrderSide::Sell => "SELL",
+        }
+    }
+}
+
+/// Limit-order configuration variants supported by Coinbase Advanced Trade v3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderConfiguration {
+    LimitGtc {
+        base_size: String,
+        limit_price: String,
+        post_only: bool,
+    },
+    LimitIoc {
+        base_size: String,
+        limit_price: String,
+    },
+    LimitFok {
+        base_size: String,
+        limit_price: String,
+    },
+}
+
+/// Unified typed requests on Coinbase Advanced Trade REST v3 (reads + previews + writes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     PublicProducts {
@@ -50,12 +92,97 @@ pub enum Request {
         limit: u16,
         cursor: Option<String>,
     },
+    TransactionSummary {
+        product_type: Option<ProductType>,
+    },
     FuturesBalanceSummary,
     FuturesPositions,
+    CreateOrder {
+        client_order_id: String,
+        product_id: String,
+        side: OrderSide,
+        configuration: OrderConfiguration,
+    },
+    PreviewOrder {
+        product_id: String,
+        side: OrderSide,
+        configuration: OrderConfiguration,
+    },
+    EditOrder {
+        order_id: String,
+        price: String,
+        size: String,
+    },
+    BatchCancel {
+        order_ids: Vec<String>,
+    },
+}
+
+fn encode_order_config(cfg: &OrderConfiguration) -> Result<serde_json::Value, Refusal> {
+    match cfg {
+        OrderConfiguration::LimitGtc {
+            base_size,
+            limit_price,
+            post_only,
+        } => {
+            validate_exact_decimal(base_size, "base_size")?;
+            validate_exact_decimal(limit_price, "limit_price")?;
+            Ok(serde_json::json!({
+                "limit_limit_gtc": {
+                    "base_size": base_size,
+                    "limit_price": limit_price,
+                    "post_only": post_only,
+                }
+            }))
+        }
+        OrderConfiguration::LimitIoc {
+            base_size,
+            limit_price,
+        } => {
+            validate_exact_decimal(base_size, "base_size")?;
+            validate_exact_decimal(limit_price, "limit_price")?;
+            Ok(serde_json::json!({
+                "sor_limit_ioc": {
+                    "base_size": base_size,
+                    "limit_price": limit_price,
+                }
+            }))
+        }
+        OrderConfiguration::LimitFok {
+            base_size,
+            limit_price,
+        } => {
+            validate_exact_decimal(base_size, "base_size")?;
+            validate_exact_decimal(limit_price, "limit_price")?;
+            Ok(serde_json::json!({
+                "limit_limit_fok": {
+                    "base_size": base_size,
+                    "limit_price": limit_price,
+                }
+            }))
+        }
+    }
 }
 
 impl Request {
-    pub fn to_http_get(&self) -> Result<HttpGetRequest, Refusal> {
+    pub fn operation_kind(&self) -> NormalizedOperationKind {
+        match self {
+            Request::PublicProducts { .. }
+            | Request::PublicProduct { .. }
+            | Request::Accounts { .. }
+            | Request::TransactionSummary { .. }
+            | Request::FuturesBalanceSummary
+            | Request::FuturesPositions => NormalizedOperationKind::Read,
+            Request::PreviewOrder { .. } => NormalizedOperationKind::PreviewMargin,
+            Request::CreateOrder { .. } => NormalizedOperationKind::CreateOrder,
+            Request::EditOrder { .. } => NormalizedOperationKind::ModifyOrder,
+            Request::BatchCancel { .. } => NormalizedOperationKind::CancelOrder,
+        }
+    }
+
+    pub fn to_http(&self) -> Result<EncodedHttpRequest, Refusal> {
+        let op = self.operation_kind();
+        let json_headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
         match self {
             Request::PublicProducts {
                 product_type,
@@ -76,12 +203,12 @@ impl Request {
                 if let Some(off) = offset {
                     pairs.push(("offset", off.to_string()));
                 }
-                Ok(HttpGetRequest {
-                    host: HOST,
-                    path: "/api/v3/brokerage/market/products".to_owned(),
-                    query: encode_query(&pairs),
-                    auth_required: false,
-                })
+                Ok(EncodedHttpRequest::get(
+                    HOST,
+                    "/api/v3/brokerage/market/products",
+                    encode_query(&pairs),
+                    false,
+                ))
             }
             Request::PublicProduct { product_id } => {
                 if product_id.is_empty() {
@@ -90,15 +217,15 @@ impl Request {
                         detail: "must be non-empty".to_owned(),
                     });
                 }
-                Ok(HttpGetRequest {
-                    host: HOST,
-                    path: format!(
+                Ok(EncodedHttpRequest::get(
+                    HOST,
+                    format!(
                         "/api/v3/brokerage/market/products/{}",
                         percent_encode(product_id)
                     ),
-                    query: None,
-                    auth_required: false,
-                })
+                    None,
+                    false,
+                ))
             }
             Request::Accounts { limit, cursor } => {
                 if *limit == 0 || *limit > 250 {
@@ -113,25 +240,169 @@ impl Request {
                         pairs.push(("cursor", c.clone()));
                     }
                 }
-                Ok(HttpGetRequest {
-                    host: HOST,
-                    path: "/api/v3/brokerage/accounts".to_owned(),
-                    query: encode_query(&pairs),
+                Ok(EncodedHttpRequest::get(
+                    HOST,
+                    "/api/v3/brokerage/accounts",
+                    encode_query(&pairs),
+                    true,
+                ))
+            }
+            Request::TransactionSummary { product_type } => {
+                let query = match product_type {
+                    Some(pt) => encode_query(&[("product_type", pt.as_str().to_owned())]),
+                    None => None,
+                };
+                Ok(EncodedHttpRequest::get(
+                    HOST,
+                    "/api/v3/brokerage/transaction_summary",
+                    query,
+                    true,
+                ))
+            }
+            Request::FuturesBalanceSummary => Ok(EncodedHttpRequest::get(
+                HOST,
+                "/api/v3/brokerage/cfm/balance_summary",
+                None,
+                true,
+            )),
+            Request::FuturesPositions => Ok(EncodedHttpRequest::get(
+                HOST,
+                "/api/v3/brokerage/cfm/positions",
+                None,
+                true,
+            )),
+            Request::CreateOrder {
+                client_order_id,
+                product_id,
+                side,
+                configuration,
+            } => {
+                if client_order_id.is_empty() || product_id.is_empty() {
+                    return Err(Refusal::RequestBound {
+                        parameter: "client_order_id/product_id",
+                        detail: "must be non-empty".to_owned(),
+                    });
+                }
+                let cfg = encode_order_config(configuration)?;
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "client_order_id": client_order_id,
+                    "product_id": product_id,
+                    "side": side.as_str(),
+                    "order_configuration": cfg,
+                }))
+                .map_err(|e| Refusal::BadFraming {
+                    part: "coinbase_create_order",
+                    detail: e.to_string(),
+                })?;
+                Ok(EncodedHttpRequest {
+                    op,
+                    writes_log: op.writes_log(),
+                    retry_on_indeterminate_write: false,
+                    host: HOST.to_owned(),
+                    method: "POST".to_owned(),
+                    path: "/api/v3/brokerage/orders".to_owned(),
+                    query: None,
+                    headers: json_headers,
+                    body,
                     auth_required: true,
                 })
             }
-            Request::FuturesBalanceSummary => Ok(HttpGetRequest {
-                host: HOST,
-                path: "/api/v3/brokerage/cfm/balance_summary".to_owned(),
-                query: None,
-                auth_required: true,
-            }),
-            Request::FuturesPositions => Ok(HttpGetRequest {
-                host: HOST,
-                path: "/api/v3/brokerage/cfm/positions".to_owned(),
-                query: None,
-                auth_required: true,
-            }),
+            Request::PreviewOrder {
+                product_id,
+                side,
+                configuration,
+            } => {
+                if product_id.is_empty() {
+                    return Err(Refusal::RequestBound {
+                        parameter: "product_id",
+                        detail: "must be non-empty".to_owned(),
+                    });
+                }
+                let cfg = encode_order_config(configuration)?;
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "product_id": product_id,
+                    "side": side.as_str(),
+                    "order_configuration": cfg,
+                }))
+                .map_err(|e| Refusal::BadFraming {
+                    part: "coinbase_preview_order",
+                    detail: e.to_string(),
+                })?;
+                Ok(EncodedHttpRequest {
+                    op,
+                    writes_log: false,
+                    retry_on_indeterminate_write: true,
+                    host: HOST.to_owned(),
+                    method: "POST".to_owned(),
+                    path: "/api/v3/brokerage/orders/preview".to_owned(),
+                    query: None,
+                    headers: json_headers,
+                    body,
+                    auth_required: true,
+                })
+            }
+            Request::EditOrder {
+                order_id,
+                price,
+                size,
+            } => {
+                if order_id.is_empty() {
+                    return Err(Refusal::RequestBound {
+                        parameter: "order_id",
+                        detail: "must be non-empty".to_owned(),
+                    });
+                }
+                validate_exact_decimal(price, "price")?;
+                validate_exact_decimal(size, "size")?;
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "order_id": order_id,
+                    "price": price,
+                    "size": size,
+                }))
+                .map_err(|e| Refusal::BadFraming {
+                    part: "coinbase_edit_order",
+                    detail: e.to_string(),
+                })?;
+                Ok(EncodedHttpRequest {
+                    op,
+                    writes_log: op.writes_log(),
+                    retry_on_indeterminate_write: false,
+                    host: HOST.to_owned(),
+                    method: "POST".to_owned(),
+                    path: "/api/v3/brokerage/orders/edit".to_owned(),
+                    query: None,
+                    headers: json_headers,
+                    body,
+                    auth_required: true,
+                })
+            }
+            Request::BatchCancel { order_ids } => {
+                if order_ids.is_empty() || order_ids.iter().any(String::is_empty) {
+                    return Err(Refusal::RequestBound {
+                        parameter: "order_ids",
+                        detail: "must contain at least one non-empty order_id".to_owned(),
+                    });
+                }
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "order_ids": order_ids,
+                }))
+                .map_err(|e| Refusal::BadFraming {
+                    part: "coinbase_batch_cancel",
+                    detail: e.to_string(),
+                })?;
+                Ok(EncodedHttpRequest {
+                    op,
+                    writes_log: op.writes_log(),
+                    retry_on_indeterminate_write: false,
+                    host: HOST.to_owned(),
+                    method: "POST".to_owned(),
+                    path: "/api/v3/brokerage/orders/batch_cancel".to_owned(),
+                    query: None,
+                    headers: json_headers,
+                    body,
+                    auth_required: true,
+                })
+            }
         }
     }
 }
@@ -228,6 +499,10 @@ pub fn decode_product(bytes: &[u8]) -> Result<ProductProjection, Refusal> {
 }
 
 /// Decode a `GET /api/v3/brokerage/market/products` response body.
+///
+/// Production Coinbase Advanced Trade nests `has_next` and `next_cursor` inside `"pagination"`,
+/// while older responses placed `has_next`/`cursor` at top level. Reads both and refuses any
+/// contradictory pair rather than silently preferring one over the other.
 pub fn decode_products_page(bytes: &[u8]) -> Result<ProductsPage, Refusal> {
     let root = parse_object(bytes)?;
     let arr = root.req_array("products")?;
@@ -236,12 +511,56 @@ pub fn decode_products_page(bytes: &[u8]) -> Result<ProductsPage, Refusal> {
         products.push(decode_product_object(item.as_obj("products[]")?)?);
     }
     let num_products = root.opt_u64("num_products")?;
-    let has_next = root.opt_bool("has_next")?;
-    let cursor = root.opt_nonempty_str("cursor")?.map(str::to_owned);
+    let (pag_has_next, pag_next_cursor) = match root.opt_obj("pagination")? {
+        Some(pag) => (
+            pag.opt_bool("has_next")?,
+            pag.opt_nonempty_str("next_cursor")?.map(str::to_owned),
+        ),
+        None => (None, None),
+    };
+    let top_has_next = root.opt_bool("has_next")?;
+    let top_cursor = root.opt_nonempty_str("cursor")?.map(str::to_owned);
+    if let (Some(p), Some(t)) = (pag_has_next, top_has_next) {
+        if p != t {
+            return Err(Refusal::BadFraming {
+                part: "pagination.has_next",
+                detail: format!("contradictory pagination.has_next={p} vs top-level has_next={t}"),
+            });
+        }
+    }
+    if let (Some(ref p), Some(ref t)) = (&pag_next_cursor, &top_cursor) {
+        if p != t {
+            return Err(Refusal::BadFraming {
+                part: "pagination.next_cursor",
+                detail: format!(
+                    "contradictory pagination.next_cursor={p:?} vs top-level cursor={t:?}"
+                ),
+            });
+        }
+    }
+    let has_next = pag_has_next.or(top_has_next);
+    let cursor = pag_next_cursor.or(top_cursor);
     Ok(ProductsPage {
         products,
         num_products,
         has_next,
         cursor,
     })
+}
+
+/// Project one Coinbase Advanced Trade REST v3 JSON body directly into [`Node`], slicing
+/// Coinbase's RFC 3339 timestamps (`accounts[*].updated_at`) into verbatim calendar field tokens (§3.3).
+pub fn project_node(bytes: &[u8]) -> Result<Node, Refusal> {
+    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
+    const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[(
+        &[
+            SliceStep::Key(b"accounts"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"updated_at"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    )];
+    let mut node = parse_json_node(bytes)?;
+    slice_datetime_fields(&mut node, DT_PATHS)?;
+    Ok(node)
 }

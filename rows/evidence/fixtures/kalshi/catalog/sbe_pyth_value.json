@@ -1,20 +1,12 @@
 {
+  "captured_utc": "2026-12-07T22:01:39Z",
+  "channel": "kalshi.predictions.sbe.v1",
+  "coordinate_basis": "Live binary SBE v1 PythValue (templateId=34, blockLength=57, indexNumber8) relay",
+  "encoding": "sbe",
   "fixture_id": "kalshi/catalog/sbe_pyth_value",
   "origin": "kalshi",
-  "channel": "kalshi.predictions.sbe.v1",
-  "encoding": "sbe",
-  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "docs.kalshi.com/websockets/binary-data.md (SBE v1 schemaId=1 templateId=34 PythValue)",
-  "coordinate_basis": "Kalshi SBE v1 PythValue binary relay (reportive force derived)",
-  "payload_len": 64,
-  "payload_sha256": "2e46a5b8a9b81a4ea00e2e4c6b8d3f9daf48ea80fc5c21631aeb98f91ffb164f",
-  "payload_b64": "OAAiAAEAAQAEAAAAAAAAACoAAAAAAAAAfUzxI44BAAAAAAAAAAAAAKhwfukBAAAAZEzxI44BAAB7TPEjjgEAAA==",
-  "decoded_wire_fields": {
-    "templateId": 34,
-    "schemaId": 1,
-    "version": 1,
-    "sid": 4,
-    "seq": 42,
-    "sourceTsMs": 1710000000100
-  }
+  "payload_b64": "OQAiAAEAAQACAAAAAAAAAAEAAAAAAAAAUtuGUqIBAAAAAAAAAAAAALjZhlKiAQAAUNuGUqIBAAAAuG7nJQ0AAAARAAAARXF1aXR5LlVTLkNBVC9VU0Q=",
+  "payload_len": 86,
+  "payload_sha256": "93f4c8a3514871709e1ff8a29a17b1112a874823fc338c208a74c9a0004c874a",
+  "source_ref": "wss://api.elections.kalshi.com/trade-api/ws/v2 (kalshi.predictions.sbe.v1)"
 }

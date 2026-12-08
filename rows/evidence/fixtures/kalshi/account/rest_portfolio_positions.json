@@ -1,14 +1,26 @@
 {
-  "fixture_id": "kalshi/account/rest_portfolio_positions",
-  "origin": "kalshi",
-  "channel": "kalshi/trade-api/v2",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "GET https://api.elections.kalshi.com/trade-api/v2/portfolio/positions?limit=2 (live read-only capture)",
+  "channel": "kalshi/trade-api/v2/portfolio/positions",
   "coordinate_basis": "Live Kalshi paginated market_positions & event_positions read-back",
+  "encoding": "json",
+  "fixture_id": "kalshi/account/rest_portfolio_positions",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/trade-api/v2/portfolio/positions?limit=2"
+  },
+  "origin": "kalshi",
   "payload": {
     "cursor": "",
     "event_positions": [],
     "market_positions": []
-  }
+  },
+  "payload_sha256": "d184db35bcb50487a60336a9bfdb83d76eb9c165b1f465571612e2d90d642772",
+  "source_ref": "GET https://api.elections.kalshi.com/trade-api/v2/portfolio/positions?limit=2 (live read-only capture)"
 }

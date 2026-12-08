@@ -1,30 +1,31 @@
 {
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "channel": "polymarket-us/v1/ws/private",
+  "coordinate_basis": "PMUS private WS accountBalancesUpdate posting",
+  "encoding": "json",
   "fixture_id": "polymarket-us/account/ws_account_balances_update",
   "origin": "polymarket-us",
-  "channel": "polymarket-us/v1/ws/private",
-  "encoding": "json",
-  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "docs.polymarket.us/api-reference/websocket/private.md (archived primary example)",
-  "coordinate_basis": "PMUS private WS accountBalancesUpdate posting",
   "payload": {
-    "requestId": "balance-sub-1",
-    "subscriptionType": "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE",
     "accountBalancesUpdate": {
       "balanceChange": {
-        "beforeBalance": {
-          "currentBalance": 1000.0,
-          "currency": "USD",
-          "buyingPower": 850.0
-        },
         "afterBalance": {
-          "currentBalance": 999.445,
+          "buyingPower": 849.445,
           "currency": "USD",
-          "buyingPower": 849.445
+          "currentBalance": 999.445
+        },
+        "beforeBalance": {
+          "buyingPower": 850.0,
+          "currency": "USD",
+          "currentBalance": 1000.0
         },
         "description": "",
-        "updateTime": "2024-01-15T10:30:00Z",
-        "entryType": "LEDGER_ENTRY_TYPE_ORDER_EXECUTION"
+        "entryType": "LEDGER_ENTRY_TYPE_ORDER_EXECUTION",
+        "updateTime": "2024-01-15T10:30:00Z"
       }
-    }
-  }
+    },
+    "requestId": "balance-sub-1",
+    "subscriptionType": "SUBSCRIPTION_TYPE_ACCOUNT_BALANCE"
+  },
+  "payload_sha256": "ab92c12f8ec8b85663d6f9e7c317b7c6e27d9e4b3f5d31c3c891a3e4fd88f627",
+  "source_ref": "docs.polymarket.us/api-reference/websocket/private.md (archived primary example)"
 }

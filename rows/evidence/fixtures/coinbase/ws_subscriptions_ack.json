@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T03:20:40.121901+00:00",
-  "channel": "ws:public",
+  "channel": "coinbase/advanced-trade/ws/public",
   "coordinate_basis": "In-band subscription confirmation with sequence_num=0",
   "encoding": "json",
   "fixture_id": "coinbase/ws_subscriptions_ack",

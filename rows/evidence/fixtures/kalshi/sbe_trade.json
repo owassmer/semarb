@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T03:24:30.948850+00:00",
-  "channel": "ws/v2:trade",
+  "channel": "kalshi.predictions.sbe.v1",
   "coordinate_basis": "Binary SBE trade frame (templateId=4)",
   "decoded_wire_fields": {
     "blockLength": 68,

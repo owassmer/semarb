@@ -468,10 +468,17 @@ fn websocket_tls_fragments_control_interleaving_redaction_backlog_and_reset() {
     );
     wake_thread.join().expect("wake join");
 
-    // Send Pong + Text back to reference server.
-    conn.send(&Message::Pong(b"keepalive".to_vec()))
+    // Send Pong (transport control frame) + authorized Text back to reference server.
+    struct OneShotWsText(String);
+    impl ws::AuthorizedMessage for OneShotWsText {
+        type Rejection = String;
+        fn materialize_at(self, _gate_at: Stamp) -> Result<ws::OutboundMessage, String> {
+            Ok(ws::OutboundMessage::Plain(Message::Text(self.0)))
+        }
+    }
+    conn.send_control(ws::ControlFrame::Pong(b"keepalive".to_vec()))
         .expect("send pong");
-    conn.send(&Message::Text("ack-client".to_owned()))
+    conn.send_authorized(OneShotWsText("ack-client".to_owned()))
         .expect("send text");
 
     // Next recv hits truncated continuation frame followed by abrupt TCP drop without TLS close_notify
@@ -668,9 +675,17 @@ fn http1_tls_content_length_chunked_close_and_truncation() {
     )
     .expect("http1 c1");
 
+    struct DirectReq(http1::Request);
+    impl http1::AuthorizedRequest for DirectReq {
+        type Rejection = String;
+        fn materialize_at(self, _gate_at: Stamp) -> Result<http1::Request, String> {
+            Ok(self.0)
+        }
+    }
+
     let r1 = c1
-        .exchange(
-            &http1::Request {
+        .exchange_authorized(
+            DirectReq(http1::Request {
                 method: "GET".to_owned(),
                 target: "/v1/a".to_owned(),
                 headers: vec![Header::secret(
@@ -678,8 +693,9 @@ fn http1_tls_content_length_chunked_close_and_truncation() {
                     RedactedCredential::new("API-KEY", "v1", true, "REAL_API_SECRET_123"),
                 )],
                 body: Vec::new(),
-            },
+            }),
             1024 * 1024,
+            http1::ContentDecodePolicy::BuiltInOrRaw,
         )
         .expect("r1");
     assert_eq!(r1.status, 200);
@@ -688,14 +704,15 @@ fn http1_tls_content_length_chunked_close_and_truncation() {
     assert!(c1.is_reusable());
 
     let r2 = c1
-        .exchange(
-            &http1::Request {
+        .exchange_authorized(
+            DirectReq(http1::Request {
                 method: "GET".to_owned(),
                 target: "/v1/b".to_owned(),
                 headers: Vec::new(),
                 body: Vec::new(),
-            },
+            }),
             1024 * 1024,
+            http1::ContentDecodePolicy::BuiltInOrRaw,
         )
         .expect("r2");
     assert_eq!(r2.body, b"hello world");
@@ -723,14 +740,15 @@ fn http1_tls_content_length_chunked_close_and_truncation() {
     )
     .expect("http1 c2");
     let r3 = c2
-        .exchange(
-            &http1::Request {
+        .exchange_authorized(
+            DirectReq(http1::Request {
                 method: "GET".to_owned(),
                 target: "/v1/close".to_owned(),
                 headers: Vec::new(),
                 body: Vec::new(),
-            },
+            }),
             1024 * 1024,
+            http1::ContentDecodePolicy::BuiltInOrRaw,
         )
         .expect("r3");
     assert_eq!(r3.body, b"close-body");
@@ -751,14 +769,15 @@ fn http1_tls_content_length_chunked_close_and_truncation() {
     )
     .expect("http1 c3");
     let err = c3
-        .exchange(
-            &http1::Request {
+        .exchange_authorized(
+            DirectReq(http1::Request {
                 method: "GET".to_owned(),
                 target: "/v1/trunc".to_owned(),
                 headers: Vec::new(),
                 body: Vec::new(),
-            },
+            }),
             1024 * 1024,
+            http1::ContentDecodePolicy::BuiltInOrRaw,
         )
         .expect_err("truncated content-length must fault");
     assert!(matches!(
@@ -842,7 +861,15 @@ fn tws_framing_opening_exchange_and_truncation_witness() {
         conn.recv().expect("handshake").payload,
         b"187\x0020261206 22:03:11 EST\x00"
     );
-    conn.send(b"71\x002\x0097\x00\x00").expect("startApi");
+    struct OneShotStartApi(Vec<u8>);
+    impl tws::AuthorizedUnit for OneShotStartApi {
+        type Rejection = String;
+        fn materialize_at(self, _gate_at: Stamp) -> Result<Vec<u8>, String> {
+            Ok(self.0)
+        }
+    }
+    conn.send_unit_authorized(OneShotStartApi(b"71\x002\x0097\x00\x00".to_vec()))
+        .expect("startApi");
     assert_eq!(
         conn.recv().expect("accts").payload,
         b"15\x001\x00DUR416015\x00"
@@ -1260,7 +1287,8 @@ fn http1_keepalive_pool_hook_stale_retry_non_idempotent_and_gzip() {
             // Drop socket abruptly -> idle connection in pool becomes stale!
         }
 
-        // Conn 2: handles the idempotent GET auto-retry cleanly, then drops before POST!
+        // Conn 2: handles the fresh GET cleanly, then reads the following POST and drops without
+        // replying (real indeterminate post-write EOF -> MUST NOT auto-retry!).
         {
             let (tcp, _) = listener.accept().expect("accept 2");
             accepts_srv.fetch_add(1, Ordering::SeqCst);
@@ -1272,12 +1300,40 @@ fn http1_keepalive_pool_hook_stale_retry_non_idempotent_and_gzip() {
                 let n = tls.read(&mut tmp).expect("r3");
                 buf.extend_from_slice(&tmp[..n]);
             }
+            let h3 = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("h3") + 4;
+            buf.drain(..h3);
             tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nretried")
                 .expect("w3");
             tls.flush().expect("f3");
-            // Drop immediately so the following POST hits stale EOF and MUST NOT auto-retry!
+
+            // Read the POST request headers + body, then drop abruptly with 0 response bytes!
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut tmp).expect("r4");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
         }
     });
+
+    struct PoolAuthReq {
+        req: http1::Request,
+        reject: Option<String>,
+        seen_mono: Option<Arc<AtomicU64>>,
+    }
+    impl http1::AuthorizedRequest for PoolAuthReq {
+        type Rejection = String;
+        fn materialize_at(self, gate_at: Stamp) -> Result<http1::Request, String> {
+            if let Some(slot) = self.seen_mono {
+                slot.store(gate_at.monotonic_ns, Ordering::SeqCst);
+            }
+            if let Some(reason) = self.reject {
+                return Err(reason);
+            }
+            Ok(self.req)
+        }
+    }
 
     let test_tape = TestTape::new("http1_pool_and_gzip");
     let pool = http1::KeepAlivePool::new(
@@ -1296,72 +1352,80 @@ fn http1_keepalive_pool_hook_stale_retry_non_idempotent_and_gzip() {
 
     // 1. First GET opens Conn 1 and returns it warm to the pool.
     let r1 = pool
-        .exchange(
+        .exchange_authorized(
             &key,
             "localhost",
             "https://localhost/pool",
             &test_tape.receipt(),
             test_tape.clock(),
-            &http1::Request {
-                method: "GET".to_owned(),
-                target: "/v1/warm".to_owned(),
-                headers: Vec::new(),
-                body: Vec::new(),
+            PoolAuthReq {
+                req: http1::Request {
+                    method: "GET".to_owned(),
+                    target: "/v1/warm".to_owned(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                },
+                reject: None,
+                seen_mono: None,
             },
             1024 * 1024,
-            http1::StaleConnectionPolicy::RetryOnceBeforeResponseBytes,
+            http1::ContentDecodePolicy::BuiltInOrRaw,
         )
         .expect("r1");
     assert_eq!(r1.body, b"warm");
     assert_eq!(pool.idle_count(&key), 1);
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
-    // 2. Pre-write hook rejects on warm Conn 1: zero bytes written, connection stays idle!
-    let mut hook_seen_mono = 0u64;
+    // 2. Pre-write witness rejects on warm Conn 1: zero bytes written, connection stays idle!
+    let hook_seen_mono = Arc::new(AtomicU64::new(0));
     let err_hook = pool
-        .exchange_with_hook(
+        .exchange_authorized(
             &key,
             "localhost",
             "https://localhost/pool",
             &test_tape.receipt(),
             test_tape.clock(),
-            &http1::Request {
-                method: "POST".to_owned(),
-                target: "/v1/orders".to_owned(),
-                headers: Vec::new(),
-                body: b"{\"qty\":1}".to_vec(),
+            PoolAuthReq {
+                req: http1::Request {
+                    method: "POST".to_owned(),
+                    target: "/v1/orders".to_owned(),
+                    headers: Vec::new(),
+                    body: b"{\"qty\":1}".to_vec(),
+                },
+                reject: Some("mandate_window_closed".to_owned()),
+                seen_mono: Some(hook_seen_mono.clone()),
             },
             1024 * 1024,
-            http1::StaleConnectionPolicy::NeverRetry,
-            |stamp| {
-                hook_seen_mono = stamp.monotonic_ns;
-                Err("mandate_window_closed".to_owned())
-            },
+            http1::ContentDecodePolicy::BuiltInOrRaw,
         )
-        .expect_err("hook must refuse before socket write");
+        .expect_err("witness must refuse before socket write");
     assert!(
         matches!(err_hook, http1::Error::PreWriteRejected(ref m) if m == "mandate_window_closed")
     );
-    assert!(hook_seen_mono > 0);
+    assert!(hook_seen_mono.load(Ordering::SeqCst) > 0);
     assert_eq!(pool.idle_count(&key), 1);
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
     // 3. Second GET reuses warm Conn 1 (still only 1 TCP accept!) and decodes Content-Encoding: gzip.
     let r2 = pool
-        .exchange(
+        .exchange_authorized(
             &key,
             "localhost",
             "https://localhost/pool",
             &test_tape.receipt(),
             test_tape.clock(),
-            &http1::Request {
-                method: "GET".to_owned(),
-                target: "/v1/gzip".to_owned(),
-                headers: vec![Header::plain("Accept-Encoding", "gzip")],
-                body: Vec::new(),
+            PoolAuthReq {
+                req: http1::Request {
+                    method: "GET".to_owned(),
+                    target: "/v1/gzip".to_owned(),
+                    headers: vec![Header::plain("Accept-Encoding", "gzip")],
+                    body: Vec::new(),
+                },
+                reject: None,
+                seen_mono: None,
             },
             1024 * 1024,
-            http1::StaleConnectionPolicy::RetryOnceBeforeResponseBytes,
+            http1::ContentDecodePolicy::BuiltInOrRaw,
         )
         .expect("r2 gzip");
     assert_eq!(r2.body, expected_body.as_bytes());
@@ -1370,45 +1434,51 @@ fn http1_keepalive_pool_hook_stale_retry_non_idempotent_and_gzip() {
     // Give server thread a beat to close Conn 1 so Conn 1 is stale.
     thread::sleep(Duration::from_millis(30));
 
-    // 4. Idempotent GET hits stale EOF on Conn 1 -> retries ONCE on fresh Conn 2!
+    // 4. `probe_alive()` evicts dead Conn 1 before consuming witness -> fresh Conn 2 succeeds!
     let r3 = pool
-        .exchange(
+        .exchange_authorized(
             &key,
             "localhost",
             "https://localhost/pool",
             &test_tape.receipt(),
             test_tape.clock(),
-            &http1::Request {
-                method: "GET".to_owned(),
-                target: "/v1/retry".to_owned(),
-                headers: Vec::new(),
-                body: Vec::new(),
+            PoolAuthReq {
+                req: http1::Request {
+                    method: "GET".to_owned(),
+                    target: "/v1/retry".to_owned(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                },
+                reject: None,
+                seen_mono: None,
             },
             1024 * 1024,
-            http1::StaleConnectionPolicy::RetryOnceBeforeResponseBytes,
+            http1::ContentDecodePolicy::BuiltInOrRaw,
         )
-        .expect("idempotent GET retries stale EOF once");
+        .expect("probe_alive evicts dead Conn 1 and opens fresh Conn 2");
     assert_eq!(r3.body, b"retried");
     assert_eq!(accepts.load(Ordering::SeqCst), 2);
 
-    thread::sleep(Duration::from_millis(30));
-
-    // 5. Non-idempotent POST hits stale EOF on Conn 2 -> MUST NOT retry; returns AfterWrite!
+    // 5. Non-idempotent POST sent on live Conn 2, server drops mid-flight -> returns AfterWrite!
     let err_post = pool
-        .exchange(
+        .exchange_authorized(
             &key,
             "localhost",
             "https://localhost/pool",
             &test_tape.receipt(),
             test_tape.clock(),
-            &http1::Request {
-                method: "POST".to_owned(),
-                target: "/v1/orders".to_owned(),
-                headers: Vec::new(),
-                body: b"{\"qty\":5}".to_vec(),
+            PoolAuthReq {
+                req: http1::Request {
+                    method: "POST".to_owned(),
+                    target: "/v1/orders".to_owned(),
+                    headers: Vec::new(),
+                    body: b"{\"qty\":5}".to_vec(),
+                },
+                reject: None,
+                seen_mono: None,
             },
             1024 * 1024,
-            http1::StaleConnectionPolicy::NeverRetry,
+            http1::ContentDecodePolicy::BuiltInOrRaw,
         )
         .expect_err("POST must never auto-retry");
     let post_sent_seq = match err_post {
@@ -1552,8 +1622,8 @@ fn ws_subprotocol_negotiation_and_rejection_witness() {
     struct OneShotWsClose;
     impl ws::AuthorizedMessage for OneShotWsClose {
         type Rejection = String;
-        fn materialize_at(self, _gate_at: Stamp) -> Result<Message, String> {
-            Ok(Message::Close(Vec::new()))
+        fn materialize_at(self, _gate_at: Stamp) -> Result<ws::OutboundMessage, String> {
+            Ok(ws::OutboundMessage::Plain(Message::Close(Vec::new())))
         }
     }
     let (_close_seq, _close_at) = conn1
@@ -1619,10 +1689,17 @@ fn tws_send_unit_checked_separates_before_wire_and_after_write() {
     )
     .expect("tws connect");
 
-    // 1. Pre-write hook rejection -> BeforeWire, zero bytes sent, zero KIND_UNIT recorded.
+    // 1. Pre-write witness rejection -> BeforeWire, zero bytes sent, zero KIND_UNIT recorded.
+    struct RefusedTwsOrder;
+    impl tws::AuthorizedUnit for RefusedTwsOrder {
+        type Rejection = String;
+        fn materialize_at(self, _gate_at: Stamp) -> Result<Vec<u8>, String> {
+            Err("authority_refused".to_owned())
+        }
+    }
     let err_pre = conn
-        .send_unit_with_hook(b"refused-order", |_| Err("authority_refused".to_owned()))
-        .expect_err("hook rejects");
+        .send_unit_authorized(RefusedTwsOrder)
+        .expect_err("witness rejects");
     assert!(matches!(
         err_pre,
         tws::SendError::BeforeWire(tws::Error::Protocol(_))
@@ -1770,15 +1847,23 @@ fn live_readonly_smoke_kalshi_http_coinbase_ws_and_cloudflare_ntp() {
         test_tape.clock(),
     )
     .expect("kalshi tls connect");
+    struct SmokeReq(http1::Request);
+    impl http1::AuthorizedRequest for SmokeReq {
+        type Rejection = String;
+        fn materialize_at(self, _gate_at: Stamp) -> Result<http1::Request, String> {
+            Ok(self.0)
+        }
+    }
     let resp = http_conn
-        .exchange(
-            &http1::Request {
+        .exchange_authorized(
+            SmokeReq(http1::Request {
                 method: "GET".to_owned(),
                 target: "/trade-api/v2/exchange/status".to_owned(),
                 headers: vec![Header::plain("User-Agent", "semarb-wire-smoke")],
                 body: Vec::new(),
-            },
+            }),
             1024 * 1024,
+            http1::ContentDecodePolicy::BuiltInOrRaw,
         )
         .expect("kalshi exchange status");
     assert_eq!(resp.status, 200);
@@ -1802,8 +1887,15 @@ fn live_readonly_smoke_kalshi_http_coinbase_ws_and_cloudflare_ntp() {
         test_tape.clock(),
     )
     .expect("coinbase ws connect");
+    struct SmokeWsSub(String);
+    impl ws::AuthorizedMessage for SmokeWsSub {
+        type Rejection = String;
+        fn materialize_at(self, _gate_at: Stamp) -> Result<ws::OutboundMessage, String> {
+            Ok(ws::OutboundMessage::Plain(Message::Text(self.0)))
+        }
+    }
     ws_conn
-        .send(&Message::Text(
+        .send_authorized(SmokeWsSub(
             r#"{"type":"subscribe","channel":"heartbeats","product_ids":["BTC-USD"]}"#.to_owned(),
         ))
         .expect("coinbase subscribe");

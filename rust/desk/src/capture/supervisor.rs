@@ -11,11 +11,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
-use tape::directory::{self, Next};
+use tape::directory::{self, End, Next};
 use tape::receipt::{Receipt, Shut};
-use tape::record::{Digest, Record, Seq, Stamp, StreamId, What};
+use tape::record::{Cut, Digest, Record, Seq, Stamp, StreamId, What};
 
 use crate::capture::graph::{
     ClosureResult, GraphDelta, GraphError, ObservationEvidence, SlotRotator, VersionedGraph,
@@ -550,6 +551,17 @@ impl<'a, V: StateView + ?Sized> RecordingView<'a, V> {
         }
     }
 
+    pub fn last_entry_act_mono_ns(&mut self, entry_id: &str) -> Option<u64> {
+        match self.read("last_entry_act_mono_ns", entry_id) {
+            TraceReply::Count(ns) => Some(ns),
+            TraceReply::Empty
+            | TraceReply::Bool(_)
+            | TraceReply::Text(_)
+            | TraceReply::Digest(_)
+            | TraceReply::List(_) => None,
+        }
+    }
+
     pub fn allowance_available(&mut self, key: &str, cost: u64, now_mono_ns: u64) -> bool {
         let arg = format!("{key}:{cost}:{now_mono_ns}");
         match self.read("allowance_available", &arg) {
@@ -641,15 +653,144 @@ impl TrackedAttempt {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct SyncedActWitnessInner {
+    attempt_id: u64,
+    act_seq: Seq,
+    synced_cut: Option<Seq>,
+    issued_at: Stamp,
+    authority: IssuedAuthority,
+    intent: ActIntent,
+}
+
+/// Unforgeable, single-use linear witness minted exclusively by [`Supervisor::issue_act`]
+/// AFTER the local capability gate passes, centralized allowance is reserved, `capture/act`
+/// is stated on tape, and `receipt.sync()` establishes the durable output commit.
+///
+/// Non-`Clone`, non-`Copy`, with private fields: no code outside [`Supervisor::issue_act`]
+/// can mint or duplicate a [`SyncedActWitness`]. Moving it into [`ProtocolWorkerPool::dispatch`]
+/// and onward into a `wire::*::Authorized*` implementation enforces act-before-bytes at the
+/// Rust type level.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SyncedActWitness(Box<SyncedActWitnessInner>);
+
+impl SyncedActWitness {
+    pub fn attempt_id(&self) -> u64 {
+        self.0.attempt_id
+    }
+
+    pub fn act_seq(&self) -> Seq {
+        self.0.act_seq
+    }
+
+    pub fn synced_cut(&self) -> Option<Seq> {
+        self.0.synced_cut
+    }
+
+    pub fn issued_at(&self) -> Stamp {
+        self.0.issued_at
+    }
+
+    pub fn authority(&self) -> &IssuedAuthority {
+        &self.0.authority
+    }
+
+    pub fn intent(&self) -> &ActIntent {
+        &self.0.intent
+    }
+
+    /// Verify read-only authority and causal monotonic ordering (`gate_at >= issued_at`) at a
+    /// pre-write transport gate, consuming this linear witness.
+    pub fn verify_read_only_at(self, gate_at: Stamp, transport: &str) -> Result<(), String> {
+        if !self.0.authority.read_only_enforced {
+            return Err(format!(
+                "attempt {} refused at {transport} pre-write gate: read_only_enforced=false",
+                self.0.attempt_id
+            ));
+        }
+        if gate_at.monotonic_ns < self.0.issued_at.monotonic_ns {
+            return Err(format!(
+                "attempt {} refused at {transport} pre-write gate: gate_at monotonic_ns {} precedes issued_at {}",
+                self.0.attempt_id, gate_at.monotonic_ns, self.0.issued_at.monotonic_ns
+            ));
+        }
+        Ok(())
+    }
+
+    /// Consume this act witness linearly and partition it into `count` single-use unit send
+    /// tokens (for multi-unit protocol batches such as multi-subject TWS subscribe/rotation).
+    pub fn split_for_batch(self, count: usize) -> Vec<UnitSendToken> {
+        let inner = self.0;
+        let mut out = Vec::with_capacity(count);
+        for unit_index in 0..count {
+            out.push(UnitSendToken {
+                attempt_id: inner.attempt_id,
+                act_seq: inner.act_seq,
+                synced_cut: inner.synced_cut,
+                issued_at: inner.issued_at,
+                unit_index,
+                unit_count: count,
+                read_only_enforced: inner.authority.read_only_enforced,
+            });
+        }
+        out
+    }
+}
+
+/// Single-use linear token derived by partitioning a [`SyncedActWitness`] for one outbound
+/// transport frame inside an authorized multi-unit batch. Non-`Clone`, non-`Copy`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnitSendToken {
+    attempt_id: u64,
+    act_seq: Seq,
+    synced_cut: Option<Seq>,
+    issued_at: Stamp,
+    unit_index: usize,
+    unit_count: usize,
+    read_only_enforced: bool,
+}
+
+impl UnitSendToken {
+    pub fn attempt_id(&self) -> u64 {
+        self.attempt_id
+    }
+
+    pub fn act_seq(&self) -> Seq {
+        self.act_seq
+    }
+
+    pub fn synced_cut(&self) -> Option<Seq> {
+        self.synced_cut
+    }
+
+    pub fn issued_at(&self) -> Stamp {
+        self.issued_at
+    }
+
+    pub fn unit_index(&self) -> usize {
+        self.unit_index
+    }
+
+    pub fn unit_count(&self) -> usize {
+        self.unit_count
+    }
+
+    pub fn read_only_enforced(&self) -> bool {
+        self.read_only_enforced
+    }
+}
+
 /// Result returned by [`Supervisor::issue_act`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum IssueOutcome {
-    /// Durable `capture/act` written and synced (`synced_cut`) BEFORE transport handoff.
+    /// Durable `capture/act` written and synced (`synced_cut`) BEFORE transport handoff,
+    /// returning the single-use linear [`SyncedActWitness`] required by `ProtocolWorkerPool`.
     Issued {
         attempt_id: u64,
         act_seq: Seq,
         synced_cut: Option<Seq>,
         intent: ActIntent,
+        witness: SyncedActWitness,
     },
     /// Local capability gate refused the act BEFORE any bytes touched a transport.
     RefusedLocalCapability {
@@ -781,10 +922,12 @@ pub struct Supervisor {
     connected_entries: BTreeSet<String>,
     subscribed_entries: BTreeSet<String>,
     pending_cursors: BTreeMap<String, String>,
+    last_entry_act_mono_ns: BTreeMap<String, u64>,
     known_sent: BoundedSeqIndex,
     known_received: BoundedSeqIndex,
     known_streams: BTreeMap<StreamId, (String, String)>,
     stream_to_entry: BTreeMap<StreamId, (String, u64)>,
+    verified_cuts: BTreeMap<Seq, Digest>,
     tape_dir: Option<PathBuf>,
     desk_stopped: bool,
     next_attempt_id: u64,
@@ -800,6 +943,7 @@ impl Supervisor {
     pub fn new(plan: CapturePlan, plan_digest: Digest) -> Result<Self, SupervisorError> {
         plan.validate()?;
         let allowances = AllowanceLedger::from_specs(&plan.allowances);
+        let seq_window = plan.transport_config.seq_index_window;
         Ok(Self {
             plan,
             plan_digest,
@@ -814,10 +958,12 @@ impl Supervisor {
             connected_entries: BTreeSet::new(),
             subscribed_entries: BTreeSet::new(),
             pending_cursors: BTreeMap::new(),
-            known_sent: BoundedSeqIndex::new(MAX_SEQ_INDEX_WINDOW),
-            known_received: BoundedSeqIndex::new(MAX_SEQ_INDEX_WINDOW),
+            last_entry_act_mono_ns: BTreeMap::new(),
+            known_sent: BoundedSeqIndex::new(seq_window),
+            known_received: BoundedSeqIndex::new(seq_window),
             known_streams: BTreeMap::new(),
             stream_to_entry: BTreeMap::new(),
+            verified_cuts: BTreeMap::new(),
             tape_dir: None,
             desk_stopped: false,
             next_attempt_id: 1,
@@ -828,10 +974,64 @@ impl Supervisor {
         })
     }
 
-    /// Attach the authenticated tape directory for cold segment lookup on [`BoundedSeqIndex`]
-    /// cache miss (`O(1)` segment jump via `tape::directory::Reader::from`).
+    /// Attach the authenticated tape directory for outer-checkpoint-verified cold segment lookup
+    /// on [`BoundedSeqIndex`] cache miss.
     pub fn set_tape_dir(&mut self, tape_dir: impl Into<PathBuf>) {
         self.tape_dir = Some(tape_dir.into());
+    }
+
+    /// Record a chain-authenticated [`Cut`] observed from `receipt.sync()` or an outer
+    /// `directory::Reader::open` scan so cold cache-miss lookups bind strictly to the verified
+    /// hash chain rooted at `Seq(0)`.
+    pub fn record_verified_cut(&mut self, cut: Cut) {
+        self.verified_cuts.insert(cut.next, cut.digest);
+    }
+
+    /// True iff any started non-streaming entry declaring `refresh_every_secs` is due for a
+    /// periodic re-poll at `now_mono_ns` with zero active local work and no pending cursor.
+    pub fn has_due_refresh_entry(&self, now_mono_ns: u64) -> bool {
+        if self.desk_stopped {
+            return false;
+        }
+        self.plan.entries.iter().any(|entry| {
+            let Some(secs) = entry.refresh_every_secs else {
+                return false;
+            };
+            if secs == 0
+                || matches!(
+                    entry.transport,
+                    crate::capture::plan::TransportKind::WebSocketTls
+                        | crate::capture::plan::TransportKind::TwsTcp
+                )
+            {
+                return false;
+            }
+            if !self.started_entries.contains(&entry.id)
+                || self.pending_cursors.contains_key(&entry.id)
+                || self.governance_rules.get(&entry.id).map(String::as_str) == Some("halt")
+                || self
+                    .active_local_work
+                    .get(&entry.id)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                return false;
+            }
+            let Some(&last_ns) = self.last_entry_act_mono_ns.get(&entry.id) else {
+                return false;
+            };
+            let interval_ns = match secs.checked_mul(1_000_000_000) {
+                Some(v) => v,
+                None => return false,
+            };
+            now_mono_ns
+                .checked_sub(last_ns)
+                .is_some_and(|elapsed| elapsed >= interval_ns)
+                && matches!(
+                    self.allowances
+                        .is_available(&entry.allowance_key, 1, now_mono_ns),
+                    Ok(true)
+                )
+        })
     }
 
     fn clear_local_work(&mut self, attempt_id: u64) {
@@ -1041,24 +1241,35 @@ impl Supervisor {
         })
     }
 
-    /// True when a connected streaming entry has not yet subscribed and now has subjects ready
-    /// via `desired_scopes` or `initial_subjects`.
+    /// True when a connected streaming entry has not yet subscribed and satisfies its
+    /// [`crate::capture::plan::SubscriptionMode`] (`WholeChannel` vs `SubjectScoped`).
     pub fn has_pending_subscription(&self) -> bool {
         if self.desk_stopped {
             return false;
         }
         self.plan.entries.iter().any(|entry| {
-            matches!(
+            let is_streaming = matches!(
                 entry.transport,
                 crate::capture::plan::TransportKind::WebSocketTls
                     | crate::capture::plan::TransportKind::TwsTcp
-            ) && self.connected_entries.contains(&entry.id)
-                && !self.subscribed_entries.contains(&entry.id)
-                && (self
-                    .desired_scopes
-                    .get(&entry.id)
-                    .is_some_and(|s| !s.is_empty())
-                    || !entry.initial_subjects.is_empty())
+            );
+            if !is_streaming
+                || !self.connected_entries.contains(&entry.id)
+                || self.subscribed_entries.contains(&entry.id)
+            {
+                return false;
+            }
+            let has_subjects = self
+                .desired_scopes
+                .get(&entry.id)
+                .is_some_and(|s| !s.is_empty())
+                || !entry.initial_subjects.is_empty();
+            match entry.subscription_mode {
+                crate::capture::plan::SubscriptionMode::SubjectScoped => has_subjects,
+                crate::capture::plan::SubscriptionMode::WholeChannel => {
+                    entry.feed.is_some() || has_subjects
+                }
+            }
         })
     }
 
@@ -1217,13 +1428,13 @@ impl Supervisor {
             None => self.tape_dir.as_deref(),
         };
         match dir {
-            Some(d) => lookup_record_stream_on_tape(d, source_seq, false),
+            Some(d) => lookup_record_stream_on_tape(d, source_seq, false, &self.verified_cuts),
             None => Ok(None),
         }
     }
 
     /// Resolve `sent_seq` from the O(1) bounded in-memory cache, falling back on cache miss to
-    /// an authenticated tape-segment seek (`tape::directory::Reader::from`).
+    /// an outer-checkpoint-verified tape-segment lookup.
     fn resolve_sent_stream(
         &self,
         sent_seq: Seq,
@@ -1237,7 +1448,7 @@ impl Supervisor {
             None => self.tape_dir.as_deref(),
         };
         match dir {
-            Some(d) => lookup_record_stream_on_tape(d, sent_seq, true),
+            Some(d) => lookup_record_stream_on_tape(d, sent_seq, true, &self.verified_cuts),
             None => Ok(None),
         }
     }
@@ -1793,6 +2004,10 @@ impl Supervisor {
             if self.sync_mode == SyncMode::DurableBeforeBytes {
                 receipt.sync()?;
             }
+            if let Some(eid) = intent_entry_id(&act.intent) {
+                self.last_entry_act_mono_ns
+                    .insert(eid.to_owned(), act.clock_at_choice.monotonic_ns);
+            }
             if act.trigger == Trigger::Startup {
                 if let Some(eid) = intent_entry_id(&act.intent) {
                     self.started_entries.insert(eid.to_owned());
@@ -1845,6 +2060,10 @@ impl Supervisor {
             SyncMode::DurableBeforeBytes => Some(receipt.sync()?),
             SyncMode::UnsyncedNegativeControl => None,
         };
+        if let Some(eid) = intent_entry_id(&act.intent) {
+            self.last_entry_act_mono_ns
+                .insert(eid.to_owned(), act.clock_at_choice.monotonic_ns);
+        }
 
         if act.trigger == Trigger::Startup
             || (matches!(act.trigger, Trigger::Timer { .. })
@@ -1896,11 +2115,21 @@ impl Supervisor {
         );
         self.advance_applied_cut(Seq(act_seq.0 + 1));
 
+        let witness = SyncedActWitness(Box::new(SyncedActWitnessInner {
+            attempt_id,
+            act_seq,
+            synced_cut,
+            issued_at: clock_at_choice,
+            authority,
+            intent: intent.clone(),
+        }));
+
         Ok(IssueOutcome::Issued {
             attempt_id,
             act_seq,
             synced_cut,
             intent,
+            witness,
         })
     }
 
@@ -1968,6 +2197,7 @@ impl Supervisor {
     ) -> Result<Self, SupervisorError> {
         let mut reader = directory::Reader::open(tape_dir);
         let mut sup: Option<Supervisor> = None;
+        let mut pending_cuts: Vec<Cut> = Vec::new();
 
         loop {
             match reader.next_item()? {
@@ -1978,9 +2208,27 @@ impl Supervisor {
                         }
                     }
                     let _ = apply_record_to_option(&mut sup, &record, Some(tape_dir))?;
+                    if let Some(s) = sup.as_mut() {
+                        for cut in pending_cuts.drain(..) {
+                            s.record_verified_cut(cut);
+                        }
+                    }
                 }
-                Next::Marked { .. } => {}
-                Next::End(_) => break,
+                Next::Marked { cut, .. } => {
+                    if let Some(s) = sup.as_mut() {
+                        s.record_verified_cut(cut);
+                    } else {
+                        pending_cuts.push(cut);
+                    }
+                }
+                Next::End(end) => {
+                    if let End::Closed(cut) = end {
+                        if let Some(s) = sup.as_mut() {
+                            s.record_verified_cut(cut);
+                        }
+                    }
+                    break;
+                }
             }
         }
 
@@ -2261,6 +2509,10 @@ impl StateView for Supervisor {
                 Some(target) => TraceReply::Text(target.clone()),
                 None => TraceReply::Empty,
             },
+            "last_entry_act_mono_ns" => match self.last_entry_act_mono_ns.get(argument) {
+                Some(&ns) => TraceReply::Count(ns),
+                None => TraceReply::Empty,
+            },
             "allowance_available" => {
                 let Some((key_and_cost, mono_str)) = argument.rsplit_once(':') else {
                     return TraceReply::Bool(false);
@@ -2300,41 +2552,102 @@ fn intent_entry_id(intent: &ActIntent) -> Option<&str> {
     }
 }
 
-/// Authenticated tape-segment lookup used strictly on [`BoundedSeqIndex`] cache miss (>65,536
-/// intervening records) so memory stays O(active + 65_536) while historical references remain
-/// resolvable against the committed tape prefix via `tape::directory::Reader::from`.
+/// Outer-checkpoint-verified tape-segment lookup used strictly on [`BoundedSeqIndex`] cache miss
+/// (>65,536 intervening records).
+///
+/// `tape::directory::Reader::from(tape_dir, target_seq)` starts from the segment holding
+/// `target_seq` and takes a nonzero segment's header restatement as given. To bind that seek back
+/// to the outer reader's full `Seq(0)` hash chain, we continue reading strictly to the first mark
+/// (`Next::Marked` or `Next::End(End::Closed)`) with `cut.next > target_seq` and verify its digest
+/// matches `verified_cuts` (whenever the outer chain has recorded a verified mark past `target_seq`).
 fn lookup_record_stream_on_tape(
     tape_dir: &Path,
     target_seq: Seq,
     want_sent: bool,
+    verified_cuts: &BTreeMap<Seq, Digest>,
 ) -> Result<Option<StreamId>, SupervisorError> {
+    let has_outer_checkpoint = verified_cuts
+        .range((Bound::Included(Seq(target_seq.0 + 1)), Bound::Unbounded))
+        .next()
+        .is_some();
     let mut reader = directory::Reader::from(tape_dir, target_seq);
+    let mut found: Option<Option<StreamId>> = None;
     loop {
         match reader.next_item()? {
             Next::Record(rec) => {
                 if rec.seq < target_seq {
                     continue;
                 }
-                if rec.seq > target_seq {
+                if rec.seq == target_seq {
+                    let sid = match (&rec.what, want_sent) {
+                        (What::Sent { stream, .. }, true) => Some(*stream),
+                        (What::Received { stream, .. }, false) => Some(*stream),
+                        (
+                            What::Began(_)
+                            | What::Stopped { .. }
+                            | What::Opened(_)
+                            | What::Received { .. }
+                            | What::Sent { .. }
+                            | What::Ended { .. }
+                            | What::Stated { .. },
+                            _,
+                        ) => None,
+                    };
+                    if !has_outer_checkpoint {
+                        return Ok(sid);
+                    }
+                    found = Some(sid);
+                } else if !has_outer_checkpoint {
                     return Ok(None);
                 }
-                return Ok(match (&rec.what, want_sent) {
-                    (What::Sent { stream, .. }, true) => Some(*stream),
-                    (What::Received { stream, .. }, false) => Some(*stream),
-                    (
-                        What::Began(_)
-                        | What::Stopped { .. }
-                        | What::Opened(_)
-                        | What::Received { .. }
-                        | What::Sent { .. }
-                        | What::Ended { .. }
-                        | What::Stated { .. },
-                        _,
-                    ) => None,
-                });
             }
-            Next::Marked { .. } => {}
-            Next::End(_) => return Ok(None),
+            Next::Marked { cut, .. } => {
+                if cut.next > target_seq {
+                    if let Some(&expected) = verified_cuts.get(&cut.next) {
+                        if cut.digest != expected {
+                            return Err(SupervisorError::InvalidEvidenceProvenance {
+                                context: "cold_cache_miss_lookup".to_owned(),
+                                detail: format!(
+                                    "segment checkpoint digest mismatch at cut {} for target_seq {}",
+                                    cut.next.0, target_seq.0
+                                ),
+                            });
+                        }
+                        if let Some(res) = found {
+                            return Ok(res);
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+            Next::End(end) => {
+                if let End::Closed(cut) = end {
+                    if cut.next > target_seq {
+                        if let Some(&expected) = verified_cuts.get(&cut.next) {
+                            if cut.digest != expected {
+                                return Err(SupervisorError::InvalidEvidenceProvenance {
+                                    context: "cold_cache_miss_lookup".to_owned(),
+                                    detail: format!(
+                                        "closed segment checkpoint digest mismatch at cut {} for target_seq {}",
+                                        cut.next.0, target_seq.0
+                                    ),
+                                });
+                            }
+                            return Ok(found.flatten());
+                        }
+                    }
+                }
+                if has_outer_checkpoint {
+                    return Err(SupervisorError::InvalidEvidenceProvenance {
+                        context: "cold_cache_miss_lookup".to_owned(),
+                        detail: format!(
+                            "cold lookup for seq {} failed to meet any outer-verified checkpoint",
+                            target_seq.0
+                        ),
+                    });
+                }
+                return Ok(found.flatten());
+            }
         }
     }
 }
@@ -2389,6 +2702,10 @@ fn apply_record_to_option(
                 })?;
                 if act.attempt_id >= sup.next_attempt_id {
                     sup.next_attempt_id = act.attempt_id + 1;
+                }
+                if let Some(eid) = intent_entry_id(&act.intent) {
+                    sup.last_entry_act_mono_ns
+                        .insert(eid.to_owned(), act.clock_at_choice.monotonic_ns);
                 }
                 if !act.authority.allowance_key.is_empty() {
                     let _ = sup.allowances.reserve(
@@ -2846,12 +3163,25 @@ fn replay_verify_streaming(
         }
     };
 
+    let mut pending_cuts_replay: Vec<Cut> = Vec::new();
     loop {
         let record = match reader.next_item()? {
             Next::Record(rec) => rec,
-            Next::Marked { .. } => continue,
+            Next::Marked { cut, .. } => {
+                if let Some(sup) = state_at_prefix.as_mut() {
+                    sup.record_verified_cut(cut);
+                } else {
+                    pending_cuts_replay.push(cut);
+                }
+                continue;
+            }
             Next::End(_) => break,
         };
+        if let Some(sup) = state_at_prefix.as_mut() {
+            for cut in pending_cuts_replay.drain(..) {
+                sup.record_verified_cut(cut);
+            }
+        }
         records_read += 1;
         last_stamp = record.at;
 

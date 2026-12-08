@@ -1,204 +1,216 @@
 {
-  "fixture_id": "coinbase/account/rest_transaction_summary",
-  "origin": "coinbase",
-  "channel": "coinbase/api/v3/brokerage",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "GET https://api.coinbase.com/api/v3/brokerage/transaction_summary (live read-only capture)",
+  "channel": "coinbase/api/v3/brokerage/transaction_summary",
   "coordinate_basis": "Live Coinbase fee_tier entitlement (Intro 0.009 taker / 0.005 maker)",
+  "encoding": "json",
+  "fixture_id": "coinbase/account/rest_transaction_summary",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/api/v3/brokerage/transaction_summary"
+  },
+  "origin": "coinbase",
   "payload": {
-    "total_volume": 0,
-    "total_fees": 0,
+    "advanced_trade_only_fees": 0,
+    "advanced_trade_only_volume": 0,
+    "coinbase_pro_fees": 0,
+    "coinbase_pro_volume": 0,
     "fee_tier": {
-      "pricing_tier": "Intro",
-      "usd_from": "0",
-      "usd_to": "10000",
-      "taker_fee_rate": "0.009",
-      "maker_fee_rate": "0.005",
       "aop_from": "0",
       "aop_to": "500000",
-      "perps_vol_from": "0",
-      "perps_vol_to": "100000",
       "futures_vol_from": "0",
       "futures_vol_to": "100000",
+      "maker_fee_rate": "0.005",
+      "perps_vol_from": "0",
+      "perps_vol_to": "100000",
+      "pricing_tier": "Intro",
+      "taker_fee_rate": "0.009",
+      "usd_from": "0",
+      "usd_to": "10000",
       "volume_types_and_range": [
         {
+          "vol_from": "0",
+          "vol_to": "10000",
           "volume_types": [
             "VOLUME_TYPE_SPOT"
-          ],
-          "vol_from": "0",
-          "vol_to": "10000"
+          ]
         },
         {
+          "vol_from": "0",
+          "vol_to": "100000",
           "volume_types": [
             "VOLUME_TYPE_INTX_PERPS",
             "VOLUME_TYPE_DATED_FUTURES",
             "VOLUME_TYPE_US_DERIVATIVES"
-          ],
-          "vol_from": "0",
-          "vol_to": "100000"
+          ]
         },
         {
+          "vol_from": "0",
+          "vol_to": "100000",
           "volume_types": [
             "VOLUME_TYPE_OPTIONS"
-          ],
-          "vol_from": "0",
-          "vol_to": "100000"
+          ]
         }
       ]
     },
-    "margin_rate": null,
-    "goods_and_services_tax": null,
-    "advanced_trade_only_volume": 0,
-    "advanced_trade_only_fees": 0,
-    "coinbase_pro_volume": 0,
-    "coinbase_pro_fees": 0,
-    "total_balance": "4.83",
-    "has_promo_fee": false,
-    "volume_breakdown": [
-      {
-        "volume_type": "VOLUME_TYPE_SPOT",
-        "volume": 0
-      },
-      {
-        "volume_type": "VOLUME_TYPE_INTX_PERPS",
-        "volume": 0
-      },
-      {
-        "volume_type": "VOLUME_TYPE_DATED_FUTURES",
-        "volume": 0
-      },
-      {
-        "volume_type": "VOLUME_TYPE_US_DERIVATIVES",
-        "volume": 0
-      },
-      {
-        "volume_type": "VOLUME_TYPE_OPTIONS",
-        "volume": 0
-      }
-    ],
-    "has_cost_plus_commission": false,
     "fee_tier_without_promotion": {
-      "pricing_tier": "",
-      "qualification_type": "FEE_TIER_QUALIFICATION_TYPE_SPOT_VOLUME",
-      "current_value": "0",
-      "next_tier_threshold": "10000",
       "current_tier": {
-        "pricing_tier": "Intro",
-        "usd_from": "0",
-        "usd_to": "10000",
-        "taker_fee_rate": "0.009",
-        "maker_fee_rate": "0.005",
         "aop_from": "0",
         "aop_to": "500000",
-        "perps_vol_from": "0",
-        "perps_vol_to": "100000",
         "futures_vol_from": "0",
         "futures_vol_to": "100000",
+        "maker_fee_rate": "0.005",
+        "perps_vol_from": "0",
+        "perps_vol_to": "100000",
+        "pricing_tier": "Intro",
+        "taker_fee_rate": "0.009",
+        "usd_from": "0",
+        "usd_to": "10000",
         "volume_types_and_range": [
           {
+            "vol_from": "0",
+            "vol_to": "10000",
             "volume_types": [
               "VOLUME_TYPE_SPOT"
-            ],
-            "vol_from": "0",
-            "vol_to": "10000"
+            ]
           },
           {
+            "vol_from": "0",
+            "vol_to": "100000",
             "volume_types": [
               "VOLUME_TYPE_INTX_PERPS",
               "VOLUME_TYPE_DATED_FUTURES",
               "VOLUME_TYPE_US_DERIVATIVES"
-            ],
-            "vol_from": "0",
-            "vol_to": "100000"
+            ]
           },
           {
+            "vol_from": "0",
+            "vol_to": "100000",
             "volume_types": [
               "VOLUME_TYPE_OPTIONS"
-            ],
-            "vol_from": "0",
-            "vol_to": "100000"
+            ]
           }
         ]
       },
+      "current_tier_threshold": "0",
+      "current_value": "0",
       "next_tier": {
-        "pricing_tier": "Advanced 1",
-        "usd_from": "10000",
-        "usd_to": "50000",
-        "taker_fee_rate": "0.0075",
-        "maker_fee_rate": "0.0035",
         "aop_from": "500000",
         "aop_to": "1000000",
-        "perps_vol_from": "100000",
-        "perps_vol_to": "500000",
         "futures_vol_from": "100000",
         "futures_vol_to": "500000",
+        "maker_fee_rate": "0.0035",
+        "perps_vol_from": "100000",
+        "perps_vol_to": "500000",
+        "pricing_tier": "Advanced 1",
+        "taker_fee_rate": "0.0075",
+        "usd_from": "10000",
+        "usd_to": "50000",
         "volume_types_and_range": [
           {
+            "vol_from": "10000",
+            "vol_to": "50000",
             "volume_types": [
               "VOLUME_TYPE_SPOT"
-            ],
-            "vol_from": "10000",
-            "vol_to": "50000"
+            ]
           },
           {
+            "vol_from": "100000",
+            "vol_to": "500000",
             "volume_types": [
               "VOLUME_TYPE_INTX_PERPS",
               "VOLUME_TYPE_DATED_FUTURES",
               "VOLUME_TYPE_US_DERIVATIVES"
-            ],
-            "vol_from": "100000",
-            "vol_to": "500000"
+            ]
           },
           {
+            "vol_from": "100000",
+            "vol_to": "500000",
             "volume_types": [
               "VOLUME_TYPE_OPTIONS"
-            ],
-            "vol_from": "100000",
-            "vol_to": "500000"
+            ]
           }
         ]
       },
-      "current_tier_threshold": "0"
+      "next_tier_threshold": "10000",
+      "pricing_tier": "",
+      "qualification_type": "FEE_TIER_QUALIFICATION_TYPE_SPOT_VOLUME"
     },
+    "goods_and_services_tax": null,
+    "has_cost_plus_commission": false,
+    "has_promo_fee": false,
+    "margin_rate": null,
     "next_fee_tier": {
-      "pricing_tier": "Advanced 1",
-      "usd_from": "10000",
-      "usd_to": "50000",
-      "taker_fee_rate": "0.0075",
-      "maker_fee_rate": "0.0035",
       "aop_from": "500000",
       "aop_to": "1000000",
-      "perps_vol_from": "100000",
-      "perps_vol_to": "500000",
       "futures_vol_from": "100000",
       "futures_vol_to": "500000",
+      "maker_fee_rate": "0.0035",
+      "perps_vol_from": "100000",
+      "perps_vol_to": "500000",
+      "pricing_tier": "Advanced 1",
+      "taker_fee_rate": "0.0075",
+      "usd_from": "10000",
+      "usd_to": "50000",
       "volume_types_and_range": [
         {
+          "vol_from": "10000",
+          "vol_to": "50000",
           "volume_types": [
             "VOLUME_TYPE_SPOT"
-          ],
-          "vol_from": "10000",
-          "vol_to": "50000"
+          ]
         },
         {
+          "vol_from": "100000",
+          "vol_to": "500000",
           "volume_types": [
             "VOLUME_TYPE_INTX_PERPS",
             "VOLUME_TYPE_DATED_FUTURES",
             "VOLUME_TYPE_US_DERIVATIVES"
-          ],
-          "vol_from": "100000",
-          "vol_to": "500000"
+          ]
         },
         {
+          "vol_from": "100000",
+          "vol_to": "500000",
           "volume_types": [
             "VOLUME_TYPE_OPTIONS"
-          ],
-          "vol_from": "100000",
-          "vol_to": "500000"
+          ]
         }
       ]
     },
-    "next_tier_threshold": "10000"
-  }
+    "next_tier_threshold": "10000",
+    "total_balance": "4.83",
+    "total_fees": 0,
+    "total_volume": 0,
+    "volume_breakdown": [
+      {
+        "volume": 0,
+        "volume_type": "VOLUME_TYPE_SPOT"
+      },
+      {
+        "volume": 0,
+        "volume_type": "VOLUME_TYPE_INTX_PERPS"
+      },
+      {
+        "volume": 0,
+        "volume_type": "VOLUME_TYPE_DATED_FUTURES"
+      },
+      {
+        "volume": 0,
+        "volume_type": "VOLUME_TYPE_US_DERIVATIVES"
+      },
+      {
+        "volume": 0,
+        "volume_type": "VOLUME_TYPE_OPTIONS"
+      }
+    ]
+  },
+  "payload_sha256": "aef13d41fda02cef0bbea4e3b79efe1fdc4d1df1f81aa917ca593a84f758b861",
+  "source_ref": "GET https://api.coinbase.com/api/v3/brokerage/transaction_summary (live read-only capture)"
 }

@@ -1,11 +1,21 @@
 {
-  "fixture_id": "kalshi/catalog/rest_events_list",
-  "origin": "kalshi",
-  "channel": "kalshi/trade-api/v2",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "GET https://api.elections.kalshi.com/trade-api/v2/events?limit=2&status=open (live read-only capture)",
+  "channel": "kalshi/trade-api/v2/events",
   "coordinate_basis": "Live Kalshi events catalog declaring mutually_exclusive, exchange_index, and settlement_sources",
+  "encoding": "json",
+  "fixture_id": "kalshi/catalog/rest_events_list",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/trade-api/v2/events?limit=2&status=open"
+  },
+  "origin": "kalshi",
   "payload": {
     "cursor": "CgYI8OG8lQ8SE0tYTkVYVE5BVE9TRUNHRU4tOTk",
     "events": [
@@ -111,5 +121,7 @@
       }
     ],
     "milestones": []
-  }
+  },
+  "payload_sha256": "3b1d3ef0475c4e7648a0660c5145a25d865420a51f02381d0cd1099e25856aa5",
+  "source_ref": "GET https://api.elections.kalshi.com/trade-api/v2/events?limit=2&status=open (live read-only capture)"
 }

@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T01:58:40.252657+00:00",
-  "channel": "ws/v2:trade",
+  "channel": "kalshi/trade-api/ws/v2",
   "coordinate_basis": "Executed public trade print with price, count, taker_side, ts_ms",
   "encoding": "json",
   "fixture_id": "kalshi/trade_print",

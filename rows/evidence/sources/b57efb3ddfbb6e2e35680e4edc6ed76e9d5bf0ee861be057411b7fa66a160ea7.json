@@ -1,0 +1,194 @@
+{
+  "openapi": "3.0.3",
+  "x-docs-sync": "GENERATED FILE — rebuilt by scripts/generate-institutional.sh from the upstream protos pinned in scripts/sync/manifest.json; CI (regen-drift) rejects bare hand edits. Quick prose fix: edit this file, then run scripts/sync/capture-overrides.sh and commit it together with the scripts/sync/overrides/ file it writes. Structural changes (fields, types, constraints) belong in scripts/sync/overlays/*.jq or the upstream protos. See README.md, section: Hand edits that survive regeneration.",
+  "info": {
+    "title": "Accounts API",
+    "version": "v1.0.0"
+  },
+  "servers": [
+    {
+      "url": "https://api.prod.polymarketexchange.com",
+      "description": "Production server"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "AccountsAPI"
+    }
+  ],
+  "paths": {
+    "/v1/accounts": {
+      "get": {
+        "summary": "List accounts",
+        "description": "Returns the accounts that the user may use to trade",
+        "operationId": "AccountsAPI_ListAccounts",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ListAccountsResponse"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "user",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "tags": [
+          "Accounts"
+        ]
+      }
+    },
+    "/v1/users": {
+      "get": {
+        "summary": "List users",
+        "description": "Returns the users that the caller may trade on behalf of",
+        "operationId": "UsersAPI_ListUsers",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ListUsersResponse"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "Accounts"
+        ]
+      }
+    },
+    "/v1/whoami": {
+      "get": {
+        "summary": "Get who am I",
+        "description": "Returns the user information of the caller",
+        "operationId": "AccountsAPI_GetWhoAmI",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1GetWhoAmIResponse"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "Accounts"
+        ]
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    },
+    "schemas": {
+      "v1FirmType": {
+        "type": "string",
+        "enum": [
+          "FIRM_TYPE_PARTICIPANT",
+          "FIRM_TYPE_SUPERVISOR",
+          "FIRM_TYPE_CLEARING_MEMBER",
+          "FIRM_TYPE_CLEARING_HOUSE",
+          "FIRM_TYPE_AGENT"
+        ],
+        "description": "FirmType indicates the type of firm."
+      },
+      "v1GetWhoAmIResponse": {
+        "type": "object",
+        "properties": {
+          "user": {
+            "type": "string"
+          },
+          "userDisplayName": {
+            "type": "string"
+          },
+          "firm": {
+            "type": "string"
+          },
+          "firmDisplayName": {
+            "type": "string"
+          },
+          "audience": {
+            "type": "string"
+          },
+          "firmType": {
+            "$ref": "#/components/schemas/v1FirmType"
+          }
+        }
+      },
+      "v1ListAccountsResponse": {
+        "type": "object",
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "displayNames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "v1ListUsersResponse": {
+        "type": "object",
+        "properties": {
+          "users": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "displayNames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "firms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "firmsDisplayNames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "title": "ListUsersResponse - List of exchange participant names (migrated from AccountsAPI)"
+      }
+    }
+  }
+}

@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T01:16:36.673001+00:00",
-  "channel": "ws/markets:books",
+  "channel": "polymarket-us/v1/ws/markets",
   "coordinate_basis": "Expired market book carrying daily mark-to-market stats (EVENT_TIER_2..4)",
   "encoding": "json",
   "fixture_id": "polymarket-us/book_expired_tier2_mtm",

@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T01:58:43.651931+00:00",
-  "channel": "ws/v2:cover_market_lifecycle",
+  "channel": "kalshi/trade-api/ws/v2",
   "coordinate_basis": "Cover/RFQ market lifecycle transition",
   "encoding": "json",
   "fixture_id": "kalshi/cover_lifecycle",

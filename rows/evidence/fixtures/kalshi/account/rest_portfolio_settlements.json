@@ -1,11 +1,21 @@
 {
-  "fixture_id": "kalshi/account/rest_portfolio_settlements",
-  "origin": "kalshi",
-  "channel": "kalshi/trade-api/v2",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "GET https://api.elections.kalshi.com/trade-api/v2/portfolio/settlements?limit=2 (live read-only capture)",
+  "channel": "kalshi/trade-api/v2/portfolio/settlements",
   "coordinate_basis": "Live Kalshi paginated settlements read-back",
+  "encoding": "json",
+  "fixture_id": "kalshi/account/rest_portfolio_settlements",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/trade-api/v2/portfolio/settlements?limit=2"
+  },
+  "origin": "kalshi",
   "payload": {
     "cursor": "CgsIy5XH2AYQqIelThIaS1hCVENELTI2REVDMDMxNS1UNTE0OTkuOTk",
     "settlements": [
@@ -42,5 +52,7 @@
         "yes_total_cost_dollars": "2.800000"
       }
     ]
-  }
+  },
+  "payload_sha256": "ed3cd36aef30f58b51b85f608caf25786d28753f9090c251cd27ad89674bd14f",
+  "source_ref": "GET https://api.elections.kalshi.com/trade-api/v2/portfolio/settlements?limit=2 (live read-only capture)"
 }

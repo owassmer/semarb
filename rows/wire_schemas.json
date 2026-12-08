@@ -1,0 +1,1722 @@
+{
+  "pmus_ws_book_and_stats": {
+    "doc_key": "pmus_ws_markets",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "subscriptionType": {
+          "type": "string"
+        },
+        "marketData": {
+          "$doc_ref": [
+            "pmus_markets_openapi",
+            "#/components/schemas/shared.market_data.v1.MarketData"
+          ]
+        }
+      },
+      "required": [
+        "marketData"
+      ]
+    }
+  },
+  "pmus_ws_trade_print": {
+    "doc_key": "pmus_ws_markets",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "subscriptionType": {
+          "type": "string"
+        },
+        "trade": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "marketSlug": {
+              "type": "string"
+            },
+            "price": {
+              "$doc_ref": [
+                "pmus_markets_openapi",
+                "#/components/schemas/gateway.types.v1.Amount"
+              ]
+            },
+            "quantity": {
+              "type": "string"
+            },
+            "tradeTime": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "state": {
+              "type": "string"
+            },
+            "maker": {
+              "type": "object",
+              "properties": {
+                "action": {
+                  "$doc_ref": [
+                    "pmus_orders_openapi",
+                    "#/components/schemas/OrderAction"
+                  ]
+                },
+                "intent": {
+                  "$doc_ref": [
+                    "pmus_orders_openapi",
+                    "#/components/schemas/OrderIntent"
+                  ]
+                },
+                "outcomeSide": {
+                  "$doc_ref": [
+                    "pmus_orders_openapi",
+                    "#/components/schemas/OutcomeSide"
+                  ]
+                },
+                "side": {
+                  "$doc_ref": [
+                    "pmus_orders_openapi",
+                    "#/components/schemas/OrderSide"
+                  ]
+                }
+              },
+              "required": []
+            },
+            "taker": {
+              "type": "object",
+              "properties": {
+                "action": {
+                  "$doc_ref": [
+                    "pmus_orders_openapi",
+                    "#/components/schemas/OrderAction"
+                  ]
+                },
+                "intent": {
+                  "$doc_ref": [
+                    "pmus_orders_openapi",
+                    "#/components/schemas/OrderIntent"
+                  ]
+                },
+                "outcomeSide": {
+                  "$doc_ref": [
+                    "pmus_orders_openapi",
+                    "#/components/schemas/OutcomeSide"
+                  ]
+                },
+                "side": {
+                  "$doc_ref": [
+                    "pmus_orders_openapi",
+                    "#/components/schemas/OrderSide"
+                  ]
+                }
+              },
+              "required": []
+            }
+          },
+          "required": [
+            "marketSlug",
+            "price",
+            "quantity",
+            "tradeTime"
+          ]
+        }
+      },
+      "required": [
+        "trade"
+      ]
+    }
+  },
+  "pmus_ws_subscription_error": {
+    "doc_key": "pmus_ws_markets",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "subscriptionType": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "error"
+      ]
+    }
+  },
+  "pmus_ws_rfq_created": {
+    "doc_key": "pmus_ws_private",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "subscriptionType": {
+          "type": "string"
+        },
+        "rfqEvent": {
+          "type": "object",
+          "properties": {
+            "rfqCreated": {
+              "type": "object",
+              "properties": {
+                "rfq": {
+                  "$doc_ref": [
+                    "pmus_rfqs_openapi",
+                    "#/components/schemas/v1RFQ"
+                  ]
+                }
+              },
+              "required": [
+                "rfq"
+              ]
+            }
+          },
+          "required": [
+            "rfqCreated"
+          ]
+        }
+      },
+      "required": [
+        "rfqEvent"
+      ]
+    }
+  },
+  "pmus_ws_rfq_closed": {
+    "doc_key": "pmus_ws_private",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "subscriptionType": {
+          "type": "string"
+        },
+        "rfqEvent": {
+          "type": "object",
+          "properties": {
+            "rfqClosed": {
+              "type": "object",
+              "properties": {
+                "rfq": {
+                  "$doc_ref": [
+                    "pmus_rfqs_openapi",
+                    "#/components/schemas/v1RFQ"
+                  ]
+                }
+              },
+              "required": [
+                "rfq"
+              ]
+            }
+          },
+          "required": [
+            "rfqClosed"
+          ]
+        }
+      },
+      "required": [
+        "rfqEvent"
+      ]
+    }
+  },
+  "pmus_ws_rfq_trade": {
+    "doc_key": "pmus_ws_private",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "subscriptionType": {
+          "type": "string"
+        },
+        "rfqEvent": {
+          "type": "object",
+          "properties": {
+            "rfqTrade": {
+              "type": "object",
+              "properties": {
+                "trade": {
+                  "$doc_ref": [
+                    "pmus_rfqs_openapi",
+                    "#/components/schemas/v1RFQTrade"
+                  ]
+                }
+              },
+              "required": [
+                "trade"
+              ]
+            }
+          },
+          "required": [
+            "rfqTrade"
+          ]
+        }
+      },
+      "required": [
+        "rfqEvent"
+      ]
+    }
+  },
+  "pmus_ws_order_snapshot": {
+    "doc_key": "pmus_ws_private",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "subscriptionType": {
+          "type": "string"
+        },
+        "orderSubscriptionSnapshot": {
+          "type": "object",
+          "properties": {
+            "eof": {
+              "type": "boolean"
+            },
+            "orders": {
+              "type": "array",
+              "items": {
+                "$doc_ref": [
+                  "pmus_orders_openapi",
+                  "#/components/schemas/Order"
+                ]
+              }
+            }
+          },
+          "required": [
+            "orders"
+          ]
+        }
+      },
+      "required": [
+        "orderSubscriptionSnapshot"
+      ]
+    }
+  },
+  "pmus_ws_order_update": {
+    "doc_key": "pmus_ws_private",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "subscriptionType": {
+          "type": "string"
+        },
+        "orderSubscriptionUpdate": {
+          "type": "object",
+          "properties": {
+            "execution": {
+              "$doc_ref": [
+                "pmus_orders_openapi",
+                "#/components/schemas/Execution"
+              ]
+            }
+          },
+          "required": [
+            "execution"
+          ]
+        }
+      },
+      "required": [
+        "orderSubscriptionUpdate"
+      ]
+    }
+  },
+  "pmus_ws_position_update": {
+    "doc_key": "pmus_ws_private",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "subscriptionType": {
+          "type": "string"
+        },
+        "positionSubscription": {
+          "type": "object",
+          "properties": {
+            "entryType": {
+              "type": "string"
+            },
+            "tradeId": {
+              "type": "string"
+            },
+            "updateTime": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "beforePosition": {
+              "$doc_ref": [
+                "pmus_portfolio_openapi",
+                "#/components/schemas/UserPosition"
+              ]
+            },
+            "afterPosition": {
+              "$doc_ref": [
+                "pmus_portfolio_openapi",
+                "#/components/schemas/UserPosition"
+              ]
+            }
+          },
+          "required": [
+            "afterPosition"
+          ]
+        }
+      },
+      "required": [
+        "positionSubscription"
+      ]
+    }
+  },
+  "pmus_ws_account_balances_snapshot": {
+    "doc_key": "pmus_ws_private",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "subscriptionType": {
+          "type": "string"
+        },
+        "accountBalancesSnapshot": {
+          "type": "object",
+          "properties": {
+            "balances": {
+              "type": "array",
+              "items": {
+                "$doc_ref": [
+                  "pmus_portfolio_openapi",
+                  "#/components/schemas/UserBalance"
+                ]
+              }
+            }
+          },
+          "required": [
+            "balances"
+          ]
+        }
+      },
+      "required": [
+        "accountBalancesSnapshot"
+      ]
+    }
+  },
+  "pmus_ws_account_balances_update": {
+    "doc_key": "pmus_ws_private",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "subscriptionType": {
+          "type": "string"
+        },
+        "accountBalancesUpdate": {
+          "type": "object",
+          "properties": {
+            "balanceChange": {
+              "$doc_ref": [
+                "pmus_portfolio_openapi",
+                "#/components/schemas/AccountBalanceChange"
+              ]
+            }
+          },
+          "required": [
+            "balanceChange"
+          ]
+        }
+      },
+      "required": [
+        "accountBalancesUpdate"
+      ]
+    }
+  },
+  "coinbase_ws_subscriptions_ack": {
+    "doc_key": "coinbase_ws_channels",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "channel": {
+          "type": "string",
+          "const": "subscriptions"
+        },
+        "client_id": {
+          "type": "string"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "sequence_num": {
+          "type": "integer"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "subscriptions": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "required": [
+              "subscriptions"
+            ]
+          }
+        }
+      },
+      "required": [
+        "channel",
+        "timestamp",
+        "sequence_num",
+        "events"
+      ]
+    }
+  },
+  "ibkr_tws_handshake": {
+    "doc_key": "ibkr_tws_connection",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": true
+        },
+        "serverVersion": {
+          "type": "integer"
+        },
+        "connectionTime": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "handshake",
+        "serverVersion",
+        "connectionTime"
+      ]
+    }
+  },
+  "ibkr_tws_text_managed_accounts": {
+    "doc_key": "ibkr_tws_managed_accounts",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": false
+        },
+        "msgId": {
+          "type": "integer"
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "accounts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "handshake",
+        "isProtobuf",
+        "msgId",
+        "fields",
+        "accounts"
+      ]
+    }
+  },
+  "ibkr_tws_text_next_valid_id": {
+    "doc_key": "ibkr_tws_connection",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": false
+        },
+        "msgId": {
+          "type": "integer"
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "orderId": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "handshake",
+        "isProtobuf",
+        "msgId",
+        "fields",
+        "orderId"
+      ]
+    }
+  },
+  "ibkr_tws_text_error_message": {
+    "doc_key": "ibkr_tws_message_codes",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": false
+        },
+        "msgId": {
+          "type": "integer"
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "type": "integer"
+        },
+        "errorCode": {
+          "type": "integer"
+        },
+        "errorMsg": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "handshake",
+        "isProtobuf",
+        "msgId",
+        "fields",
+        "id",
+        "errorCode",
+        "errorMsg"
+      ]
+    }
+  },
+  "ibkr_tws_proto_managed_accounts": {
+    "doc_key": "ibkr_tws_managed_accounts",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "wireMsgId": {
+          "type": "integer"
+        },
+        "canonicalMsgId": {
+          "type": "integer"
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": true
+        },
+        "accounts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "handshake",
+        "wireMsgId",
+        "canonicalMsgId",
+        "isProtobuf",
+        "accounts"
+      ]
+    }
+  },
+  "ibkr_tws_proto_next_valid_id": {
+    "doc_key": "ibkr_tws_connection",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "wireMsgId": {
+          "type": "integer"
+        },
+        "canonicalMsgId": {
+          "type": "integer"
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": true
+        },
+        "orderId": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "handshake",
+        "wireMsgId",
+        "canonicalMsgId",
+        "isProtobuf",
+        "orderId"
+      ]
+    }
+  },
+  "ibkr_tws_proto_error_message": {
+    "doc_key": "ibkr_tws_message_codes",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "wireMsgId": {
+          "type": "integer"
+        },
+        "canonicalMsgId": {
+          "type": "integer"
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": true
+        },
+        "id": {
+          "type": "integer"
+        },
+        "errorTime": {
+          "type": "integer"
+        },
+        "errorCode": {
+          "type": "integer"
+        },
+        "errorMsg": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "handshake",
+        "wireMsgId",
+        "canonicalMsgId",
+        "isProtobuf"
+      ]
+    }
+  },
+  "ibkr_tws_proto_tick_price": {
+    "doc_key": "ibkr_tws_tick_types",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "wireMsgId": {
+          "type": "integer"
+        },
+        "canonicalMsgId": {
+          "type": "integer"
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": true
+        },
+        "reqId": {
+          "type": "integer"
+        },
+        "tickType": {
+          "type": "integer"
+        },
+        "price": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "handshake",
+        "wireMsgId",
+        "canonicalMsgId",
+        "isProtobuf",
+        "reqId",
+        "tickType"
+      ]
+    }
+  },
+  "ibkr_tws_proto_tick_size": {
+    "doc_key": "ibkr_tws_tick_types",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "wireMsgId": {
+          "type": "integer"
+        },
+        "canonicalMsgId": {
+          "type": "integer"
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": true
+        },
+        "reqId": {
+          "type": "integer"
+        },
+        "tickType": {
+          "type": "integer"
+        },
+        "size": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "handshake",
+        "wireMsgId",
+        "canonicalMsgId",
+        "isProtobuf",
+        "reqId",
+        "tickType"
+      ]
+    }
+  },
+  "ibkr_tws_proto_tick_string": {
+    "doc_key": "ibkr_tws_tick_types",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "wireMsgId": {
+          "type": "integer"
+        },
+        "canonicalMsgId": {
+          "type": "integer"
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": true
+        },
+        "reqId": {
+          "type": "integer"
+        },
+        "tickType": {
+          "type": "integer"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "handshake",
+        "wireMsgId",
+        "canonicalMsgId",
+        "isProtobuf",
+        "reqId",
+        "tickType"
+      ]
+    }
+  },
+  "ibkr_tws_proto_market_data_type": {
+    "doc_key": "ibkr_tws_market_data_type",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "wireMsgId": {
+          "type": "integer"
+        },
+        "canonicalMsgId": {
+          "type": "integer"
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": true
+        },
+        "reqId": {
+          "type": "integer"
+        },
+        "marketDataType": {
+          "type": "integer",
+          "enum": [
+            1,
+            2,
+            3,
+            4
+          ],
+          "x-enum-name": "MarketDataType"
+        }
+      },
+      "required": [
+        "handshake",
+        "wireMsgId",
+        "canonicalMsgId",
+        "isProtobuf",
+        "reqId",
+        "marketDataType"
+      ]
+    }
+  },
+  "ibkr_tws_proto_market_depth": {
+    "doc_key": "ibkr_tws_market_depth",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "wireMsgId": {
+          "type": "integer"
+        },
+        "canonicalMsgId": {
+          "type": "integer"
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": true
+        },
+        "reqId": {
+          "type": "integer"
+        },
+        "marketDepthData": {
+          "type": "object",
+          "properties": {
+            "position": {
+              "type": "integer"
+            },
+            "operation": {
+              "type": "integer",
+              "enum": [
+                0,
+                1,
+                2
+              ],
+              "x-enum-name": "DepthOperation"
+            },
+            "side": {
+              "type": "integer",
+              "enum": [
+                0,
+                1
+              ],
+              "x-enum-name": "DepthSide"
+            },
+            "price": {
+              "type": "number"
+            },
+            "size": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "position",
+            "operation",
+            "side"
+          ]
+        }
+      },
+      "required": [
+        "handshake",
+        "wireMsgId",
+        "canonicalMsgId",
+        "isProtobuf",
+        "reqId",
+        "marketDepthData"
+      ]
+    }
+  },
+  "ibkr_tws_proto_open_order_whatif": {
+    "doc_key": "ibkr_tws_margin",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "wireMsgId": {
+          "type": "integer"
+        },
+        "canonicalMsgId": {
+          "type": "integer"
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": true
+        },
+        "orderId": {
+          "type": "integer"
+        },
+        "order": {
+          "type": "object",
+          "properties": {
+            "account": {
+              "type": "string"
+            }
+          },
+          "required": []
+        },
+        "whatIfSummary": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string"
+            },
+            "initMarginChange": {
+              "type": "number"
+            },
+            "maintMarginChange": {
+              "type": "number"
+            },
+            "equityWithLoanChange": {
+              "type": "number"
+            },
+            "commissionAndFees": {
+              "type": "number"
+            }
+          },
+          "required": []
+        }
+      },
+      "required": [
+        "handshake",
+        "wireMsgId",
+        "canonicalMsgId",
+        "isProtobuf"
+      ]
+    }
+  },
+  "ibkr_tws_proto_order_status": {
+    "doc_key": "ibkr_tws_order_submission",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "wireMsgId": {
+          "type": "integer"
+        },
+        "canonicalMsgId": {
+          "type": "integer"
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": true
+        },
+        "orderId": {
+          "type": "integer"
+        },
+        "status": {
+          "type": "string"
+        },
+        "filled": {
+          "type": "string"
+        },
+        "remaining": {
+          "type": "string"
+        },
+        "avgFillPrice": {
+          "type": "number"
+        },
+        "permId": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "handshake",
+        "wireMsgId",
+        "canonicalMsgId",
+        "isProtobuf",
+        "orderId"
+      ]
+    }
+  },
+  "ibkr_tws_proto_execution_details": {
+    "doc_key": "ibkr_tws_executions",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "wireMsgId": {
+          "type": "integer"
+        },
+        "canonicalMsgId": {
+          "type": "integer"
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": true
+        },
+        "reqId": {
+          "type": "integer"
+        },
+        "contract": {
+          "type": "object",
+          "properties": {
+            "conId": {
+              "type": "integer"
+            },
+            "symbol": {
+              "type": "string"
+            },
+            "secType": {
+              "type": "string"
+            },
+            "lastTradeDateOrContractMonth": {
+              "type": "string"
+            },
+            "strike": {
+              "type": "number"
+            },
+            "right": {
+              "type": "string"
+            },
+            "multiplier": {
+              "type": "string"
+            },
+            "exchange": {
+              "type": "string"
+            },
+            "currency": {
+              "type": "string"
+            },
+            "localSymbol": {
+              "type": "string"
+            },
+            "tradingClass": {
+              "type": "string"
+            }
+          },
+          "required": []
+        },
+        "execution": {
+          "type": "object",
+          "properties": {
+            "orderId": {
+              "type": "integer"
+            },
+            "execId": {
+              "type": "string"
+            },
+            "time": {
+              "type": "string"
+            },
+            "account": {
+              "type": "string"
+            },
+            "exchange": {
+              "type": "string"
+            },
+            "side": {
+              "type": "string",
+              "enum": [
+                "BOT",
+                "SLD"
+              ],
+              "x-enum-name": "ExecutionSide"
+            },
+            "shares": {
+              "type": "string"
+            },
+            "price": {
+              "type": "number"
+            },
+            "permId": {
+              "type": "integer"
+            },
+            "clientId": {
+              "type": "integer"
+            },
+            "liquidation": {
+              "type": "integer"
+            },
+            "cumQty": {
+              "type": "string"
+            },
+            "avgPrice": {
+              "type": "number"
+            },
+            "orderRef": {
+              "type": "string"
+            },
+            "lastLiquidity": {
+              "type": "integer"
+            },
+            "pendingPriceRevision": {
+              "type": "boolean"
+            }
+          },
+          "required": []
+        }
+      },
+      "required": [
+        "handshake",
+        "wireMsgId",
+        "canonicalMsgId",
+        "isProtobuf",
+        "reqId"
+      ]
+    }
+  },
+  "ibkr_tws_proto_position": {
+    "doc_key": "ibkr_tws_positions",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "wireMsgId": {
+          "type": "integer"
+        },
+        "canonicalMsgId": {
+          "type": "integer"
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": true
+        },
+        "account": {
+          "type": "string"
+        },
+        "conId": {
+          "type": "integer"
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "position": {
+          "type": "string"
+        },
+        "avgCost": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "handshake",
+        "wireMsgId",
+        "canonicalMsgId",
+        "isProtobuf"
+      ]
+    }
+  },
+  "ibkr_tws_proto_account_summary": {
+    "doc_key": "ibkr_tws_account_summary",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "wireMsgId": {
+          "type": "integer"
+        },
+        "canonicalMsgId": {
+          "type": "integer"
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": true
+        },
+        "reqId": {
+          "type": "integer"
+        },
+        "account": {
+          "type": "string"
+        },
+        "tag": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        },
+        "currency": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "handshake",
+        "wireMsgId",
+        "canonicalMsgId",
+        "isProtobuf"
+      ]
+    }
+  },
+  "ibkr_tws_proto_account_value": {
+    "doc_key": "ibkr_tws_account_summary",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "wireMsgId": {
+          "type": "integer"
+        },
+        "canonicalMsgId": {
+          "type": "integer"
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": true
+        },
+        "key": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        },
+        "currency": {
+          "type": "string"
+        },
+        "account": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "handshake",
+        "wireMsgId",
+        "canonicalMsgId",
+        "isProtobuf"
+      ]
+    }
+  },
+  "ntp_v4_server_datagram": {
+    "doc_key": "ietf_rfc5905_ntpv4",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "li": {
+          "type": "integer"
+        },
+        "version": {
+          "type": "integer"
+        },
+        "mode": {
+          "type": "integer",
+          "const": 4
+        },
+        "stratum": {
+          "type": "integer"
+        },
+        "poll": {
+          "type": "integer"
+        },
+        "precision": {
+          "type": "integer"
+        },
+        "rootDelay": {
+          "type": "integer"
+        },
+        "rootDispersion": {
+          "type": "integer"
+        },
+        "refId": {
+          "type": "integer"
+        },
+        "referenceTs": {
+          "type": "integer"
+        },
+        "originTs": {
+          "type": "integer"
+        },
+        "receiveTs": {
+          "type": "integer"
+        },
+        "transmitTs": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "li",
+        "version",
+        "mode",
+        "stratum",
+        "poll",
+        "precision",
+        "rootDelay",
+        "rootDispersion",
+        "refId",
+        "referenceTs",
+        "originTs",
+        "receiveTs",
+        "transmitTs"
+      ]
+    }
+  },
+  "bison_recorded_judgment": {
+    "doc_key": "baselabs_bison1_card",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "abstention_mass": {
+          "type": "string"
+        },
+        "candidate_labels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deployment_id": {
+          "type": "string"
+        },
+        "model_id": {
+          "type": "string"
+        },
+        "model_version": {
+          "type": "string"
+        },
+        "probability_grid": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "question_digest": {
+          "type": "string"
+        },
+        "replied_ts_ms": {
+          "type": "integer"
+        },
+        "reply_digest": {
+          "type": "string"
+        },
+        "request_digest": {
+          "type": "string"
+        },
+        "source_passage_digests": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "abstention_mass",
+        "candidate_labels",
+        "deployment_id",
+        "model_id",
+        "model_version",
+        "probability_grid",
+        "question_digest",
+        "replied_ts_ms",
+        "reply_digest",
+        "request_digest",
+        "source_passage_digests"
+      ]
+    }
+  },
+  "sec_edgar_company_concept": {
+    "doc_key": "sec_edgar_api_doc",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "cik": {
+          "type": "integer"
+        },
+        "taxonomy": {
+          "type": "string"
+        },
+        "tag": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "entityName": {
+          "type": "string"
+        },
+        "units": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "start": {
+                  "type": "string"
+                },
+                "end": {
+                  "type": "string"
+                },
+                "val": {
+                  "type": "number"
+                },
+                "accn": {
+                  "type": "string"
+                },
+                "fy": {
+                  "type": "integer"
+                },
+                "fp": {
+                  "type": "string"
+                },
+                "form": {
+                  "type": "string"
+                },
+                "filed": {
+                  "type": "string"
+                },
+                "frame": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "end",
+                "val",
+                "accn",
+                "filed"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "cik",
+        "taxonomy",
+        "tag",
+        "units"
+      ]
+    }
+  },
+  "bls_api_v2_timeseries_data": {
+    "doc_key": "bls_public_api_doc",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "const": "REQUEST_SUCCEEDED"
+        },
+        "responseTime": {
+          "type": "integer"
+        },
+        "message": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "Results": {
+          "type": "object",
+          "properties": {
+            "series": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "seriesID": {
+                    "type": "string"
+                  },
+                  "data": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "year": {
+                          "type": "string"
+                        },
+                        "period": {
+                          "type": "string"
+                        },
+                        "periodName": {
+                          "type": "string"
+                        },
+                        "latest": {
+                          "type": "string"
+                        },
+                        "value": {
+                          "type": "string"
+                        },
+                        "footnotes": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "code": {
+                                "type": "string"
+                              },
+                              "text": {
+                                "type": "string"
+                              }
+                            },
+                            "required": []
+                          }
+                        }
+                      },
+                      "required": [
+                        "year",
+                        "period",
+                        "value"
+                      ]
+                    }
+                  }
+                },
+                "required": [
+                  "seriesID",
+                  "data"
+                ]
+              }
+            }
+          },
+          "required": [
+            "series"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "Results"
+      ]
+    }
+  },
+  "pyth_hermes_price_feed_meta": {
+    "doc_key": "pyth_hermes_doc",
+    "schema": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "attributes": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "market_hours": {
+            "type": "object",
+            "nullable": true,
+            "properties": {
+              "is_open": {
+                "type": "boolean"
+              },
+              "next_open": {
+                "type": "integer",
+                "nullable": true
+              },
+              "next_close": {
+                "type": "integer",
+                "nullable": true
+              }
+            },
+            "required": [
+              "is_open"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "attributes"
+        ]
+      }
+    }
+  },
+  "chainlink_streams_v3_report": {
+    "doc_key": "chainlink_streams_doc",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "feedId": {
+          "type": "string"
+        },
+        "validFromTimestamp": {
+          "type": "integer"
+        },
+        "observationsTimestamp": {
+          "type": "integer"
+        },
+        "nativeFee": {
+          "type": "string"
+        },
+        "linkFee": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "type": "integer"
+        },
+        "price": {
+          "type": "string"
+        },
+        "bid": {
+          "type": "string"
+        },
+        "ask": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "feedId",
+        "validFromTimestamp",
+        "observationsTimestamp",
+        "nativeFee",
+        "linkFee",
+        "expiresAt",
+        "price",
+        "bid",
+        "ask"
+      ]
+    }
+  }
+}

@@ -152,6 +152,50 @@ const FORBIDDEN_STANDALONE_TOKENS: &[&str] = &[
     "Cell",
 ];
 
+/// The dependency edges among the workspace's own crates: for each crate, the crates of ours it
+/// may depend on. This is the table of `2026-12-07-lcf-kernel-spec.md`, section 5, where what a
+/// crate cannot do is a fact about what it depends on: `tape` cannot read a frame's meaning,
+/// `codec` cannot append or send, `reading` and `latent` cannot send, append, or see a record
+/// outside the permitted view, the proposer (the table's `search`) sees exact numbers and
+/// nothing of custody or the wire. `exact` depends on nothing at all and is held to that apart
+/// from this list.
+///
+/// One edge is here that the table's row for `reading` and `latent` does not name:
+/// `latent -> reading`, by which a source's amendment reaches the subjects it invalidates. It
+/// gives `latent` nothing the row forbids. A crate that is not a member today has no edge to
+/// check; its row is what it is held to on the day it is one.
+const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
+    ("codec", "exact"),
+    ("dataset", "exact"),
+    ("dataset", "tape"),
+    ("desk", "codec"),
+    ("desk", "dataset"),
+    ("desk", "exact"),
+    ("desk", "intake"),
+    ("desk", "latent"),
+    ("desk", "proposer"),
+    ("desk", "reading"),
+    ("desk", "tape"),
+    ("desk", "wire"),
+    ("intake", "codec"),
+    ("intake", "exact"),
+    ("intake", "tape"),
+    ("latent", "dataset"),
+    ("latent", "exact"),
+    ("latent", "reading"),
+    ("proposer", "exact"),
+    ("reading", "dataset"),
+    ("reading", "exact"),
+    ("wire", "codec"),
+    ("wire", "exact"),
+    ("wire", "tape"),
+];
+
+/// What the audit says of the control workspace, whose `tape` depends on its `codec`.
+const FORBIDDEN_EDGE_CONTROL: &str = "unauthorized workspace edge `tape -> codec`";
+
+const NO_OS_TARGET: &str = "aarch64-unknown-none";
+
 struct Paths {
     repo_root: PathBuf,
     rust_dir: PathBuf,
@@ -599,6 +643,214 @@ fn run_in_tree_controls(paths: &Paths, scratch_root: &Path) -> Result<Value, Str
     }))
 }
 
+/// Gate §6.1: Verify `exact` compiles cleanly with no OS (`--target aarch64-unknown-none`)
+/// AND verify the in-tree negative control `std_in_noos` (`std::time::SystemTime::now()`) FAILS
+/// on the same target for missing `std`.
+fn verify_exact_no_os_build(paths: &Paths, scratch_root: &Path) -> Result<Value, String> {
+    let noos_target = scratch_root.join("noos_exact_target");
+    let mut exact_cmd = Command::new(&paths.cargo_bin);
+    exact_cmd
+        .current_dir(&paths.rust_dir)
+        .env("PATH", &paths.path_env)
+        .env("CARGO_INCREMENTAL", "0")
+        .env("CARGO_TARGET_DIR", &noos_target)
+        .args([
+            "build",
+            "-p",
+            "exact",
+            "--lib",
+            "--release",
+            "--locked",
+            "--offline",
+            "--target",
+            NO_OS_TARGET,
+        ]);
+    let exact_res = run_checked(&mut exact_cmd, "no-OS build of exact");
+    let _ = fs::remove_dir_all(&noos_target);
+    exact_res?;
+
+    let ctrl_dir = paths
+        .rust_dir
+        .join("xtask")
+        .join("controls")
+        .join("std_in_noos");
+    let ctrl_target = scratch_root.join("noos_ctrl_target");
+    let ctrl_out = Command::new(&paths.cargo_bin)
+        .current_dir(&ctrl_dir)
+        .env("PATH", &paths.path_env)
+        .env("CARGO_INCREMENTAL", "0")
+        .env("CARGO_TARGET_DIR", &ctrl_target)
+        .args(["build", "--lib", "--release", "--target", NO_OS_TARGET])
+        .output()
+        .map_err(|err| format!("failed to spawn std_in_noos control build: {err}"))?;
+    let _ = fs::remove_dir_all(&ctrl_target);
+    if ctrl_out.status.success() {
+        return Err(
+            "control failure: `std_in_noos` unexpectedly built under no-OS target".to_owned(),
+        );
+    }
+    let ctrl_stderr = String::from_utf8_lossy(&ctrl_out.stderr).into_owned();
+    if !ctrl_stderr.contains("can't find crate for `std`") && !ctrl_stderr.contains("E0463") {
+        return Err(format!(
+            "control failure: `std_in_noos` failed for wrong reason:\n{ctrl_stderr}"
+        ));
+    }
+
+    Ok(json!({
+        "target": NO_OS_TARGET,
+        "exact_built": true,
+        "std_in_noos_rejected": true
+    }))
+}
+
+/// The packages of the workspace rooted at `dir`, as `cargo metadata --no-deps` lists them.
+fn workspace_packages(paths: &Paths, dir: &Path) -> Result<Vec<Value>, String> {
+    let mut meta_cmd = Command::new(&paths.cargo_bin);
+    meta_cmd
+        .current_dir(dir)
+        .env("PATH", &paths.path_env)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+        ]);
+    let raw = run_checked(&mut meta_cmd, "cargo metadata")?;
+    let parsed: Value = serde_json::from_str(&raw)
+        .map_err(|err| format!("failed to parse cargo metadata JSON: {err}"))?;
+    match parsed.get("packages").and_then(Value::as_array) {
+        Some(arr) => Ok(arr.clone()),
+        None => Err("cargo metadata missing `packages` array".to_owned()),
+    }
+}
+
+/// Hold a workspace's packages to `ALLOWED_WORKSPACE_EDGES`: every normal dependency of one of
+/// its crates on another is an edge of the table, and `exact` has no normal dependency at all.
+fn audit_crate_graph(packages: &[Value]) -> Result<Value, String> {
+    let mut workspace_crates: BTreeSet<String> = BTreeSet::new();
+    for pkg in packages {
+        if let Some(name) = pkg.get("name").and_then(Value::as_str) {
+            workspace_crates.insert(name.to_owned());
+        }
+    }
+
+    let allowed: BTreeSet<(&str, &str)> = ALLOWED_WORKSPACE_EDGES.iter().copied().collect();
+    let mut observed_edges: BTreeSet<String> = BTreeSet::new();
+    let mut violations: Vec<String> = Vec::new();
+
+    for pkg in packages {
+        let from = match pkg.get("name").and_then(Value::as_str) {
+            Some(name) => name,
+            None => continue,
+        };
+        let deps = match pkg.get("dependencies").and_then(Value::as_array) {
+            Some(arr) => arr,
+            None => continue,
+        };
+        for dep in deps {
+            let is_normal = match dep.get("kind") {
+                None | Some(Value::Null) => true,
+                Some(_) => false,
+            };
+            if !is_normal {
+                continue;
+            }
+            let to = match dep.get("name").and_then(Value::as_str) {
+                Some(name) => name,
+                None => continue,
+            };
+            if from == "exact" {
+                violations.push(format!("`exact` has forbidden normal dependency `{to}`"));
+                continue;
+            }
+            if workspace_crates.contains(to) {
+                observed_edges.insert(format!("{from} -> {to}"));
+                if !allowed.contains(&(from, to)) {
+                    violations.push(format!(
+                        "unauthorized workspace edge `{from} -> {to}` (not in §5 positive allowlist)"
+                    ));
+                }
+            }
+        }
+    }
+
+    if !violations.is_empty() {
+        violations.sort();
+        return Err(format!(
+            "crate-graph §6.6 audit failed:\n  {}",
+            violations.join("\n  ")
+        ));
+    }
+
+    Ok(json!({
+        "workspace_crates": workspace_crates.into_iter().collect::<Vec<_>>(),
+        "internal_edges": observed_edges.into_iter().collect::<Vec<_>>(),
+        "exact_normal_dependencies": 0
+    }))
+}
+
+/// Gate, section 6.6: the workspace's own graph is the table's, and the control's is not. The
+/// control (`controls/forbidden_edge`) is a workspace whose `tape` depends on its `codec`, by
+/// which custody would read a frame's meaning. The audit has to refuse it, and for that edge.
+fn verify_workspace_crate_graph(paths: &Paths) -> Result<Value, String> {
+    let packages = workspace_packages(paths, &paths.rust_dir)?;
+    let has_kernel = packages
+        .iter()
+        .any(|pkg| pkg.get("name").and_then(Value::as_str) == Some("exact"));
+    if !has_kernel {
+        return Err(
+            "crate-graph audit: the workspace read has no `exact`, so nothing was held".to_owned(),
+        );
+    }
+    let graph = audit_crate_graph(&packages)?;
+    let ctrl_dir = paths
+        .rust_dir
+        .join("xtask")
+        .join("controls")
+        .join("forbidden_edge");
+    let refusal = match audit_crate_graph(&workspace_packages(paths, &ctrl_dir)?) {
+        Ok(_) => {
+            return Err(
+                "control failure: `forbidden_edge` passed the crate-graph audit".to_owned(),
+            );
+        }
+        Err(msg) => msg,
+    };
+    if !refusal.contains(FORBIDDEN_EDGE_CONTROL) {
+        return Err(format!(
+            "control failure: `forbidden_edge` was refused for another reason:\n{refusal}"
+        ));
+    }
+    Ok(json!({
+        "workspace": graph,
+        "forbidden_edge_refused": true
+    }))
+}
+
+fn cmd_check_graph_noos(paths: &Paths) -> Result<(), String> {
+    verify_release_profile_pin(paths)?;
+    let scratch = env::temp_dir().join(format!("semarb-xtask-noos-{}", std::process::id()));
+    if scratch.exists() {
+        let _ = fs::remove_dir_all(&scratch);
+    }
+    fs::create_dir_all(&scratch).map_err(|err| format!("failed to create scratch dir: {err}"))?;
+    let no_os_res = verify_exact_no_os_build(paths, &scratch);
+    let _ = fs::remove_dir_all(&scratch);
+    let no_os = no_os_res?;
+    let graph = verify_workspace_crate_graph(paths)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "action": "check-graph-noos",
+            "no_os_build": no_os,
+            "crate_graph": graph,
+        }))
+        .map_err(|err| format!("json error: {err}"))?
+    );
+    Ok(())
+}
+
 fn verify_reproducible_release_desk(paths: &Paths, scratch_root: &Path) -> Result<String, String> {
     let t1 = scratch_root.join("repro_build_1");
     let t2 = scratch_root.join("repro_build_2");
@@ -727,6 +979,10 @@ fn cmd_gate_inner(
         ]);
     run_checked(&mut clippy, "workspace release clippy")?;
 
+    // 1b. Gate §6.1 no-OS build of `exact` (+ `std_in_noos` negative control) and §6.6 crate graph.
+    let no_os_json = verify_exact_no_os_build(paths, scratch)?;
+    let crate_graph_json = verify_workspace_crate_graph(paths)?;
+
     // 2. Release Charon + Aeneas extraction of `exact` + positive allowlist + committed diff check.
     let exact_out = scratch.join("exact_lean");
     extract_crate_to(
@@ -840,6 +1096,8 @@ fn cmd_gate_inner(
             "external_templates": 0,
             "approved_external_symbols": audit.external_symbols.into_iter().collect::<Vec<_>>()
         },
+        "no_os_build": no_os_json,
+        "crate_graph": crate_graph_json,
         "controls": controls_json,
         "reproducible_desk_release_sha256": desk_sha256,
         "lean_audit": lean_status
@@ -863,6 +1121,7 @@ fn main() -> ExitCode {
 
     let result = match args.first().map(String::as_str) {
         Some("extract") => cmd_extract(&paths),
+        Some("check-graph-noos") => cmd_check_graph_noos(&paths),
         Some("gate") => {
             let mut skip_lean = false;
             let mut skip_repro = false;
@@ -881,9 +1140,9 @@ fn main() -> ExitCode {
             cmd_gate(&paths, skip_lean, skip_repro, skip_controls)
         }
         Some(other) => Err(format!(
-            "unknown subcommand `{other}` (expected `extract` or `gate`)"
+            "unknown subcommand `{other}` (expected `extract`, `check-graph-noos`, or `gate`)"
         )),
-        None => Err("usage: cargo run --release -p xtask -- <extract|gate [--skip-lean] [--skip-repro-build] [--skip-controls]>".to_owned()),
+        None => Err("usage: cargo run --release -p xtask -- <extract|check-graph-noos|gate [--skip-lean] [--skip-repro-build] [--skip-controls]>".to_owned()),
     };
 
     match result {
@@ -892,5 +1151,44 @@ fn main() -> ExitCode {
             eprintln!("xtask FAILED:\n{err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The gate's checks that need no extraction, run on this workspace as it stands, so that
+    //! `cargo test` is a door to them as well as `xtask gate`. Each carries its control.
+
+    use std::env;
+    use std::fs;
+
+    use super::{verify_exact_no_os_build, verify_workspace_crate_graph, Paths};
+
+    fn paths() -> Paths {
+        match Paths::discover() {
+            Ok(found) => found,
+            Err(err) => panic!("{err}"),
+        }
+    }
+
+    /// The workspace's dependency edges are the table's, and a workspace whose `tape` depends on
+    /// its `codec` is refused for that edge.
+    #[test]
+    fn the_crate_graph_is_the_table_s_and_a_forbidden_edge_is_refused() {
+        let result = verify_workspace_crate_graph(&paths());
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// `exact` builds for a target with no operating system, and a crate that uses `std` does not.
+    #[test]
+    fn exact_builds_with_no_os_and_a_crate_that_uses_std_does_not() {
+        let scratch =
+            env::temp_dir().join(format!("semarb-xtask-test-noos-{}", std::process::id()));
+        let made = fs::create_dir_all(&scratch);
+        assert!(made.is_ok(), "{made:?}");
+        let result = verify_exact_no_os_build(&paths(), &scratch);
+        let removed = fs::remove_dir_all(&scratch);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(removed.is_ok(), "{removed:?}");
     }
 }

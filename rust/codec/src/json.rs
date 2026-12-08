@@ -7,14 +7,11 @@
 //!   nesting, and trailing non-whitespace bytes;
 //! - zero defaults, zero `unsafe`, zero `as` casts.
 
-use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use crate::tree::{scan_json_events, JsonEvent};
 use crate::Refusal;
-
-/// Maximum permitted JSON nesting depth to guard against stack overflow on untrusted frames.
-const MAX_DEPTH: usize = 256;
 
 /// What failed when parsing JSON bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,282 +318,93 @@ impl JsonValue {
     }
 }
 
-// --- Zero-f64 exact RFC 8259 recursive-descent parser ---------------------------------------------
+// --- Iterative materialization over the single canonical RFC 8259 scanner in `codec::tree` -------
 
-struct Parser<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
+enum BuildFrame {
+    Array(Vec<JsonValue>),
+    Object {
+        fields: BTreeMap<String, JsonValue>,
+        pending_key: Option<String>,
+    },
 }
 
-impl<'a> Parser<'a> {
-    fn new(src: &'a str) -> Self {
-        Parser {
-            src,
-            bytes: src.as_bytes(),
-            pos: 0,
+fn attach_value(
+    stack: &mut [BuildFrame],
+    root: &mut Option<JsonValue>,
+    val: JsonValue,
+) -> Result<(), Refusal> {
+    match stack.last_mut() {
+        None => {
+            *root = Some(val);
+            Ok(())
+        }
+        Some(BuildFrame::Array(arr)) => {
+            arr.push(val);
+            Ok(())
+        }
+        Some(BuildFrame::Object {
+            fields,
+            pending_key,
+        }) => {
+            let key = pending_key.take().ok_or_else(|| {
+                Refusal::Json(JsonFault::Syntax(
+                    "missing key for JSON object value".to_owned(),
+                ))
+            })?;
+            fields.insert(key, val);
+            Ok(())
         }
     }
+}
 
-    fn syntax(&self, msg: impl Into<String>) -> Refusal {
-        Refusal::Json(JsonFault::Syntax(format!(
-            "{} at byte {}",
-            msg.into(),
-            self.pos
-        )))
-    }
+/// Parse UTF-8 JSON bytes via the single canonical iterative scanner in [`crate::tree`], refusing
+/// duplicate object keys, preserving exact numeric tokens, with zero artificial nesting-depth cliff.
+pub fn parse_value(bytes: &[u8]) -> Result<JsonValue, Refusal> {
+    let events = scan_json_events(bytes)?;
+    let mut stack: Vec<BuildFrame> = Vec::new();
+    let mut root: Option<JsonValue> = None;
 
-    fn skip_ws(&mut self) {
-        while let Some(&b) = self.bytes.get(self.pos) {
-            match b {
-                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
-                _ => break,
-            }
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn bump(&mut self) -> Option<u8> {
-        let b = self.peek()?;
-        self.pos += 1;
-        Some(b)
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, Refusal> {
-        if depth > MAX_DEPTH {
-            return Err(self.syntax("nesting depth exceeds limit"));
-        }
-        self.skip_ws();
-        match self.peek() {
-            Some(b'n') => self.parse_literal(b"null", JsonValue::Null),
-            Some(b't') => self.parse_literal(b"true", JsonValue::Bool(true)),
-            Some(b'f') => self.parse_literal(b"false", JsonValue::Bool(false)),
-            Some(b'"') => Ok(JsonValue::String(self.parse_string()?)),
-            Some(b'[') => self.parse_array(depth + 1),
-            Some(b'{') => Ok(JsonValue::Object(self.parse_object(depth + 1)?)),
-            Some(b'-' | b'0'..=b'9') => Ok(JsonValue::Number(self.parse_number()?)),
-            Some(other) => Err(self.syntax(format!("unexpected byte 0x{other:02x}"))),
-            None => Err(self.syntax("unexpected end of input")),
-        }
-    }
-
-    fn parse_literal(&mut self, expected: &[u8], value: JsonValue) -> Result<JsonValue, Refusal> {
-        if self.bytes[self.pos..].starts_with(expected) {
-            self.pos += expected.len();
-            Ok(value)
-        } else {
-            Err(self.syntax("invalid literal"))
-        }
-    }
-
-    fn parse_number(&mut self) -> Result<JsonNumber, Refusal> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => {
-                self.pos += 1;
-                if matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(self.syntax("leading zero in JSON number"));
-                }
-            }
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-            _ => return Err(self.syntax("expected digit in JSON number")),
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(self.syntax("expected fractional digit after '.'"));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(self.syntax("expected exponent digit"));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-        }
-        Ok(JsonNumber {
-            raw: self.src[start..self.pos].to_owned(),
-        })
-    }
-
-    fn parse_string(&mut self) -> Result<String, Refusal> {
-        if self.bump() != Some(b'"') {
-            return Err(self.syntax("expected '\"'"));
-        }
-        let mut out = String::new();
-        let mut chunk_start = self.pos;
-        while let Some(&b) = self.bytes.get(self.pos) {
-            match b {
-                b'"' => {
-                    out.push_str(&self.src[chunk_start..self.pos]);
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    out.push_str(&self.src[chunk_start..self.pos]);
-                    self.pos += 1;
-                    let esc = self
-                        .bump()
-                        .ok_or_else(|| self.syntax("unterminated escape"))?;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                // High surrogate MUST be followed immediately by \uXXXX low surrogate.
-                                if !self.bytes[self.pos..].starts_with(b"\\u") {
-                                    return Err(self.syntax("lone high UTF-16 surrogate"));
-                                }
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(self.syntax("invalid low UTF-16 surrogate"));
-                                }
-                                let scalar = 0x10000u32
-                                    + ((u32::from(code) - 0xD800) << 10)
-                                    + (u32::from(low) - 0xDC00);
-                                let ch = char::from_u32(scalar)
-                                    .ok_or_else(|| self.syntax("invalid surrogate scalar"))?;
-                                out.push(ch);
-                            } else if (0xDC00..=0xDFFF).contains(&code) {
-                                return Err(self.syntax("lone low UTF-16 surrogate"));
-                            } else {
-                                let ch = char::from_u32(u32::from(code))
-                                    .ok_or_else(|| self.syntax("invalid unicode escape"))?;
-                                out.push(ch);
-                            }
-                        }
-                        _ => return Err(self.syntax("invalid escape sequence")),
-                    }
-                    chunk_start = self.pos;
-                }
-                0x00..=0x1F => {
-                    return Err(self.syntax("unescaped control character in JSON string"));
+    for ev in events {
+        match ev {
+            JsonEvent::OpenObject => stack.push(BuildFrame::Object {
+                fields: BTreeMap::new(),
+                pending_key: None,
+            }),
+            JsonEvent::OpenArray => stack.push(BuildFrame::Array(Vec::new())),
+            JsonEvent::Key(key) => match stack.last_mut() {
+                Some(BuildFrame::Object { pending_key, .. }) => {
+                    *pending_key = Some(key);
                 }
                 _ => {
-                    self.pos += 1;
-                }
-            }
-        }
-        Err(self.syntax("unterminated JSON string"))
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, Refusal> {
-        let mut acc = 0u16;
-        for _ in 0..4 {
-            let b = self
-                .bump()
-                .ok_or_else(|| self.syntax("truncated \\uXXXX escape"))?;
-            let digit: u16 = match b {
-                b'0'..=b'9' => u16::from(b - b'0'),
-                b'a'..=b'f' => u16::from(b - b'a') + 10,
-                b'A'..=b'F' => u16::from(b - b'A') + 10,
-                _ => return Err(self.syntax("non-hex digit in \\uXXXX escape")),
-            };
-            acc = (acc << 4) | digit;
-        }
-        Ok(acc)
-    }
-
-    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, Refusal> {
-        if self.bump() != Some(b'[') {
-            return Err(self.syntax("expected '['"));
-        }
-        let mut out = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(out));
-        }
-        loop {
-            let elem = self.parse_value(depth)?;
-            out.push(elem);
-            self.skip_ws();
-            match self.bump() {
-                Some(b',') => continue,
-                Some(b']') => return Ok(JsonValue::Array(out)),
-                _ => return Err(self.syntax("expected ',' or ']' in array")),
-            }
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Result<JsonObject, Refusal> {
-        if self.bump() != Some(b'{') {
-            return Err(self.syntax("expected '{'"));
-        }
-        let mut fields = BTreeMap::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonObject { fields });
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err(self.syntax("expected string key in object"));
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.bump() != Some(b':') {
-                return Err(self.syntax("expected ':' after object key"));
-            }
-            let value = self.parse_value(depth)?;
-            match fields.entry(key) {
-                Entry::Vacant(slot) => {
-                    slot.insert(value);
-                }
-                Entry::Occupied(existing) => {
-                    return Err(Refusal::Json(JsonFault::DuplicateKey(
-                        existing.key().clone(),
+                    return Err(Refusal::Json(JsonFault::Syntax(
+                        "unexpected object key outside object".to_owned(),
                     )));
                 }
+            },
+            JsonEvent::Text(s) => attach_value(&mut stack, &mut root, JsonValue::String(s))?,
+            JsonEvent::Number(raw) => {
+                attach_value(&mut stack, &mut root, JsonValue::Number(JsonNumber { raw }))?;
             }
-            self.skip_ws();
-            match self.bump() {
-                Some(b',') => continue,
-                Some(b'}') => return Ok(JsonObject { fields }),
-                _ => return Err(self.syntax("expected ',' or '}' in object")),
+            JsonEvent::Flag(b) => attach_value(&mut stack, &mut root, JsonValue::Bool(b))?,
+            JsonEvent::Null => attach_value(&mut stack, &mut root, JsonValue::Null)?,
+            JsonEvent::Close => {
+                let completed = match stack.pop() {
+                    Some(BuildFrame::Array(arr)) => JsonValue::Array(arr),
+                    Some(BuildFrame::Object { fields, .. }) => {
+                        JsonValue::Object(JsonObject { fields })
+                    }
+                    None => {
+                        return Err(Refusal::Json(JsonFault::Syntax(
+                            "unmatched close event".to_owned(),
+                        )));
+                    }
+                };
+                attach_value(&mut stack, &mut root, completed)?;
             }
         }
     }
-}
 
-/// Parse UTF-8 JSON bytes, refusing duplicate object keys and preserving exact numeric tokens.
-pub fn parse_value(bytes: &[u8]) -> Result<JsonValue, Refusal> {
-    let text = std::str::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
-    let mut parser = Parser::new(text);
-    let val = parser.parse_value(0)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(parser.syntax("trailing characters after JSON value"));
-    }
-    Ok(val)
+    root.ok_or_else(|| Refusal::Json(JsonFault::Syntax("empty JSON event stream".to_owned())))
 }
 
 /// Parse UTF-8 JSON bytes whose root value must be an object with unique keys.

@@ -1,13 +1,36 @@
 {
-  "fixture_id": "polymarket-us/account/rest_create_order_ack",
-  "origin": "polymarket-us",
-  "channel": "polymarket-us/v1/rest",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "docs.polymarket.us/api-reference/oapi-schemas/orders-schema.json (CreateOrderResponse schema)",
+  "channel": "pmus/v1/orders",
   "coordinate_basis": "PMUS POST /v1/orders create acknowledgment",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/account/rest_create_order_ack",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "POST",
+    "request_body": {
+      "intent": "ORDER_INTENT_BUY_LONG",
+      "marketSlug": "cpc-btc-updown-15m-2026-12-07-0045z",
+      "price": {
+        "currency": "USD",
+        "value": "0.55"
+      },
+      "quantity": 6,
+      "tif": "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+      "type": "ORDER_TYPE_LIMIT"
+    },
+    "status": 200,
+    "target": "/v1/orders"
+  },
+  "origin": "polymarket-us",
   "payload": {
-    "id": "E3RJWNQ055P4",
-    "executions": []
-  }
+    "executions": [],
+    "id": "E3RJWNQ055P4"
+  },
+  "payload_sha256": "b14d6e5c8300e425f909b6ebab8d289e45ac535c508729fc9b83f178d92d033b",
+  "source_ref": "docs.polymarket.us/api-reference/oapi-schemas/orders-schema.json (CreateOrderResponse schema)"
 }

@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T03:22:49.680410+00:00",
-  "channel": "catalog:cme_ftp_event_contracts",
+  "channel": "cmegroup/fprf-ftp",
   "coordinate_basis": "CME Group official Event Contracts product reference row from anonymous FTP",
   "encoding": "json",
   "fixture_id": "ibkr/cme_ftp_event_contract_row",

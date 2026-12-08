@@ -1,7 +1,7 @@
 //! Acceptance and negative-control witness suite for `desk record`
 //! (`2026-12-07-capture.md` §4 & `2026-12-07-capture-review.md` §8).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, UdpSocket};
 use std::path::PathBuf;
@@ -11,6 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::digest::{self as aws_digest};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::Ed25519KeyPair;
+use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use desk::capture::graph::{
     hash_key_u64, in_hash_class, ChosenLegSetTracker, EdgeKey, GraphDelta, GraphDiscrepancy,
@@ -18,8 +21,8 @@ use desk::capture::graph::{
 };
 use desk::capture::host_disk::{available_bytes, check_disk_guard};
 use desk::capture::plan::{
-    AllowanceSpec, CapturePlan, ChosenSetSignal, DiskGuard, EntryAuthority, PlanEntry,
-    PlanTapeSettings, RootRule, StreamForm, TransportKind,
+    AllowanceSpec, AuthSpec, CapturePlan, ChosenSetSignal, DiskGuard, EntryAuthority, PlanEntry,
+    PlanTapeSettings, RootRule, StreamForm, SubscriptionMode, TransportConfig, TransportKind,
 };
 use desk::capture::statements::{
     ActIntent, ActStatement, CursorStatement, EncodedGraphDelta, FrontierStatement,
@@ -30,20 +33,21 @@ use desk::capture::statements::{
     CHANNEL_OUTCOME, CHANNEL_PASSED_OVER, CHANNEL_PLAN,
 };
 use desk::capture::stream_runner::{
-    FrameProjection, FrameProjector, OutboundPayload, PreFilterTracker, SeqField,
+    run_http1_read_pooled, FrameProjection, FrameProjector, OutboundPayload, PreFilterTracker,
+    SeqField,
 };
 use desk::capture::supervisor::{
-    check_trace_against_state, replay_verify, IssueOutcome, ReplayMismatch, Supervisor,
-    SupervisorError, SyncMode, TraceValidity,
+    check_trace_against_state, replay_verify, AcquisitionPolicy, IssueOutcome, RecordingView,
+    ReplayMismatch, StateView, Supervisor, SupervisorError, SyncMode, TraceValidity,
 };
-use desk::capture::{default_plan, run_record_session, PlanPolicy, RecordRuntime};
+use desk::capture::{default_plan, run_record_session, CaptureEngine, PlanPolicy, RecordRuntime};
 use desk::this_run;
 use rustls::ServerConnection;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tape::directory::{self, Next};
 use tape::encoding::Fault;
 use tape::receipt::{self, Clock, Settings};
-use tape::record::{Digest, Frame, Seq, Stamp, StreamId, What, Why};
+use tape::record::{Cut, Digest, Frame, Seq, Stamp, StreamId, What, Why};
 use wire::tls::TrustStore;
 use wire::ws;
 
@@ -87,6 +91,7 @@ fn sample_plan(mark_every_ms: u64) -> CapturePlan {
             margin_bytes: 1_024,
             check_every_ms: 25,
         },
+        transport_config: TransportConfig::default(),
         allowances: vec![AllowanceSpec {
             key: "test_ws".to_owned(),
             max_concurrent: 2,
@@ -113,6 +118,10 @@ fn sample_plan(mark_every_ms: u64) -> CapturePlan {
             auth: None,
             feed: None,
             initial_subjects: Vec::new(),
+            subscription_mode: SubscriptionMode::WholeChannel,
+            subprotocol: None,
+            request_headers: BTreeMap::new(),
+            grammar_params: BTreeMap::new(),
         }],
     }
 }
@@ -1885,6 +1894,10 @@ fn end_to_end_http1_paged_read_and_graph_delta_replay() {
         auth: None,
         feed: None,
         initial_subjects: Vec::new(),
+        subscription_mode: SubscriptionMode::WholeChannel,
+        subprotocol: None,
+        request_headers: BTreeMap::new(),
+        grammar_params: BTreeMap::new(),
     }];
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
 
@@ -2042,6 +2055,10 @@ fn sierra_296_paged_cursor_respects_stop_desk_and_window_allowance() {
             auth: None,
             feed: None,
             initial_subjects: Vec::new(),
+            subscription_mode: SubscriptionMode::WholeChannel,
+            subprotocol: None,
+            request_headers: BTreeMap::new(),
+            grammar_params: BTreeMap::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
 
@@ -2166,6 +2183,10 @@ fn sierra_296_paged_cursor_respects_stop_desk_and_window_allowance() {
             auth: None,
             feed: None,
             initial_subjects: Vec::new(),
+            subscription_mode: SubscriptionMode::WholeChannel,
+            subprotocol: None,
+            request_headers: BTreeMap::new(),
+            grammar_params: BTreeMap::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
 
@@ -2775,6 +2796,10 @@ fn sierra_296_rejects_uncorrelated_seq0_discharge_and_incomplete_ftp_transfer() 
             auth: None,
             feed: None,
             initial_subjects: Vec::new(),
+            subscription_mode: SubscriptionMode::WholeChannel,
+            subprotocol: None,
+            request_headers: BTreeMap::new(),
+            grammar_params: BTreeMap::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
         let runtime = RecordRuntime {
@@ -2839,6 +2864,10 @@ fn sierra_296_rejects_uncorrelated_seq0_discharge_and_incomplete_ftp_transfer() 
             auth: None,
             feed: None,
             initial_subjects: Vec::new(),
+            subscription_mode: SubscriptionMode::WholeChannel,
+            subprotocol: None,
+            request_headers: BTreeMap::new(),
+            grammar_params: BTreeMap::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
         let runtime = RecordRuntime {
@@ -2977,6 +3006,10 @@ fn sierra_44d_ntp_after_send_timeout_preserves_unresolved_effect() {
         auth: None,
         feed: None,
         initial_subjects: Vec::new(),
+        subscription_mode: SubscriptionMode::WholeChannel,
+        subprotocol: None,
+        request_headers: BTreeMap::new(),
+        grammar_params: BTreeMap::new(),
     }];
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
     let runtime = RecordRuntime {
@@ -3101,6 +3134,10 @@ fn sierra_44d_timer_resumes_parked_cursor_after_allowance_window() {
         auth: None,
         feed: None,
         initial_subjects: Vec::new(),
+        subscription_mode: SubscriptionMode::WholeChannel,
+        subprotocol: None,
+        request_headers: BTreeMap::new(),
+        grammar_params: BTreeMap::new(),
     }];
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
     let runtime = RecordRuntime {
@@ -3412,6 +3449,10 @@ fn sierra_a66_startup_recovers_prior_tape_prefix_and_preserves_state() {
         auth: None,
         feed: None,
         initial_subjects: Vec::new(),
+        subscription_mode: SubscriptionMode::WholeChannel,
+        subprotocol: None,
+        request_headers: BTreeMap::new(),
+        grammar_params: BTreeMap::new(),
     }];
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
     let make_runtime = || RecordRuntime {
@@ -3954,6 +3995,10 @@ fn sierra_384_timer_launches_allowance_deferred_entry_and_cursor_survives_refusa
             auth: None,
             feed: None,
             initial_subjects: Vec::new(),
+            subscription_mode: SubscriptionMode::WholeChannel,
+            subprotocol: None,
+            request_headers: BTreeMap::new(),
+            grammar_params: BTreeMap::new(),
         };
         plan.entries = vec![
             make_doc_entry("doc_1", "/doc1"),
@@ -4016,6 +4061,10 @@ fn sierra_384_timer_launches_allowance_deferred_entry_and_cursor_survives_refusa
             auth: None,
             feed: None,
             initial_subjects: Vec::new(),
+            subscription_mode: SubscriptionMode::WholeChannel,
+            subprotocol: None,
+            request_headers: BTreeMap::new(),
+            grammar_params: BTreeMap::new(),
         }];
         let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
         let clock = fixed_clock(1_300_000);
@@ -4249,6 +4298,10 @@ fn sierra_384_evicted_received_cursor_survives_cold_recovery_and_replay() {
         auth: None,
         feed: None,
         initial_subjects: Vec::new(),
+        subscription_mode: SubscriptionMode::WholeChannel,
+        subprotocol: None,
+        request_headers: BTreeMap::new(),
+        grammar_params: BTreeMap::new(),
     }];
     let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
     let clock = fixed_clock(1_400_000);
@@ -4621,6 +4674,830 @@ fn sierra_384_replay_rejects_pre_ended_cut_and_rejects_send_preceding_act() {
             cold_err,
             SupervisorError::InvalidEvidenceProvenance { .. }
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn wave2_live_feed_fanout_keepalive_refresh_and_checkpoint_tamper() {
+    // Part A: `CaptureEngine::start(..., extra_feeds = 1)` streams exact record-for-record live
+    // `Feed` parity with cold `directory::Reader`, reuses ONE warm TLS socket in `KeepAlivePool`
+    // across multi-page `PagedRead` + `refresh_every_secs: Some(1)`, reaps finished workers, and
+    // verifies cleanly under `replay_verify` with ZERO mismatches!
+    {
+        let dir = fresh_temp_dir("wave2-live-feed-keepalive-refresh");
+        let (server_cfg, trust) = generate_self_signed_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind keepalive server");
+        let addr = listener.local_addr().expect("server addr");
+        let connections_accepted = Arc::new(AtomicU64::new(0));
+        let requests_served = Arc::new(AtomicU64::new(0));
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let conns_s = connections_accepted.clone();
+        let reqs_s = requests_served.clone();
+        let stop_s = stop_server.clone();
+
+        let server = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_s.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((tcp, _)) => {
+                        conns_s.fetch_add(1, Ordering::SeqCst);
+                        let _ = tcp.set_nonblocking(false);
+                        let _ = tcp.set_read_timeout(Some(Duration::from_millis(200)));
+                        let conn = ServerConnection::new(server_cfg.clone()).expect("tls");
+                        let mut tls = rustls::StreamOwned::new(conn, tcp);
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        while !stop_s.load(Ordering::SeqCst) {
+                            match tls.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    while let Some(end) =
+                                        buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        let req_bytes: Vec<u8> = buf.drain(..end + 4).collect();
+                                        let req_str =
+                                            String::from_utf8_lossy(&req_bytes).into_owned();
+                                        let first_line =
+                                            req_str.lines().next().expect("http request line");
+                                        let target = first_line
+                                            .split_whitespace()
+                                            .nth(1)
+                                            .expect("http request target");
+                                        let body = if target.contains("page1") {
+                                            r#"{"items":["ITEM_1"],"next":"/page2"}"#
+                                        } else {
+                                            r#"{"items":["ITEM_2"],"next":null}"#
+                                        };
+                                        let resp = format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                                            body.len(),
+                                            body
+                                        );
+                                        if tls.write_all(resp.as_bytes()).is_err() {
+                                            break;
+                                        }
+                                        let _ = tls.flush();
+                                        reqs_s.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                }
+                                Err(err)
+                                    if matches!(
+                                        err.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        struct SimplePageProjector;
+        impl FrameProjector for SimplePageProjector {
+            fn project_bytes(&mut self, bytes: &[u8]) -> FrameProjection {
+                let mut deltas = Vec::new();
+                let mut next_cursor = None;
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                    if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+                        for it in items {
+                            if let Some(s) = it.as_str() {
+                                deltas.push(GraphDelta::insert_node(s));
+                            }
+                        }
+                    }
+                    if let Some(next) = v.get("next").and_then(|x| x.as_str()) {
+                        next_cursor = Some(next.to_owned());
+                    }
+                }
+                FrameProjection {
+                    subscription_id: None,
+                    seq: SeqField::Unsequenced,
+                    subject_key: None,
+                    used_field_dependencies: Vec::new(),
+                    next_cursor,
+                    graph_deltas: deltas,
+                    ack_correlation_id: None,
+                }
+            }
+
+            fn encode_intent(
+                &mut self,
+                _intent: &ActIntent,
+            ) -> Result<Option<OutboundPayload>, String> {
+                Ok(None)
+            }
+        }
+
+        let mut plan = sample_plan(2_000);
+        plan.entries = vec![PlanEntry {
+            id: "keepalive_paged".to_owned(),
+            origin: "loopback".to_owned(),
+            channel: "loopback/rest:keepalive".to_owned(),
+            form: StreamForm::PagedRead,
+            transport: TransportKind::Http1Tls,
+            endpoint: format!("https://localhost:{}/page1", addr.port()),
+            connect_addr: addr.to_string(),
+            server_name: "localhost".to_owned(),
+            allowance_key: "test_ws".to_owned(),
+            authority: EntryAuthority::ReadOnly {
+                account: "public".to_owned(),
+            },
+            root_rule: RootRule::Whole,
+            silence_timeout_ms: 5_000,
+            refresh_every_secs: Some(1),
+            max_subjects_per_connection: None,
+            auth: None,
+            feed: None,
+            initial_subjects: Vec::new(),
+            subscription_mode: SubscriptionMode::WholeChannel,
+            subprotocol: None,
+            request_headers: BTreeMap::new(),
+            grammar_params: BTreeMap::new(),
+        }];
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let runtime = RecordRuntime {
+            trust,
+            clock: Arc::new(this_run::now),
+            max_duration: None,
+            disk_probe: Box::new(|path, guard| {
+                Ok(HostReadingStatement {
+                    volume_path: path.display().to_string(),
+                    free_bytes: 10_000_000_000,
+                    floor_bytes: guard.free_floor_bytes,
+                    margin_bytes: guard.margin_bytes,
+                    decision: HostDiskDecision::Continue,
+                })
+            }),
+            projector_factory: Box::new(|_| Ok(Box::new(SimplePageProjector))),
+        };
+
+        let (handle, mut feeds) = CaptureEngine::start(
+            plan.clone(),
+            plan_bytes,
+            plan_digest,
+            dir.clone(),
+            runtime,
+            1,
+        )
+        .expect("start capture engine with live feed");
+        assert_eq!(feeds.len(), 1);
+        let feed = feeds.remove(0);
+        let feed_reader = thread::spawn(move || feed.collect::<Vec<_>>());
+
+        // Wait up to 4s for initial 2 pages + at least 1 `refresh_every_secs: Some(1)` re-poll
+        // (>= 3 HTTP requests total) before requesting orderly shutdown.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while requests_served.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        handle.request_stop("test_live_feed_done");
+        let summary = handle.join().expect("join capture handle");
+        stop_server.store(true, Ordering::SeqCst);
+        server.join().expect("join keepalive server");
+
+        let live_records = feed_reader.join().expect("join live feed consumer");
+        assert!(!summary.tape_shut_seen);
+        assert_eq!(summary.stop_reason, "test_live_feed_done");
+        let total_reqs = requests_served.load(Ordering::SeqCst);
+        let total_conns = connections_accepted.load(Ordering::SeqCst);
+        assert!(
+            total_reqs >= 3,
+            "expected >= 3 requests (page1 + page2 + refresh_every_secs=1), got {total_reqs}"
+        );
+        assert_eq!(
+            total_conns, 1,
+            "KeepAlivePool MUST reuse 1 warm TLS connection across paged sweeps & refresh, got {total_conns}"
+        );
+
+        // Live Feed MUST match cold `directory::Reader::open` record-for-record!
+        let mut cold_records = Vec::new();
+        let mut reader = directory::Reader::open(&dir);
+        loop {
+            match reader.next_item().expect("read cold tape") {
+                Next::Record(r) => cold_records.push(r),
+                Next::Marked { .. } => {}
+                Next::End(_) => break,
+            }
+        }
+        assert_eq!(
+            live_records.len(),
+            cold_records.len(),
+            "live Feed record count must equal cold tape record count"
+        );
+        for (live, cold) in live_records.iter().zip(cold_records.iter()) {
+            assert_eq!(live.seq, cold.seq);
+            assert_eq!(live.at, cold.at);
+            assert_eq!(live.what, cold.what);
+        }
+
+        // Deterministic replay verification across initial paged sweep + periodic refresh!
+        let replay = replay_verify(&dir, &PlanPolicy::new(plan)).expect("replay live feed tape");
+        assert!(
+            replay.mismatches.is_empty(),
+            "live feed + refresh replay mismatches: {:?}",
+            replay.mismatches
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part B: Outer-checkpoint-verified cold cache-miss lookup rejects tampered checkpoint digest!
+    {
+        let dir = fresh_temp_dir("wave2-checkpoint-tamper");
+        let plan = sample_plan(2_000);
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let clock = fixed_clock(1_600_000);
+        let (tape, _) = receipt::open(
+            &dir,
+            &plan.tape.to_receipt_settings(0),
+            this_run::run().expect("run"),
+            clock.clone(),
+        )
+        .expect("open");
+        let receipt = tape.receipt();
+        let mut sup = Supervisor::new(plan, plan_digest).expect("sup");
+        sup.set_tape_dir(&dir);
+        sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+        let s1 = receipt
+            .open(
+                "loopback",
+                "loopback/ws:test",
+                "ws",
+                "wss://localhost/ws",
+                clock(),
+            )
+            .expect("open s1");
+        let s1_id = s1.name();
+        let old_seq = s1
+            .received(
+                Frame {
+                    kind: 0,
+                    bytes: b"hello".to_vec(),
+                },
+                clock(),
+            )
+            .expect("recv");
+        s1.end(Why::Desk, clock()).expect("end");
+        sup.register_opened_stream(s1_id, "loopback", "loopback/ws:test");
+        sup.advance_applied_cut(Seq(old_seq.0 + 10));
+        let closed_cut = tape.close().expect("close tape");
+
+        // Re-open with a fresh supervisor that has NO in-memory cache entry for `old_seq` (forcing
+        // cold tape lookup) and inject a mismatched outer checkpoint digest at `closed_cut.next`!
+        let (tape2, _) = receipt::open(
+            &dir,
+            &Settings {
+                level: 3,
+                segment_bytes: 16 * 1024 * 1024,
+                mark_every: Duration::from_millis(2_000),
+                hold_bytes: 16 * 1024 * 1024,
+                feeds: 0,
+            },
+            this_run::run().expect("run2"),
+            clock.clone(),
+        )
+        .expect("reopen");
+        let receipt2 = tape2.receipt();
+        sup.record_verified_cut(Cut {
+            next: closed_cut.next,
+            digest: Digest::of(b"tampered-outer-checkpoint-digest"),
+        });
+        let err = sup
+            .state_cursor(
+                &receipt2,
+                "stream_a",
+                old_seq,
+                Some("/next".to_owned()),
+                clock(),
+            )
+            .expect_err("tampered outer checkpoint digest MUST reject cold cache-miss lookup");
+        assert!(
+            matches!(
+                err,
+                SupervisorError::InvalidEvidenceProvenance { ref detail, .. }
+                if detail.contains("checkpoint digest mismatch")
+            ),
+            "expected checkpoint digest mismatch error, got {err:?}"
+        );
+        let _ = tape2.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// =================================================================================================
+// 29. Meta-philosophy proofs: Bug #2 per-entry warm-pool timeout, origin-free SubscriptionMode,
+//     and linear SyncedActWitness signing strictly at pre-write `gate_at`
+// =================================================================================================
+
+#[test]
+fn meta_philosophy_warm_pool_entry_timeout_subscription_mode_and_gate_at_signing() {
+    // Part A — Bug #2 proof: warm KeepAlivePool socket honors per-entry `silence_timeout_ms`
+    // (80ms) on page 2 instead of hanging on a hardcoded 30s pool timeout!
+    {
+        let dir = fresh_temp_dir("warm-pool-timeout");
+        let (server_cfg, trust) = generate_self_signed_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind http timeout srv");
+        let addr = listener.local_addr().expect("srv addr");
+        let conns = Arc::new(AtomicU64::new(0));
+        let conns_s = conns.clone();
+
+        let srv = thread::spawn(move || {
+            let (tcp, _) = listener.accept().expect("accept client");
+            conns_s.fetch_add(1, Ordering::SeqCst);
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut tls =
+                rustls::StreamOwned::new(ServerConnection::new(server_cfg).expect("tls srv"), tcp);
+            // Request 1: immediate 200 OK pointing to /stall.
+            let mut req1 = [0u8; 2048];
+            let _ = tls.read(&mut req1);
+            let b1 = b"PAGE1";
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                b1.len()
+            );
+            tls.write_all(r1.as_bytes()).expect("hdr1");
+            tls.write_all(b1).expect("b1");
+            tls.flush().expect("flush1");
+
+            // Request 2 on the SAME warm TLS socket: read request then stall 400ms (> 80ms entry timeout).
+            let mut req2 = [0u8; 2048];
+            if let Ok(n2) = tls.read(&mut req2) {
+                if n2 > 0 {
+                    thread::sleep(Duration::from_millis(400));
+                    let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nLATE");
+                    let _ = tls.flush();
+                }
+            }
+        });
+
+        struct OneNextCursorProjector;
+        impl FrameProjector for OneNextCursorProjector {
+            fn project_bytes(&mut self, bytes: &[u8]) -> FrameProjection {
+                let next_cursor = if bytes == b"PAGE1" {
+                    Some("/stall".to_owned())
+                } else {
+                    None
+                };
+                FrameProjection {
+                    subscription_id: None,
+                    seq: SeqField::Unsequenced,
+                    subject_key: None,
+                    used_field_dependencies: Vec::new(),
+                    next_cursor,
+                    graph_deltas: Vec::new(),
+                    ack_correlation_id: None,
+                }
+            }
+
+            fn encode_intent(
+                &mut self,
+                _intent: &ActIntent,
+            ) -> Result<Option<OutboundPayload>, String> {
+                Ok(None)
+            }
+        }
+
+        let mut plan = sample_plan(2_000);
+        plan.entries = vec![PlanEntry {
+            id: "fast_timeout_paged".to_owned(),
+            origin: "loopback".to_owned(),
+            channel: "loopback/rest:timeout".to_owned(),
+            form: StreamForm::PagedRead,
+            transport: TransportKind::Http1Tls,
+            endpoint: format!("https://localhost:{}/page1", addr.port()),
+            connect_addr: addr.to_string(),
+            server_name: "localhost".to_owned(),
+            allowance_key: "test_ws".to_owned(),
+            authority: EntryAuthority::ReadOnly {
+                account: "public".to_owned(),
+            },
+            root_rule: RootRule::Whole,
+            silence_timeout_ms: 80,
+            refresh_every_secs: None,
+            max_subjects_per_connection: None,
+            auth: None,
+            feed: None,
+            initial_subjects: Vec::new(),
+            subscription_mode: SubscriptionMode::WholeChannel,
+            subprotocol: None,
+            request_headers: BTreeMap::new(),
+            grammar_params: BTreeMap::new(),
+        }];
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let runtime = RecordRuntime {
+            trust,
+            clock: Arc::new(this_run::now),
+            max_duration: Some(Duration::from_millis(260)),
+            disk_probe: Box::new(|path, guard| {
+                Ok(HostReadingStatement {
+                    volume_path: path.display().to_string(),
+                    free_bytes: 10_000_000_000,
+                    floor_bytes: guard.free_floor_bytes,
+                    margin_bytes: guard.margin_bytes,
+                    decision: HostDiskDecision::Continue,
+                })
+            }),
+            projector_factory: Box::new(|_| Ok(Box::new(OneNextCursorProjector))),
+        };
+        let started = Instant::now();
+        let summary =
+            run_record_session(plan.clone(), plan_bytes, plan_digest, &dir, runtime).expect("run");
+        let elapsed = started.elapsed();
+        srv.join().expect("join srv");
+
+        assert!(!summary.tape_shut_seen);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "per-entry 80ms silence timeout MUST fire promptly (not hang 30s), took {elapsed:?}"
+        );
+        assert_eq!(
+            conns.load(Ordering::SeqCst),
+            1,
+            "page 2 must reuse the single warm pooled TLS socket"
+        );
+        let recovered = Supervisor::recover_from_tape(&dir).expect("recover");
+        let mut settled_count = 0usize;
+        let mut indeterminate_count = 0usize;
+        for att in recovered.attempts().values() {
+            if matches!(
+                att.outcome.as_ref().map(|o| &o.outcome),
+                Some(OutcomeKind::SettledByOrigin { .. })
+            ) {
+                settled_count += 1;
+            }
+            if matches!(
+                att.handoff.as_ref().map(|h| &h.result),
+                Some(HandoffResult::IndeterminateTransport { .. })
+            ) {
+                indeterminate_count += 1;
+            }
+        }
+        assert_eq!(settled_count, 1, "page 1 must settle cleanly");
+        assert!(
+            indeterminate_count >= 1,
+            "page 2 stalling past 80ms on warm socket must emit IndeterminateTransport"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part B — Origin-free SubscriptionMode::SubjectScoped: a brand-new feed name outside any
+    // venue table waits for subjects solely via `entry.subscription_mode`.
+    {
+        let dir = fresh_temp_dir("subject-scoped-mode");
+        let mut plan = sample_plan(2_000);
+        plan.entries[0].feed = Some("unseen_future_venue_depth_stream".to_owned());
+        plan.entries[0].subscription_mode = SubscriptionMode::SubjectScoped;
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let clock = fixed_clock(5_000_000);
+        let (tape, _) = receipt::open(
+            &dir,
+            &plan.tape.to_receipt_settings(0),
+            this_run::run().expect("run"),
+            clock.clone(),
+        )
+        .expect("open");
+        let receipt = tape.receipt();
+        let mut sup = Supervisor::new(plan.clone(), plan_digest).expect("sup");
+        sup.state_plan(&receipt, plan_bytes, clock()).expect("plan");
+
+        // Open and connect the stream.
+        let policy = PlanPolicy::new(plan);
+        let open_out = sup
+            .evaluate_and_issue(&receipt, &policy, Trigger::Startup, clock())
+            .expect("startup")
+            .expect("open issued");
+        let IssueOutcome::Issued { attempt_id, .. } = open_out else {
+            panic!("expected open issued");
+        };
+        let sid = StreamId(Seq(9));
+        sup.register_opened_stream(sid, "loopback", "loopback/ws:test");
+        let h_seq = sup
+            .record_handoff(
+                &receipt,
+                attempt_id,
+                Some(sid),
+                HandoffResult::AcceptedByTransport { sent_seq: sid.0 },
+                clock(),
+            )
+            .expect("handoff");
+
+        assert!(
+            !sup.has_pending_subscription(),
+            "SubjectScoped entry with empty subjects must not report pending subscription"
+        );
+        let before_scope = {
+            let state_ref: &dyn StateView = &sup;
+            let mut rec = RecordingView::new(state_ref);
+            policy.decide(
+                &Trigger::Record(h_seq),
+                sup.applied_cut(),
+                clock(),
+                &mut rec,
+            )
+        };
+        assert!(
+            before_scope.is_none(),
+            "SubjectScoped entry with empty subjects must NOT emit Subscribe"
+        );
+
+        // Once desired_scope arrives, both `has_pending_subscription` and `PlanPolicy` subscribe!
+        sup.set_desired_scope(
+            "stream_a",
+            ["INST-1".to_owned()].into_iter().collect::<BTreeSet<_>>(),
+        );
+        assert!(sup.has_pending_subscription());
+        let after_scope = {
+            let state_ref: &dyn StateView = &sup;
+            let mut rec = RecordingView::new(state_ref);
+            policy.decide(
+                &Trigger::Record(h_seq),
+                sup.applied_cut(),
+                clock(),
+                &mut rec,
+            )
+        };
+        assert!(
+            matches!(
+                after_scope.map(|p| p.intent),
+                Some(ActIntent::Subscribe { subjects, .. }) if subjects == vec!["INST-1".to_owned()]
+            ),
+            "SubjectScoped entry must subscribe once desired_scope is populated"
+        );
+        let _ = tape.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part C — Linear SyncedActWitness + pre-write `gate_at` signing via `run_http1_read_pooled`:
+    // verifies the actual HTTP header timestamp on the wire matches the injected `gate_at` clock!
+    {
+        let dir = fresh_temp_dir("gate-at-http-signing");
+        let (server_cfg, trust) = generate_self_signed_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind http sign srv");
+        let addr = listener.local_addr().expect("addr");
+        let seen_ts = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_ts_s = seen_ts.clone();
+
+        let srv = thread::spawn(move || {
+            let (tcp, _) = listener.accept().expect("accept");
+            let mut tls =
+                rustls::StreamOwned::new(ServerConnection::new(server_cfg).expect("tls srv"), tcp);
+            let mut buf = [0u8; 4096];
+            let n = tls.read(&mut buf).expect("read req");
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            for line in req_text.lines() {
+                if let Some(v) = line.strip_prefix("X-Test-Ts:") {
+                    *seen_ts_s.lock().expect("lock") = v.trim().to_owned();
+                }
+            }
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                .expect("write resp");
+            tls.flush().expect("flush");
+        });
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("ed25519");
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            STANDARD.encode(pkcs8.as_ref())
+        );
+        std::env::set_var("SEMARB_TEST_TMP_KEY_ID", "test-key-id");
+        std::env::set_var("SEMARB_TEST_TMP_SECRET", &pem);
+
+        let mut plan = sample_plan(2_000);
+        plan.entries = vec![PlanEntry {
+            id: "signed_http_entry".to_owned(),
+            origin: "loopback".to_owned(),
+            channel: "loopback/rest:signed".to_owned(),
+            form: StreamForm::Document,
+            transport: TransportKind::Http1Tls,
+            endpoint: format!("https://localhost:{}/signed-path", addr.port()),
+            connect_addr: addr.to_string(),
+            server_name: "localhost".to_owned(),
+            allowance_key: "test_ws".to_owned(),
+            authority: EntryAuthority::ReadOnly {
+                account: "public".to_owned(),
+            },
+            root_rule: RootRule::Whole,
+            silence_timeout_ms: 2_000,
+            refresh_every_secs: None,
+            max_subjects_per_connection: None,
+            auth: Some(AuthSpec::TimestampMethodPath {
+                key_id_env: "SEMARB_TEST_TMP_KEY_ID".to_owned(),
+                secret_env: "SEMARB_TEST_TMP_SECRET".to_owned(),
+                secret_path_env: None,
+                key_header: "X-Test-Key".to_owned(),
+                timestamp_header: "X-Test-Ts".to_owned(),
+                signature_header: "X-Test-Sig".to_owned(),
+            }),
+            feed: None,
+            initial_subjects: Vec::new(),
+            subscription_mode: SubscriptionMode::WholeChannel,
+            subprotocol: None,
+            request_headers: BTreeMap::new(),
+            grammar_params: BTreeMap::new(),
+        }];
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        // Deterministic wall clock fixed at `1_810_000_000_123` ms (`1_810_000_000_123_000_000` ns).
+        let mono = Arc::new(AtomicU64::new(100));
+        let det_clock: Clock = Arc::new(move || {
+            let m = mono.fetch_add(10, Ordering::SeqCst);
+            Stamp {
+                wall_ns: 1_810_000_000_123_000_000,
+                monotonic_ns: m,
+            }
+        });
+        let (tape, _) = receipt::open(
+            &dir,
+            &plan.tape.to_receipt_settings(0),
+            this_run::run().expect("run"),
+            det_clock.clone(),
+        )
+        .expect("open");
+        let receipt = tape.receipt();
+        let mut sup = Supervisor::new(plan.clone(), plan_digest).expect("sup");
+        sup.state_plan(&receipt, plan_bytes, det_clock())
+            .expect("plan");
+        let policy = PlanPolicy::new(plan.clone());
+        let IssueOutcome::Issued { witness, .. } = sup
+            .evaluate_and_issue(&receipt, &policy, Trigger::Startup, det_clock())
+            .expect("issue")
+            .expect("some")
+        else {
+            panic!("expected Issued with linear SyncedActWitness");
+        };
+        assert!(witness.synced_cut().is_some());
+        let pool = wire::http1::KeepAlivePool::new(
+            trust,
+            Duration::from_secs(5),
+            None,
+            Duration::from_secs(60),
+            2,
+        );
+        let ok = run_http1_read_pooled(
+            &pool,
+            &plan.entries[0],
+            witness,
+            &format!("localhost:{}", addr.port()),
+            "/signed-path",
+            1024 * 1024,
+            &receipt,
+            det_clock,
+        )
+        .expect("signed pooled http read");
+        assert_eq!(ok.response.body, b"OK");
+        srv.join().expect("join sign srv");
+        assert_eq!(
+            seen_ts.lock().expect("lock").as_str(),
+            "1810000000123",
+            "HTTP auth header timestamp MUST derive from exact pre-write gate_at Stamp"
+        );
+        std::env::remove_var("SEMARB_TEST_TMP_KEY_ID");
+        std::env::remove_var("SEMARB_TEST_TMP_SECRET");
+        let _ = tape.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 29d. Declarative `grammar_params.headers` (`User-Agent`, `Accept`) reach the wire cleanly
+    //      through `sign_headers_for_entry` -> `WitnessedHttpRequest`, and malformed headers fail preflight.
+    {
+        let dir = fresh_temp_dir("declarative-headers-wire");
+        let (server_cfg, trust) = generate_self_signed_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind hdr srv");
+        let addr = listener.local_addr().expect("addr");
+        let seen_req = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_req_srv = seen_req.clone();
+        let srv = thread::spawn(move || {
+            let (tcp, _) = listener.accept().expect("accept");
+            let conn = ServerConnection::new(server_cfg).expect("tls");
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut tmp).expect("read");
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            *seen_req_srv.lock().expect("lock") = String::from_utf8(buf).expect("utf8");
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                .expect("write");
+            tls.flush().expect("flush");
+        });
+
+        let mut plan = sample_plan(2_000);
+        plan.entries = vec![PlanEntry {
+            id: "primary_source_headers".to_owned(),
+            origin: "nws".to_owned(),
+            channel: codec::primary_sources::GRAMMAR_NWS_API.to_owned(),
+            form: StreamForm::Document,
+            transport: TransportKind::Http1Tls,
+            endpoint: format!("https://localhost:{}/stations/KNYC", addr.port()),
+            connect_addr: addr.to_string(),
+            server_name: "localhost".to_owned(),
+            allowance_key: "test_ws".to_owned(),
+            authority: EntryAuthority::ReadOnly {
+                account: "public".to_owned(),
+            },
+            root_rule: RootRule::Whole,
+            silence_timeout_ms: 2_000,
+            refresh_every_secs: None,
+            max_subjects_per_connection: None,
+            auth: None,
+            feed: None,
+            initial_subjects: Vec::new(),
+            subscription_mode: SubscriptionMode::WholeChannel,
+            subprotocol: None,
+            request_headers: BTreeMap::from([
+                (
+                    "User-Agent".to_owned(),
+                    "SemArb-Research/1.0 (contact@semarb.local)".to_owned(),
+                ),
+                ("Accept".to_owned(), "application/geo+json".to_owned()),
+            ]),
+            grammar_params: BTreeMap::new(),
+        }];
+        assert!(plan.validate().is_ok());
+        assert!(desk::capture::grammars::validate_plan_grammars(&plan).is_ok());
+
+        // Malformed headers (CR/LF injection) AND credential-bearing plain headers (`Authorization`,
+        // `Cookie`, `X-Api-Key`) MUST be refused directly inside `CapturePlan::validate()`.
+        let mut bad_crlf = plan.clone();
+        bad_crlf.entries[0]
+            .request_headers
+            .insert("User-Agent".to_owned(), "bad\r\nInjected: 1".to_owned());
+        assert!(bad_crlf.validate().is_err());
+
+        for forbidden in ["Authorization", "Cookie", "X-Api-Key"] {
+            let mut bad_secret = plan.clone();
+            bad_secret.entries[0]
+                .request_headers
+                .insert(forbidden.to_owned(), "secret-should-fail".to_owned());
+            assert!(
+                bad_secret.validate().is_err(),
+                "plain request_headers MUST refuse credential header {forbidden}"
+            );
+        }
+
+        let (plan_bytes, plan_digest) = plan.canonical_bytes_and_digest().expect("plan");
+        let (tape, _) = receipt::open(
+            &dir,
+            &plan.tape.to_receipt_settings(0),
+            this_run::run().expect("run"),
+            Arc::new(this_run::now),
+        )
+        .expect("open");
+        let receipt = tape.receipt();
+        let mut sup = Supervisor::new(plan.clone(), plan_digest).expect("sup");
+        sup.state_plan(&receipt, plan_bytes, this_run::now())
+            .expect("plan");
+        let policy = PlanPolicy::new(plan.clone());
+        let IssueOutcome::Issued { witness, .. } = sup
+            .evaluate_and_issue(&receipt, &policy, Trigger::Startup, this_run::now())
+            .expect("issue")
+            .expect("some")
+        else {
+            panic!("expected Issued");
+        };
+        let pool = wire::http1::KeepAlivePool::new(
+            trust,
+            Duration::from_secs(5),
+            None,
+            Duration::from_secs(60),
+            2,
+        );
+        let ok = run_http1_read_pooled(
+            &pool,
+            &plan.entries[0],
+            witness,
+            &format!("localhost:{}", addr.port()),
+            "/stations/KNYC",
+            1024 * 1024,
+            &receipt,
+            Arc::new(this_run::now),
+        )
+        .expect("pooled http read with declarative headers");
+        assert_eq!(ok.response.body, b"OK");
+        srv.join().expect("join");
+        let raw_req = seen_req.lock().expect("lock").clone();
+        assert!(
+            raw_req.contains("User-Agent: SemArb-Research/1.0 (contact@semarb.local)\r\n"),
+            "expected User-Agent header on wire, got:\n{raw_req}"
+        );
+        assert!(
+            raw_req.contains("Accept: application/geo+json\r\n"),
+            "expected Accept header on wire, got:\n{raw_req}"
+        );
+        let _ = tape.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,53 +1,65 @@
 {
-  "fixture_id": "coinbase/account/rest_cfm_balance_summary",
-  "origin": "coinbase",
-  "channel": "coinbase/api/v3/brokerage",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/futures/get-futures-balance-summary.md (archived FCMBalanceSummary schema)",
+  "channel": "coinbase/api/v3/brokerage/cfm/balance_summary",
   "coordinate_basis": "Coinbase CFM/CDE US derivatives balance_summary attestation (populated account; unfunded returns null)",
+  "encoding": "json",
+  "fixture_id": "coinbase/account/rest_cfm_balance_summary",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/api/v3/brokerage/cfm/balance_summary"
+  },
+  "origin": "coinbase",
   "payload": {
     "balance_summary": {
-      "futures_buying_power": {
-        "value": "1000.00",
-        "currency": "USD"
-      },
-      "total_usd_balance": {
-        "value": "1004.99",
-        "currency": "USD"
+      "available_margin": {
+        "currency": "USD",
+        "value": "1000.00"
       },
       "cbi_usd_balance": {
-        "value": "4.99",
-        "currency": "USD"
+        "currency": "USD",
+        "value": "4.99"
       },
       "cfm_usd_balance": {
-        "value": "1000.00",
-        "currency": "USD"
-      },
-      "total_open_orders_hold_amount": {
-        "value": "0.00",
-        "currency": "USD"
-      },
-      "unrealized_pnl": {
-        "value": "0.00",
-        "currency": "USD"
+        "currency": "USD",
+        "value": "1000.00"
       },
       "daily_realized_pnl": {
-        "value": "0.00",
-        "currency": "USD"
+        "currency": "USD",
+        "value": "0.00"
+      },
+      "futures_buying_power": {
+        "currency": "USD",
+        "value": "1000.00"
       },
       "initial_margin": {
-        "value": "0.00",
-        "currency": "USD"
-      },
-      "available_margin": {
-        "value": "1000.00",
-        "currency": "USD"
+        "currency": "USD",
+        "value": "0.00"
       },
       "liquidation_threshold": {
-        "value": "0.00",
-        "currency": "USD"
+        "currency": "USD",
+        "value": "0.00"
+      },
+      "total_open_orders_hold_amount": {
+        "currency": "USD",
+        "value": "0.00"
+      },
+      "total_usd_balance": {
+        "currency": "USD",
+        "value": "1004.99"
+      },
+      "unrealized_pnl": {
+        "currency": "USD",
+        "value": "0.00"
       }
     }
-  }
+  },
+  "payload_sha256": "905f88ad322e7ec00b33093597bcf86684eb1d22401d9dd3e3e251ab61c7bbc7",
+  "source_ref": "docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/futures/get-futures-balance-summary.md (archived FCMBalanceSummary schema)"
 }

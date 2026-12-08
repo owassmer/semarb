@@ -1,8 +1,16 @@
-//! Kalshi Trade API v2 REST session grammar (`kalshi/trade-api/v2`, read-only GET requests and
-//! catalog/pagination projections).
+//! Kalshi Trade API v2 REST session grammar (`kalshi/trade-api/v2`).
+//!
+//! ONE unified [`Request`] enum covering every operation the Kalshi v2 REST protocol admits
+//! (catalog reads, authenticated portfolio read-backs, V2 order create/cancel/amend on
+//! `/trade-api/v2/portfolio/events/orders*`, and RFQ quotes on `/trade-api/v2/communications/quotes*`),
+//! all encoding to [`EncodedHttpRequest`] carrying its closed [`NormalizedOperationKind`].
 
 use crate::json::{parse_object, JsonObject};
-use crate::{encode_query, percent_encode, HttpGetRequest, PullReference, Refusal, SubjectKey};
+use crate::tree::{parse_json_node, validate_exact_decimal, Node};
+use crate::{
+    encode_query, percent_encode, EncodedHttpRequest, NormalizedOperationKind, PullReference,
+    Refusal, SubjectKey,
+};
 
 /// Grammar identifier and default host.
 pub const GRAMMAR: &str = "kalshi/trade-api/v2";
@@ -35,7 +43,60 @@ impl StatusFilter {
     }
 }
 
-/// Typed read-only GET request forms on Kalshi Trade API v2.
+/// Side on Kalshi V2 orders (`yes` or `no`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderSide {
+    Yes,
+    No,
+}
+
+impl OrderSide {
+    fn as_str(self) -> &'static str {
+        match self {
+            OrderSide::Yes => "yes",
+            OrderSide::No => "no",
+        }
+    }
+}
+
+/// Action on Kalshi V2 orders (`buy` or `sell`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderAction {
+    Buy,
+    Sell,
+}
+
+impl OrderAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            OrderAction::Buy => "buy",
+            OrderAction::Sell => "sell",
+        }
+    }
+}
+
+/// Time in force on Kalshi V2 orders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeInForce {
+    GoodTillCanceled,
+    FillOrKill,
+    ImmediateOrCancel,
+}
+
+impl TimeInForce {
+    fn as_str(self) -> &'static str {
+        match self {
+            TimeInForce::GoodTillCanceled => "good_till_canceled",
+            TimeInForce::FillOrKill => "fill_or_kill",
+            TimeInForce::ImmediateOrCancel => "immediate_or_cancel",
+        }
+    }
+}
+
+/// Unified typed request forms on Kalshi Trade API v2 (reads + V2 order/RFQ writes).
+///
+/// Note: Legacy `/trade-api/v2/portfolio/orders` write endpoints return `410 Gone`; live V2
+/// order writes use `/trade-api/v2/portfolio/events/orders*` per Kalshi's OpenAPI specs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     Series,
@@ -74,28 +135,89 @@ pub enum Request {
     IncentivePrograms {
         cursor: Option<String>,
     },
+    CreateOrderV2 {
+        ticker: String,
+        client_order_id: String,
+        side: OrderSide,
+        action: OrderAction,
+        /// Exact decimal string contract quantity (e.g. `"5.00"`).
+        count_fp: String,
+        /// Exact decimal string dollar price (e.g. `"0.5300"`).
+        price_dollars: String,
+        time_in_force: TimeInForce,
+        post_only: bool,
+        reduce_only: bool,
+        expiration_ts: Option<i64>,
+    },
+    CancelOrderV2 {
+        order_id: String,
+    },
+    AmendOrderV2 {
+        order_id: String,
+        ticker: String,
+        side: OrderSide,
+        action: OrderAction,
+        client_order_id: String,
+        updated_client_order_id: String,
+        count_fp: String,
+        price_dollars: String,
+    },
+    CreateRfqQuote {
+        rfq_id: String,
+        yes_bid_dollars: String,
+        no_bid_dollars: String,
+        rest_remainder: bool,
+    },
+    ConfirmRfqQuote {
+        quote_id: String,
+    },
+    DeleteRfqQuote {
+        quote_id: String,
+    },
 }
 
 impl Request {
-    pub fn to_http_get(&self) -> Result<HttpGetRequest, Refusal> {
+    pub fn operation_kind(&self) -> NormalizedOperationKind {
         match self {
-            Request::Series => Ok(HttpGetRequest {
-                host: HOST,
-                path: "/trade-api/v2/series".to_owned(),
-                query: None,
-                auth_required: false,
-            }),
+            Request::Series
+            | Request::Events { .. }
+            | Request::Event { .. }
+            | Request::Markets { .. }
+            | Request::Market { .. }
+            | Request::PortfolioBalance
+            | Request::PortfolioPositions { .. }
+            | Request::PortfolioOrders { .. }
+            | Request::PortfolioFills { .. }
+            | Request::PortfolioSettlements { .. }
+            | Request::IncentivePrograms { .. } => NormalizedOperationKind::Read,
+            Request::CreateOrderV2 { .. } => NormalizedOperationKind::CreateOrder,
+            Request::CancelOrderV2 { .. } => NormalizedOperationKind::CancelOrder,
+            Request::AmendOrderV2 { .. } => NormalizedOperationKind::ModifyOrder,
+            Request::CreateRfqQuote { .. } => NormalizedOperationKind::CreateQuote,
+            Request::ConfirmRfqQuote { .. } => NormalizedOperationKind::ConfirmQuote,
+            Request::DeleteRfqQuote { .. } => NormalizedOperationKind::DeleteQuote,
+        }
+    }
+
+    pub fn to_http(&self) -> Result<EncodedHttpRequest, Refusal> {
+        let op = self.operation_kind();
+        let json_headers = vec![("Content-Type".to_owned(), "application/json".to_owned())];
+        match self {
+            Request::Series => Ok(EncodedHttpRequest::get(
+                HOST,
+                "/trade-api/v2/series",
+                None,
+                false,
+            )),
             Request::Events {
                 status,
                 limit,
                 cursor,
             } => {
-                if *limit == 0 || *limit > MAX_EVENTS_LIMIT {
+                if *limit == 0 {
                     return Err(Refusal::RequestBound {
                         parameter: "limit",
-                        detail: format!(
-                            "events limit must be in 1..={MAX_EVENTS_LIMIT}, got {limit}"
-                        ),
+                        detail: "events limit must be >= 1".to_owned(),
                     });
                 }
                 let mut pairs = Vec::new();
@@ -108,12 +230,12 @@ impl Request {
                         pairs.push(("cursor", c.clone()));
                     }
                 }
-                Ok(HttpGetRequest {
-                    host: HOST,
-                    path: "/trade-api/v2/events".to_owned(),
-                    query: encode_query(&pairs),
-                    auth_required: false,
-                })
+                Ok(EncodedHttpRequest::get(
+                    HOST,
+                    "/trade-api/v2/events",
+                    encode_query(&pairs),
+                    false,
+                ))
             }
             Request::Event { event_ticker } => {
                 if event_ticker.is_empty() {
@@ -122,12 +244,12 @@ impl Request {
                         detail: "must be non-empty".to_owned(),
                     });
                 }
-                Ok(HttpGetRequest {
-                    host: HOST,
-                    path: format!("/trade-api/v2/events/{}", percent_encode(event_ticker)),
-                    query: None,
-                    auth_required: false,
-                })
+                Ok(EncodedHttpRequest::get(
+                    HOST,
+                    format!("/trade-api/v2/events/{}", percent_encode(event_ticker)),
+                    None,
+                    false,
+                ))
             }
             Request::Markets {
                 status,
@@ -137,12 +259,10 @@ impl Request {
                 limit,
                 cursor,
             } => {
-                if *limit == 0 || *limit > MAX_MARKETS_LIMIT {
+                if *limit == 0 {
                     return Err(Refusal::RequestBound {
                         parameter: "limit",
-                        detail: format!(
-                            "markets limit must be in 1..={MAX_MARKETS_LIMIT}, got {limit}"
-                        ),
+                        detail: "markets limit must be >= 1".to_owned(),
                     });
                 }
                 let mut pairs = Vec::new();
@@ -150,13 +270,10 @@ impl Request {
                     pairs.push(("status", st.as_str().to_owned()));
                 }
                 if let Some(list) = tickers {
-                    if list.is_empty() || list.len() > MAX_MARKETS_TICKERS_BATCH {
+                    if list.is_empty() {
                         return Err(Refusal::RequestBound {
                             parameter: "tickers",
-                            detail: format!(
-                                "tickers batch must have 1..={MAX_MARKETS_TICKERS_BATCH} items, got {}",
-                                list.len()
-                            ),
+                            detail: "tickers batch must contain at least 1 item".to_owned(),
                         });
                     }
                     pairs.push(("tickers", list.join(",")));
@@ -173,12 +290,12 @@ impl Request {
                         pairs.push(("cursor", c.clone()));
                     }
                 }
-                Ok(HttpGetRequest {
-                    host: HOST,
-                    path: "/trade-api/v2/markets".to_owned(),
-                    query: encode_query(&pairs),
-                    auth_required: false,
-                })
+                Ok(EncodedHttpRequest::get(
+                    HOST,
+                    "/trade-api/v2/markets",
+                    encode_query(&pairs),
+                    false,
+                ))
             }
             Request::Market { ticker } => {
                 if ticker.is_empty() {
@@ -187,19 +304,19 @@ impl Request {
                         detail: "must be non-empty".to_owned(),
                     });
                 }
-                Ok(HttpGetRequest {
-                    host: HOST,
-                    path: format!("/trade-api/v2/markets/{}", percent_encode(ticker)),
-                    query: None,
-                    auth_required: false,
-                })
+                Ok(EncodedHttpRequest::get(
+                    HOST,
+                    format!("/trade-api/v2/markets/{}", percent_encode(ticker)),
+                    None,
+                    false,
+                ))
             }
-            Request::PortfolioBalance => Ok(HttpGetRequest {
-                host: HOST,
-                path: "/trade-api/v2/portfolio/balance".to_owned(),
-                query: None,
-                auth_required: true,
-            }),
+            Request::PortfolioBalance => Ok(EncodedHttpRequest::get(
+                HOST,
+                "/trade-api/v2/portfolio/balance",
+                None,
+                true,
+            )),
             Request::PortfolioPositions { cursor } => Ok(paged_authed(
                 "/trade-api/v2/portfolio/positions",
                 cursor.as_deref(),
@@ -216,29 +333,297 @@ impl Request {
                 "/trade-api/v2/portfolio/settlements",
                 cursor.as_deref(),
             )),
-            Request::IncentivePrograms { cursor } => Ok(HttpGetRequest {
-                host: HOST,
-                path: "/trade-api/v2/incentive_programs".to_owned(),
-                query: match cursor {
+            Request::IncentivePrograms { cursor } => Ok(EncodedHttpRequest::get(
+                HOST,
+                "/trade-api/v2/incentive_programs",
+                match cursor {
                     Some(c) if !c.is_empty() => encode_query(&[("cursor", c.clone())]),
                     Some(_) | None => None,
                 },
-                auth_required: false,
-            }),
+                false,
+            )),
+            Request::CreateOrderV2 {
+                ticker,
+                client_order_id,
+                side,
+                action,
+                count_fp,
+                price_dollars,
+                time_in_force,
+                post_only,
+                reduce_only,
+                expiration_ts,
+            } => {
+                if ticker.is_empty() || client_order_id.is_empty() {
+                    return Err(Refusal::RequestBound {
+                        parameter: "ticker/client_order_id",
+                        detail: "must be non-empty".to_owned(),
+                    });
+                }
+                validate_exact_decimal(count_fp, "count_fp")?;
+                validate_exact_decimal(price_dollars, "price_dollars")?;
+                let mut map = serde_json::Map::new();
+                map.insert(
+                    "ticker".to_owned(),
+                    serde_json::Value::String(ticker.clone()),
+                );
+                map.insert(
+                    "client_order_id".to_owned(),
+                    serde_json::Value::String(client_order_id.clone()),
+                );
+                map.insert(
+                    "side".to_owned(),
+                    serde_json::Value::String(side.as_str().to_owned()),
+                );
+                map.insert(
+                    "action".to_owned(),
+                    serde_json::Value::String(action.as_str().to_owned()),
+                );
+                map.insert(
+                    "count_fp".to_owned(),
+                    serde_json::Value::String(count_fp.clone()),
+                );
+                let price_key = match side {
+                    OrderSide::Yes => "yes_price_dollars",
+                    OrderSide::No => "no_price_dollars",
+                };
+                map.insert(
+                    price_key.to_owned(),
+                    serde_json::Value::String(price_dollars.clone()),
+                );
+                map.insert(
+                    "time_in_force".to_owned(),
+                    serde_json::Value::String(time_in_force.as_str().to_owned()),
+                );
+                if *post_only {
+                    map.insert("post_only".to_owned(), serde_json::Value::Bool(true));
+                }
+                if *reduce_only {
+                    map.insert("reduce_only".to_owned(), serde_json::Value::Bool(true));
+                }
+                if let Some(exp) = expiration_ts {
+                    map.insert(
+                        "expiration_ts".to_owned(),
+                        serde_json::Value::Number(serde_json::Number::from(*exp)),
+                    );
+                }
+                let body = serde_json::to_vec(&serde_json::Value::Object(map)).map_err(|e| {
+                    Refusal::BadFraming {
+                        part: "kalshi_create_order_v2",
+                        detail: e.to_string(),
+                    }
+                })?;
+                Ok(EncodedHttpRequest {
+                    op,
+                    writes_log: op.writes_log(),
+                    retry_on_indeterminate_write: false,
+                    host: HOST.to_owned(),
+                    method: "POST".to_owned(),
+                    path: "/trade-api/v2/portfolio/events/orders".to_owned(),
+                    query: None,
+                    headers: json_headers,
+                    body,
+                    auth_required: true,
+                })
+            }
+            Request::CancelOrderV2 { order_id } => {
+                if order_id.is_empty() {
+                    return Err(Refusal::RequestBound {
+                        parameter: "order_id",
+                        detail: "must be non-empty".to_owned(),
+                    });
+                }
+                Ok(EncodedHttpRequest {
+                    op,
+                    writes_log: op.writes_log(),
+                    retry_on_indeterminate_write: false,
+                    host: HOST.to_owned(),
+                    method: "DELETE".to_owned(),
+                    path: format!(
+                        "/trade-api/v2/portfolio/events/orders/{}",
+                        percent_encode(order_id)
+                    ),
+                    query: None,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    auth_required: true,
+                })
+            }
+            Request::AmendOrderV2 {
+                order_id,
+                ticker,
+                side,
+                action,
+                client_order_id,
+                updated_client_order_id,
+                count_fp,
+                price_dollars,
+            } => {
+                if order_id.is_empty()
+                    || ticker.is_empty()
+                    || client_order_id.is_empty()
+                    || updated_client_order_id.is_empty()
+                {
+                    return Err(Refusal::RequestBound {
+                        parameter: "amend_order_v2",
+                        detail: "order_id, ticker, and client_order_ids must be non-empty"
+                            .to_owned(),
+                    });
+                }
+                validate_exact_decimal(count_fp, "count_fp")?;
+                validate_exact_decimal(price_dollars, "price_dollars")?;
+                let price_key = match side {
+                    OrderSide::Yes => "yes_price_dollars",
+                    OrderSide::No => "no_price_dollars",
+                };
+                let mut map = serde_json::Map::new();
+                map.insert(
+                    "ticker".to_owned(),
+                    serde_json::Value::String(ticker.clone()),
+                );
+                map.insert(
+                    "side".to_owned(),
+                    serde_json::Value::String(side.as_str().to_owned()),
+                );
+                map.insert(
+                    "action".to_owned(),
+                    serde_json::Value::String(action.as_str().to_owned()),
+                );
+                map.insert(
+                    "client_order_id".to_owned(),
+                    serde_json::Value::String(client_order_id.clone()),
+                );
+                map.insert(
+                    "updated_client_order_id".to_owned(),
+                    serde_json::Value::String(updated_client_order_id.clone()),
+                );
+                map.insert(
+                    "count_fp".to_owned(),
+                    serde_json::Value::String(count_fp.clone()),
+                );
+                map.insert(
+                    price_key.to_owned(),
+                    serde_json::Value::String(price_dollars.clone()),
+                );
+                let body = serde_json::to_vec(&serde_json::Value::Object(map)).map_err(|e| {
+                    Refusal::BadFraming {
+                        part: "kalshi_amend_order_v2",
+                        detail: e.to_string(),
+                    }
+                })?;
+                Ok(EncodedHttpRequest {
+                    op,
+                    writes_log: op.writes_log(),
+                    retry_on_indeterminate_write: false,
+                    host: HOST.to_owned(),
+                    method: "POST".to_owned(),
+                    path: format!(
+                        "/trade-api/v2/portfolio/events/orders/{}/amend",
+                        percent_encode(order_id)
+                    ),
+                    query: None,
+                    headers: json_headers,
+                    body,
+                    auth_required: true,
+                })
+            }
+            Request::CreateRfqQuote {
+                rfq_id,
+                yes_bid_dollars,
+                no_bid_dollars,
+                rest_remainder,
+            } => {
+                if rfq_id.is_empty() {
+                    return Err(Refusal::RequestBound {
+                        parameter: "rfq_id",
+                        detail: "must be non-empty".to_owned(),
+                    });
+                }
+                validate_exact_decimal(yes_bid_dollars, "yes_bid_dollars")?;
+                validate_exact_decimal(no_bid_dollars, "no_bid_dollars")?;
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "rfq_id": rfq_id,
+                    "yes_bid_dollars": yes_bid_dollars,
+                    "no_bid_dollars": no_bid_dollars,
+                    "rest_remainder": rest_remainder,
+                }))
+                .map_err(|e| Refusal::BadFraming {
+                    part: "kalshi_create_rfq_quote",
+                    detail: e.to_string(),
+                })?;
+                Ok(EncodedHttpRequest {
+                    op,
+                    writes_log: op.writes_log(),
+                    retry_on_indeterminate_write: false,
+                    host: HOST.to_owned(),
+                    method: "POST".to_owned(),
+                    path: "/trade-api/v2/communications/quotes".to_owned(),
+                    query: None,
+                    headers: json_headers,
+                    body,
+                    auth_required: true,
+                })
+            }
+            Request::ConfirmRfqQuote { quote_id } => {
+                if quote_id.is_empty() {
+                    return Err(Refusal::RequestBound {
+                        parameter: "quote_id",
+                        detail: "must be non-empty".to_owned(),
+                    });
+                }
+                Ok(EncodedHttpRequest {
+                    op,
+                    writes_log: op.writes_log(),
+                    retry_on_indeterminate_write: false,
+                    host: HOST.to_owned(),
+                    method: "PUT".to_owned(),
+                    path: format!(
+                        "/trade-api/v2/communications/quotes/{}/confirm",
+                        percent_encode(quote_id)
+                    ),
+                    query: None,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    auth_required: true,
+                })
+            }
+            Request::DeleteRfqQuote { quote_id } => {
+                if quote_id.is_empty() {
+                    return Err(Refusal::RequestBound {
+                        parameter: "quote_id",
+                        detail: "must be non-empty".to_owned(),
+                    });
+                }
+                Ok(EncodedHttpRequest {
+                    op,
+                    writes_log: op.writes_log(),
+                    retry_on_indeterminate_write: false,
+                    host: HOST.to_owned(),
+                    method: "DELETE".to_owned(),
+                    path: format!(
+                        "/trade-api/v2/communications/quotes/{}",
+                        percent_encode(quote_id)
+                    ),
+                    query: None,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    auth_required: true,
+                })
+            }
         }
     }
 }
 
-fn paged_authed(path: &'static str, cursor: Option<&str>) -> HttpGetRequest {
-    HttpGetRequest {
-        host: HOST,
-        path: path.to_owned(),
-        query: match cursor {
+fn paged_authed(path: &'static str, cursor: Option<&str>) -> EncodedHttpRequest {
+    EncodedHttpRequest::get(
+        HOST,
+        path,
+        match cursor {
             Some(c) if !c.is_empty() => encode_query(&[("cursor", c.to_owned())]),
             Some(_) | None => None,
         },
-        auth_required: true,
-    }
+        true,
+    )
 }
 
 /// Wire projection of one Kalshi market object (from `/markets` or `/markets/{ticker}`).
@@ -374,4 +759,73 @@ pub fn decode_events_page(bytes: &[u8]) -> Result<EventsPage, Refusal> {
         pull_references,
         cursor,
     })
+}
+
+/// Project one Kalshi Trade API v2 REST JSON body directly into [`Node`], slicing Kalshi's
+/// RFC 3339 timestamps into verbatim calendar field tokens (§3.3).
+pub fn project_node(bytes: &[u8]) -> Result<Node, Refusal> {
+    use crate::tree::{slice_datetime_fields, DateTimeGrammar, SliceStep};
+    const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
+        (&[SliceStep::Key(b"created_time")], DateTimeGrammar::Rfc3339),
+        (&[SliceStep::Key(b"close_time")], DateTimeGrammar::Rfc3339),
+        (
+            &[
+                SliceStep::Key(b"markets"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"created_time"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"markets"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"close_time"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"orders"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"last_update_time"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"fills"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"created_time"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"settlements"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"settled_time"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"series"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"last_updated_ts"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"events"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"last_updated_ts"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+    ];
+    let mut node = parse_json_node(bytes)?;
+    slice_datetime_fields(&mut node, DT_PATHS)?;
+    Ok(node)
 }

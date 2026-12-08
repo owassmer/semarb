@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T01:58:41.032746+00:00",
-  "channel": "ws/v2:cfbenchmarks_value",
+  "channel": "kalshi/trade-api/ws/v2",
   "coordinate_basis": "1Hz CF Benchmarks reference index report with 60s average window",
   "encoding": "json",
   "fixture_id": "kalshi/cfbenchmarks_1hz",

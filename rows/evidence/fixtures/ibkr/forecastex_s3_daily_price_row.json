@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T03:22:35.523945+00:00",
-  "channel": "catalog:forecastex_s3_prices",
+  "channel": "forecastex/public-s3/prices",
   "coordinate_basis": "ForecastEx official daily catalog & settlement row from public S3",
   "encoding": "json",
   "fixture_id": "ibkr/forecastex_s3_daily_price_row",

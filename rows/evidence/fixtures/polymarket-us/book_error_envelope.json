@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-06T08:34:09.127977+00:00",
-  "channel": "ws/markets:leg-books",
+  "channel": "polymarket-us/v1/ws/markets",
   "coordinate_basis": "Subscription error response frame (no marketData object)",
   "encoding": "json",
   "fixture_id": "polymarket-us/book_error_envelope",

@@ -1,416 +1,278 @@
 {
-  "fixture_id": "polymarket-us/account/rest_portfolio_activities",
-  "origin": "polymarket-us",
-  "channel": "polymarket-us/v1/rest",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "GET https://api.polymarket.us/v1/portfolio/activities?limit=2 (live read-only capture)",
+  "channel": "pmus/v1/portfolio/activities",
   "coordinate_basis": "Live PMUS portfolio activities ledger (rebates, fills, resolutions)",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/account/rest_portfolio_activities",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/v1/portfolio/activities?limit=2"
+  },
+  "origin": "polymarket-us",
   "payload": {
     "activities": [
       {
-        "type": "ACTIVITY_TYPE_TAKER_FEE_REBATE",
         "accountBalanceChange": {
-          "transactionId": "E493SE70001N",
-          "status": "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED",
           "amount": {
-            "value": "21.5",
-            "currency": "USD"
+            "currency": "USD",
+            "value": "21.5"
           },
-          "updateTime": "2026-12-04T14:24:19.227646462Z",
-          "paymentMethod": null,
+          "checkMessage": null,
           "createTime": "2026-12-04T14:24:19.227646462Z",
+          "description": "",
+          "externalId": "",
+          "failureAction": null,
+          "failureCode": "",
+          "failureReason": "",
+          "metadata": {},
+          "paymentMethod": null,
+          "promoCode": "",
+          "status": "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED",
+          "transactionId": "E493SE70001N",
           "transactions": [
             {
-              "transactionId": "E493SE70001N",
-              "status": "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED",
-              "amount": {
-                "value": "21.5",
-                "currency": "USD"
-              },
-              "updateTime": "2026-12-04T14:24:19.227646462Z",
-              "paymentMethod": null,
-              "createTime": "2026-12-04T14:24:19.227646462Z",
-              "externalId": "",
-              "description": "",
-              "metadata": {},
-              "failureReason": "",
-              "failureCode": "",
-              "failureAction": null,
-              "paypal": null,
-              "reviewStatus": "TRANSACTION_REVIEW_STATUS_SKIPPED",
-              "cancelable": false,
               "advancedAmount": null,
-              "transferReason": "TRANSFER_REASON_UNSPECIFIED",
-              "promoCode": "",
+              "amount": {
+                "currency": "USD",
+                "value": "21.5"
+              },
+              "cancelable": false,
               "checkMessage": null,
-              "instantWithdrawal": false
+              "createTime": "2026-12-04T14:24:19.227646462Z",
+              "description": "",
+              "externalId": "",
+              "failureAction": null,
+              "failureCode": "",
+              "failureReason": "",
+              "instantWithdrawal": false,
+              "metadata": {},
+              "paymentMethod": null,
+              "paypal": null,
+              "promoCode": "",
+              "reviewStatus": "TRANSACTION_REVIEW_STATUS_SKIPPED",
+              "status": "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED",
+              "transactionId": "E493SE70001N",
+              "transferReason": "TRANSFER_REASON_UNSPECIFIED",
+              "updateTime": "2026-12-04T14:24:19.227646462Z"
             }
           ],
-          "externalId": "",
-          "description": "",
-          "metadata": {},
-          "failureReason": "",
-          "failureCode": "",
-          "failureAction": null,
           "transferReason": "TRANSFER_REASON_UNSPECIFIED",
-          "promoCode": "",
-          "checkMessage": null
-        }
+          "updateTime": "2026-12-04T14:24:19.227646462Z"
+        },
+        "type": "ACTIVITY_TYPE_TAKER_FEE_REBATE"
       },
       {
-        "type": "ACTIVITY_TYPE_TRADE",
         "trade": {
-          "id": "E44C1GJGB68B",
+          "aggressor": {
+            "action": "ORDER_ACTION_SELL",
+            "avgPx": {
+              "currency": "USD",
+              "value": "0.8500"
+            },
+            "cashOrderQty": {
+              "currency": "USD",
+              "value": "0.0000"
+            },
+            "commissionNotionalTotalCollected": {
+              "currency": "USD",
+              "value": "0.0300"
+            },
+            "commissionsBasisPoints": "0",
+            "createTime": "2026-12-04T08:52:49.354394236Z",
+            "cumQuantity": 3,
+            "estimatedAmount": null,
+            "estimatedCommission": null,
+            "goodTillTime": null,
+            "id": "E44C1GJG15P5",
+            "insertTime": "2026-12-04T08:52:49.355427908Z",
+            "intent": "ORDER_INTENT_SELL_LONG",
+            "lastTransactTime": "2026-12-04T08:52:49.355427908Z",
+            "leavesQuantity": 0,
+            "makerCommissionsBasisPoints": "0",
+            "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+            "marketMetadata": {
+              "eventId": "319157",
+              "eventSlug": "epl-cfc-liv-2026-12-05",
+              "icon": "",
+              "outcome": "Over",
+              "slug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
+              "title": "Chelsea FC vs. Liverpool FC"
+            },
+            "marketSlug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
+            "outcomeSide": "OUTCOME_SIDE_YES",
+            "price": {
+              "currency": "USD",
+              "value": "0.84"
+            },
+            "principal": null,
+            "quantity": 3,
+            "side": "ORDER_SIDE_SELL",
+            "state": "ORDER_STATE_FILLED",
+            "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
+            "type": "ORDER_TYPE_LIMIT"
+          },
           "aggressorExecution": {
-            "id": "E44C1GJGD688",
-            "order": {
-              "id": "E44C1GJG15P5",
-              "marketSlug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
-              "side": "ORDER_SIDE_SELL",
-              "type": "ORDER_TYPE_LIMIT",
-              "price": {
-                "value": "0.84",
-                "currency": "USD"
-              },
-              "quantity": 3,
-              "cumQuantity": 3,
-              "leavesQuantity": 0,
-              "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
-              "goodTillTime": null,
-              "intent": "ORDER_INTENT_SELL_LONG",
-              "marketMetadata": {
-                "slug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
-                "icon": "",
-                "title": "Chelsea FC vs. Liverpool FC",
-                "outcome": "Over",
-                "eventSlug": "epl-cfc-liv-2026-12-05",
-                "eventId": "319157"
-              },
-              "state": "ORDER_STATE_FILLED",
-              "commissionNotionalTotalCollected": {
-                "value": "0.0300",
-                "currency": "USD"
-              },
-              "commissionsBasisPoints": "0",
-              "makerCommissionsBasisPoints": "0",
-              "avgPx": {
-                "value": "0.8500",
-                "currency": "USD"
-              },
-              "cashOrderQty": {
-                "value": "0.0000",
-                "currency": "USD"
-              },
-              "insertTime": "2026-12-04T08:52:49.355427908Z",
-              "createTime": "2026-12-04T08:52:49.354394236Z",
-              "outcomeSide": "OUTCOME_SIDE_YES",
-              "action": "ORDER_ACTION_SELL",
-              "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
-              "lastTransactTime": "2026-12-04T08:52:49.355427908Z",
-              "estimatedAmount": null,
-              "principal": null,
-              "estimatedCommission": null
-            },
-            "lastShares": "3.0000",
-            "lastPx": {
-              "value": "0.8500",
-              "currency": "USD"
-            },
-            "type": "EXECUTION_TYPE_FILL",
-            "text": "",
-            "orderRejectReason": "ORD_REJECT_REASON_EXCHANGE_OPTION",
-            "transactTime": "2026-12-04T08:52:49.355427908Z",
-            "legPrices": [],
-            "tradeId": "E44C1GJGB68B",
             "aggressor": true,
             "commissionNotionalCollected": {
-              "value": "0.0300",
-              "currency": "USD"
+              "currency": "USD",
+              "value": "0.0300"
             },
-            "unsolicitedCancelReason": "UNSOLICITED_CXL_REASON_UNDEFINED",
-            "traceId": "",
             "commissionSpreadPx": {
-              "value": "0.8500",
-              "currency": "USD"
+              "currency": "USD",
+              "value": "0.8500"
             },
-            "transactTradeDate": "2026-12-04T00:00:00Z"
-          },
-          "passiveExecution": {
-            "id": "E44C1GJGD689",
-            "order": {
-              "id": "E3V47MDG15S4",
-              "marketSlug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
-              "side": "ORDER_SIDE_BUY",
-              "type": "ORDER_TYPE_LIMIT",
-              "price": {
-                "value": "0.85",
-                "currency": "USD"
-              },
-              "quantity": 31,
-              "cumQuantity": 3,
-              "leavesQuantity": 28,
-              "tif": "TIME_IN_FORCE_DAY",
-              "goodTillTime": null,
-              "intent": "ORDER_INTENT_UNDEFINED",
-              "marketMetadata": {
-                "slug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
-                "icon": "",
-                "title": "Chelsea FC vs. Liverpool FC",
-                "outcome": "Under",
-                "eventSlug": "epl-cfc-liv-2026-12-05",
-                "eventId": "319157"
-              },
-              "state": "ORDER_STATE_PARTIALLY_FILLED",
-              "commissionNotionalTotalCollected": {
-                "value": "0.0000",
-                "currency": "USD"
-              },
-              "commissionsBasisPoints": "0",
-              "makerCommissionsBasisPoints": "0",
-              "avgPx": {
-                "value": "0.8500",
-                "currency": "USD"
-              },
-              "cashOrderQty": {
-                "value": "0.0000",
-                "currency": "USD"
-              },
-              "insertTime": "2026-12-03T22:06:37.111911710Z",
-              "createTime": "2026-12-03T22:06:37.111102065Z",
-              "outcomeSide": "OUTCOME_SIDE_UNSPECIFIED",
-              "action": "ORDER_ACTION_UNSPECIFIED",
-              "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_UNDEFINED",
-              "lastTransactTime": "2026-12-04T08:52:49.355427908Z",
-              "estimatedAmount": null,
-              "principal": null,
-              "estimatedCommission": null
+            "id": "E44C1GJGD688",
+            "lastPx": {
+              "currency": "USD",
+              "value": "0.8500"
             },
             "lastShares": "3.0000",
-            "lastPx": {
-              "value": "0.8500",
-              "currency": "USD"
-            },
-            "type": "EXECUTION_TYPE_PARTIAL_FILL",
-            "text": "",
-            "orderRejectReason": "ORD_REJECT_REASON_EXCHANGE_OPTION",
-            "transactTime": "2026-12-04T08:52:49.355427908Z",
             "legPrices": [],
-            "tradeId": "E44C1GJGB68B",
-            "aggressor": false,
-            "commissionNotionalCollected": {
-              "value": "0.0000",
-              "currency": "USD"
+            "order": {
+              "action": "ORDER_ACTION_SELL",
+              "avgPx": {
+                "currency": "USD",
+                "value": "0.8500"
+              },
+              "cashOrderQty": {
+                "currency": "USD",
+                "value": "0.0000"
+              },
+              "commissionNotionalTotalCollected": {
+                "currency": "USD",
+                "value": "0.0300"
+              },
+              "commissionsBasisPoints": "0",
+              "createTime": "2026-12-04T08:52:49.354394236Z",
+              "cumQuantity": 3,
+              "estimatedAmount": null,
+              "estimatedCommission": null,
+              "goodTillTime": null,
+              "id": "E44C1GJG15P5",
+              "insertTime": "2026-12-04T08:52:49.355427908Z",
+              "intent": "ORDER_INTENT_SELL_LONG",
+              "lastTransactTime": "2026-12-04T08:52:49.355427908Z",
+              "leavesQuantity": 0,
+              "makerCommissionsBasisPoints": "0",
+              "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
+              "marketMetadata": {
+                "eventId": "319157",
+                "eventSlug": "epl-cfc-liv-2026-12-05",
+                "icon": "",
+                "outcome": "Over",
+                "slug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
+                "title": "Chelsea FC vs. Liverpool FC"
+              },
+              "marketSlug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
+              "outcomeSide": "OUTCOME_SIDE_YES",
+              "price": {
+                "currency": "USD",
+                "value": "0.84"
+              },
+              "principal": null,
+              "quantity": 3,
+              "side": "ORDER_SIDE_SELL",
+              "state": "ORDER_STATE_FILLED",
+              "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
+              "type": "ORDER_TYPE_LIMIT"
             },
-            "unsolicitedCancelReason": "UNSOLICITED_CXL_REASON_UNDEFINED",
+            "orderRejectReason": "ORD_REJECT_REASON_EXCHANGE_OPTION",
+            "text": "",
             "traceId": "",
-            "commissionSpreadPx": {
-              "value": "0.8500",
-              "currency": "USD"
-            },
-            "transactTradeDate": "2026-12-04T00:00:00Z"
+            "tradeId": "E44C1GJGB68B",
+            "transactTime": "2026-12-04T08:52:49.355427908Z",
+            "transactTradeDate": "2026-12-04T00:00:00Z",
+            "type": "EXECUTION_TYPE_FILL",
+            "unsolicitedCancelReason": "UNSOLICITED_CXL_REASON_UNDEFINED"
           },
-          "marketSlug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
-          "state": "TRADE_STATE_NEW",
-          "createTime": "2026-12-04T08:52:49.355427908Z",
-          "updateTime": "2026-12-04T08:52:49.355427908Z",
-          "price": {
-            "value": "0.8500",
-            "currency": "USD"
-          },
-          "qty": "3",
+          "comboLegDetails": [],
           "cost": {
-            "value": "2.52",
-            "currency": "USD"
+            "currency": "USD",
+            "value": "2.52"
           },
-          "aggressor": {
-            "id": "E44C1GJG15P5",
-            "marketSlug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
-            "side": "ORDER_SIDE_SELL",
-            "type": "ORDER_TYPE_LIMIT",
-            "price": {
-              "value": "0.84",
-              "currency": "USD"
-            },
-            "quantity": 3,
-            "cumQuantity": 3,
-            "leavesQuantity": 0,
-            "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
-            "goodTillTime": null,
-            "intent": "ORDER_INTENT_SELL_LONG",
-            "marketMetadata": {
-              "slug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
-              "icon": "",
-              "title": "Chelsea FC vs. Liverpool FC",
-              "outcome": "Over",
-              "eventSlug": "epl-cfc-liv-2026-12-05",
-              "eventId": "319157"
-            },
-            "state": "ORDER_STATE_FILLED",
-            "commissionNotionalTotalCollected": {
-              "value": "0.0300",
-              "currency": "USD"
-            },
-            "commissionsBasisPoints": "0",
-            "makerCommissionsBasisPoints": "0",
-            "avgPx": {
-              "value": "0.8500",
-              "currency": "USD"
-            },
-            "cashOrderQty": {
-              "value": "0.0000",
-              "currency": "USD"
-            },
-            "insertTime": "2026-12-04T08:52:49.355427908Z",
-            "createTime": "2026-12-04T08:52:49.354394236Z",
-            "outcomeSide": "OUTCOME_SIDE_YES",
-            "action": "ORDER_ACTION_SELL",
-            "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC",
-            "lastTransactTime": "2026-12-04T08:52:49.355427908Z",
-            "estimatedAmount": null,
-            "principal": null,
-            "estimatedCommission": null
-          },
-          "passive": {
-            "id": "E3V47MDG15S4",
-            "marketSlug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
-            "side": "ORDER_SIDE_BUY",
-            "type": "ORDER_TYPE_LIMIT",
-            "price": {
-              "value": "0.85",
-              "currency": "USD"
-            },
-            "quantity": 31,
-            "cumQuantity": 3,
-            "leavesQuantity": 28,
-            "tif": "TIME_IN_FORCE_DAY",
-            "goodTillTime": null,
-            "intent": "ORDER_INTENT_UNDEFINED",
-            "marketMetadata": {
-              "slug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
-              "icon": "",
-              "title": "Chelsea FC vs. Liverpool FC",
-              "outcome": "Under",
-              "eventSlug": "epl-cfc-liv-2026-12-05",
-              "eventId": "319157"
-            },
-            "state": "ORDER_STATE_PARTIALLY_FILLED",
-            "commissionNotionalTotalCollected": {
-              "value": "0.0000",
-              "currency": "USD"
-            },
-            "commissionsBasisPoints": "0",
-            "makerCommissionsBasisPoints": "0",
-            "avgPx": {
-              "value": "0.8500",
-              "currency": "USD"
-            },
-            "cashOrderQty": {
-              "value": "0.0000",
-              "currency": "USD"
-            },
-            "insertTime": "2026-12-03T22:06:37.111911710Z",
-            "createTime": "2026-12-03T22:06:37.111102065Z",
-            "outcomeSide": "OUTCOME_SIDE_UNSPECIFIED",
-            "action": "ORDER_ACTION_UNSPECIFIED",
-            "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_UNDEFINED",
-            "lastTransactTime": "2026-12-04T08:52:49.355427908Z",
-            "estimatedAmount": null,
-            "principal": null,
-            "estimatedCommission": null
-          },
-          "reportingCounterparty": "ORDER_SIDE_UNDEFINED",
-          "createTradeDate": "2026-12-04T00:00:00Z",
-          "updateTradeDate": "2026-12-04T00:00:00Z",
-          "tradeLinkId": "E44C1GP01684",
-          "isAggressor": true,
           "costBasis": {
-            "value": "2.61",
-            "currency": "USD"
+            "currency": "USD",
+            "value": "2.61"
           },
-          "originalPrice": {
-            "value": "0.86",
-            "currency": "USD"
-          },
-          "realizedPnl": {
-            "value": "-0.09",
-            "currency": "USD"
+          "createTime": "2026-12-04T08:52:49.355427908Z",
+          "createTradeDate": "2026-12-04T00:00:00Z",
+          "effectiveCostBasis": {
+            "currency": "USD",
+            "value": "2.61"
           },
           "effectiveOriginalPrice": {
-            "value": "0.86",
-            "currency": "USD"
-          },
-          "effectiveCostBasis": {
-            "value": "2.61",
-            "currency": "USD"
+            "currency": "USD",
+            "value": "0.86"
           },
           "effectiveRealizedPnl": {
-            "value": "-0.09",
-            "currency": "USD"
+            "currency": "USD",
+            "value": "-0.09"
           },
+          "id": "E44C1GJGB68B",
+          "isAggressor": true,
           "market": {
-            "id": "2976670",
-            "question": "Will the total in CFC vs LIV be more than 1.5?",
-            "slug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
-            "endDate": "2026-12-05T14:28:26Z",
-            "category": "sports",
-            "startDate": "2026-11-27T13:26:47Z",
-            "description": "This market will settle to Yes if Chelsea FC and Liverpool FC combine for over 1.5 goals during 90 minutes plus stoppage time in the Chelsea FC vs Liverpool FC Premier League match scheduled for December 5, 2026 at 7:30AM ET (as of the listing of the event's first instrument). If the match is delayed, postponed, suspended or otherwise rescheduled to a date and time not within 48 hours of the originally scheduled date and time, the market will settle to the last fair market price. Outcome sourced from Premier League.",
             "active": true,
-            "marketType": "totals",
-            "closed": true,
-            "createdAt": "2026-11-27T13:26:47Z",
-            "updatedAt": "2026-12-06T14:26:18Z",
             "archived": false,
-            "orderPriceMinTickSize": 0.01,
+            "assetPriceTerms": null,
+            "category": "sports",
+            "closed": true,
+            "comboEnabled": true,
+            "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TSC.pdf",
+            "createdAt": "2026-11-27T13:26:47Z",
+            "description": "This market will settle to Yes if Chelsea FC and Liverpool FC combine for over 1.5 goals during 90 minutes plus stoppage time in the Chelsea FC vs Liverpool FC Premier League match scheduled for December 5, 2026 at 7:30AM ET (as of the listing of the event's first instrument). If the match is delayed, postponed, suspended or otherwise rescheduled to a date and time not within 48 hours of the originally scheduled date and time, the market will settle to the last fair market price. Outcome sourced from Premier League.",
+            "endDate": "2026-12-05T14:28:26Z",
+            "ep3Status": "EXPIRED",
+            "ep3SyncedAt": "2026-12-05T14:28:26Z",
+            "eventSubcategory": "SOCCER",
+            "feeCoefficient": 0.11,
             "gameStartTime": "2026-12-05T12:30:00Z",
-            "manualActivation": false,
-            "sportsMarketType": "soccer_team_full_game_total",
+            "hidden": false,
+            "id": "2976670",
             "line": 1.5,
+            "manualActivation": false,
             "marketSides": [
               {
-                "id": "5952692",
-                "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
-                "identifier": "tsc-epl-cfc-liv-2026-12-05-1pt5",
                 "createdAt": "2026-11-27T13:26:47Z",
-                "updatedAt": "2026-11-27T13:26:47Z",
                 "description": "Over",
-                "marketId": 2976670,
+                "id": "5952692",
+                "identifier": "tsc-epl-cfc-liv-2026-12-05-1pt5",
                 "long": true,
-                "tradable": true
+                "marketId": 2976670,
+                "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+                "tradable": true,
+                "updatedAt": "2026-11-27T13:26:47Z"
               },
               {
-                "id": "5952693",
-                "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
-                "identifier": "tsc-epl-cfc-liv-2026-12-05-1pt5",
                 "createdAt": "2026-11-27T13:26:47Z",
-                "updatedAt": "2026-11-27T13:26:47Z",
                 "description": "Under",
-                "marketId": 2976670,
+                "id": "5952693",
+                "identifier": "tsc-epl-cfc-liv-2026-12-05-1pt5",
                 "long": false,
-                "tradable": true
+                "marketId": 2976670,
+                "marketSideType": "MARKET_SIDE_TYPE_INSTRUMENT",
+                "tradable": true,
+                "updatedAt": "2026-11-27T13:26:47Z"
               }
             ],
-            "outcomes": "[\"Over\",\"Under\"]",
-            "outcomePrices": "[\"0\",\"0\"]",
-            "ep3Status": "EXPIRED",
-            "status": "MARKET_STATUS_RESOLVING",
-            "assetPriceTerms": null,
-            "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_TOTAL",
-            "hidden": false,
-            "tags": [],
-            "feeCoefficient": 0.11,
-            "spreadTotalSuffix": "goals",
-            "ep3SyncedAt": "2026-12-05T14:28:26Z",
+            "marketType": "totals",
             "minimumTradeQty": 0.01,
-            "comboEnabled": true,
+            "orderPriceMinTickSize": 0.01,
+            "outcomePrices": "[\"0\",\"0\"]",
+            "outcomes": "[\"Over\",\"Under\"]",
             "politics": null,
-            "eventSubcategory": "SOCCER",
+            "question": "Will the total in CFC vs LIV be more than 1.5?",
             "singlesRfqConfig": {
               "enabled": true,
+              "maxQuoteAgeSeconds": 30,
               "midpointDeviation": 0.2,
               "minOrderValueUsd": 500,
-              "maxQuoteAgeSeconds": 30,
               "quoteWindows": [
                 {
                   "windowMs": "400"
@@ -419,14 +281,164 @@
               "ruleName": "singles-rfq-half-markets",
               "version": "singles-half-markets-v3"
             },
-            "contractTermsUrl": "https://www.polymarketexchange.com/files/product-terms/TSC.pdf"
+            "slug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
+            "sportsMarketType": "soccer_team_full_game_total",
+            "sportsMarketTypeV2": "SPORTS_MARKET_TYPE_TOTAL",
+            "spreadTotalSuffix": "goals",
+            "startDate": "2026-11-27T13:26:47Z",
+            "status": "MARKET_STATUS_RESOLVING",
+            "tags": [],
+            "updatedAt": "2026-12-06T14:26:18Z"
           },
+          "marketSlug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
+          "originalPrice": {
+            "currency": "USD",
+            "value": "0.86"
+          },
+          "passive": {
+            "action": "ORDER_ACTION_UNSPECIFIED",
+            "avgPx": {
+              "currency": "USD",
+              "value": "0.8500"
+            },
+            "cashOrderQty": {
+              "currency": "USD",
+              "value": "0.0000"
+            },
+            "commissionNotionalTotalCollected": {
+              "currency": "USD",
+              "value": "0.0000"
+            },
+            "commissionsBasisPoints": "0",
+            "createTime": "2026-12-03T22:06:37.111102065Z",
+            "cumQuantity": 3,
+            "estimatedAmount": null,
+            "estimatedCommission": null,
+            "goodTillTime": null,
+            "id": "E3V47MDG15S4",
+            "insertTime": "2026-12-03T22:06:37.111911710Z",
+            "intent": "ORDER_INTENT_UNDEFINED",
+            "lastTransactTime": "2026-12-04T08:52:49.355427908Z",
+            "leavesQuantity": 28,
+            "makerCommissionsBasisPoints": "0",
+            "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_UNDEFINED",
+            "marketMetadata": {
+              "eventId": "319157",
+              "eventSlug": "epl-cfc-liv-2026-12-05",
+              "icon": "",
+              "outcome": "Under",
+              "slug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
+              "title": "Chelsea FC vs. Liverpool FC"
+            },
+            "marketSlug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
+            "outcomeSide": "OUTCOME_SIDE_UNSPECIFIED",
+            "price": {
+              "currency": "USD",
+              "value": "0.85"
+            },
+            "principal": null,
+            "quantity": 31,
+            "side": "ORDER_SIDE_BUY",
+            "state": "ORDER_STATE_PARTIALLY_FILLED",
+            "tif": "TIME_IN_FORCE_DAY",
+            "type": "ORDER_TYPE_LIMIT"
+          },
+          "passiveExecution": {
+            "aggressor": false,
+            "commissionNotionalCollected": {
+              "currency": "USD",
+              "value": "0.0000"
+            },
+            "commissionSpreadPx": {
+              "currency": "USD",
+              "value": "0.8500"
+            },
+            "id": "E44C1GJGD689",
+            "lastPx": {
+              "currency": "USD",
+              "value": "0.8500"
+            },
+            "lastShares": "3.0000",
+            "legPrices": [],
+            "order": {
+              "action": "ORDER_ACTION_UNSPECIFIED",
+              "avgPx": {
+                "currency": "USD",
+                "value": "0.8500"
+              },
+              "cashOrderQty": {
+                "currency": "USD",
+                "value": "0.0000"
+              },
+              "commissionNotionalTotalCollected": {
+                "currency": "USD",
+                "value": "0.0000"
+              },
+              "commissionsBasisPoints": "0",
+              "createTime": "2026-12-03T22:06:37.111102065Z",
+              "cumQuantity": 3,
+              "estimatedAmount": null,
+              "estimatedCommission": null,
+              "goodTillTime": null,
+              "id": "E3V47MDG15S4",
+              "insertTime": "2026-12-03T22:06:37.111911710Z",
+              "intent": "ORDER_INTENT_UNDEFINED",
+              "lastTransactTime": "2026-12-04T08:52:49.355427908Z",
+              "leavesQuantity": 28,
+              "makerCommissionsBasisPoints": "0",
+              "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_UNDEFINED",
+              "marketMetadata": {
+                "eventId": "319157",
+                "eventSlug": "epl-cfc-liv-2026-12-05",
+                "icon": "",
+                "outcome": "Under",
+                "slug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
+                "title": "Chelsea FC vs. Liverpool FC"
+              },
+              "marketSlug": "tsc-epl-cfc-liv-2026-12-05-1pt5",
+              "outcomeSide": "OUTCOME_SIDE_UNSPECIFIED",
+              "price": {
+                "currency": "USD",
+                "value": "0.85"
+              },
+              "principal": null,
+              "quantity": 31,
+              "side": "ORDER_SIDE_BUY",
+              "state": "ORDER_STATE_PARTIALLY_FILLED",
+              "tif": "TIME_IN_FORCE_DAY",
+              "type": "ORDER_TYPE_LIMIT"
+            },
+            "orderRejectReason": "ORD_REJECT_REASON_EXCHANGE_OPTION",
+            "text": "",
+            "traceId": "",
+            "tradeId": "E44C1GJGB68B",
+            "transactTime": "2026-12-04T08:52:49.355427908Z",
+            "transactTradeDate": "2026-12-04T00:00:00Z",
+            "type": "EXECUTION_TYPE_PARTIAL_FILL",
+            "unsolicitedCancelReason": "UNSOLICITED_CXL_REASON_UNDEFINED"
+          },
+          "price": {
+            "currency": "USD",
+            "value": "0.8500"
+          },
+          "qty": "3",
           "qtyDecimal": "3.0000",
-          "comboLegDetails": []
-        }
+          "realizedPnl": {
+            "currency": "USD",
+            "value": "-0.09"
+          },
+          "reportingCounterparty": "ORDER_SIDE_UNDEFINED",
+          "state": "TRADE_STATE_NEW",
+          "tradeLinkId": "E44C1GP01684",
+          "updateTime": "2026-12-04T08:52:49.355427908Z",
+          "updateTradeDate": "2026-12-04T00:00:00Z"
+        },
+        "type": "ACTIVITY_TYPE_TRADE"
       }
     ],
-    "nextCursor": "eyJUcmFkZUN1cnNvciI6IiIsIlRyYWRlQ3Vyc29yT2Zmc2V0IjoxLCJQb3NpdGlvblJlc29sdXRpb25DdXJzb3IiOiIiLCJQb3NpdGlvblJlc29sdXRpb25DdXJzb3JPZmZzZXQiOjAsIkFjY291bnRCYWxhbmNlQ2hhbmdlQ3Vyc29yIjoiIiwiQWNjb3VudEJhbGFuY2VDaGFuZ2VDdXJzb3JPZmZzZXQiOjF9",
-    "eof": false
-  }
+    "eof": false,
+    "nextCursor": "eyJUcmFkZUN1cnNvciI6IiIsIlRyYWRlQ3Vyc29yT2Zmc2V0IjoxLCJQb3NpdGlvblJlc29sdXRpb25DdXJzb3IiOiIiLCJQb3NpdGlvblJlc29sdXRpb25DdXJzb3JPZmZzZXQiOjAsIkFjY291bnRCYWxhbmNlQ2hhbmdlQ3Vyc29yIjoiIiwiQWNjb3VudEJhbGFuY2VDaGFuZ2VDdXJzb3JPZmZzZXQiOjF9"
+  },
+  "payload_sha256": "fddee919ab0f40e81acdafa8920d43497ca395995d3104541304f92e4585b69c",
+  "source_ref": "GET https://api.polymarket.us/v1/portfolio/activities?limit=2 (live read-only capture)"
 }

@@ -1,16 +1,37 @@
 {
-  "fixture_id": "kalshi/account/rest_create_order_v2_ack",
-  "origin": "kalshi",
-  "channel": "kalshi/trade-api/v2",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "docs.kalshi.com/api-reference/orders/create-order-v2.md (archived CreateOrderV2Response example)",
+  "channel": "kalshi/trade-api/v2/portfolio/events/orders",
   "coordinate_basis": "Kalshi V2 order create 201 ack carrying fill_count and remaining_count",
+  "encoding": "json",
+  "fixture_id": "kalshi/account/rest_create_order_v2_ack",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "POST",
+    "request_body": {
+      "client_order_id": "8c35ecb3-328f-4f52-8c7c-0f4b9862f8d1",
+      "count": "10.00",
+      "price": "0.5200",
+      "self_trade_prevention_type": "taker_at_cross",
+      "side": "bid",
+      "ticker": "KXBTC15M-26DEC071730-30",
+      "time_in_force": "good_till_canceled"
+    },
+    "status": 201,
+    "target": "/trade-api/v2/portfolio/events/orders"
+  },
+  "origin": "kalshi",
   "payload": {
-    "order_id": "3b23c1c7-f4ef-4f0d-8b9a-9e53c61f1a0d",
     "client_order_id": "8c35ecb3-328f-4f52-8c7c-0f4b9862f8d1",
     "fill_count": "0.00",
+    "order_id": "3b23c1c7-f4ef-4f0d-8b9a-9e53c61f1a0d",
     "remaining_count": "10.00",
     "ts_ms": 1715793600123
-  }
+  },
+  "payload_sha256": "c06250f9c9e0506635fce3f67faa9a585dcae243a9247dbaeeb8624c3fe04db6",
+  "source_ref": "docs.kalshi.com/api-reference/orders/create-order-v2.md (archived CreateOrderV2Response example)"
 }

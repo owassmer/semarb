@@ -1,29 +1,30 @@
 {
+  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
+  "channel": "coinbase/advanced-trade/ws/user",
+  "coordinate_basis": "Coinbase authenticated WS CDE US futures balance summary stream",
+  "encoding": "json",
   "fixture_id": "coinbase/account/ws_futures_balance_summary",
   "origin": "coinbase",
-  "channel": "coinbase/advanced-trade/ws/user",
-  "encoding": "json",
-  "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "docs.cdp.coinbase.com/api-reference/advanced-trade-api/websocket/futures-balance-summary.md (archived AsyncAPI schema)",
-  "coordinate_basis": "Coinbase authenticated WS CDE US futures balance summary stream",
   "payload": {
     "channel": "futures_balance_summary",
     "client_id": "",
-    "timestamp": "2026-12-07T16:50:01.000000Z",
-    "sequence_num": 2,
     "events": [
       {
-        "type": "snapshot",
         "fcm_balance_summary": {
-          "futures_buying_power": "1000.00",
-          "total_usd_balance": "1004.99",
           "cbi_usd_balance": "4.99",
           "cfm_usd_balance": "1000.00",
+          "daily_realized_pnl": "0.00",
+          "futures_buying_power": "1000.00",
           "total_open_orders_hold_amount": "0.00",
-          "unrealized_pnl": "0.00",
-          "daily_realized_pnl": "0.00"
-        }
+          "total_usd_balance": "1004.99",
+          "unrealized_pnl": "0.00"
+        },
+        "type": "snapshot"
       }
-    ]
-  }
+    ],
+    "sequence_num": 2,
+    "timestamp": "2026-12-07T16:50:01.000000Z"
+  },
+  "payload_sha256": "22eddab4988d759d7e53a98994278621a755f58a5074f1fd2cd507e88a1d53bd",
+  "source_ref": "docs.cdp.coinbase.com/api-reference/advanced-trade-api/websocket/futures-balance-summary.md (archived AsyncAPI schema)"
 }

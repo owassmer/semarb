@@ -1,12 +1,24 @@
 {
-  "fixture_id": "polymarket-us/account/rest_orders_open",
-  "origin": "polymarket-us",
-  "channel": "polymarket-us/v1/rest",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "GET https://api.polymarket.us/v1/orders/open (live read-only capture)",
+  "channel": "pmus/v1/orders/open",
   "coordinate_basis": "Live PMUS open working orders read-back",
+  "encoding": "json",
+  "fixture_id": "polymarket-us/account/rest_orders_open",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/v1/orders/open"
+  },
+  "origin": "polymarket-us",
   "payload": {
     "orders": []
-  }
+  },
+  "payload_sha256": "b1a82dfc014d3741495f856a11a102ba73c50b47d4277e8a84cefef0aa960bb5",
+  "source_ref": "GET https://api.polymarket.us/v1/orders/open (live read-only capture)"
 }

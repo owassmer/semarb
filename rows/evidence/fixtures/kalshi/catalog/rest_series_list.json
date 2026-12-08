@@ -1,11 +1,21 @@
 {
-  "fixture_id": "kalshi/catalog/rest_series_list",
-  "origin": "kalshi",
-  "channel": "kalshi/trade-api/v2",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "GET https://api.elections.kalshi.com/trade-api/v2/series (live read-only capture, first 2 series)",
+  "channel": "kalshi/trade-api/v2/series",
   "coordinate_basis": "Live Kalshi series catalog declaring governing fee_type, fee_multiplier, contract_terms_url, and settlement_sources",
+  "encoding": "json",
+  "fixture_id": "kalshi/catalog/rest_series_list",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/trade-api/v2/series"
+  },
+  "origin": "kalshi",
   "payload": {
     "series": [
       {
@@ -64,5 +74,7 @@
         "title": "CANADA PM leaving"
       }
     ]
-  }
+  },
+  "payload_sha256": "c077c8dc9d0d8f39e061089b65d2a41208c388a65e890147711251b8f24c16ac",
+  "source_ref": "GET https://api.elections.kalshi.com/trade-api/v2/series (live read-only capture, first 2 series)"
 }

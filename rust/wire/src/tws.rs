@@ -252,56 +252,12 @@ impl Connection {
         poll.wait(&self.sock, timeout)
     }
 
-    /// Send one length-prefixed TWS message payload, recording the payload bytes onto the tape.
-    pub fn send(&mut self, payload: &[u8]) -> Result<Stamp, Error> {
-        match self.send_unit_checked(payload) {
-            Ok((_seq, at)) => Ok(at),
-            Err(SendError::BeforeWire(err) | SendError::AfterWrite { cause: err, .. }) => Err(err),
-        }
-    }
-
-    /// Send one length-prefixed TWS unit while separating pre-wire validation failures
-    /// (`SendError::BeforeWire`) from post-write-entry socket failures (`SendError::AfterWrite`),
-    /// recording `KIND_UNIT` (`What::Sent`) immediately on write entry so indeterminate order or
-    /// `whatIf` sends stay witnessed on the tape.
-    pub fn send_unit_checked(&mut self, payload: &[u8]) -> Result<(Seq, Stamp), SendError> {
-        self.send_unit_with_hook(payload, |_| Ok(()))
-    }
-
-    /// Checked TWS send with an optional pre-write gate evaluated immediately before `write_all`.
-    pub fn send_unit_with_hook<F>(
-        &mut self,
-        payload: &[u8],
-        pre_write_check: F,
-    ) -> Result<(Seq, Stamp), SendError>
-    where
-        F: FnOnce(Stamp) -> Result<(), String>,
-    {
-        struct BorrowedHookedUnit<'a, F> {
-            payload: &'a [u8],
-            hook: F,
-        }
-        impl<F> AuthorizedUnit for BorrowedHookedUnit<'_, F>
-        where
-            F: FnOnce(Stamp) -> Result<(), String>,
-        {
-            type Rejection = String;
-            fn materialize_at(self, gate_at: Stamp) -> Result<Vec<u8>, String> {
-                (self.hook)(gate_at)?;
-                Ok(self.payload.to_vec())
-            }
-        }
-        self.send_unit_authorized(BorrowedHookedUnit {
-            payload,
-            hook: pre_write_check,
-        })
-    }
-
     /// Checked TWS send consuming a single-use [`AuthorizedUnit`] witness right before `write_all`.
     ///
-    /// Verifies the stream is open before consuming `auth`, evaluates `auth.materialize_at(gate_at)`,
-    /// records `KIND_UNIT` (`What::Sent`) immediately on write entry, and separates `BeforeWire`
-    /// from post-write indeterminate `AfterWrite` faults.
+    /// This is the sole outbound unit transmission method on [`Connection`]: verifies the stream is
+    /// open before consuming `auth`, evaluates `auth.materialize_at(gate_at)`, records `KIND_UNIT`
+    /// (`What::Sent`) immediately on write entry, and separates `BeforeWire` from post-write
+    /// indeterminate `AfterWrite` faults.
     pub fn send_unit_authorized<A>(&mut self, auth: A) -> Result<(Seq, Stamp), SendError>
     where
         A: AuthorizedUnit,

@@ -47,10 +47,10 @@ pub struct Shard {
 
 impl Shard {
     pub fn new(factor: u16, key: u16) -> Result<Self, Refusal> {
-        if factor == 0 || factor > MAX_SHARD_FACTOR {
+        if factor == 0 {
             return Err(Refusal::RequestBound {
                 parameter: "shard_factor",
-                detail: format!("must be in 1..={MAX_SHARD_FACTOR}, got {factor}"),
+                detail: "shard_factor must be >= 1".to_owned(),
             });
         }
         if key >= factor {
@@ -85,12 +85,34 @@ pub enum IndexSelection {
     Specific(Vec<String>),
 }
 
+/// Build canonical channel bytes for Kalshi Predictions WebSocket (JSON or SBE) in the grammar's
+/// declared parameter order: `use_yes_price` (when explicit on orderbook streams), then `key`
+/// (public API key identifier on authenticated sessions).
+pub fn canonical_channel_for(
+    base: &str,
+    use_yes_price: Option<bool>,
+    key_id: Option<&str>,
+) -> Result<String, Refusal> {
+    let mut params: Vec<(&str, &str)> = Vec::new();
+    if let Some(flag) = use_yes_price {
+        params.push(("use_yes_price", if flag { "true" } else { "false" }));
+    }
+    if let Some(key) = key_id {
+        params.push(("key", key));
+    }
+    crate::canonical_channel(base, &params)
+}
+
 /// Closed specification of a single Kalshi WS v2 channel subscription.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChannelSpec {
     OrderbookDelta {
         market_tickers: Vec<String>,
         update_interval_ms: UpdateIntervalMs,
+        /// Explicit Kalshi `use_yes_price` subscribe parameter (`orderbook_responses.md`,
+        /// `binary-data.md`). Always written on the wire so the `sent` record holds the capture
+        /// to the channel's canonical `;use_yes_price=<bool>` declaration.
+        use_yes_price: bool,
     },
     Trade {
         market_tickers: Option<Vec<String>>,
@@ -111,6 +133,9 @@ pub enum ChannelSpec {
     },
     CfBenchmarksValue5Hz {
         indices: IndexSelection,
+    },
+    PythValue {
+        underlying_tickers: Option<Vec<String>>,
     },
     Fill {
         market_tickers: Option<Vec<String>>,
@@ -159,7 +184,7 @@ pub enum Request {
 fn validate_nonempty_tickers(
     parameter: &'static str,
     tickers: &[String],
-    max: usize,
+    max: Option<usize>,
 ) -> Result<(), Refusal> {
     if tickers.is_empty() {
         return Err(Refusal::RequestBound {
@@ -167,11 +192,16 @@ fn validate_nonempty_tickers(
             detail: "must contain at least one ticker".to_owned(),
         });
     }
-    if tickers.len() > max {
-        return Err(Refusal::RequestBound {
-            parameter,
-            detail: format!("contains {} tickers, exceeding limit {max}", tickers.len()),
-        });
+    if let Some(limit) = max {
+        if tickers.len() > limit {
+            return Err(Refusal::RequestBound {
+                parameter,
+                detail: format!(
+                    "contains {} tickers, exceeding configured limit {limit}",
+                    tickers.len()
+                ),
+            });
+        }
     }
     Ok(())
 }
@@ -196,8 +226,15 @@ fn indices_to_json_array(indices: &IndexSelection) -> Result<Value, Refusal> {
 }
 
 impl Request {
-    /// Encode this typed command to canonical JSON UTF-8 bytes for transmission.
+    /// Encode this typed command to canonical JSON UTF-8 bytes (pure wire grammar validation;
+    /// pass operational plan quotas via [`Self::to_json_bytes_bounded`]).
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, Refusal> {
+        self.to_json_bytes_bounded(None)
+    }
+
+    /// Encode this typed command to canonical JSON UTF-8 bytes enforcing an optional data-driven
+    /// operational `max_subjects` cap from the active plan / world specification.
+    pub fn to_json_bytes_bounded(&self, max_subjects: Option<usize>) -> Result<Vec<u8>, Refusal> {
         let mut root = Map::new();
         match self {
             Request::Subscribe { id, channel } => {
@@ -208,12 +245,9 @@ impl Request {
                     ChannelSpec::OrderbookDelta {
                         market_tickers,
                         update_interval_ms,
+                        use_yes_price,
                     } => {
-                        validate_nonempty_tickers(
-                            "market_tickers",
-                            market_tickers,
-                            MAX_ORDERBOOK_MARKETS_PER_SUB,
-                        )?;
+                        validate_nonempty_tickers("market_tickers", market_tickers, max_subjects)?;
                         params.insert(
                             "market_tickers".to_owned(),
                             strings_to_json_array(market_tickers),
@@ -222,15 +256,12 @@ impl Request {
                             "update_interval_ms".to_owned(),
                             Value::from(update_interval_ms.as_u64()),
                         );
+                        params.insert("use_yes_price".to_owned(), Value::Bool(*use_yes_price));
                         "orderbook_delta"
                     }
                     ChannelSpec::Trade { market_tickers } => {
                         if let Some(list) = market_tickers {
-                            validate_nonempty_tickers(
-                                "market_tickers",
-                                list,
-                                MAX_ORDERBOOK_MARKETS_PER_SUB,
-                            )?;
+                            validate_nonempty_tickers("market_tickers", list, max_subjects)?;
                             params.insert("market_tickers".to_owned(), strings_to_json_array(list));
                         }
                         "trade"
@@ -240,11 +271,7 @@ impl Request {
                         send_initial_snapshot,
                     } => {
                         if let Some(list) = market_tickers {
-                            validate_nonempty_tickers(
-                                "market_tickers",
-                                list,
-                                MAX_ORDERBOOK_MARKETS_PER_SUB,
-                            )?;
+                            validate_nonempty_tickers("market_tickers", list, max_subjects)?;
                             params.insert("market_tickers".to_owned(), strings_to_json_array(list));
                         }
                         if *send_initial_snapshot {
@@ -279,35 +306,32 @@ impl Request {
                         params.insert("index_ids".to_owned(), indices_to_json_array(indices)?);
                         "cfbenchmarks_value_5hz"
                     }
+                    ChannelSpec::PythValue { underlying_tickers } => {
+                        if let Some(list) = underlying_tickers {
+                            params.insert(
+                                "underlying_tickers".to_owned(),
+                                strings_to_json_array(list),
+                            );
+                        }
+                        "pyth_value"
+                    }
                     ChannelSpec::Fill { market_tickers } => {
                         if let Some(list) = market_tickers {
-                            validate_nonempty_tickers(
-                                "market_tickers",
-                                list,
-                                MAX_ORDERBOOK_MARKETS_PER_SUB,
-                            )?;
+                            validate_nonempty_tickers("market_tickers", list, max_subjects)?;
                             params.insert("market_tickers".to_owned(), strings_to_json_array(list));
                         }
                         "fill"
                     }
                     ChannelSpec::UserOrders { market_tickers } => {
                         if let Some(list) = market_tickers {
-                            validate_nonempty_tickers(
-                                "market_tickers",
-                                list,
-                                MAX_ORDERBOOK_MARKETS_PER_SUB,
-                            )?;
+                            validate_nonempty_tickers("market_tickers", list, max_subjects)?;
                             params.insert("market_tickers".to_owned(), strings_to_json_array(list));
                         }
                         "user_orders"
                     }
                     ChannelSpec::MarketPositions { market_tickers } => {
                         if let Some(list) = market_tickers {
-                            validate_nonempty_tickers(
-                                "market_tickers",
-                                list,
-                                MAX_ORDERBOOK_MARKETS_PER_SUB,
-                            )?;
+                            validate_nonempty_tickers("market_tickers", list, max_subjects)?;
                             params.insert("market_tickers".to_owned(), strings_to_json_array(list));
                         }
                         "market_positions"
@@ -346,11 +370,7 @@ impl Request {
                 params.insert("sid".to_owned(), Value::from(*sid));
                 match action {
                     UpdateAction::AddMarkets { market_tickers } => {
-                        validate_nonempty_tickers(
-                            "market_tickers",
-                            market_tickers,
-                            MAX_ORDERBOOK_MARKETS_PER_SUB,
-                        )?;
+                        validate_nonempty_tickers("market_tickers", market_tickers, max_subjects)?;
                         params.insert("action".to_owned(), Value::String("add_markets".to_owned()));
                         params.insert(
                             "market_tickers".to_owned(),
@@ -358,11 +378,7 @@ impl Request {
                         );
                     }
                     UpdateAction::DeleteMarkets { market_tickers } => {
-                        validate_nonempty_tickers(
-                            "market_tickers",
-                            market_tickers,
-                            MAX_ORDERBOOK_MARKETS_PER_SUB,
-                        )?;
+                        validate_nonempty_tickers("market_tickers", market_tickers, max_subjects)?;
                         params.insert(
                             "action".to_owned(),
                             Value::String("delete_markets".to_owned()),
@@ -378,11 +394,7 @@ impl Request {
                             Value::String("get_snapshot".to_owned()),
                         );
                         if let Some(list) = market_tickers {
-                            validate_nonempty_tickers(
-                                "market_tickers",
-                                list,
-                                MAX_ORDERBOOK_MARKETS_PER_SUB,
-                            )?;
+                            validate_nonempty_tickers("market_tickers", list, max_subjects)?;
                             params.insert("market_tickers".to_owned(), strings_to_json_array(list));
                         }
                     }
@@ -500,6 +512,9 @@ pub enum MessageKind {
     },
     CfBenchmarksValue5Hz {
         index_id: String,
+    },
+    PythValue {
+        symbol: Option<String>,
     },
     RfqCreated {
         rfq_id: String,
@@ -789,6 +804,15 @@ pub fn decode(bytes: &[u8]) -> Result<Projection, Refusal> {
             source_instant = extract_cfb_source_instant(msg)?;
             MessageKind::CfBenchmarksValue5Hz { index_id }
         }
+        "pyth_value" => {
+            let msg = root.req_obj("msg")?;
+            let symbol = msg.opt_nonempty_str("symbol")?.map(str::to_owned);
+            if let Some(ref sym) = symbol {
+                subject_keys.push(SubjectKey::new("pyth.symbol", sym.clone()));
+            }
+            source_instant = msg.opt_i64("source_ts_ms")?.map(SourceInstant::UnixMillis);
+            MessageKind::PythValue { symbol }
+        }
         "rfq_created" => {
             let msg = root.req_obj("msg")?;
             let rfq_id = msg.req_str("id")?.to_owned();
@@ -961,4 +985,136 @@ pub fn extract_index_list(bytes: &[u8]) -> Result<Vec<String>, Refusal> {
         }
     }
     Ok(out)
+}
+
+/// Project one Kalshi WS v2 JSON frame into the canonical §2 [`exact::tree::Node`]:
+/// - Parses embedded JSON text inside `msg.data` on `cfbenchmarks_value` and
+///   `cfbenchmarks_value_5hz` (grammar-level nested encoding).
+/// - Slices Kalshi's RFC 3339 timestamps (`msg.ts` when text, `msg.time`, `msg.created_ts`,
+///   `msg.deleted_ts`, `msg.created_time`, `msg.last_update_time`, `msg.expiration_time`,
+///   `msg.updated_ts`, and milestone dates) into verbatim calendar field tokens (§3.3).
+pub fn project_node(bytes: &[u8]) -> Result<crate::tree::Node, Refusal> {
+    use crate::tree::{slice_datetime_fields, DateTimeGrammar, Node, SliceStep};
+    const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
+        (
+            &[SliceStep::Key(b"msg"), SliceStep::Key(b"ts")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[SliceStep::Key(b"msg"), SliceStep::Key(b"time")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[SliceStep::Key(b"msg"), SliceStep::Key(b"created_ts")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[SliceStep::Key(b"msg"), SliceStep::Key(b"deleted_ts")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[SliceStep::Key(b"msg"), SliceStep::Key(b"created_time")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[SliceStep::Key(b"msg"), SliceStep::Key(b"last_update_time")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[SliceStep::Key(b"msg"), SliceStep::Key(b"expiration_time")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[SliceStep::Key(b"msg"), SliceStep::Key(b"updated_ts")],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"msg"),
+                SliceStep::Key(b"milestone"),
+                SliceStep::Key(b"last_updated_ts"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"msg"),
+                SliceStep::Key(b"milestone"),
+                SliceStep::Key(b"start_date"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"msg"),
+                SliceStep::Key(b"milestone"),
+                SliceStep::Key(b"end_date"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"msg"),
+                SliceStep::Key(b"milestone"),
+                SliceStep::Key(b"details"),
+                SliceStep::Key(b"away_last_games"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"date"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+        (
+            &[
+                SliceStep::Key(b"msg"),
+                SliceStep::Key(b"milestone"),
+                SliceStep::Key(b"details"),
+                SliceStep::Key(b"home_last_games"),
+                SliceStep::EachElement,
+                SliceStep::Key(b"date"),
+            ],
+            DateTimeGrammar::Rfc3339,
+        ),
+    ];
+    let mut node = crate::tree::parse_json_node(bytes)?;
+    // Grammar-level nested JSON slicing: on `cfbenchmarks_value` / `cfbenchmarks_value_5hz`,
+    // `msg.data` carries an embedded UTF-8 JSON object string.
+    if let Node::Object { members } = &mut node {
+        let is_cfb = members.iter().any(|m| {
+            m.key.is(b"type")
+                && matches!(
+                    &m.value,
+                    Node::Text { bytes }
+                        if bytes.is(b"cfbenchmarks_value") || bytes.is(b"cfbenchmarks_value_5hz")
+                )
+        });
+        if is_cfb {
+            let msg_count = members.iter().filter(|m| m.key.is(b"msg")).count();
+            if msg_count == 1 {
+                for m in members.iter_mut() {
+                    if m.key.is(b"msg") {
+                        if let Node::Object {
+                            members: msg_members,
+                        } = &mut m.value
+                        {
+                            let data_count =
+                                msg_members.iter().filter(|mm| mm.key.is(b"data")).count();
+                            if data_count == 1 {
+                                for mm in msg_members.iter_mut() {
+                                    if mm.key.is(b"data") {
+                                        if let Node::Text { bytes: inner } = &mm.value {
+                                            mm.value = crate::tree::parse_json_node(inner.bytes())?;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    slice_datetime_fields(&mut node, DT_PATHS)?;
+    Ok(node)
 }

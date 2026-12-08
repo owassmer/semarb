@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T02:01:56.148085+00:00",
-  "channel": "ws/private:rfq",
+  "channel": "polymarket-us/v1/ws/private",
   "coordinate_basis": "Private RFQ closure transition with reason",
   "encoding": "json",
   "fixture_id": "polymarket-us/rfq_closed",

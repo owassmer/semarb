@@ -1,33 +1,45 @@
 {
-  "fixture_id": "sources/bls_cpi_u_latest",
-  "origin": "bls",
-  "channel": "bls/api_v2",
-  "encoding": "json",
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "source_ref": "GET https://api.bls.gov/publicAPI/v2/timeseries/data/CUSR0000SA0?latest=true (live read-only capture)",
+  "channel": "bls/api_v2/timeseries/data/{series_id}",
   "coordinate_basis": "Live U.S. Bureau of Labor Statistics CPI-U release",
+  "encoding": "json",
+  "fixture_id": "sources/bls_cpi_u_latest",
+  "http_exchange": {
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ]
+    ],
+    "method": "GET",
+    "status": 200,
+    "target": "/publicAPI/v2/timeseries/data/CUSR0000SA0?latest=true"
+  },
+  "origin": "bls",
   "payload": {
-    "status": "REQUEST_SUCCEEDED",
-    "responseTime": 15,
-    "message": [],
     "Results": {
       "series": [
         {
-          "seriesID": "CUSR0000SA0",
           "data": [
             {
-              "year": "2026",
-              "period": "M10",
-              "periodName": "October",
-              "latest": "true",
-              "value": "337.476",
               "footnotes": [
                 {}
-              ]
+              ],
+              "latest": "true",
+              "period": "M10",
+              "periodName": "October",
+              "value": "337.476",
+              "year": "2026"
             }
-          ]
+          ],
+          "seriesID": "CUSR0000SA0"
         }
       ]
-    }
-  }
+    },
+    "message": [],
+    "responseTime": 15,
+    "status": "REQUEST_SUCCEEDED"
+  },
+  "payload_sha256": "a52f5d44b568a2579b20c495d1474ffbe5207e200615b38bd0486d79447fd39a",
+  "source_ref": "GET https://api.bls.gov/publicAPI/v2/timeseries/data/CUSR0000SA0?latest=true (live read-only capture)"
 }

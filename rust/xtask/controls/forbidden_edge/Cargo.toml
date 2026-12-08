@@ -1,0 +1,5 @@
+# A workspace the crate-graph audit must refuse (`2026-12-07-lcf-kernel-spec.md`, section 6.6):
+# its `tape` depends on its `codec`, by which custody would read a frame's meaning.
+[workspace]
+resolver = "2"
+members = ["tape", "codec"]

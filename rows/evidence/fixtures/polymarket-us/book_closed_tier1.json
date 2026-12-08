@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T01:16:36.703760+00:00",
-  "channel": "ws/markets:books",
+  "channel": "polymarket-us/v1/ws/markets",
   "coordinate_basis": "Closed market book carrying EVENT_TIER_1 settlement price",
   "encoding": "json",
   "fixture_id": "polymarket-us/book_closed_tier1",

@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T03:22:53.394796+00:00",
-  "channel": "tws:mkt_data",
+  "channel": "ibkr/tws-api",
   "coordinate_basis": "Live TWS TickSize (canonical msgId=2, zero source instant)",
   "decoded_wire_fields": {
     "canonicalMsgId": 2,

@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T03:20:40.225395+00:00",
-  "channel": "ws:public",
+  "channel": "coinbase/advanced-trade/ws/public",
   "coordinate_basis": "Real-time ticker update on spot or CDE futures",
   "encoding": "json",
   "fixture_id": "coinbase/ws_ticker_update",

@@ -8,6 +8,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tape::receipt::{Clock, Receipt, Shut};
@@ -19,13 +21,15 @@ use wire::ntp;
 use wire::poll::WakeablePoll;
 use wire::tls::TrustStore;
 use wire::tws;
-use wire::ws::{self, FilterDecision, FilteredDelivery, Message};
+use wire::ws::{self, ControlFrame, FilterDecision, FilteredDelivery, Message, OutboundMessage};
 
 use crate::capture::graph::{in_hash_class, GraphDelta};
-use crate::capture::plan::{PlanEntry, RootRule};
+use crate::capture::plan::{PlanEntry, RootRule, TransportConfig, TransportKind};
 use crate::capture::statements::{
     ActIntent, HandoffResult, OutcomeKind, PassedOverStatement, SeqSpan, CHANNEL_PASSED_OVER,
 };
+use crate::capture::supervisor::{SyncedActWitness, UnitSendToken};
+use crate::capture::ProjectorFactoryFn;
 
 /// Three-valued wire sequence projection so unreadable or malformed sequence numbers are NEVER
 /// silently dropped or folded into an unsequenced counter.
@@ -84,11 +88,11 @@ pub enum OutboundPayload {
 }
 
 /// Command sent from the single supervisor thread to a stream thread after `capture/act` has
-/// been durably synced (`receipt.sync()`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// been durably synced (`receipt.sync()`). Carries the unforgeable linear [`SyncedActWitness`].
+#[derive(Debug)]
 pub enum StreamCommand {
-    /// Execute an already-authorized, durably synced [`ActIntent`] on the live transport.
-    SendAuthorized { attempt_id: u64, intent: ActIntent },
+    /// Execute an already-authorized, durably synced [`ActIntent`] backed by its linear witness.
+    SendAuthorized { witness: SyncedActWitness },
     /// Stop reading cleanly (`Why::Desk`) and flush final `capture/passed_over` accounting.
     Stop {
         attempt_id: Option<u64>,
@@ -164,6 +168,44 @@ pub trait FrameProjector: Send {
     /// Project one received unit into continuity, subject-key, cursor, and graph-delta fields.
     fn project_bytes(&mut self, bytes: &[u8]) -> FrameProjection;
 
+    /// Project one received HTTP response equivariantly with the exact `request_target` that
+    /// produced it (so offset/cursor continuation derives purely from request + response bytes
+    /// with zero hidden mutable per-projector state).
+    fn project_response(&mut self, _request_target: &str, bytes: &[u8]) -> FrameProjection {
+        self.project_bytes(bytes)
+    }
+
+    /// Project a complete HTTP/1.1 response carrying its authoritative HTTP status code.
+    /// Non-2xx error responses never emit catalog graph deltas or advance pagination cursors.
+    fn project_http_response(
+        &mut self,
+        status: u16,
+        request_target: &str,
+        bytes: &[u8],
+    ) -> FrameProjection {
+        if !(200..=299).contains(&status) {
+            return FrameProjection {
+                subscription_id: None,
+                seq: SeqField::Unreadable,
+                subject_key: None,
+                used_field_dependencies: Vec::new(),
+                next_cursor: None,
+                graph_deltas: Vec::new(),
+                ack_correlation_id: None,
+            };
+        }
+        self.project_response(request_target, bytes)
+    }
+
+    /// Select one target filename from a raw directory listing (e.g. RFC 959 FTP `NLST`).
+    /// Defaults to the lexicographically greatest non-empty entry; origin grammars with structured
+    /// naming conventions override this without leaking into `stream_runner`.
+    fn select_directory_entry(&self, listing_bytes: &[u8]) -> Result<Option<String>, String> {
+        let entries = codec::catalog_sources::parse_ftp_nlst_entries(listing_bytes)
+            .map_err(|err| err.to_string())?;
+        Ok(entries.into_iter().max())
+    }
+
     /// Encode an authorized supervisor [`ActIntent`] into outbound transport bytes.
     fn encode_intent(&mut self, intent: &ActIntent) -> Result<Option<OutboundPayload>, String>;
 
@@ -178,6 +220,218 @@ pub trait FrameProjector: Send {
             Some(payload) => Ok(Some((payload, None))),
             None => Ok(None),
         }
+    }
+
+    /// Clock-equivariant form of [`Self::encode_intent_correlated`] evaluated at the exact
+    /// pre-write transport `gate_at: Stamp` (used by grammars whose outbound frames carry
+    /// signed timestamps/JWTs, eliminating ambient wall clocks).
+    fn encode_intent_correlated_at(
+        &mut self,
+        intent: &ActIntent,
+        _gate_at: Stamp,
+    ) -> Result<Option<(OutboundPayload, Option<String>)>, String> {
+        self.encode_intent_correlated(intent)
+    }
+
+    /// Encode an authorized [`ActIntent`] into an ordered batch of one or more outbound transport
+    /// units (e.g. multi-subject IBKR `ReqMktData`, or `[CancelMktDepth, ReqMktDepth]` slot
+    /// rotation). Defaults to wrapping [`Self::encode_intent_correlated`].
+    fn encode_intent_batch(
+        &mut self,
+        intent: &ActIntent,
+    ) -> Result<Vec<(OutboundPayload, Option<String>)>, String> {
+        match self.encode_intent_correlated(intent)? {
+            Some(pair) => Ok(vec![pair]),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Clock-equivariant form of [`Self::encode_intent_batch`] evaluated at `gate_at: Stamp`.
+    fn encode_intent_batch_at(
+        &mut self,
+        intent: &ActIntent,
+        gate_at: Stamp,
+    ) -> Result<Vec<(OutboundPayload, Option<String>)>, String> {
+        match self.encode_intent_correlated_at(intent, gate_at)? {
+            Some(pair) => Ok(vec![pair]),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+fn outbound_payload_to_ws(encoded: OutboundPayload) -> Result<OutboundMessage, String> {
+    match encoded {
+        OutboundPayload::WsText(text) => Ok(OutboundMessage::Plain(Message::Text(text))),
+        OutboundPayload::WsBinary(bytes) => Ok(OutboundMessage::Plain(Message::Binary(bytes))),
+        OutboundPayload::WsRedactedText {
+            wire_text,
+            tape_text,
+        } => Ok(OutboundMessage::RedactedText {
+            wire_text,
+            tape_text,
+        }),
+        OutboundPayload::TwsUnit(_) => Err("TWS payload cannot be sent over WebSocket".to_owned()),
+    }
+}
+
+/// Linear, move-consumed WebSocket witness that evaluates authority, causal clock order, and
+/// grammar encoding (including JWT signing) at the exact pre-write `gate_at: Stamp` inside
+/// `wire::ws::Connection::send_authorized`.
+struct DeferredWsBatchFirst<'a> {
+    witness: SyncedActWitness,
+    projector: &'a mut dyn FrameProjector,
+    first_corr_out: &'a mut Option<String>,
+    remaining_out: &'a mut Vec<(UnitSendToken, OutboundPayload, Option<String>)>,
+    was_noop_out: &'a mut bool,
+}
+
+impl ws::AuthorizedMessage for DeferredWsBatchFirst<'_> {
+    type Rejection = String;
+
+    fn materialize_at(self, gate_at: Stamp) -> Result<OutboundMessage, String> {
+        if !self.witness.authority().read_only_enforced {
+            return Err(format!(
+                "attempt {} refused at WS pre-write gate: read_only_enforced=false",
+                self.witness.attempt_id()
+            ));
+        }
+        if gate_at.monotonic_ns < self.witness.issued_at().monotonic_ns {
+            return Err(format!(
+                "attempt {} refused at WS pre-write gate: gate_at monotonic_ns {} precedes issued_at {}",
+                self.witness.attempt_id(),
+                gate_at.monotonic_ns,
+                self.witness.issued_at().monotonic_ns
+            ));
+        }
+        let mut batch = self
+            .projector
+            .encode_intent_batch_at(self.witness.intent(), gate_at)?;
+        if batch.is_empty() {
+            *self.was_noop_out = true;
+            return Err("no_op_ws_intent".to_owned());
+        }
+        let rest = batch.split_off(1);
+        let (first_payload, first_corr) = batch
+            .into_iter()
+            .next()
+            .ok_or_else(|| "empty batch after split".to_owned())?;
+        let first_msg = outbound_payload_to_ws(first_payload)?;
+        *self.first_corr_out = first_corr;
+        if !rest.is_empty() {
+            let tokens = self.witness.split_for_batch(rest.len());
+            for (token, (payload, corr)) in tokens.into_iter().zip(rest) {
+                self.remaining_out.push((token, payload, corr));
+            }
+        }
+        Ok(first_msg)
+    }
+}
+
+/// Linear single-unit WebSocket witness for follow-up frames of a multi-unit authorized batch.
+struct WitnessedWsUnit {
+    token: UnitSendToken,
+    payload: OutboundPayload,
+}
+
+impl ws::AuthorizedMessage for WitnessedWsUnit {
+    type Rejection = String;
+
+    fn materialize_at(self, gate_at: Stamp) -> Result<OutboundMessage, String> {
+        if !self.token.read_only_enforced() {
+            return Err(format!(
+                "attempt {} unit {} refused at WS pre-write gate: read_only_enforced=false",
+                self.token.attempt_id(),
+                self.token.unit_index()
+            ));
+        }
+        if gate_at.monotonic_ns < self.token.issued_at().monotonic_ns {
+            return Err(format!(
+                "attempt {} unit {} refused at WS pre-write gate: gate_at precedes issued_at",
+                self.token.attempt_id(),
+                self.token.unit_index()
+            ));
+        }
+        outbound_payload_to_ws(self.payload)
+    }
+}
+
+/// Linear single-unit TWS witness consuming one [`UnitSendToken`] derived from [`SyncedActWitness`].
+struct WitnessedTwsUnit {
+    token: UnitSendToken,
+    payload: Vec<u8>,
+}
+
+impl tws::AuthorizedUnit for WitnessedTwsUnit {
+    type Rejection = String;
+
+    fn materialize_at(self, gate_at: Stamp) -> Result<Vec<u8>, String> {
+        if !self.token.read_only_enforced() {
+            return Err(format!(
+                "attempt {} unit {} refused at TWS pre-write gate: read_only_enforced=false",
+                self.token.attempt_id(),
+                self.token.unit_index()
+            ));
+        }
+        if gate_at.monotonic_ns < self.token.issued_at().monotonic_ns {
+            return Err(format!(
+                "attempt {} unit {} refused at TWS pre-write gate: gate_at precedes issued_at",
+                self.token.attempt_id(),
+                self.token.unit_index()
+            ));
+        }
+        Ok(self.payload)
+    }
+}
+
+/// Linear, move-consumed HTTP read witness that checks authority and signs auth headers at the
+/// exact pre-write `gate_at: Stamp` (after TLS is warm and socket liveness is probed).
+struct WitnessedHttpRequest {
+    witness: SyncedActWitness,
+    entry: PlanEntry,
+    host_header: String,
+    request_target: String,
+}
+
+impl http1::AuthorizedRequest for WitnessedHttpRequest {
+    type Rejection = String;
+
+    fn materialize_at(self, gate_at: Stamp) -> Result<http1::Request, String> {
+        if !self.witness.authority().read_only_enforced {
+            return Err(format!(
+                "attempt {} refused at HTTP pre-write gate: read_only_enforced=false",
+                self.witness.attempt_id()
+            ));
+        }
+        if !matches!(
+            self.witness.intent(),
+            ActIntent::PagedRead { .. } | ActIntent::FetchDocument { .. }
+        ) {
+            return Err(format!(
+                "attempt {} refused at HTTP pre-write gate: non-HTTP-read intent",
+                self.witness.attempt_id()
+            ));
+        }
+        if gate_at.monotonic_ns < self.witness.issued_at().monotonic_ns {
+            return Err(format!(
+                "attempt {} refused at HTTP pre-write gate: gate_at monotonic_ns {} precedes issued_at {}",
+                self.witness.attempt_id(),
+                gate_at.monotonic_ns,
+                self.witness.issued_at().monotonic_ns
+            ));
+        }
+        let headers = crate::capture::sign_headers_for_entry(
+            &self.entry,
+            "GET",
+            &self.host_header,
+            &self.request_target,
+            gate_at.wall_ns,
+        )?;
+        Ok(http1::Request {
+            method: "GET".to_owned(),
+            target: self.request_target,
+            headers,
+            body: Vec::new(),
+        })
     }
 }
 
@@ -460,6 +714,7 @@ pub struct WsStreamConfig {
     pub trust: TrustStore,
     pub connect_timeout: Duration,
     pub max_message_bytes: usize,
+    pub max_upgrade_head_bytes: usize,
     pub flush_passed_over_every: u64,
 }
 
@@ -479,7 +734,11 @@ pub fn run_ws_stream(
     mut projector: Box<dyn FrameProjector>,
 ) {
     let entry_id = cfg.entry.id.clone();
-    let mut conn = match ws::Connection::connect(
+    let subprotocols: Vec<&str> = match &cfg.entry.subprotocol {
+        Some(sp) => vec![sp.as_str()],
+        None => Vec::new(),
+    };
+    let connect_res = ws::Connection::connect_with_limits(
         &receipt,
         &cfg.entry.origin,
         &cfg.entry.channel,
@@ -489,11 +748,14 @@ pub fn run_ws_stream(
         &cfg.host_header,
         &cfg.target_path,
         &cfg.extra_headers,
+        &subprotocols,
         &cfg.trust,
         cfg.connect_timeout,
         cfg.max_message_bytes,
+        cfg.max_upgrade_head_bytes,
         clock.clone(),
-    ) {
+    );
+    let mut conn = match connect_res {
         Ok(conn) => conn,
         Err(ws::Error::Tape(shut)) => {
             let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
@@ -551,7 +813,7 @@ pub fn run_ws_stream(
                     let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
                     return;
                 }
-                let _ = conn.send(&Message::Close(Vec::new()));
+                let _ = conn.send_control(ControlFrame::Close(Vec::new()));
                 let ended_seq = match conn.close_with_seq() {
                     Ok(seq) => seq,
                     Err(shut) => {
@@ -727,7 +989,7 @@ pub fn run_ws_stream(
                 match delivered.message {
                     Message::Ping(payload) => {
                         // Procedural RFC 6455 Pong reply authorized by the live session.
-                        if let Err(err) = conn.send(&Message::Pong(payload)) {
+                        if let Err(err) = conn.send_control(ControlFrame::Pong(payload)) {
                             match err {
                                 ws::Error::Tape(shut) => {
                                     let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
@@ -761,7 +1023,7 @@ pub fn run_ws_stream(
                     Message::Close(_) => {
                         let at = clock();
                         let _ = tracker.flush_to_tape(stream_id, &receipt, at);
-                        let _ = conn.send(&Message::Close(Vec::new()));
+                        let _ = conn.send_control(ControlFrame::Close(Vec::new()));
                         let ended_seq = match conn.close_with_seq() {
                             Ok(seq) => seq,
                             Err(shut) => {
@@ -865,72 +1127,46 @@ fn drain_ws_commands(
             Ok(StreamCommand::Stop { attempt_id, reason }) => {
                 return CommandLoop::StopDesk { attempt_id, reason };
             }
-            Ok(StreamCommand::SendAuthorized { attempt_id, intent }) => {
-                let (encoded, correlation_id) = match projector.encode_intent_correlated(&intent) {
-                    Ok(Some(pair)) => pair,
-                    Ok(None) => continue,
-                    Err(reason) => {
-                        let _ = events.send(StreamEvent::Handoff {
-                            entry_id: entry_id.to_owned(),
-                            attempt_id,
-                            stream: Some(stream_id),
-                            result: HandoffResult::FailedBeforeWire { reason },
-                            at: clock(),
-                        });
-                        continue;
+            Ok(StreamCommand::SendAuthorized { witness }) => {
+                let attempt_id = witness.attempt_id();
+                let mut first_corr: Option<String> = None;
+                let mut remaining: Vec<(UnitSendToken, OutboundPayload, Option<String>)> =
+                    Vec::new();
+                let mut was_noop = false;
+                let first_res = conn.send_authorized(DeferredWsBatchFirst {
+                    witness,
+                    projector,
+                    first_corr_out: &mut first_corr,
+                    remaining_out: &mut remaining,
+                    was_noop_out: &mut was_noop,
+                });
+                let mut last_ok: Option<(Seq, Stamp)> = match first_res {
+                    Ok((sent_seq, at)) => {
+                        if let Some(corr) = first_corr {
+                            pending_ws_requests.insert(corr, attempt_id);
+                        }
+                        Some((sent_seq, at))
                     }
-                };
-                let send_res = match encoded {
-                    OutboundPayload::WsText(text) => conn.send(&Message::Text(text)),
-                    OutboundPayload::WsBinary(bytes) => conn.send(&Message::Binary(bytes)),
-                    OutboundPayload::WsRedactedText {
-                        wire_text,
-                        tape_text,
-                    } => conn.send_redacted_text(&wire_text, &tape_text),
-                    OutboundPayload::TwsUnit(_) => {
+                    Err(ws::SendError::BeforeWire(_)) if was_noop => continue,
+                    Err(ws::SendError::BeforeWire(ws::Error::Tape(shut)))
+                    | Err(ws::SendError::AfterWrite {
+                        cause: ws::Error::Tape(shut),
+                        ..
+                    }) => return CommandLoop::TapeShut(shut),
+                    Err(ws::SendError::BeforeWire(err)) => {
                         let _ = events.send(StreamEvent::Handoff {
                             entry_id: entry_id.to_owned(),
                             attempt_id,
                             stream: Some(stream_id),
                             result: HandoffResult::FailedBeforeWire {
-                                reason: "TWS payload cannot be sent over WebSocket".to_owned(),
+                                reason: err.to_string(),
                             },
                             at: clock(),
                         });
                         continue;
                     }
-                };
-                match send_res {
-                    Ok(at) => {
-                        let Some(sent_seq) = conn.last_sent_seq() else {
-                            let _ = events.send(StreamEvent::Handoff {
-                                entry_id: entry_id.to_owned(),
-                                attempt_id,
-                                stream: Some(stream_id),
-                                result: HandoffResult::IndeterminateTransport {
-                                    reason: "ws send returned without witnessed sent_seq"
-                                        .to_owned(),
-                                },
-                                at,
-                            });
-                            continue;
-                        };
-                        if let Some(corr) = correlation_id {
-                            pending_ws_requests.insert(corr, attempt_id);
-                        }
-                        let _ = events.send(StreamEvent::Handoff {
-                            entry_id: entry_id.to_owned(),
-                            attempt_id,
-                            stream: Some(stream_id),
-                            result: HandoffResult::AcceptedByTransport { sent_seq },
-                            at,
-                        });
-                    }
-                    Err(ws::Error::Tape(shut)) => return CommandLoop::TapeShut(shut),
-                    Err(err) => {
-                        // A write/flush error can occur AFTER bytes have already left the NIC:
-                        // emit `IndeterminateTransport` so external effect stays unresolved!
-                        let reason = err.to_string();
+                    Err(ws::SendError::AfterWrite { cause, .. }) => {
+                        let reason = cause.to_string();
                         let _ = events.send(StreamEvent::Handoff {
                             entry_id: entry_id.to_owned(),
                             attempt_id,
@@ -942,6 +1178,55 @@ fn drain_ws_commands(
                         });
                         return CommandLoop::TransportFailed(reason);
                     }
+                };
+                for (token, payload, correlation_id) in remaining {
+                    match conn.send_authorized(WitnessedWsUnit { token, payload }) {
+                        Ok((sent_seq, at)) => {
+                            if let Some(corr) = correlation_id {
+                                pending_ws_requests.insert(corr, attempt_id);
+                            }
+                            last_ok = Some((sent_seq, at));
+                        }
+                        Err(ws::SendError::BeforeWire(ws::Error::Tape(shut)))
+                        | Err(ws::SendError::AfterWrite {
+                            cause: ws::Error::Tape(shut),
+                            ..
+                        }) => return CommandLoop::TapeShut(shut),
+                        Err(ws::SendError::BeforeWire(err)) => {
+                            let reason = err.to_string();
+                            let _ = events.send(StreamEvent::Handoff {
+                                entry_id: entry_id.to_owned(),
+                                attempt_id,
+                                stream: Some(stream_id),
+                                result: HandoffResult::IndeterminateTransport { reason },
+                                at: clock(),
+                            });
+                            last_ok = None;
+                            break;
+                        }
+                        Err(ws::SendError::AfterWrite { cause, .. }) => {
+                            let reason = cause.to_string();
+                            let _ = events.send(StreamEvent::Handoff {
+                                entry_id: entry_id.to_owned(),
+                                attempt_id,
+                                stream: Some(stream_id),
+                                result: HandoffResult::IndeterminateTransport {
+                                    reason: reason.clone(),
+                                },
+                                at: clock(),
+                            });
+                            return CommandLoop::TransportFailed(reason);
+                        }
+                    }
+                }
+                if let Some((sent_seq, at)) = last_ok {
+                    let _ = events.send(StreamEvent::Handoff {
+                        entry_id: entry_id.to_owned(),
+                        attempt_id,
+                        stream: Some(stream_id),
+                        result: HandoffResult::AcceptedByTransport { sent_seq },
+                        at,
+                    });
                 }
             }
             Err(TryRecvError::Empty) => return CommandLoop::Continue,
@@ -1049,74 +1334,11 @@ pub fn run_tws_stream(
                     });
                     return;
                 }
-                Ok(StreamCommand::SendAuthorized { attempt_id, intent }) => {
-                    match projector.encode_intent_correlated(&intent) {
-                        Ok(Some((OutboundPayload::TwsUnit(payload), corr_id))) => {
-                            match conn.send(&payload) {
-                                Ok(at) => {
-                                    let sent_seq = match conn.last_sent_seq() {
-                                        Some(seq) => seq,
-                                        None => Seq(stream_id.0 .0),
-                                    };
-                                    if let Some(cid) = corr_id {
-                                        pending_tws_requests.insert(cid, attempt_id);
-                                    }
-                                    let _ = events.send(StreamEvent::Handoff {
-                                        entry_id: entry_id.clone(),
-                                        attempt_id,
-                                        stream: Some(stream_id),
-                                        result: HandoffResult::AcceptedByTransport { sent_seq },
-                                        at,
-                                    });
-                                }
-                                Err(tws::Error::Tape(shut)) => {
-                                    let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
-                                    return;
-                                }
-                                Err(err) => {
-                                    // Socket write/flush errors may follow bytes leaving: mark
-                                    // indeterminate so external effects remain unresolved until settled.
-                                    let reason = err.to_string();
-                                    let _ = events.send(StreamEvent::Handoff {
-                                        entry_id: entry_id.clone(),
-                                        attempt_id,
-                                        stream: Some(stream_id),
-                                        result: HandoffResult::IndeterminateTransport {
-                                            reason: reason.clone(),
-                                        },
-                                        at: clock(),
-                                    });
-                                    let ended_seq = match conn.close_with_seq() {
-                                        Ok(seq) => seq,
-                                        Err(shut) => {
-                                            let _ = events
-                                                .send(StreamEvent::TapeShut { entry_id, shut });
-                                            return;
-                                        }
-                                    };
-                                    let _ = events.send(StreamEvent::Ended {
-                                        entry_id,
-                                        stream: Some(stream_id),
-                                        ended_seq,
-                                        why: reason,
-                                        at: clock(),
-                                    });
-                                    return;
-                                }
-                            }
-                        }
-                        Ok(Some(_)) => {
-                            let _ = events.send(StreamEvent::Handoff {
-                                entry_id: entry_id.to_owned(),
-                                attempt_id,
-                                stream: Some(stream_id),
-                                result: HandoffResult::FailedBeforeWire {
-                                    reason: "non-TWS payload returned for TWS stream".to_owned(),
-                                },
-                                at: clock(),
-                            });
-                        }
-                        Ok(None) => {}
+                Ok(StreamCommand::SendAuthorized { witness }) => {
+                    let attempt_id = witness.attempt_id();
+                    let batch = match projector.encode_intent_batch_at(witness.intent(), clock()) {
+                        Ok(items) if !items.is_empty() => items,
+                        Ok(_) => continue,
                         Err(reason) => {
                             let _ = events.send(StreamEvent::Handoff {
                                 entry_id: entry_id.to_owned(),
@@ -1125,7 +1347,109 @@ pub fn run_tws_stream(
                                 result: HandoffResult::FailedBeforeWire { reason },
                                 at: clock(),
                             });
+                            continue;
                         }
+                    };
+                    let tokens = witness.split_for_batch(batch.len());
+                    let mut last_ok: Option<(Seq, Stamp)> = None;
+                    let mut any_sent = false;
+                    for (token, (encoded, corr_id)) in tokens.into_iter().zip(batch) {
+                        let payload = match encoded {
+                            OutboundPayload::TwsUnit(p) => p,
+                            OutboundPayload::WsText(_)
+                            | OutboundPayload::WsBinary(_)
+                            | OutboundPayload::WsRedactedText { .. } => {
+                                let _ = events.send(StreamEvent::Handoff {
+                                    entry_id: entry_id.to_owned(),
+                                    attempt_id,
+                                    stream: Some(stream_id),
+                                    result: if any_sent {
+                                        HandoffResult::IndeterminateTransport {
+                                            reason: "non-TWS payload mid-batch on TWS stream"
+                                                .to_owned(),
+                                        }
+                                    } else {
+                                        HandoffResult::FailedBeforeWire {
+                                            reason: "non-TWS payload returned for TWS stream"
+                                                .to_owned(),
+                                        }
+                                    },
+                                    at: clock(),
+                                });
+                                last_ok = None;
+                                break;
+                            }
+                        };
+                        match conn.send_unit_authorized(WitnessedTwsUnit { token, payload }) {
+                            Ok((sent_seq, at)) => {
+                                any_sent = true;
+                                if let Some(cid) = corr_id {
+                                    pending_tws_requests.insert(cid, attempt_id);
+                                }
+                                last_ok = Some((sent_seq, at));
+                            }
+                            Err(tws::SendError::BeforeWire(tws::Error::Tape(shut)))
+                            | Err(tws::SendError::AfterWrite {
+                                cause: tws::Error::Tape(shut),
+                                ..
+                            }) => {
+                                let _ = events.send(StreamEvent::TapeShut { entry_id, shut });
+                                return;
+                            }
+                            Err(tws::SendError::BeforeWire(err)) => {
+                                let reason = err.to_string();
+                                let _ = events.send(StreamEvent::Handoff {
+                                    entry_id: entry_id.to_owned(),
+                                    attempt_id,
+                                    stream: Some(stream_id),
+                                    result: if any_sent {
+                                        HandoffResult::IndeterminateTransport { reason }
+                                    } else {
+                                        HandoffResult::FailedBeforeWire { reason }
+                                    },
+                                    at: clock(),
+                                });
+                                last_ok = None;
+                                break;
+                            }
+                            Err(tws::SendError::AfterWrite { cause, .. }) => {
+                                let reason = cause.to_string();
+                                let _ = events.send(StreamEvent::Handoff {
+                                    entry_id: entry_id.clone(),
+                                    attempt_id,
+                                    stream: Some(stream_id),
+                                    result: HandoffResult::IndeterminateTransport {
+                                        reason: reason.clone(),
+                                    },
+                                    at: clock(),
+                                });
+                                let ended_seq = match conn.close_with_seq() {
+                                    Ok(seq) => seq,
+                                    Err(shut) => {
+                                        let _ =
+                                            events.send(StreamEvent::TapeShut { entry_id, shut });
+                                        return;
+                                    }
+                                };
+                                let _ = events.send(StreamEvent::Ended {
+                                    entry_id,
+                                    stream: Some(stream_id),
+                                    ended_seq,
+                                    why: reason,
+                                    at: clock(),
+                                });
+                                return;
+                            }
+                        }
+                    }
+                    if let Some((sent_seq, at)) = last_ok {
+                        let _ = events.send(StreamEvent::Handoff {
+                            entry_id: entry_id.clone(),
+                            attempt_id,
+                            stream: Some(stream_id),
+                            result: HandoffResult::AcceptedByTransport { sent_seq },
+                            at,
+                        });
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -1280,27 +1604,30 @@ pub struct Http1ReadOk {
 pub enum Http1ReadErr {
     Tape(Shut),
     ConnectFailed(String),
+    PreWriteRejected(String),
     Indeterminate {
         stream_id: Option<StreamId>,
         reason: String,
     },
 }
 
-/// Perform one authorized HTTP/1.1-over-TLS read (`PagedRead` or `Document`) and report handoff
-/// and outcome events back to the supervisor.
+/// Perform one authorized HTTP/1.1-over-TLS read (`PagedRead` or `Document`) consuming its linear
+/// [`SyncedActWitness`] at the pre-write `gate_at` boundary.
 #[allow(clippy::too_many_arguments)]
 pub fn run_http1_read(
     entry: &PlanEntry,
-    attempt_id: u64,
+    witness: SyncedActWitness,
     host_header: &str,
-    req: &http1::Request,
+    request_target: &str,
     trust: &TrustStore,
     connect_timeout: Duration,
     io_timeout: Duration,
     max_body_bytes: usize,
+    framing_limits: http1::FramingLimits,
     receipt: &Receipt,
     clock: Clock,
 ) -> Result<Http1ReadOk, Http1ReadErr> {
+    let attempt_id = witness.attempt_id();
     let mut conn = match http1::Connection::connect(
         receipt,
         &entry.origin,
@@ -1318,17 +1645,27 @@ pub fn run_http1_read(
         Err(http1::Error::Tape(shut)) => return Err(Http1ReadErr::Tape(shut)),
         Err(err) => return Err(Http1ReadErr::ConnectFailed(err.to_string())),
     };
+    conn.set_limits(framing_limits);
     let stream_id = conn.stream_id();
-    match conn.exchange(req, max_body_bytes) {
+    match conn.exchange_authorized(
+        WitnessedHttpRequest {
+            witness,
+            entry: entry.clone(),
+            host_header: host_header.to_owned(),
+            request_target: request_target.to_owned(),
+        },
+        max_body_bytes,
+        http1::ContentDecodePolicy::BuiltInOrRaw,
+    ) {
         Ok(resp) => {
-            let Some(sent_seq) = conn.last_sent_seq() else {
+            let Some(sent_seq) = resp.sent_seq else {
                 let _ = conn.close();
                 return Err(Http1ReadErr::Indeterminate {
                     stream_id,
                     reason: format!("attempt {attempt_id} missing sent_seq after http exchange"),
                 });
             };
-            let Some(ack_seq) = conn.last_received_seq() else {
+            let Some(ack_seq) = resp.received_seq else {
                 let _ = conn.close();
                 return Err(Http1ReadErr::Indeterminate {
                     stream_id,
@@ -1338,10 +1675,6 @@ pub fn run_http1_read(
                 });
             };
             let _ = conn.close();
-            // RFC 9112 §6.3: the request itself was completely sent (`AcceptedByTransport`),
-            // while `ConnectionClose` carries no origin completeness guarantee for the response
-            // body — so only explicitly framed responses discharge the attempt and permit body
-            // projection or cursor derivation.
             let handoff = HandoffResult::AcceptedByTransport { sent_seq };
             let outcome = match &resp.body_end {
                 http1::BodyEnd::StatedLength(_)
@@ -1360,6 +1693,10 @@ pub fn run_http1_read(
             let _ = conn.close();
             Err(Http1ReadErr::Tape(shut))
         }
+        Err(http1::Error::PreWriteRejected(reason)) => {
+            let _ = conn.close();
+            Err(Http1ReadErr::PreWriteRejected(reason))
+        }
         Err(err) => {
             let _ = conn.close();
             Err(Http1ReadErr::Indeterminate {
@@ -1370,13 +1707,103 @@ pub fn run_http1_read(
     }
 }
 
+/// Perform one authorized HTTP/1.1-over-TLS read reusing a persistent [`http1::KeepAlivePool`]
+/// across paged REST sweeps: applies `entry.silence_timeout_ms` to the checked-out warm socket,
+/// probes liveness before consuming the linear [`SyncedActWitness`], and signs at exact `gate_at`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_http1_read_pooled(
+    pool: &http1::KeepAlivePool,
+    entry: &PlanEntry,
+    witness: SyncedActWitness,
+    host_header: &str,
+    request_target: &str,
+    max_body_bytes: usize,
+    receipt: &Receipt,
+    clock: Clock,
+) -> Result<Http1ReadOk, Http1ReadErr> {
+    let attempt_id = witness.attempt_id();
+    let key = http1::PoolKey {
+        connect_addr: entry.connect_addr.clone(),
+        server_name: entry.server_name.clone(),
+        origin: entry.origin.clone(),
+        channel: entry.channel.clone(),
+    };
+    let io_timeout = Some(Duration::from_millis(entry.silence_timeout_ms));
+    match pool.exchange_authorized_with_timeout(
+        &key,
+        host_header,
+        &entry.endpoint,
+        receipt,
+        clock,
+        WitnessedHttpRequest {
+            witness,
+            entry: entry.clone(),
+            host_header: host_header.to_owned(),
+            request_target: request_target.to_owned(),
+        },
+        io_timeout,
+        max_body_bytes,
+        http1::ContentDecodePolicy::BuiltInOrRaw,
+    ) {
+        Ok(resp) => {
+            let stream_id = resp.stream_id;
+            let Some(sent_seq) = resp.sent_seq else {
+                return Err(Http1ReadErr::Indeterminate {
+                    stream_id,
+                    reason: format!("attempt {attempt_id} missing sent_seq after pooled http"),
+                });
+            };
+            let Some(ack_seq) = resp.received_seq else {
+                return Err(Http1ReadErr::Indeterminate {
+                    stream_id,
+                    reason: format!("attempt {attempt_id} missing ack_seq after pooled http"),
+                });
+            };
+            let handoff = HandoffResult::AcceptedByTransport { sent_seq };
+            let outcome = match &resp.body_end {
+                http1::BodyEnd::StatedLength(_)
+                | http1::BodyEnd::FinalChunk { .. }
+                | http1::BodyEnd::NoBody => OutcomeKind::SettledByOrigin { ack_seq },
+                http1::BodyEnd::ConnectionClose { .. } => OutcomeKind::StillOpen,
+            };
+            Ok(Http1ReadOk {
+                stream_id,
+                handoff,
+                outcome,
+                response: resp,
+            })
+        }
+        Err(http1::Error::Tape(shut)) => Err(Http1ReadErr::Tape(shut)),
+        Err(http1::Error::Connect(reason)) => Err(Http1ReadErr::ConnectFailed(reason)),
+        Err(http1::Error::PreWriteRejected(reason)) => Err(Http1ReadErr::PreWriteRejected(reason)),
+        Err(http1::Error::AfterWrite {
+            stream_id, cause, ..
+        }) => Err(Http1ReadErr::Indeterminate {
+            stream_id: Some(stream_id),
+            reason: format!("attempt {attempt_id} pooled http after write: {cause}"),
+        }),
+        Err(err) => Err(Http1ReadErr::Indeterminate {
+            stream_id: None,
+            reason: format!("attempt {attempt_id} pooled http exchange failed: {err}"),
+        }),
+    }
+}
+
 /// Perform one authorized anonymous FTP (RFC 959) passive binary document fetch.
+///
+/// When `remote_path` ends with `'/'`, lists the directory via passive `NLST`, delegates target
+/// filename selection strictly to `projector.select_directory_entry` (zero origin logic here),
+/// and retrieves that binary file on the same authenticated FTP session.
+#[allow(clippy::too_many_arguments)]
 pub fn run_ftp_read(
     entry: &PlanEntry,
+    projector: &dyn FrameProjector,
     remote_path: &str,
     connect_timeout: Duration,
     io_timeout: Duration,
     max_file_bytes: usize,
+    max_listing_bytes: usize,
+    max_control_line_bytes: usize,
     receipt: &Receipt,
     clock: Clock,
 ) -> Result<ftp::RetrievedFile, ftp::Error> {
@@ -1392,7 +1819,24 @@ pub fn run_ftp_read(
         Some(io_timeout),
         clock,
     )?;
-    let retrieved = session.retrieve_binary(remote_path, connect_timeout, max_file_bytes)?;
+    session.set_max_control_line_bytes(max_control_line_bytes);
+    let target_path = if remote_path.ends_with('/') {
+        let listing = session.list_directory(remote_path, connect_timeout, max_listing_bytes)?;
+        let chosen = projector
+            .select_directory_entry(&listing.raw_bytes)
+            .map_err(|err| ftp::Error::Protocol(format!("select directory entry: {err}")))?
+            .ok_or_else(|| {
+                ftp::Error::Protocol(format!("FTP directory {remote_path:?} returned 0 entries"))
+            })?;
+        if chosen.starts_with('/') {
+            chosen
+        } else {
+            format!("{remote_path}{chosen}")
+        }
+    } else {
+        remote_path.to_owned()
+    };
+    let retrieved = session.retrieve_binary(&target_path, connect_timeout, max_file_bytes)?;
     let _ = session.quit();
     Ok(retrieved)
 }
@@ -1413,4 +1857,726 @@ pub fn run_ntp_read(
         timeout,
         clock,
     )
+}
+
+// --- Stateless Acquisition Effect Protocol Worker Pool (LCF Wave 2 Seam) -------------------------
+
+/// Stateless, linearly witnessed acquisition effect issued exclusively after
+/// [`crate::capture::supervisor::Supervisor::issue_act`] commits `capture/act` and calls
+/// `receipt.sync()`. Cannot be forged without a [`SyncedActWitness`].
+#[derive(Debug)]
+pub enum AcquisitionEffect {
+    OpenStream {
+        entry: PlanEntry,
+        witness: SyncedActWitness,
+    },
+    SendOnStream {
+        entry_id: String,
+        witness: SyncedActWitness,
+    },
+    PagedRead {
+        entry: PlanEntry,
+        witness: SyncedActWitness,
+        cursor: Option<String>,
+    },
+    FetchDocument {
+        entry: PlanEntry,
+        witness: SyncedActWitness,
+    },
+    NtpPoll {
+        entry: PlanEntry,
+        witness: SyncedActWitness,
+    },
+    CloseStream {
+        entry_id: String,
+        witness: Option<SyncedActWitness>,
+        reason: String,
+    },
+}
+
+struct LiveStreamWorker {
+    tx: Sender<StreamCommand>,
+    wake: wire::poll::WakeHandle,
+    join: Option<JoinHandle<()>>,
+}
+
+/// Stateless pool of protocol workers executing [`AcquisitionEffect`]s across WebSocket, TWS,
+/// keep-alive HTTP/1.1, passive FTP, and NTPv4 onto one shared [`Receipt`].
+///
+/// Owns ZERO policy or supervisor state; every transport bound comes from [`TransportConfig`]
+/// and every outbound effect consumes an unforgeable [`SyncedActWitness`].
+pub struct ProtocolWorkerPool {
+    trust: TrustStore,
+    clock: Clock,
+    transport_config: TransportConfig,
+    http_pool: Arc<http1::KeepAlivePool>,
+    projector_factory: ProjectorFactoryFn,
+    ev_tx: Sender<StreamEvent>,
+    live_streams: BTreeMap<String, LiveStreamWorker>,
+    oneshot_workers: Vec<JoinHandle<()>>,
+}
+
+impl ProtocolWorkerPool {
+    pub fn new(
+        trust: TrustStore,
+        clock: Clock,
+        transport_config: TransportConfig,
+        projector_factory: ProjectorFactoryFn,
+        ev_tx: Sender<StreamEvent>,
+    ) -> Self {
+        let framing = http1::FramingLimits {
+            max_head_bytes: transport_config.max_http_head_bytes,
+            max_chunk_line_bytes: transport_config.max_http_chunk_line_bytes,
+        };
+        let http_pool = Arc::new(
+            http1::KeepAlivePool::new(
+                trust.clone(),
+                Duration::from_millis(transport_config.connect_timeout_ms),
+                None,
+                Duration::from_secs(transport_config.http_pool_idle_secs),
+                transport_config.http_pool_max_idle_per_key,
+            )
+            .with_limits(framing),
+        );
+        Self {
+            trust,
+            clock,
+            transport_config,
+            http_pool,
+            projector_factory,
+            ev_tx,
+            live_streams: BTreeMap::new(),
+            oneshot_workers: Vec::new(),
+        }
+    }
+
+    pub fn live_stream_count(&self) -> usize {
+        self.live_streams.len()
+    }
+
+    pub fn active_oneshot_count(&self) -> usize {
+        self.oneshot_workers.len()
+    }
+
+    /// Reap all finished one-shot worker threads so long-running sessions never accumulate handles.
+    pub fn reap_finished_workers(&mut self) -> usize {
+        let mut remaining = Vec::with_capacity(self.oneshot_workers.len());
+        let mut reaped = 0usize;
+        for worker in self.oneshot_workers.drain(..) {
+            if worker.is_finished() {
+                let _ = worker.join();
+                reaped += 1;
+            } else {
+                remaining.push(worker);
+            }
+        }
+        self.oneshot_workers = remaining;
+        reaped
+    }
+
+    /// Remove and join a stream handle whose worker thread has already emitted `StreamEvent::Ended`
+    /// or `ConnectFailed`.
+    pub fn remove_ended_stream(&mut self, entry_id: &str) {
+        if let Some(mut handle) = self.live_streams.remove(entry_id) {
+            if let Some(j) = handle.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    /// Execute one stateless, linearly witnessed [`AcquisitionEffect`] against `receipt`.
+    pub fn dispatch(&mut self, effect: AcquisitionEffect, receipt: &Receipt) {
+        self.reap_finished_workers();
+        let connect_timeout = Duration::from_millis(self.transport_config.connect_timeout_ms);
+        match effect {
+            AcquisitionEffect::OpenStream { entry, witness } => {
+                let attempt_id = witness.attempt_id();
+                let entry_id = entry.id.clone();
+                let Ok((poll, wake)) = wire::poll::WakeablePoll::new() else {
+                    return;
+                };
+                let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+                let receipt_c = receipt.clone();
+                let clock_c = self.clock.clone();
+                let ev_c = self.ev_tx.clone();
+                let projector = match (self.projector_factory)(&entry) {
+                    Ok(p) => p,
+                    Err(reason) => {
+                        let _ = self.ev_tx.send(StreamEvent::Handoff {
+                            entry_id,
+                            attempt_id,
+                            stream: None,
+                            result: HandoffResult::FailedBeforeWire { reason },
+                            at: (self.clock)(),
+                        });
+                        return;
+                    }
+                };
+                let join = match entry.transport {
+                    TransportKind::WebSocketTls => {
+                        let (host_header, target_path) =
+                            crate::capture::split_endpoint_host_and_target(&entry);
+                        let extra_headers = match crate::capture::sign_headers_for_entry(
+                            &entry,
+                            "GET",
+                            &host_header,
+                            &target_path,
+                            (self.clock)().wall_ns,
+                        ) {
+                            Ok(h) => h,
+                            Err(reason) => {
+                                let _ = self.ev_tx.send(StreamEvent::Handoff {
+                                    entry_id,
+                                    attempt_id,
+                                    stream: None,
+                                    result: HandoffResult::FailedBeforeWire { reason },
+                                    at: (self.clock)(),
+                                });
+                                return;
+                            }
+                        };
+                        let cfg = WsStreamConfig {
+                            entry,
+                            open_attempt_id: attempt_id,
+                            host_header,
+                            target_path,
+                            extra_headers,
+                            trust: self.trust.clone(),
+                            connect_timeout,
+                            max_message_bytes: self.transport_config.max_ws_message_bytes,
+                            max_upgrade_head_bytes: self.transport_config.max_ws_upgrade_head_bytes,
+                            flush_passed_over_every: self.transport_config.flush_passed_over_every,
+                        };
+                        thread::Builder::new()
+                            .name(format!("ws-{entry_id}"))
+                            .spawn(move || {
+                                run_ws_stream(
+                                    cfg, receipt_c, clock_c, poll, cmd_rx, ev_c, projector,
+                                );
+                            })
+                    }
+                    TransportKind::TwsTcp => {
+                        let version_range = match entry.grammar_param_str("version_range") {
+                            Ok(Some(vr)) => vr.to_owned(),
+                            Ok(None) => {
+                                let _ = self.ev_tx.send(StreamEvent::Handoff {
+                                    entry_id,
+                                    attempt_id,
+                                    stream: None,
+                                    result: HandoffResult::FailedBeforeWire {
+                                        reason:
+                                            "TwsTcp entry requires grammar_params.version_range"
+                                                .to_owned(),
+                                    },
+                                    at: (self.clock)(),
+                                });
+                                return;
+                            }
+                            Err(reason) => {
+                                let _ = self.ev_tx.send(StreamEvent::Handoff {
+                                    entry_id,
+                                    attempt_id,
+                                    stream: None,
+                                    result: HandoffResult::FailedBeforeWire { reason },
+                                    at: (self.clock)(),
+                                });
+                                return;
+                            }
+                        };
+                        let cfg = TwsStreamConfig {
+                            entry,
+                            open_attempt_id: attempt_id,
+                            version_range,
+                            connect_timeout,
+                            max_unit_bytes: self.transport_config.max_tws_unit_bytes,
+                        };
+                        thread::Builder::new()
+                            .name(format!("tws-{entry_id}"))
+                            .spawn(move || {
+                                run_tws_stream(
+                                    cfg, receipt_c, clock_c, poll, cmd_rx, ev_c, projector,
+                                );
+                            })
+                    }
+                    TransportKind::Http1Tls | TransportKind::FtpPassive | TransportKind::NtpUdp => {
+                        return
+                    }
+                };
+                if let Ok(join) = join {
+                    self.live_streams.insert(
+                        entry_id,
+                        LiveStreamWorker {
+                            tx: cmd_tx,
+                            wake,
+                            join: Some(join),
+                        },
+                    );
+                }
+            }
+            AcquisitionEffect::SendOnStream { entry_id, witness } => {
+                let attempt_id = witness.attempt_id();
+                if let Some(handle) = self.live_streams.get(&entry_id) {
+                    let _ = handle.tx.send(StreamCommand::SendAuthorized { witness });
+                    let _ = handle.wake.wake();
+                } else {
+                    let _ = self.ev_tx.send(StreamEvent::Handoff {
+                        entry_id: entry_id.clone(),
+                        attempt_id,
+                        stream: None,
+                        result: HandoffResult::FailedBeforeWire {
+                            reason: format!("no live stream handle open for entry {entry_id:?}"),
+                        },
+                        at: (self.clock)(),
+                    });
+                }
+            }
+            AcquisitionEffect::NtpPoll { entry, witness } => {
+                let attempt_id = witness.attempt_id();
+                let entry_id_owned = entry.id.clone();
+                let receipt_c = receipt.clone();
+                let clock_c = self.clock.clone();
+                let ev_c = self.ev_tx.clone();
+                if let Ok(worker) = thread::Builder::new()
+                    .name(format!("ntp-{entry_id_owned}"))
+                    .spawn(move || {
+                        let gate_at = clock_c();
+                        if !matches!(witness.intent(), ActIntent::NtpSync { .. }) {
+                            let _ = ev_c.send(StreamEvent::Handoff {
+                                entry_id: entry_id_owned,
+                                attempt_id,
+                                stream: None,
+                                result: HandoffResult::FailedBeforeWire {
+                                    reason: format!(
+                                        "attempt {attempt_id} refused at NTP pre-write gate: non-NtpSync intent"
+                                    ),
+                                },
+                                at: gate_at,
+                            });
+                            return;
+                        }
+                        if let Err(reason) = witness.verify_read_only_at(gate_at, "NTP") {
+                            let _ = ev_c.send(StreamEvent::Handoff {
+                                entry_id: entry_id_owned,
+                                attempt_id,
+                                stream: None,
+                                result: HandoffResult::FailedBeforeWire { reason },
+                                at: gate_at,
+                            });
+                            return;
+                        }
+                        let timeout = Duration::from_millis(entry.silence_timeout_ms);
+                        let res = run_ntp_read(&entry, timeout, &receipt_c, clock_c.clone());
+                        let at = clock_c();
+                        match res {
+                            Ok(reading) => {
+                                let _ = ev_c.send(StreamEvent::Handoff {
+                                    entry_id: entry_id_owned.clone(),
+                                    attempt_id,
+                                    stream: Some(reading.stream_id),
+                                    result: HandoffResult::AcceptedByTransport {
+                                        sent_seq: reading.sent_seq,
+                                    },
+                                    at,
+                                });
+                                let _ = ev_c.send(StreamEvent::Outcome {
+                                    entry_id: entry_id_owned,
+                                    attempt_id,
+                                    stream: Some(reading.stream_id),
+                                    outcome: OutcomeKind::SettledByOrigin {
+                                        ack_seq: reading.reply_seq,
+                                    },
+                                    at,
+                                });
+                            }
+                            Err(wire::ntp::Error::Tape(shut)) => {
+                                let _ = ev_c.send(StreamEvent::TapeShut {
+                                    entry_id: entry_id_owned,
+                                    shut,
+                                });
+                            }
+                            Err(wire::ntp::Error::AfterSend {
+                                stream_id,
+                                sent_seq,
+                                timed_out,
+                                reason: _,
+                            }) => {
+                                let _ = ev_c.send(StreamEvent::Handoff {
+                                    entry_id: entry_id_owned.clone(),
+                                    attempt_id,
+                                    stream: Some(stream_id),
+                                    result: HandoffResult::AcceptedByTransport { sent_seq },
+                                    at,
+                                });
+                                if timed_out {
+                                    let _ = ev_c.send(StreamEvent::Outcome {
+                                        entry_id: entry_id_owned,
+                                        attempt_id,
+                                        stream: Some(stream_id),
+                                        outcome: OutcomeKind::TimedOut {
+                                            after_ms: entry.silence_timeout_ms,
+                                        },
+                                        at,
+                                    });
+                                }
+                            }
+                            Err(err) => {
+                                let _ = ev_c.send(StreamEvent::Outcome {
+                                    entry_id: entry_id_owned,
+                                    attempt_id,
+                                    stream: None,
+                                    outcome: OutcomeKind::ConnectFailed(err.to_string()),
+                                    at,
+                                });
+                            }
+                        }
+                    })
+                {
+                    self.oneshot_workers.push(worker);
+                }
+            }
+            AcquisitionEffect::PagedRead {
+                entry,
+                witness,
+                cursor,
+            } => {
+                self.spawn_http_or_ftp(entry, witness, true, cursor, receipt);
+            }
+            AcquisitionEffect::FetchDocument { entry, witness } => {
+                self.spawn_http_or_ftp(entry, witness, false, None, receipt);
+            }
+            AcquisitionEffect::CloseStream {
+                entry_id,
+                witness,
+                reason,
+            } => {
+                let attempt_id = witness.as_ref().map(SyncedActWitness::attempt_id);
+                if let Some(handle) = self.live_streams.get(&entry_id) {
+                    let _ = handle.tx.send(StreamCommand::Stop { attempt_id, reason });
+                    let _ = handle.wake.wake();
+                }
+            }
+        }
+    }
+
+    fn spawn_http_or_ftp(
+        &mut self,
+        entry: PlanEntry,
+        witness: SyncedActWitness,
+        is_paged: bool,
+        cursor_override: Option<String>,
+        receipt: &Receipt,
+    ) {
+        let attempt_id = witness.attempt_id();
+        let entry_id_owned = entry.id.clone();
+        let receipt_c = receipt.clone();
+        let clock_c = self.clock.clone();
+        let ev_c = self.ev_tx.clone();
+        let http_pool_c = self.http_pool.clone();
+        let tc = self.transport_config.clone();
+        let mut projector = match (self.projector_factory)(&entry) {
+            Ok(p) => p,
+            Err(reason) => {
+                let _ = self.ev_tx.send(StreamEvent::Handoff {
+                    entry_id: entry_id_owned,
+                    attempt_id,
+                    stream: None,
+                    result: HandoffResult::FailedBeforeWire { reason },
+                    at: (self.clock)(),
+                });
+                return;
+            }
+        };
+
+        match entry.transport {
+            TransportKind::Http1Tls => {
+                let (default_host, default_target) =
+                    crate::capture::split_endpoint_host_and_target(&entry);
+                let (host_header, request_target) = match cursor_override {
+                    Some(ref cur) => {
+                        if cur.starts_with("https://") || cur.starts_with("wss://") {
+                            crate::capture::split_url_host_and_target(cur, &entry.server_name)
+                        } else {
+                            (default_host, cur.clone())
+                        }
+                    }
+                    None => (default_host, default_target),
+                };
+                if let Ok(worker) = thread::Builder::new()
+                    .name(format!("http-{entry_id_owned}-{attempt_id}"))
+                    .spawn(move || {
+                        match run_http1_read_pooled(
+                            &http_pool_c,
+                            &entry,
+                            witness,
+                            &host_header,
+                            &request_target,
+                            tc.max_http_body_bytes,
+                            &receipt_c,
+                            clock_c.clone(),
+                        ) {
+                            Ok(ok) => {
+                                let at = clock_c();
+                                let _ = ev_c.send(StreamEvent::Handoff {
+                                    entry_id: entry_id_owned.clone(),
+                                    attempt_id,
+                                    stream: ok.stream_id,
+                                    result: ok.handoff,
+                                    at,
+                                });
+                                let settled_source = match (ok.stream_id, &ok.outcome) {
+                                    (Some(sid), OutcomeKind::SettledByOrigin { ack_seq }) => {
+                                        Some((sid, *ack_seq))
+                                    }
+                                    _ => None,
+                                };
+                                let mut next_cursor: Option<String> = None;
+                                if let Some((stream_id, source_seq)) = settled_source {
+                                    let proj = projector.project_http_response(
+                                        ok.response.status,
+                                        &request_target,
+                                        &ok.response.body,
+                                    );
+                                    if !proj.graph_deltas.is_empty() {
+                                        let _ = ev_c.send(StreamEvent::GraphDeltas {
+                                            entry_id: entry_id_owned.clone(),
+                                            stream_id,
+                                            source_seq,
+                                            deltas: proj.graph_deltas,
+                                            at,
+                                        });
+                                    }
+                                    if is_paged {
+                                        next_cursor = proj.next_cursor;
+                                    }
+                                }
+                                let _ = ev_c.send(StreamEvent::Outcome {
+                                    entry_id: entry_id_owned.clone(),
+                                    attempt_id,
+                                    stream: ok.stream_id,
+                                    outcome: ok.outcome,
+                                    at,
+                                });
+                                if let (Some((stream_id, source_seq)), Some(next_target)) =
+                                    (settled_source, next_cursor)
+                                {
+                                    let _ = ev_c.send(StreamEvent::PageCursor {
+                                        entry_id: entry_id_owned,
+                                        stream_id,
+                                        source_seq,
+                                        next_target,
+                                        at: clock_c(),
+                                    });
+                                }
+                            }
+                            Err(Http1ReadErr::Tape(shut)) => {
+                                let _ = ev_c.send(StreamEvent::TapeShut {
+                                    entry_id: entry_id_owned,
+                                    shut,
+                                });
+                            }
+                            Err(Http1ReadErr::ConnectFailed(reason)) => {
+                                let _ = ev_c.send(StreamEvent::Outcome {
+                                    entry_id: entry_id_owned,
+                                    attempt_id,
+                                    stream: None,
+                                    outcome: OutcomeKind::ConnectFailed(reason),
+                                    at: clock_c(),
+                                });
+                            }
+                            Err(Http1ReadErr::PreWriteRejected(reason)) => {
+                                let _ = ev_c.send(StreamEvent::Handoff {
+                                    entry_id: entry_id_owned,
+                                    attempt_id,
+                                    stream: None,
+                                    result: HandoffResult::FailedBeforeWire { reason },
+                                    at: clock_c(),
+                                });
+                            }
+                            Err(Http1ReadErr::Indeterminate { stream_id, reason }) => {
+                                let _ = ev_c.send(StreamEvent::Handoff {
+                                    entry_id: entry_id_owned,
+                                    attempt_id,
+                                    stream: stream_id,
+                                    result: HandoffResult::IndeterminateTransport { reason },
+                                    at: clock_c(),
+                                });
+                            }
+                        }
+                    })
+                {
+                    self.oneshot_workers.push(worker);
+                }
+            }
+            TransportKind::FtpPassive => {
+                let remote_path = crate::capture::ftp_remote_path(&entry);
+                let connect_timeout = Duration::from_millis(tc.connect_timeout_ms);
+                let io_timeout = Duration::from_millis(entry.silence_timeout_ms);
+                if let Ok(worker) = thread::Builder::new()
+                    .name(format!("ftp-{entry_id_owned}"))
+                    .spawn(move || {
+                        let gate_at = clock_c();
+                        if !matches!(witness.intent(), ActIntent::FetchDocument { .. }) {
+                            let _ = ev_c.send(StreamEvent::Handoff {
+                                entry_id: entry_id_owned,
+                                attempt_id,
+                                stream: None,
+                                result: HandoffResult::FailedBeforeWire {
+                                    reason: format!(
+                                        "attempt {attempt_id} refused at FTP pre-write gate: non-FetchDocument intent"
+                                    ),
+                                },
+                                at: gate_at,
+                            });
+                            return;
+                        }
+                        if let Err(reason) = witness.verify_read_only_at(gate_at, "FTP") {
+                            let _ = ev_c.send(StreamEvent::Handoff {
+                                entry_id: entry_id_owned,
+                                attempt_id,
+                                stream: None,
+                                result: HandoffResult::FailedBeforeWire { reason },
+                                at: gate_at,
+                            });
+                            return;
+                        }
+                        match run_ftp_read(
+                            &entry,
+                            &*projector,
+                            &remote_path,
+                            connect_timeout,
+                            io_timeout,
+                            tc.max_ftp_file_bytes,
+                            tc.max_ftp_listing_bytes,
+                            tc.max_ftp_control_line_bytes,
+                            &receipt_c,
+                            clock_c.clone(),
+                        ) {
+                            Ok(file) => {
+                                let at = clock_c();
+                                match file.end {
+                                    wire::ftp::TransferEnd::CompletedWith226 { .. } => {
+                                        let _ = ev_c.send(StreamEvent::SentOnStream {
+                                            entry_id: entry_id_owned.clone(),
+                                            stream_id: file.control_stream_id,
+                                            sent_seq: file.retr_sent_seq,
+                                        });
+                                        let _ = ev_c.send(StreamEvent::Handoff {
+                                            entry_id: entry_id_owned.clone(),
+                                            attempt_id,
+                                            stream: Some(file.data_stream_id),
+                                            result: HandoffResult::AcceptedByTransport {
+                                                sent_seq: file.retr_sent_seq,
+                                            },
+                                            at,
+                                        });
+                                        let proj = projector.project_bytes(&file.bytes);
+                                        if !proj.graph_deltas.is_empty() {
+                                            let _ = ev_c.send(StreamEvent::GraphDeltas {
+                                                entry_id: entry_id_owned.clone(),
+                                                stream_id: file.data_stream_id,
+                                                source_seq: file.transfer_end_seq,
+                                                deltas: proj.graph_deltas,
+                                                at,
+                                            });
+                                        }
+                                        let _ = ev_c.send(StreamEvent::Outcome {
+                                            entry_id: entry_id_owned,
+                                            attempt_id,
+                                            stream: Some(file.data_stream_id),
+                                            outcome: OutcomeKind::SettledByOrigin {
+                                                ack_seq: file.transfer_end_seq,
+                                            },
+                                            at,
+                                        });
+                                    }
+                                    wire::ftp::TransferEnd::EofWithoutPositiveCompletion {
+                                        total_bytes,
+                                        reply_code,
+                                    } => {
+                                        let _ = ev_c.send(StreamEvent::Handoff {
+                                            entry_id: entry_id_owned,
+                                            attempt_id,
+                                            stream: Some(file.data_stream_id),
+                                            result: HandoffResult::IndeterminateTransport {
+                                                reason: format!(
+                                                    "ftp transfer ended without positive completion (reply {reply_code}, {total_bytes} bytes)"
+                                                ),
+                                            },
+                                            at,
+                                        });
+                                    }
+                                    wire::ftp::TransferEnd::Interrupted {
+                                        total_bytes,
+                                        reason,
+                                    } => {
+                                        let _ = ev_c.send(StreamEvent::Handoff {
+                                            entry_id: entry_id_owned,
+                                            attempt_id,
+                                            stream: Some(file.data_stream_id),
+                                            result: HandoffResult::Partial {
+                                                bytes_written: total_bytes,
+                                                reason: format!(
+                                                    "ftp transfer interrupted after {total_bytes} bytes: {reason}"
+                                                ),
+                                            },
+                                            at,
+                                        });
+                                    }
+                                }
+                            }
+                            Err(wire::ftp::Error::Tape(shut)) => {
+                                let _ = ev_c.send(StreamEvent::TapeShut {
+                                    entry_id: entry_id_owned,
+                                    shut,
+                                });
+                            }
+                            Err(wire::ftp::Error::Connect(reason)) => {
+                                let _ = ev_c.send(StreamEvent::Outcome {
+                                    entry_id: entry_id_owned,
+                                    attempt_id,
+                                    stream: None,
+                                    outcome: OutcomeKind::ConnectFailed(reason),
+                                    at: clock_c(),
+                                });
+                            }
+                            Err(err) => {
+                                let _ = ev_c.send(StreamEvent::Handoff {
+                                    entry_id: entry_id_owned,
+                                    attempt_id,
+                                    stream: None,
+                                    result: HandoffResult::IndeterminateTransport {
+                                        reason: err.to_string(),
+                                    },
+                                    at: clock_c(),
+                                });
+                            }
+                        }
+                    })
+                {
+                    self.oneshot_workers.push(worker);
+                }
+            }
+            TransportKind::WebSocketTls | TransportKind::TwsTcp | TransportKind::NtpUdp => {}
+        }
+    }
+
+    /// Wake every live stream thread to close cleanly (`Why::Desk`), close pooled HTTP sockets,
+    /// and join all stream and one-shot worker threads.
+    pub fn stop_all(&mut self, reason: &str) {
+        let streams = std::mem::take(&mut self.live_streams);
+        for (_entry_id, mut handle) in streams {
+            let _ = handle.tx.send(StreamCommand::Stop {
+                attempt_id: None,
+                reason: reason.to_owned(),
+            });
+            let _ = handle.wake.wake();
+            if let Some(j) = handle.join.take() {
+                let _ = j.join();
+            }
+        }
+        for worker in self.oneshot_workers.drain(..) {
+            let _ = worker.join();
+        }
+        self.http_pool.close_all();
+    }
 }
