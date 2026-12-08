@@ -46,18 +46,28 @@
 //! - **a tie**: the venue's key the act goes under, where the venue has one for it. The tape
 //!   makes the tie durable before any of its bytes leave, and the fold judges it at its place:
 //!   it makes the act eligible where the act awaits a tie and the tie's own reading is within
-//!   the deadline, and otherwise spends it. Either way the act is never tied again.
+//!   the deadline, and otherwise spends it. Either way the act is never tied again, and it is
+//!   bound to the run that wrote the tie and to the key (`TiedBy`).
 //! - **an attempt**: the right to send an eligible act, used by entering the write. It names the
 //!   stream the bytes went on, the reading the right was judged at, taken after the custodian's
-//!   last wait (`before`), and what became of the write: whole, with the reading taken after it
-//!   returned, or failed, with why. `before` is the one check of the right: the commitment was
-//!   durable before the right existed, and the right existed before `before` was read, so where
-//!   `before` is within the deadline, so was the commitment.
-//! - **a withhold**: the right used without a write, and why: the reading it was judged at was
-//!   past the deadline; the transport could not enter the write; or the run carries no such act.
+//!   last wait (`before`), and what became of the write: whole, with the reading taken after the
+//!   call returned, or failed, with why. `before` is the one check of the right: the commitment
+//!   was durable before the right existed, and the right existed before `before` was read, so a
+//!   `before` within the deadline bounds the commitment within it. `before` and the reading
+//!   after the call enclose entry, once the call has returned.
+//! - **a withhold**: the right used without a write, and why: the readiness sample was past the
+//!   deadline (which leaves whether the commitment was on time unsettled, unless something else
+//!   evidences it); the transport could not enter the write; or the run carries no such act.
+//!
+//! The right is the tying run's alone: it is made from the tie's durable witness, which is
+//! linear and dies with that run. So the fold takes a use only from the run that wrote the tie. A
+//! use stated by any other run is no evidence of what became of the tying run's write, and
+//! changes nothing.
 //!
 //! An attempted act's effect is open until the venue settles it: its own log under the act's
-//! key, or for a read the reply on the stream. A withheld act's is closed.
+//! key, or for a read the reply on the stream. A withheld act's is closed. Neither reading bounds
+//! how long local entry takes, which this host does not; an origin's own expiry bounds the event
+//! at the origin that its terms govern, and nothing local.
 //!
 //! ## Where this differs from the Lean
 //!
@@ -245,11 +255,21 @@ pub enum Standing {
     Withheld,
 }
 
-/// An act as the desk's log keeps it: what it is, its deadline, and where it stands.
+/// What a tie binds an act to: the run that wrote the tie, by the tape's name for it (the place
+/// of the record that began the run), and the venue's key the act goes under, where it has one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TiedBy {
+    pub run: Mag,
+    pub key: Opt<Scoped>,
+}
+
+/// An act as the desk's log keeps it: what it is, its deadline, where it stands, and what its tie
+/// bound it to, where a tie reached it.
 pub struct Instructed {
     act: Intent,
     deadline: Deadline,
     standing: Standing,
+    tied: Opt<TiedBy>,
 }
 
 impl Instructed {
@@ -258,6 +278,7 @@ impl Instructed {
             act,
             deadline,
             standing,
+            tied: Opt::None,
         }
     }
 
@@ -273,18 +294,51 @@ impl Instructed {
         self.standing
     }
 
+    /// The run that tied it and the key it goes under, where a tie reached it.
+    pub fn tied(&self) -> &Opt<TiedBy> {
+        &self.tied
+    }
+
     /// The same act, standing so.
     pub(crate) fn standing_so(self, standing: Standing) -> Instructed {
         let Instructed {
             act,
             deadline,
             standing: _,
+            tied,
         } = self;
         Instructed {
             act,
             deadline,
             standing,
+            tied,
         }
+    }
+
+    /// The same act, standing so, bound by a tie.
+    pub(crate) fn tied_so(self, standing: Standing, tied: TiedBy) -> Instructed {
+        let Instructed {
+            act,
+            deadline,
+            standing: _,
+            tied: _,
+        } = self;
+        Instructed {
+            act,
+            deadline,
+            standing,
+            tied: Opt::Some { value: tied },
+        }
+    }
+
+    /// Whether a run holds the right to send it: it is eligible, and that run tied it.
+    pub(crate) fn right_of(&self, run: &Mag) -> bool {
+        let eligible = self.standing == Standing::Eligible;
+        let by_it = match &self.tied {
+            Opt::Some { value } => value.run == *run,
+            Opt::None => false,
+        };
+        both(eligible, by_it)
     }
 }
 
@@ -320,8 +374,9 @@ pub struct Attempt {
 /// Why the right to send an act was used without a write.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Why {
-    /// The reading the right was judged at, of the clock of the record that carries it, was past
-    /// the deadline.
+    /// The readiness sample, the reading the right was judged at, of the clock of the record that
+    /// carries it, was past the deadline. Whether the commitment itself was on time is not
+    /// settled by this.
     Late { before: Mag },
     /// The transport could not enter the write: its stream had ended, or the connection that was
     /// to carry it failed.
