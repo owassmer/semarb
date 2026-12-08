@@ -23,7 +23,7 @@ use codec::transport::ftp::{
 };
 use codec::transport::{Endpoints, TransferEnd, PART_BYTES};
 use tape::gate::Gate;
-use tape::receipt::{Clock, Receipt, Shut};
+use tape::receipt::{Receipt, Shut};
 use tape::record::{StreamId, Why};
 
 use crate::auth::RedactedCredential;
@@ -170,9 +170,8 @@ impl Session {
         connect_addr: &str,
         login: &Login,
         timeouts: Timeouts,
-        clock: Clock,
     ) -> Result<Self, Error> {
-        let mut recording = Recording::open(receipt, opening, TRANSPORT, clock)?;
+        let mut recording = Recording::open(receipt, opening, TRANSPORT)?;
         let control = match connect_tcp_with_timeout(connect_addr, timeouts.connect) {
             Ok(control) => control,
             Err(error) => {

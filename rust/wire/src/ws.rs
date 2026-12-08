@@ -29,7 +29,7 @@ use codec::transport::ws::{
 use codec::transport::{Endpoints, PeerVerification};
 use rustls::{ClientConnection, StreamOwned};
 use tape::gate::Gate;
-use tape::receipt::{Clock, Receipt, Shut};
+use tape::receipt::{Receipt, Shut};
 use tape::record::{Seq, StreamId, Why};
 
 use crate::auth::Header;
@@ -353,9 +353,8 @@ impl Connection {
         opening: &Opening<'_>,
         peer: &Peer<'_>,
         upgrade: &Upgrade<'_>,
-        clock: Clock,
     ) -> Result<Self, Error> {
-        let mut recording = Recording::open(receipt, opening, TRANSPORT, clock)?;
+        let mut recording = Recording::open(receipt, opening, TRANSPORT)?;
         let mut tls = match connect_tls(peer) {
             Ok(tls) => tls,
             Err(failed) => {

@@ -19,7 +19,7 @@ use codec::transport::ntp::{
 };
 use codec::transport::Endpoints;
 use tape::gate::Gate;
-use tape::receipt::{Clock, Receipt, Shut};
+use tape::receipt::{Receipt, Shut};
 use tape::record::{Seq, StreamId, Why};
 
 use crate::gate::{self, Sent, Unit};
@@ -92,9 +92,8 @@ impl Exchange {
         opening: &Opening<'_>,
         peer_addr: &str,
         timeout: Duration,
-        clock: Clock,
     ) -> Result<Self, Error> {
-        let mut recording = Recording::open(receipt, opening, TRANSPORT, clock)?;
+        let mut recording = Recording::open(receipt, opening, TRANSPORT)?;
         let (sock, endpoints) = match connected(peer_addr, timeout) {
             Ok(made) => made,
             Err(error) => {

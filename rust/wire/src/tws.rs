@@ -23,7 +23,7 @@ use codec::transport::tws::{
 };
 use codec::transport::Endpoints;
 use tape::gate::Gate;
-use tape::receipt::{Clock, Receipt, Shut};
+use tape::receipt::{Receipt, Shut};
 use tape::record::{StreamId, Why};
 
 use crate::backlog::{socket_pending_bytes, Backlog};
@@ -130,12 +130,11 @@ impl Connection {
         connect_addr: &str,
         connect_timeout: Duration,
         start: Start<'_, F>,
-        clock: Clock,
     ) -> Result<Self, Error>
     where
         F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
     {
-        let mut recording = Recording::open(receipt, opening, TRANSPORT, clock)?;
+        let mut recording = Recording::open(receipt, opening, TRANSPORT)?;
         let sock = match connect_tcp_with_timeout(connect_addr, connect_timeout) {
             Ok(sock) => sock,
             Err(error) => {

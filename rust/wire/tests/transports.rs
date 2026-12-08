@@ -38,7 +38,6 @@ use wire::{ftp, http1, ntp, tws, ws, Opening};
 struct TestTape {
     dir: PathBuf,
     tape: Option<Tape>,
-    clock: Clock,
 }
 
 impl TestTape {
@@ -76,20 +75,15 @@ impl TestTape {
             boot: "test-boot".to_owned(),
             binary: Digest::of(b"wire-test"),
         };
-        let (tape, _feeds) = receipt::open(&dir, &settings, run, clock.clone()).unwrap();
+        let (tape, _feeds) = receipt::open(&dir, &settings, run, clock).unwrap();
         Self {
             dir,
             tape: Some(tape),
-            clock,
         }
     }
 
     fn receipt(&self) -> receipt::Receipt {
         self.tape.as_ref().unwrap().receipt()
-    }
-
-    fn clock(&self) -> Clock {
-        self.clock.clone()
     }
 
     fn close_and_read_all(mut self) -> Vec<Record> {
@@ -477,7 +471,6 @@ fn an_http_exchange_is_on_the_tape_as_it_arrived() {
         &peer,
         "localhost",
         Some(secs(5)),
-        tape.clock(),
     )
     .unwrap();
     let stream = connection.stream().unwrap();
@@ -646,7 +639,6 @@ fn an_http_request_leaves_only_under_its_gate() {
             &peer,
             "localhost",
             Some(secs(5)),
-            tape.clock(),
         )
         .unwrap()
     };
@@ -785,7 +777,6 @@ fn a_failed_peer_verification_is_on_the_tape() {
         &peer,
         "localhost",
         Some(secs(5)),
-        tape.clock(),
     );
     assert!(matches!(made, Err(http1::Error::Connect(_))));
     server.join().unwrap();
@@ -904,7 +895,6 @@ fn a_websocket_message_is_on_the_tape_in_parts_and_its_end() {
             headers: &headers,
             subprotocols: &[],
         },
-        tape.clock(),
     )
     .unwrap();
     let stream = connection.stream().unwrap();
@@ -1064,7 +1054,6 @@ fn a_websocket_upgrade_is_held_to_rfc_6455() {
                 headers: &[],
                 subprotocols,
             },
-            tape.clock(),
         )
     };
     match connect(&[]) {
@@ -1151,7 +1140,6 @@ fn a_close_handshake_ends_the_stream_by_the_origin() {
             headers: &[],
             subprotocols: &[],
         },
-        tape.clock(),
     )
     .unwrap();
     let stream = connection.stream().unwrap();
@@ -1243,7 +1231,6 @@ fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
                 }
             },
         },
-        tape.clock(),
     )
     .unwrap();
     let stream = session.stream().unwrap();
@@ -1367,7 +1354,6 @@ fn an_ftp_transfer_is_on_the_tape_with_its_command() {
             connect: secs(5),
             io: Some(secs(5)),
         },
-        tape.clock(),
     )
     .unwrap();
     let stream = session.stream().unwrap();
@@ -1481,7 +1467,6 @@ fn an_ntp_datagram_is_on_the_tape_whole() {
         &opening("ntp/v4"),
         &server_addr,
         secs(5),
-        tape.clock(),
     )
     .unwrap();
     let stream = exchange.stream().unwrap();
