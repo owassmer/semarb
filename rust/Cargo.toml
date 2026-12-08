@@ -5,9 +5,6 @@
 # its tests, and has the edges the gate's table gives it. `capture` is the recorder, a crate
 # and a binary of its own: the one process that holds the keys and the sockets links nothing
 # that decides.
-#
-# `desk` is in the tree and is not a member. It is a member again in the commit where it is
-# the one command over `intake` and the view.
 [workspace]
 resolver = "2"
 members = [
