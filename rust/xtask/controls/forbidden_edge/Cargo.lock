@@ -6,18 +6,12 @@ version = 4
 name = "capture"
 version = "0.0.0"
 dependencies = [
- "dataset",
  "latent",
  "proposer",
- "reading",
 ]
 
 [[package]]
 name = "codec"
-version = "0.0.0"
-
-[[package]]
-name = "dataset"
 version = "0.0.0"
 
 [[package]]
@@ -47,10 +41,6 @@ version = "0.0.0"
 
 [[package]]
 name = "proposer"
-version = "0.0.0"
-
-[[package]]
-name = "reading"
 version = "0.0.0"
 
 [[package]]

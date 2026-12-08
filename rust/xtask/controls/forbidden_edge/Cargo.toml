@@ -1,8 +1,8 @@
 # A workspace the crate-graph audit must refuse (`2026-12-07-lcf-kernel-spec.md`, section 6.6),
 # once for each thing a crate of the table cannot do:
 # - its `tape` depends on its `codec`, by which custody would read a frame's meaning;
-# - its `capture`, the custodian that holds the keys and the sockets, depends on `dataset`,
-#   `latent`, `proposer` and `reading`, by which it would decide or link the learned state;
+# - its `capture`, the custodian that holds the keys and the sockets, depends on `latent` and
+#   `proposer`, by which it would decide or link the learned state;
 # - its `desk`, the decider, depends on `capture` and `wire`, by which it would hold a venue
 #   socket;
 # - its `intake`, the one door into the kernel, depends on `wire`, `proposer` and `latent`, by
@@ -15,11 +15,9 @@ members = [
     "tape",
     "codec",
     "capture",
-    "dataset",
     "exact",
     "latent",
     "proposer",
-    "reading",
     "desk",
     "wire",
     "intake",

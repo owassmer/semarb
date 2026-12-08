@@ -5,7 +5,5 @@ edition = "2021"
 publish = false
 
 [dependencies]
-dataset = { path = "../dataset" }
 latent = { path = "../latent" }
 proposer = { path = "../proposer" }
-reading = { path = "../reading" }

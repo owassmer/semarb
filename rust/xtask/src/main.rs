@@ -173,15 +173,12 @@ const FORBIDDEN_STANDALONE_TOKENS: &[&str] = &[
 /// The dependency edges among the workspace's own crates: for each crate, the crates of ours it
 /// may depend on. This is the table of `2026-12-07-lcf-kernel-spec.md`, section 5, where what a
 /// crate cannot do is a fact about what it depends on: `tape` cannot read a frame's meaning,
-/// `codec` cannot append or send, `reading` and `latent` cannot send, append, or see a record
-/// outside the permitted view, the proposer (the table's `search`) sees exact numbers and
+/// `codec` cannot append or send, `latent` (the learned state, stepped on what the kernel's view
+/// gives of each record) depends on `exact` alone and cannot send, append, make a fact or read a
+/// record the view did not give, and the proposer (the table's `search`) sees exact numbers and
 /// nothing of custody or the wire. `exact` depends on nothing at all and is held to that apart
-/// from this list.
-///
-/// One edge is here that the table's row for `reading` and `latent` does not name:
-/// `latent -> reading`, by which a source's amendment reaches the subjects it invalidates. It
-/// gives `latent` nothing the row forbids. A crate that is not a member today has no edge to
-/// check; its row is what it is held to on the day it is one.
+/// from this list. A crate that is not a member today has no edge to check; its row is what it
+/// is held to on the day it is one.
 ///
 /// The desk is two processes (the lead's ruling of 8 December). `capture` is the custodian: the
 /// tape's one appender and the one sender, holding the venue keys and sockets, which folds the
@@ -199,23 +196,16 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
     ("capture", "tape"),
     ("capture", "wire"),
     ("codec", "exact"),
-    ("dataset", "exact"),
-    ("dataset", "tape"),
     ("desk", "exact"),
     ("desk", "intake"),
     ("desk", "latent"),
     ("desk", "proposer"),
-    ("desk", "reading"),
     ("desk", "tape"),
     ("intake", "codec"),
     ("intake", "exact"),
     ("intake", "tape"),
-    ("latent", "dataset"),
     ("latent", "exact"),
-    ("latent", "reading"),
     ("proposer", "exact"),
-    ("reading", "dataset"),
-    ("reading", "exact"),
     ("wire", "codec"),
     ("wire", "exact"),
     ("wire", "tape"),
@@ -239,10 +229,8 @@ const GRAPH_CONTROLS: &[GraphControl] = &[
         directory: "forbidden_edge",
         unauthorized: &[
             ("tape", "codec"),
-            ("capture", "dataset"),
             ("capture", "latent"),
             ("capture", "proposer"),
-            ("capture", "reading"),
             ("desk", "capture"),
             ("desk", "wire"),
             ("intake", "latent"),
