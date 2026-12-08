@@ -48,6 +48,130 @@ pub fn member(key: &[u8], value: Node) -> Member {
     }
 }
 
+/// The JSON text of a tree (RFC 8259): an object's members and an array's items in their order,
+/// a key or a text as a string with `"` and `\` escaped and each control character written as
+/// `\u00XX`, a number as the token it was read from, a flag and null as themselves. Iterative, so
+/// a tree of any depth is written. [`parse_json_node`] reads back the tree written, where its
+/// texts are UTF-8 and its numbers JSON numerals.
+pub fn write_json_node(root: &Node) -> Vec<u8> {
+    enum Step<'a> {
+        Value(&'a Node),
+        Key(&'a [u8]),
+        Raw(&'static [u8]),
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![Step::Value(root)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Raw(bytes) => out.extend_from_slice(bytes),
+            Step::Key(key) => {
+                write_json_string(key, &mut out);
+                out.push(b':');
+            }
+            Step::Value(node) => match node {
+                Node::Object { members } => {
+                    out.push(b'{');
+                    stack.push(Step::Raw(b"}"));
+                    for (at, m) in members.iter().enumerate().rev() {
+                        stack.push(Step::Value(&m.value));
+                        stack.push(Step::Key(m.key.bytes()));
+                        if at > 0 {
+                            stack.push(Step::Raw(b","));
+                        }
+                    }
+                }
+                Node::Array { items } => {
+                    out.push(b'[');
+                    stack.push(Step::Raw(b"]"));
+                    for (at, item) in items.iter().enumerate().rev() {
+                        stack.push(Step::Value(item));
+                        if at > 0 {
+                            stack.push(Step::Raw(b","));
+                        }
+                    }
+                }
+                Node::Text { bytes } => write_json_string(bytes.bytes(), &mut out),
+                Node::Number { bytes } => out.extend_from_slice(bytes.bytes()),
+                Node::Flag { value } => out.extend_from_slice(if *value {
+                    b"true".as_slice()
+                } else {
+                    b"false".as_slice()
+                }),
+                Node::Null => out.extend_from_slice(b"null"),
+            },
+        }
+    }
+    out
+}
+
+fn write_json_string(bytes: &[u8], out: &mut Vec<u8>) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(b'"');
+    for &byte in bytes {
+        match byte {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x00..=0x1f => {
+                out.extend_from_slice(b"\\u00");
+                out.push(HEX[usize::from(byte >> 4)]);
+                out.push(HEX[usize::from(byte & 0x0f)]);
+            }
+            _ => out.push(byte),
+        }
+    }
+    out.push(b'"');
+}
+
+/// Whether two trees are one tree: the same kind at every node, an object's members the same keys
+/// in the same order, an array's items in the same order, and every token's bytes the same.
+/// Iterative, so trees of any depth are compared.
+pub fn same_tree(left: &Node, right: &Node) -> bool {
+    let mut stack = vec![(left, right)];
+    while let Some(pair) = stack.pop() {
+        match pair {
+            (Node::Object { members: l }, Node::Object { members: r }) => {
+                if l.len() != r.len() {
+                    return false;
+                }
+                for (a, b) in l.iter().zip(r) {
+                    if a.key != b.key {
+                        return false;
+                    }
+                    stack.push((&a.value, &b.value));
+                }
+            }
+            (Node::Array { items: l }, Node::Array { items: r }) => {
+                if l.len() != r.len() {
+                    return false;
+                }
+                stack.extend(l.iter().zip(r));
+            }
+            (Node::Text { bytes: l }, Node::Text { bytes: r })
+            | (Node::Number { bytes: l }, Node::Number { bytes: r }) => {
+                if l != r {
+                    return false;
+                }
+            }
+            (Node::Flag { value: l }, Node::Flag { value: r }) => {
+                if l != r {
+                    return false;
+                }
+            }
+            (Node::Null, Node::Null) => {}
+            (
+                Node::Object { .. }
+                | Node::Array { .. }
+                | Node::Text { .. }
+                | Node::Number { .. }
+                | Node::Flag { .. }
+                | Node::Null,
+                _,
+            ) => return false,
+        }
+    }
+    true
+}
+
 /// Returns true iff any [`Node::Object`] inside `root` holds the same key more than once
 /// (iterative stack, zero recursion cliff).
 pub fn node_has_duplicate_keys(root: &Node) -> bool {

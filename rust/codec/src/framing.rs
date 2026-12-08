@@ -629,6 +629,12 @@ impl Command {
     }
 }
 
+/// The tree of a command line that opens a transfer, as a sent one is read: what
+/// [`crate::encode`] reads back the command it writes with.
+pub(crate) fn command_node(line: &[u8]) -> Result<Node, Refusal> {
+    command_of(line).map(|command| command.node())
+}
+
 /// A command line (RFC 959 section 5.3): a verb of upper-case letters, a space and its argument
 /// where it has one, and the line's end.
 fn command_of(line: &[u8]) -> Result<Command, Refusal> {

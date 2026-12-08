@@ -27,6 +27,7 @@ pub mod aws_s3;
 pub mod catalog_sources;
 pub mod coinbase_rest_v3;
 pub mod coinbase_ws_advanced;
+pub mod encode;
 pub mod framing;
 pub mod gzip;
 pub mod http1;
