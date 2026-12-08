@@ -16,8 +16,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -120,12 +121,29 @@ const ALLOWED_EXTERNAL_SYMBOLS: &[&str] = &[
     "core.slice.index.SliceIndexUsizeSlice",
 ];
 
-/// Dotted prefixes audited strictly against `ALLOWED_EXTERNAL_SYMBOLS`.
-const AUDITED_EXTERNAL_PREFIXES: &[&str] = &[
-    "core.", "alloc.", "std.", "Std.", "Aeneas.", "U8.", "U16.", "U32.", "U64.", "U128.", "Usize.",
-    "I8.", "I16.", "I32.", "I64.", "I128.", "Isize.", "F32.", "F64.", "UScalar.", "IScalar.",
-    "Slice.", "Array.",
+/// The first segments of the dotted names held strictly to `ALLOWED_EXTERNAL_SYMBOLS`: a name of
+/// more than one segment whose first segment is one of these is a reference into an audited
+/// library.
+const AUDITED_EXTERNAL_ROOTS: &[&str] = &[
+    "core", "alloc", "std", "Std", "Aeneas", "U8", "U16", "U32", "U64", "U128", "Usize", "I8",
+    "I16", "I32", "I64", "I128", "Isize", "F32", "F64", "UScalar", "IScalar", "Slice", "Array",
 ];
+
+/// The two files of an extracted model. A directory Aeneas wrote a model into holds these and
+/// nothing else.
+const MODEL_FILES: [&str; 2] = ["Types.lean", "Funs.lean"];
+
+/// The files Aeneas writes beside a model for what it could not model, to be filled in by hand.
+const EXTERNAL_TEMPLATES: [&str; 2] = [
+    "TypesExternal_Template.lean",
+    "FunsExternal_Template.lean",
+];
+
+/// The line a release binary built with overflow checks prints where a remainder overflows.
+const REMAINDER_OVERFLOW: &str = "attempt to calculate the remainder with overflow";
+
+/// The compiler's code for a crate it cannot find.
+const CRATE_NOT_FOUND: &str = "E0463";
 
 /// Standalone tokens strictly disallowed in `exact`'s extracted Lean model.
 /// Only unsigned scalars (`U8`, `U16`, `U32`, `U64`, `U128`, `Usize`) are permitted.
@@ -201,15 +219,15 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
     ("wire", "tape"),
 ];
 
-/// What the audit says of the control workspace, once for each edge it must refuse: its `tape`
-/// depends on its `codec`, and its `capture` on everything a recorder cannot link.
-const FORBIDDEN_EDGE_CONTROLS: &[&str] = &[
-    "unauthorized workspace edge `tape -> codec`",
-    "unauthorized workspace edge `capture -> dataset`",
-    "unauthorized workspace edge `capture -> exact`",
-    "unauthorized workspace edge `capture -> latent`",
-    "unauthorized workspace edge `capture -> proposer`",
-    "unauthorized workspace edge `capture -> reading`",
+/// The edges the audit must refuse the control workspace for, and no others: its `tape` depends
+/// on its `codec`, and its `capture` on everything a recorder cannot link.
+const FORBIDDEN_EDGE_CONTROLS: &[(&str, &str)] = &[
+    ("tape", "codec"),
+    ("capture", "dataset"),
+    ("capture", "exact"),
+    ("capture", "latent"),
+    ("capture", "proposer"),
+    ("capture", "reading"),
 ];
 
 const NO_OS_TARGET: &str = "aarch64-unknown-none";
@@ -355,29 +373,41 @@ fn strip_lean_comments(src: &str) -> String {
     out
 }
 
-/// Tokenize Lean code into identifier-like runs (`[A-Za-z0-9_.]`) after stripping comments.
+/// The names and literals of Lean code, its comments left out. A token is one or more runs of
+/// letters, digits, `_` and `#`, joined where a single period stands between two runs
+/// (`Std.U8`, `alloc.vec.Vec.push`, `1#u8`). A period anywhere else ends a token and is part of
+/// none.
 fn lean_tokens(src: &str) -> Vec<String> {
     let clean = strip_lean_comments(src);
     let mut tokens = Vec::new();
     let mut current = String::new();
+    // A period has been read after the token so far. It joins the token to a run that follows.
+    let mut period = false;
     for ch in clean.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
-            current.push(ch);
-        } else if !current.is_empty() {
-            let trimmed = current.trim_matches('.').to_owned();
-            if !trimmed.is_empty() {
-                tokens.push(trimmed);
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '#' {
+            if period {
+                current.push('.');
+                period = false;
             }
-            current.clear();
+            current.push(ch);
+        } else if ch == '.' && !current.is_empty() && !period {
+            period = true;
+        } else {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            period = false;
         }
     }
     if !current.is_empty() {
-        let trimmed = current.trim_matches('.').to_owned();
-        if !trimmed.is_empty() {
-            tokens.push(trimmed);
-        }
+        tokens.push(current);
     }
     tokens
+}
+
+/// The parts of a token: what stands between its periods and its `#`.
+fn parts_of(token: &str) -> impl Iterator<Item = &str> {
+    token.split(['.', '#'])
 }
 
 struct ExtractionAudit {
@@ -386,68 +416,129 @@ struct ExtractionAudit {
     funs_sha256: String,
 }
 
-/// Audit a directory produced by `aeneas -backend lean -split-files`:
-/// 1. Zero `*External_Template.lean` files;
-/// 2. `Types.lean` and `Funs.lean` present;
-/// 3. Zero forbidden standalone tokens (`axiom`, `sorry`, `I8..Isize`, `F32/F64`, `Wrapping`, ...);
-/// 4. Every dotted external reference lies inside `ALLOWED_EXTERNAL_SYMBOLS`.
-fn audit_extracted_lean(lean_out_dir: &Path) -> Result<ExtractionAudit, String> {
-    let entries = fs::read_dir(lean_out_dir)
-        .map_err(|err| format!("failed to read {}: {err}", lean_out_dir.display()))?;
-    let mut templates = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("dir entry error: {err}"))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with("External_Template.lean") {
-            templates.push(name);
+/// One thing an extracted model holds that it may not.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Violation {
+    /// A token with a part that is one of `FORBIDDEN_STANDALONE_TOKENS`.
+    Forbidden { file: &'static str, token: String },
+    /// A reference into an audited library that `ALLOWED_EXTERNAL_SYMBOLS` does not have.
+    Unapproved { file: &'static str, token: String },
+}
+
+impl fmt::Display for Violation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Violation::Forbidden { file, token } => {
+                write!(f, "{file}: forbidden token `{token}`")
+            }
+            Violation::Unapproved { file, token } => write!(
+                f,
+                "{file}: unapproved external symbol `{token}` (not in positive allowlist)"
+            ),
         }
     }
-    if !templates.is_empty() {
-        templates.sort();
-        return Err(format!(
-            "Aeneas emitted unmodeled external templates: {}",
-            templates.join(", ")
-        ));
+}
+
+/// Why an extracted model is refused.
+#[derive(Debug)]
+enum ExtractionRefusal {
+    /// The directory, or one of the model's two files, could not be read.
+    Unreadable(String),
+    /// The directory holds other files than the model's two, by name.
+    OtherFiles(BTreeSet<String>),
+    /// What the model's code holds that it may not.
+    Violations(BTreeSet<Violation>),
+}
+
+impl fmt::Display for ExtractionRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExtractionRefusal::Unreadable(why) => write!(f, "{why}"),
+            ExtractionRefusal::OtherFiles(names) => {
+                write!(
+                    f,
+                    "the extraction holds files other than Types.lean and Funs.lean:"
+                )?;
+                for name in names {
+                    write!(f, " {name}")?;
+                }
+                Ok(())
+            }
+            ExtractionRefusal::Violations(found) => {
+                write!(f, "positive allowlist audit failed:")?;
+                for violation in found {
+                    write!(f, "\n  {violation}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Audit a directory produced by `aeneas -backend lean -split-files`:
+/// 1. It holds `Types.lean` and `Funs.lean` and no other file (what Aeneas could not model it
+///    writes as a template beside them, so a template is a file that is not one of the two);
+/// 2. No token has a forbidden part (`axiom`, `sorry`, `I8..Isize`, `F32/F64`, `Wrapping`, ...);
+/// 3. Every dotted reference into an audited library is one of `ALLOWED_EXTERNAL_SYMBOLS`.
+fn audit_extracted_lean(lean_out_dir: &Path) -> Result<ExtractionAudit, ExtractionRefusal> {
+    let entries = fs::read_dir(lean_out_dir).map_err(|err| {
+        ExtractionRefusal::Unreadable(format!(
+            "failed to read {}: {err}",
+            lean_out_dir.display()
+        ))
+    })?;
+    let mut others = BTreeSet::new();
+    for entry in entries {
+        let entry = entry
+            .map_err(|err| ExtractionRefusal::Unreadable(format!("dir entry error: {err}")))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !MODEL_FILES.contains(&name.as_str()) {
+            others.insert(name);
+        }
+    }
+    if !others.is_empty() {
+        return Err(ExtractionRefusal::OtherFiles(others));
     }
 
-    let types_path = lean_out_dir.join("Types.lean");
-    let funs_path = lean_out_dir.join("Funs.lean");
-    let types_src = fs::read_to_string(&types_path)
-        .map_err(|err| format!("missing {}: {err}", types_path.display()))?;
-    let funs_src = fs::read_to_string(&funs_path)
-        .map_err(|err| format!("missing {}: {err}", funs_path.display()))?;
+    let read = |file: &str| {
+        let path = lean_out_dir.join(file);
+        fs::read_to_string(&path).map_err(|err| {
+            ExtractionRefusal::Unreadable(format!("missing {}: {err}", path.display()))
+        })
+    };
+    let types_src = read("Types.lean")?;
+    let funs_src = read("Funs.lean")?;
 
     let allowed: BTreeSet<&str> = ALLOWED_EXTERNAL_SYMBOLS.iter().copied().collect();
     let forbidden: BTreeSet<&str> = FORBIDDEN_STANDALONE_TOKENS.iter().copied().collect();
+    let audited: BTreeSet<&str> = AUDITED_EXTERNAL_ROOTS.iter().copied().collect();
 
     let mut found_externals = BTreeSet::new();
     let mut violations = BTreeSet::new();
 
-    for (label, src) in [("Types.lean", &types_src), ("Funs.lean", &funs_src)] {
-        for tok in lean_tokens(src) {
-            if forbidden.contains(tok.as_str()) || tok.split('.').any(|seg| forbidden.contains(seg))
-            {
-                violations.insert(format!("{label}: forbidden token `{tok}`"));
+    for (file, src) in [("Types.lean", &types_src), ("Funs.lean", &funs_src)] {
+        for token in lean_tokens(src) {
+            if parts_of(&token).any(|part| forbidden.contains(part)) {
+                violations.insert(Violation::Forbidden { file, token });
                 continue;
             }
-            let is_audited_external = AUDITED_EXTERNAL_PREFIXES
-                .iter()
-                .any(|prefix| tok.starts_with(prefix));
+            // A reference into an audited library: more than one segment, the first a root.
+            let mut segments = token.split('.');
+            let root = segments.next();
+            let dotted = segments.next().is_some();
+            let is_audited_external = dotted && root.is_some_and(|root| audited.contains(root));
             if is_audited_external {
-                if allowed.contains(tok.as_str()) {
-                    found_externals.insert(tok);
+                if allowed.contains(token.as_str()) {
+                    found_externals.insert(token);
                 } else {
-                    violations.insert(format!(
-                        "{label}: unapproved external symbol `{tok}` (not in positive allowlist)"
-                    ));
+                    violations.insert(Violation::Unapproved { file, token });
                 }
             }
         }
     }
 
     if !violations.is_empty() {
-        let joined = violations.into_iter().collect::<Vec<_>>().join("\n  ");
-        return Err(format!("positive allowlist audit failed:\n  {joined}"));
+        return Err(ExtractionRefusal::Violations(violations));
     }
 
     Ok(ExtractionAudit {
@@ -472,11 +563,15 @@ fn extract_crate_to(
         .map_err(|err| format!("failed to create {}: {err}", out_dir.display()))?;
 
     let llbc_path = out_dir.join(format!("{crate_stem}.llbc"));
+    // Charon builds into a directory of its own, removed with the LLBC, so an extraction leaves
+    // nothing in the crate's tree and its directory holds the model alone.
+    let charon_target = out_dir.join("charon-target");
     let mut charon = Command::new(paths.charon_bin());
     charon
         .current_dir(work_dir)
         .env("PATH", &paths.path_env)
         .env("CARGO_INCREMENTAL", "0")
+        .env("CARGO_TARGET_DIR", &charon_target)
         .arg("cargo")
         .arg("--preset=aeneas")
         .arg("--dest-file")
@@ -503,36 +598,160 @@ fn extract_crate_to(
     run_checked(&mut aeneas, "aeneas Lean generation")?;
 
     fs::remove_file(&llbc_path).map_err(|err| format!("failed to remove temporary llbc: {err}"))?;
+    if charon_target.exists() {
+        fs::remove_dir_all(&charon_target)
+            .map_err(|err| format!("failed to remove charon's build directory: {err}"))?;
+    }
     Ok(())
 }
 
-fn verify_release_profile_pin(paths: &Paths) -> Result<(), String> {
-    let cargo_toml = fs::read_to_string(paths.rust_dir.join("Cargo.toml"))
-        .map_err(|err| format!("failed to read rust/Cargo.toml: {err}"))?;
-    let mut in_release = false;
-    let mut has_overflow_checks = false;
-    let mut has_codegen_units_one = false;
-    for raw_line in cargo_toml.lines() {
-        let line = raw_line.trim();
-        if line.starts_with('[') {
-            in_release = line == "[profile.release]";
-            continue;
-        }
-        if in_release {
-            if line == "overflow-checks = true" {
-                has_overflow_checks = true;
-            } else if line == "codegen-units = 1" {
-                has_codegen_units_one = true;
+/// A unit of one of a workspace's own packages in the release build cargo resolves there, with
+/// the two settings of its profile the proofs are of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReleaseUnit {
+    package: String,
+    target: String,
+    overflow_checks: Option<bool>,
+    codegen_units: Option<u64>,
+}
+
+impl ReleaseUnit {
+    /// Overflow is checked, and the unit is built as one codegen unit.
+    fn is_pinned(&self) -> bool {
+        self.overflow_checks == Some(true) && self.codegen_units == Some(1)
+    }
+}
+
+/// The units of a workspace's own packages in its release build, as cargo resolves it
+/// (`cargo build --release --unit-graph`): the profile each unit is in fact built with, from the
+/// manifest and from everything that can override it. Nothing is compiled.
+fn release_units(paths: &Paths, dir: &Path, scratch: &Path) -> Result<Vec<ReleaseUnit>, String> {
+    let mut members: BTreeMap<String, String> = BTreeMap::new();
+    for pkg in workspace_packages(paths, dir)? {
+        let id = pkg.get("id").and_then(Value::as_str);
+        let name = pkg.get("name").and_then(Value::as_str);
+        match (id, name) {
+            (Some(id), Some(name)) => {
+                members.insert(id.to_owned(), name.to_owned());
+            }
+            (Some(_), None) | (None, Some(_)) | (None, None) => {
+                return Err("cargo metadata: a package without an id or a name".to_owned());
             }
         }
     }
-    if !has_overflow_checks || !has_codegen_units_one {
+    let mut graph_cmd = Command::new(&paths.cargo_bin);
+    graph_cmd
+        .current_dir(dir)
+        .env("PATH", &paths.path_env)
+        .env("CARGO_TARGET_DIR", scratch.join("unit_graph_target"))
+        .args([
+            "build",
+            "--workspace",
+            "--release",
+            "--locked",
+            "--offline",
+            "-Z",
+            "unstable-options",
+            "--unit-graph",
+        ]);
+    let raw = run_checked(&mut graph_cmd, "cargo build --release --unit-graph")?;
+    let graph: Value = serde_json::from_str(&raw)
+        .map_err(|err| format!("failed to parse cargo's unit graph: {err}"))?;
+    let Some(units) = graph.get("units").and_then(Value::as_array) else {
+        return Err("cargo's unit graph has no `units` array".to_owned());
+    };
+    let mut found = Vec::new();
+    for unit in units {
+        let Some(id) = unit.get("pkg_id").and_then(Value::as_str) else {
+            return Err("cargo's unit graph has a unit with no `pkg_id`".to_owned());
+        };
+        // A unit of a package that is not the workspace's own is a dependency's.
+        let Some(package) = members.get(id) else {
+            continue;
+        };
+        let Some(target) = unit.pointer("/target/name").and_then(Value::as_str) else {
+            return Err(format!("cargo's unit graph has a unit of `{package}` with no target"));
+        };
+        found.push(ReleaseUnit {
+            package: package.clone(),
+            target: target.to_owned(),
+            overflow_checks: unit
+                .pointer("/profile/overflow_checks")
+                .and_then(Value::as_bool),
+            codegen_units: unit
+                .pointer("/profile/codegen_units")
+                .and_then(Value::as_u64),
+        });
+    }
+    Ok(found)
+}
+
+/// The release configuration the proofs are of (`overflow-checks = true`, `codegen-units = 1`)
+/// is the one cargo resolves for every unit of the workspace's own packages, `exact` among them.
+/// The control is the `forbidden_edge` workspace, whose release profile is cargo's own default:
+/// the same reading has to find its `exact` built without overflow checks.
+fn release_profile_held(paths: &Paths, scratch: &Path) -> Result<Value, String> {
+    let units = release_units(paths, &paths.rust_dir, scratch)?;
+    if !units.iter().any(|unit| unit.package == "exact") {
         return Err(
-            "rust/Cargo.toml [profile.release] must pin `overflow-checks = true` and `codegen-units = 1`"
+            "release profile: the graph read has no unit of `exact`, so nothing was held"
                 .to_owned(),
         );
     }
-    Ok(())
+    let unpinned: Vec<&ReleaseUnit> = units.iter().filter(|unit| !unit.is_pinned()).collect();
+    if !unpinned.is_empty() {
+        return Err(format!(
+            "release profile: these units are not built with `overflow-checks = true` and \
+             `codegen-units = 1`: {unpinned:?}"
+        ));
+    }
+    let ctrl_dir = paths
+        .rust_dir
+        .join("xtask")
+        .join("controls")
+        .join("forbidden_edge");
+    let ctrl_units = release_units(paths, &ctrl_dir, scratch)?;
+    let default_seen = ctrl_units
+        .iter()
+        .any(|unit| unit.package == "exact" && unit.overflow_checks == Some(false));
+    if !default_seen {
+        return Err(format!(
+            "control failure: a workspace with cargo's default release profile was not read as \
+             building `exact` without overflow checks: {ctrl_units:?}"
+        ));
+    }
+    Ok(json!({
+        "overflow_checks": true,
+        "codegen_units": 1,
+        "units_held": units.len(),
+        "default_profile_refused": true
+    }))
+}
+
+fn verify_release_profile_pin(paths: &Paths) -> Result<Value, String> {
+    let scratch = env::temp_dir().join(format!("semarb-xtask-profile-{}", std::process::id()));
+    if scratch.exists() {
+        let _ = fs::remove_dir_all(&scratch);
+    }
+    fs::create_dir_all(&scratch).map_err(|err| format!("failed to create scratch dir: {err}"))?;
+    let held = release_profile_held(paths, &scratch);
+    let _ = fs::remove_dir_all(&scratch);
+    held
+}
+
+/// Whether cargo's JSON messages (`--message-format=json`, one object to a line) hold a compiler
+/// diagnostic of this error code.
+fn has_compiler_error(messages: &str, code: &str) -> bool {
+    messages.lines().any(|line| {
+        let Ok(message) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        message.get("reason").and_then(Value::as_str) == Some("compiler-message")
+            && message
+                .pointer("/message/code/code")
+                .and_then(Value::as_str)
+                == Some(code)
+    })
 }
 
 fn run_in_tree_controls(paths: &Paths, scratch_root: &Path) -> Result<Value, String> {
@@ -548,22 +767,28 @@ fn run_in_tree_controls(paths: &Paths, scratch_root: &Path) -> Result<Value, Str
         &["--lib"],
         &unmodeled_out,
     )?;
-    let unmodeled_err = match audit_extracted_lean(&unmodeled_out) {
+    let unmodeled_refusal = match audit_extracted_lean(&unmodeled_out) {
         Ok(_) => {
             return Err(
                 "control failure: `unmodeled_external` unexpectedly passed positive allowlist"
                     .to_owned(),
             );
         }
-        Err(msg) => {
-            if !msg.contains("External_Template.lean") {
-                return Err(format!(
-                    "control failure: `unmodeled_external` failed for wrong reason: {msg}"
-                ));
-            }
-            msg
-        }
+        Err(refusal) => refusal,
     };
+    // It is refused for the files beside its model, and each of them is a template by name.
+    let for_its_templates = match &unmodeled_refusal {
+        ExtractionRefusal::OtherFiles(names) => names
+            .iter()
+            .all(|name| EXTERNAL_TEMPLATES.contains(&name.as_str())),
+        ExtractionRefusal::Unreadable(_) | ExtractionRefusal::Violations(_) => false,
+    };
+    if !for_its_templates {
+        return Err(format!(
+            "control failure: `unmodeled_external` failed for wrong reason: {unmodeled_refusal}"
+        ));
+    }
+    let unmodeled_err = unmodeled_refusal.to_string();
 
     // Control 2: signed_rem_divergence (Finding 2b):
     //   (a) Release binary MUST panic on `i8::MIN % -1` with overflow checks enabled;
@@ -590,7 +815,7 @@ fn run_in_tree_controls(paths: &Paths, scratch_root: &Path) -> Result<Value, Str
         );
     }
     let rem_stderr = String::from_utf8_lossy(&rem_run.stderr).into_owned();
-    if !rem_stderr.contains("remainder with overflow") {
+    if !rem_stderr.lines().any(|line| line == REMAINDER_OVERFLOW) {
         return Err(format!(
             "control failure: `i8::MIN % -1` failed without overflow panic: {rem_stderr}"
         ));
@@ -603,22 +828,29 @@ fn run_in_tree_controls(paths: &Paths, scratch_root: &Path) -> Result<Value, Str
         &["--lib"],
         &rem_out,
     )?;
-    let rem_allowlist_err = match audit_extracted_lean(&rem_out) {
+    let rem_refusal = match audit_extracted_lean(&rem_out) {
         Ok(_) => {
             return Err(
                 "control failure: `signed_rem_divergence` unexpectedly passed positive allowlist"
                     .to_owned(),
             );
         }
-        Err(msg) => {
-            if !msg.contains("Std.I8") && !msg.contains("forbidden token `I8`") {
-                return Err(format!(
-                    "control failure: `signed_rem_divergence` failed for wrong reason: {msg}"
-                ));
-            }
-            msg
-        }
+        Err(refusal) => refusal,
     };
+    // It is refused for a token one of whose parts is `I8`, whole.
+    let for_its_signed_scalar = match &rem_refusal {
+        ExtractionRefusal::Violations(found) => found.iter().any(|violation| match violation {
+            Violation::Forbidden { file: _, token } => parts_of(token).any(|part| part == "I8"),
+            Violation::Unapproved { file: _, token: _ } => false,
+        }),
+        ExtractionRefusal::Unreadable(_) | ExtractionRefusal::OtherFiles(_) => false,
+    };
+    if !for_its_signed_scalar {
+        return Err(format!(
+            "control failure: `signed_rem_divergence` failed for wrong reason: {rem_refusal}"
+        ));
+    }
+    let rem_allowlist_err = rem_refusal.to_string();
 
     // Control 3: release_cfg_probe:
     //   (a) Release binary returns "1";
@@ -644,10 +876,14 @@ fn run_in_tree_controls(paths: &Paths, scratch_root: &Path) -> Result<Value, Str
     }
     let cfg_out = scratch_root.join("ctrl_cfg_lean");
     extract_crate_to(paths, &cfg_dir, "release_cfg_probe", &["--lib"], &cfg_out)?;
-    let _ = audit_extracted_lean(&cfg_out)?;
+    let _ = audit_extracted_lean(&cfg_out).map_err(|refusal| refusal.to_string())?;
     let cfg_funs = fs::read_to_string(cfg_out.join("Funs.lean"))
         .map_err(|err| format!("failed to read release_cfg_probe Funs.lean: {err}"))?;
-    if !cfg_funs.contains("1#u8") || cfg_funs.contains("0#u8") {
+    // The model's marker is the literal one, and the literal zero is nowhere in it.
+    let cfg_tokens = lean_tokens(&cfg_funs);
+    let says_one = cfg_tokens.iter().any(|token| token == "1#u8");
+    let says_zero = cfg_tokens.iter().any(|token| token == "0#u8");
+    if !says_one || says_zero {
         return Err(format!(
             "control failure: release_cfg_probe Lean extraction did not reflect release cfg:\n{cfg_funs}"
         ));
@@ -698,7 +934,14 @@ fn verify_exact_no_os_build(paths: &Paths, scratch_root: &Path) -> Result<Value,
         .env("PATH", &paths.path_env)
         .env("CARGO_INCREMENTAL", "0")
         .env("CARGO_TARGET_DIR", &ctrl_target)
-        .args(["build", "--lib", "--release", "--target", NO_OS_TARGET])
+        .args([
+            "build",
+            "--lib",
+            "--release",
+            "--target",
+            NO_OS_TARGET,
+            "--message-format=json",
+        ])
         .output()
         .map_err(|err| format!("failed to spawn std_in_noos control build: {err}"))?;
     let _ = fs::remove_dir_all(&ctrl_target);
@@ -707,10 +950,13 @@ fn verify_exact_no_os_build(paths: &Paths, scratch_root: &Path) -> Result<Value,
             "control failure: `std_in_noos` unexpectedly built under no-OS target".to_owned(),
         );
     }
-    let ctrl_stderr = String::from_utf8_lossy(&ctrl_out.stderr).into_owned();
-    if !ctrl_stderr.contains("can't find crate for `std`") && !ctrl_stderr.contains("E0463") {
+    // The compiler's own diagnostics, as cargo gives them: one of them is that a crate (`std`)
+    // cannot be found.
+    let ctrl_messages = String::from_utf8_lossy(&ctrl_out.stdout).into_owned();
+    if !has_compiler_error(&ctrl_messages, CRATE_NOT_FOUND) {
+        let ctrl_stderr = String::from_utf8_lossy(&ctrl_out.stderr).into_owned();
         return Err(format!(
-            "control failure: `std_in_noos` failed for wrong reason:\n{ctrl_stderr}"
+            "control failure: `std_in_noos` failed for wrong reason:\n{ctrl_messages}\n{ctrl_stderr}"
         ));
     }
 
@@ -743,9 +989,34 @@ fn workspace_packages(paths: &Paths, dir: &Path) -> Result<Vec<Value>, String> {
     }
 }
 
+/// What the crate-graph audit refuses a workspace for.
+#[derive(Debug, PartialEq, Eq)]
+struct GraphRefusal {
+    /// The edges among the workspace's own crates that are not the table's, each from and to.
+    unauthorized: BTreeSet<(String, String)>,
+    /// What `exact` depends on, which is to be nothing.
+    exact_depends_on: BTreeSet<String>,
+}
+
+impl fmt::Display for GraphRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "crate-graph §6.6 audit failed:")?;
+        for to in &self.exact_depends_on {
+            write!(f, "\n  `exact` has forbidden normal dependency `{to}`")?;
+        }
+        for (from, to) in &self.unauthorized {
+            write!(
+                f,
+                "\n  unauthorized workspace edge `{from} -> {to}` (not in §5 positive allowlist)"
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Hold a workspace's packages to `ALLOWED_WORKSPACE_EDGES`: every normal dependency of one of
 /// its crates on another is an edge of the table, and `exact` has no normal dependency at all.
-fn audit_crate_graph(packages: &[Value]) -> Result<Value, String> {
+fn audit_crate_graph(packages: &[Value]) -> Result<Value, GraphRefusal> {
     let mut workspace_crates: BTreeSet<String> = BTreeSet::new();
     for pkg in packages {
         if let Some(name) = pkg.get("name").and_then(Value::as_str) {
@@ -755,7 +1026,10 @@ fn audit_crate_graph(packages: &[Value]) -> Result<Value, String> {
 
     let allowed: BTreeSet<(&str, &str)> = ALLOWED_WORKSPACE_EDGES.iter().copied().collect();
     let mut observed_edges: BTreeSet<String> = BTreeSet::new();
-    let mut violations: Vec<String> = Vec::new();
+    let mut refusal = GraphRefusal {
+        unauthorized: BTreeSet::new(),
+        exact_depends_on: BTreeSet::new(),
+    };
 
     for pkg in packages {
         let from = match pkg.get("name").and_then(Value::as_str) {
@@ -779,26 +1053,22 @@ fn audit_crate_graph(packages: &[Value]) -> Result<Value, String> {
                 None => continue,
             };
             if from == "exact" {
-                violations.push(format!("`exact` has forbidden normal dependency `{to}`"));
+                refusal.exact_depends_on.insert(to.to_owned());
                 continue;
             }
             if workspace_crates.contains(to) {
                 observed_edges.insert(format!("{from} -> {to}"));
                 if !allowed.contains(&(from, to)) {
-                    violations.push(format!(
-                        "unauthorized workspace edge `{from} -> {to}` (not in §5 positive allowlist)"
-                    ));
+                    refusal
+                        .unauthorized
+                        .insert((from.to_owned(), to.to_owned()));
                 }
             }
         }
     }
 
-    if !violations.is_empty() {
-        violations.sort();
-        return Err(format!(
-            "crate-graph §6.6 audit failed:\n  {}",
-            violations.join("\n  ")
-        ));
+    if !refusal.unauthorized.is_empty() || !refusal.exact_depends_on.is_empty() {
+        return Err(refusal);
     }
 
     Ok(json!({
@@ -811,8 +1081,8 @@ fn audit_crate_graph(packages: &[Value]) -> Result<Value, String> {
 /// Gate, section 6.6: the workspace's own graph is the table's, and the control's is not. The
 /// control (`controls/forbidden_edge`) is a workspace whose `tape` depends on its `codec`, by
 /// which custody would read a frame's meaning, and whose `capture` depends on `exact`,
-/// `proposer`, `latent`, `reading` and `dataset`. The audit has to refuse it, and name every one
-/// of those edges.
+/// `proposer`, `latent`, `reading` and `dataset`. The audit has to refuse it for exactly those
+/// edges.
 fn verify_workspace_crate_graph(paths: &Paths) -> Result<Value, String> {
     let packages = workspace_packages(paths, &paths.rust_dir)?;
     let has_kernel = packages
@@ -823,7 +1093,7 @@ fn verify_workspace_crate_graph(paths: &Paths) -> Result<Value, String> {
             "crate-graph audit: the workspace read has no `exact`, so nothing was held".to_owned(),
         );
     }
-    let graph = audit_crate_graph(&packages)?;
+    let graph = audit_crate_graph(&packages).map_err(|refusal| refusal.to_string())?;
     let ctrl_dir = paths
         .rust_dir
         .join("xtask")
@@ -835,14 +1105,19 @@ fn verify_workspace_crate_graph(paths: &Paths) -> Result<Value, String> {
                 "control failure: `forbidden_edge` passed the crate-graph audit".to_owned(),
             );
         }
-        Err(msg) => msg,
+        Err(refusal) => refusal,
     };
-    for expected in FORBIDDEN_EDGE_CONTROLS {
-        if !refusal.contains(expected) {
-            return Err(format!(
-                "control failure: `forbidden_edge` was refused without `{expected}`:\n{refusal}"
-            ));
-        }
+    let expected = GraphRefusal {
+        unauthorized: FORBIDDEN_EDGE_CONTROLS
+            .iter()
+            .map(|(from, to)| ((*from).to_owned(), (*to).to_owned()))
+            .collect(),
+        exact_depends_on: BTreeSet::new(),
+    };
+    if refusal != expected {
+        return Err(format!(
+            "control failure: `forbidden_edge` was not refused for exactly its forbidden edges:\n{refusal}"
+        ));
     }
     Ok(json!({
         "workspace": graph,
@@ -851,7 +1126,7 @@ fn verify_workspace_crate_graph(paths: &Paths) -> Result<Value, String> {
 }
 
 fn cmd_check_graph_noos(paths: &Paths) -> Result<(), String> {
-    verify_release_profile_pin(paths)?;
+    let release_profile = verify_release_profile_pin(paths)?;
     let scratch = env::temp_dir().join(format!("semarb-xtask-noos-{}", std::process::id()));
     if scratch.exists() {
         let _ = fs::remove_dir_all(&scratch);
@@ -865,6 +1140,7 @@ fn cmd_check_graph_noos(paths: &Paths) -> Result<(), String> {
         "{}",
         serde_json::to_string_pretty(&json!({
             "action": "check-graph-noos",
+            "release_profile": release_profile,
             "no_os_build": no_os,
             "crate_graph": graph,
         }))
@@ -924,7 +1200,7 @@ fn verify_reproducible_release_desk(paths: &Paths, scratch_root: &Path) -> Resul
 }
 
 fn cmd_extract(paths: &Paths) -> Result<(), String> {
-    verify_release_profile_pin(paths)?;
+    let release_profile = verify_release_profile_pin(paths)?;
     let dest = paths.lean_dir.join("Exact");
     let scratch = env::temp_dir().join(format!("semarb-xtask-extract-{}", std::process::id()));
     extract_crate_to(
@@ -934,7 +1210,7 @@ fn cmd_extract(paths: &Paths) -> Result<(), String> {
         &["-p", "exact", "--lib", "--locked", "--offline"],
         &scratch,
     )?;
-    let audit = audit_extracted_lean(&scratch)?;
+    let audit = audit_extracted_lean(&scratch).map_err(|refusal| refusal.to_string())?;
     fs::create_dir_all(&dest)
         .map_err(|err| format!("failed to create {}: {err}", dest.display()))?;
     fs::copy(scratch.join("Types.lean"), dest.join("Types.lean"))
@@ -946,6 +1222,7 @@ fn cmd_extract(paths: &Paths) -> Result<(), String> {
         "{}",
         serde_json::to_string_pretty(&json!({
             "action": "extract",
+            "release_profile": release_profile,
             "dest": dest.display().to_string(),
             "types_sha256": audit.types_sha256,
             "funs_sha256": audit.funs_sha256,
@@ -962,8 +1239,6 @@ fn cmd_gate(
     skip_repro_build: bool,
     skip_controls: bool,
 ) -> Result<(), String> {
-    verify_release_profile_pin(paths)?;
-
     let scratch = env::temp_dir().join(format!("semarb-xtask-gate-{}", std::process::id()));
     if scratch.exists() {
         let _ = fs::remove_dir_all(&scratch);
@@ -982,6 +1257,9 @@ fn cmd_gate_inner(
     skip_repro_build: bool,
     skip_controls: bool,
 ) -> Result<(), String> {
+    // 0. The release configuration the proofs are of is the one cargo resolves.
+    let release_profile_json = release_profile_held(paths, scratch)?;
+
     // 1. Strict Clippy on workspace & exact in --release.
     let mut clippy = Command::new(&paths.cargo_bin);
     clippy
@@ -1014,7 +1292,7 @@ fn cmd_gate_inner(
         &["-p", "exact", "--lib", "--locked", "--offline"],
         &exact_out,
     )?;
-    let audit = audit_extracted_lean(&exact_out)?;
+    let audit = audit_extracted_lean(&exact_out).map_err(|refusal| refusal.to_string())?;
 
     let committed_dir = paths.lean_dir.join("Exact");
     for file in ["Types.lean", "Funs.lean"] {
@@ -1103,10 +1381,7 @@ fn cmd_gate_inner(
         "git_head": git_head.trim(),
         "rustc": rustc_v.trim(),
         "lean_toolchain": lean_toolchain.trim(),
-        "release_profile": {
-            "overflow_checks": true,
-            "codegen_units": 1
-        },
+        "release_profile": release_profile_json,
         "pins": {
             "cargo_lock_sha256": lock_sha,
             "charon_sha256": charon_sha,
@@ -1184,7 +1459,12 @@ mod tests {
     use std::env;
     use std::fs;
 
-    use super::{verify_exact_no_os_build, verify_workspace_crate_graph, Paths};
+    use std::path::PathBuf;
+
+    use super::{
+        lean_tokens, release_profile_held, run_in_tree_controls, verify_exact_no_os_build,
+        verify_workspace_crate_graph, Paths,
+    };
 
     fn paths() -> Paths {
         match Paths::discover() {
@@ -1193,8 +1473,73 @@ mod tests {
         }
     }
 
+    /// A directory of one test's own, empty, under the system's temporary directory.
+    fn scratch(name: &str) -> PathBuf {
+        let directory =
+            env::temp_dir().join(format!("semarb-xtask-test-{name}-{}", std::process::id()));
+        if directory.exists() {
+            let cleared = fs::remove_dir_all(&directory);
+            assert!(cleared.is_ok(), "{cleared:?}");
+        }
+        let made = fs::create_dir_all(&directory);
+        assert!(made.is_ok(), "{made:?}");
+        directory
+    }
+
+    /// A token of Lean code is a dotted name or a literal, whole: a period joins two runs and
+    /// is part of no token where it does not, and a comment gives none.
+    #[test]
+    fn a_lean_token_is_a_dotted_name_or_a_literal_whole() {
+        let tokens = lean_tokens(
+            "def f (x : Std.U8) : Result U8 := ok 1#u8 -- sorry\n/- axiom -/ .ok x. alloc.vec.Vec.push a..b",
+        );
+        assert_eq!(
+            tokens,
+            [
+                "def",
+                "f",
+                "x",
+                "Std.U8",
+                "Result",
+                "U8",
+                "ok",
+                "1#u8",
+                "ok",
+                "x",
+                "alloc.vec.Vec.push",
+                "a",
+                "b",
+            ]
+        );
+    }
+
+    /// The release profile cargo resolves for the workspace's own units is the pinned one, and
+    /// a workspace with cargo's default profile is read as building `exact` without overflow
+    /// checks.
+    #[test]
+    fn the_release_profile_cargo_resolves_is_the_pinned_one_and_a_default_one_is_not() {
+        let scratch = scratch("profile");
+        let result = release_profile_held(&paths(), &scratch);
+        let removed = fs::remove_dir_all(&scratch);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(removed.is_ok(), "{removed:?}");
+    }
+
+    /// Each extraction control fails for its own reason: a crate Aeneas cannot model whole is
+    /// refused for its templates, a signed remainder panics in the release binary and is refused
+    /// for `I8` in its model, and the release marker is one in the binary and in the model.
+    #[test]
+    fn each_extraction_control_fails_for_its_own_reason() {
+        let scratch = scratch("controls");
+        let result = run_in_tree_controls(&paths(), &scratch);
+        let removed = fs::remove_dir_all(&scratch);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(removed.is_ok(), "{removed:?}");
+    }
+
     /// The workspace's dependency edges are the table's, and a workspace whose `tape` depends on
-    /// its `codec`, and whose `capture` depends on what decides, is refused for each such edge.
+    /// its `codec`, and whose `capture` depends on what decides, is refused for exactly those
+    /// edges.
     #[test]
     fn the_crate_graph_is_the_table_s_and_every_forbidden_edge_is_refused() {
         let result = verify_workspace_crate_graph(&paths());
@@ -1204,10 +1549,7 @@ mod tests {
     /// `exact` builds for a target with no operating system, and a crate that uses `std` does not.
     #[test]
     fn exact_builds_with_no_os_and_a_crate_that_uses_std_does_not() {
-        let scratch =
-            env::temp_dir().join(format!("semarb-xtask-test-noos-{}", std::process::id()));
-        let made = fs::create_dir_all(&scratch);
-        assert!(made.is_ok(), "{made:?}");
+        let scratch = scratch("noos");
         let result = verify_exact_no_os_build(&paths(), &scratch);
         let removed = fs::remove_dir_all(&scratch);
         assert!(result.is_ok(), "{result:?}");
