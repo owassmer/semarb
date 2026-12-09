@@ -112703,14 +112703,28 @@
                     "key": "updated_ts",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "numeral",
+                      "kind": "token",
+                      "read": {
+                        "label": "updated_ts",
+                        "kind": "number",
                         "written": "number",
                         "exponents": {
                           "kind": "none"
+                        },
+                        "scale": {
+                          "num": "1",
+                          "den": "1"
+                        },
+                        "measure": {
+                          "kind": "stated",
+                          "numerator": {
+                            "kind": "count"
+                          },
+                          "denominator": null
                         }
-                      }
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -112792,7 +112806,25 @@
             "kind": "absent"
           }
         },
-        "instants": []
+        "instants": [
+          {
+            "label": "balance_updated",
+            "clock": {
+              "registry": "clock",
+              "code": "kalshi"
+            },
+            "precision": {
+              "stepNs": 1000000000
+            },
+            "made": {
+              "kind": "count",
+              "count": "updated_ts",
+              "step": {
+                "stepNs": 1000000000
+              }
+            }
+          }
+        ]
       },
       "outputs": [
         {
@@ -112818,6 +112850,17 @@
                 "start": 6364,
                 "stop": 6558
               }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_balance"
+              },
+              "version": "fa02669178986e2d3769c0c597db2ccb8dc497cc70b82b92952ab63f6b3ed9bb",
+              "span": {
+                "start": 7291,
+                "stop": 7423
+              }
             }
           ],
           "scope": [],
@@ -112836,7 +112879,7 @@
             "registry": "kalshi balance",
             "first": "asked_subaccount",
             "more": [],
-            "at": null,
+            "at": "balance_updated",
             "seq": null
           },
           "valid": null,
@@ -112945,6 +112988,17 @@
                 "start": 7584,
                 "stop": 7800
               }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_balance"
+              },
+              "version": "fa02669178986e2d3769c0c597db2ccb8dc497cc70b82b92952ab63f6b3ed9bb",
+              "span": {
+                "start": 7291,
+                "stop": 7423
+              }
             }
           ],
           "scope": [
@@ -112973,7 +113027,7 @@
             "registry": "kalshi balance",
             "first": "breakdown_pool",
             "more": [],
-            "at": null,
+            "at": "balance_updated",
             "seq": null
           },
           "valid": null,

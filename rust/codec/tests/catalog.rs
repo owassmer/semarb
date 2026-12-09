@@ -18,7 +18,7 @@ use exact::cumulative::{cumulative, Cumulative};
 use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading, Stamp, Writer};
 use exact::history::{DeskEntry, KeeperEntry, Side, VenueEntry, Written};
 use exact::name::{Asset, Protocol, Role};
-use exact::num::{Mag, Part, PosMag, PosQ, Sign, Q};
+use exact::num::{Int, Mag, Part, PosMag, PosQ, Sign, Q};
 use exact::opt::Opt;
 use exact::schema::{Param, ParamValue, PostingTarget};
 use exact::terms::Terms;
@@ -1780,6 +1780,58 @@ fn ten_thousandths(text: &str) -> i64 {
     let padded = format!("{places:0<4}");
     whole.parse::<i64>().expect("whole dollars") * 10_000
         + padded.parse::<i64>().expect("four places")
+}
+
+/// Kalshi attests the account's balance at the instant it says the balance was last updated, its
+/// reply's `updated_ts`, so a read after a fill is a later statement under the account's key and
+/// not a second reading of one instant. The two retained reads of 5 December 2026 each give one
+/// attestation of $22.6911, at 1796454048 and 1796456444 seconds past the epoch, which keyed at no
+/// instant were one statement made twice.
+#[test]
+fn kalshi_attests_a_balance_at_the_instant_it_was_last_updated() {
+    let catalog = full_catalog();
+    let signed = || Opt::Some {
+        value: Text::from_bytes(KALSHI_KEY.as_bytes()),
+    };
+    let mut attested: Vec<(Q, Int)> = Vec::new();
+    for captured in &kalshi_capture() {
+        if captured.channel != "external-api.kalshi.com/trade-api/v2/portfolio/balance" {
+            continue;
+        }
+        let body = body_of(&catalog, "kalshi", &captured.channel, &captured.bytes);
+        let node = exchange(&captured.target, &[], body);
+        let got = received(&catalog, "kalshi", &captured.channel, node, signed());
+        let Establishes::What { assertions } = got else {
+            panic!("{}: {}", captured.file, said(&got));
+        };
+        for assertion in &assertions {
+            let occurrence = assertion.occurrence();
+            if let Written::Keeper {
+                entry: KeeperEntry::Attestation { value, .. },
+                ..
+            } = &occurrence.written
+            {
+                let at = match &occurrence.key.at_utc {
+                    Opt::Some { value } => value.ticks_ns().clone(),
+                    Opt::None => panic!("{}: a balance is attested at its update", captured.file),
+                };
+                attested.push((value.clone(), at));
+            }
+        }
+    }
+    let second = |seconds: u64| {
+        Int::of(
+            Sign::Pos,
+            Mag::from_u64(seconds).mul(&Mag::from_u64(1_000_000_000)),
+        )
+    };
+    assert!(
+        attested
+            == vec![
+                (decimal("22.6911"), second(1_796_454_048)),
+                (decimal("22.6911"), second(1_796_456_444)),
+            ]
+    );
 }
 
 /// Every reply of Kalshi's own record of the account in the two captures of 5 December 2026:
