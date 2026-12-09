@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use codec::rows_description::LoadedCatalog;
 use codec::transport::{http1, BodyEnd, Endpoints};
-use desk::Desk;
+use desk::{Desk, Reached};
 use exact::evidence::{BootClock, Descriptions};
 use exact::instruct::{
     instruction_from, instruction_to, Claim, Connection, Deadline, Instruction, Intent, Standing,
@@ -279,7 +279,16 @@ fn following_a_tape_as_it_is_written_reaches_what_reading_it_whole_reaches() {
         if round % 2 == 1 {
             an_exchange(&receipt, &clock, round + 100);
         }
-        assert!(matches!(desk.catch_up().unwrap(), End::Open(Some(cut)) if cut.next == synced));
+        let Reached::Mark { cut, .. } = desk.next_mark().unwrap() else {
+            panic!("the sync marks a prefix the desk reached");
+        };
+        assert_eq!(cut.next, synced);
+        assert!(*desk.view().next() == Mag::from_u64(cut.next.0));
+        assert!(desk.state().cut() == Some(desk.view().next()));
+        assert_eq!(
+            desk.next_mark().unwrap(),
+            Reached::End(End::Open(Some(cut)))
+        );
         assert_eq!(desk.count().records, synced.0);
     }
     let closed = tape.close().unwrap();
