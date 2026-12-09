@@ -65964,6 +65964,17 @@
                 "start": 5008,
                 "stop": 5357
               }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_stream_mktdata"
+              },
+              "version": "e44cc8582b29f8bc18ac34b7ac3c3a905cf988a4d4f49ceee684d276dda98c09",
+              "span": {
+                "start": 24660,
+                "stop": 25360
+              }
             }
           ],
           "scope": [],
@@ -712143,42 +712154,34 @@
         "when": [],
         "reads": [],
         "amount": {
-          "kind": "round",
-          "mode": "halfEven",
-          "quantum": {
-            "num": "1",
-            "den": "100"
-          },
+          "kind": "mul",
           "a": {
+            "kind": "const",
+            "value": "0.0695"
+          },
+          "b": {
             "kind": "mul",
             "a": {
-              "kind": "const",
-              "value": "0.0695"
+              "kind": "input",
+              "input": 0
             },
             "b": {
               "kind": "mul",
               "a": {
                 "kind": "input",
-                "input": 0
+                "input": 1
               },
               "b": {
-                "kind": "mul",
+                "kind": "add",
                 "a": {
-                  "kind": "input",
-                  "input": 1
+                  "kind": "const",
+                  "value": "1"
                 },
                 "b": {
-                  "kind": "add",
+                  "kind": "neg",
                   "a": {
-                    "kind": "const",
-                    "value": "1"
-                  },
-                  "b": {
-                    "kind": "neg",
-                    "a": {
-                      "kind": "input",
-                      "input": 1
-                    }
+                    "kind": "input",
+                    "input": 1
                   }
                 }
               }
@@ -713020,6 +713023,147 @@
             "span": {
               "start": 0,
               "stop": 281129
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "state": [
+          {
+            "registry": "term",
+            "code": "cumulative exact fee"
+          },
+          {
+            "registry": "term",
+            "code": "charged"
+          }
+        ],
+        "charge": {
+          "kind": "least",
+          "a": {
+            "kind": "round",
+            "mode": "halfEven",
+            "quantum": {
+              "num": "1",
+              "den": "100"
+            },
+            "a": {
+              "kind": "input",
+              "input": 0
+            }
+          },
+          "b": {
+            "kind": "add",
+            "a": {
+              "kind": "round",
+              "mode": "halfEven",
+              "quantum": {
+                "num": "1",
+                "den": "100"
+              },
+              "a": {
+                "kind": "add",
+                "a": {
+                  "kind": "input",
+                  "input": 3
+                },
+                "b": {
+                  "kind": "input",
+                  "input": 0
+                }
+              }
+            },
+            "b": {
+              "kind": "neg",
+              "a": {
+                "kind": "input",
+                "input": 4
+              }
+            }
+          }
+        },
+        "next": [
+          {
+            "kind": "add",
+            "a": {
+              "kind": "input",
+              "input": 3
+            },
+            "b": {
+              "kind": "input",
+              "input": 0
+            }
+          },
+          {
+            "kind": "add",
+            "a": {
+              "kind": "input",
+              "input": 4
+            },
+            "b": {
+              "kind": "least",
+              "a": {
+                "kind": "round",
+                "mode": "halfEven",
+                "quantum": {
+                  "num": "1",
+                  "den": "100"
+                },
+                "a": {
+                  "kind": "input",
+                  "input": 0
+                }
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "round",
+                  "mode": "halfEven",
+                  "quantum": {
+                    "num": "1",
+                    "den": "100"
+                  },
+                  "a": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "input",
+                      "input": 3
+                    },
+                    "b": {
+                      "kind": "input",
+                      "input": 0
+                    }
+                  }
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 4
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 12223,
+              "stop": 12643
             }
           }
         ]

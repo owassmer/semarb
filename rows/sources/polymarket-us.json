@@ -843,8 +843,8 @@
       "asset": "USD",
       "when": [],
       "reads": [],
-      "amount": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "mul", "a": {"kind": "const", "value": "0.0695"}, "b": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}}},
-      "why": "An API taker fill is charged Θ × C × p × (1 − p) at Θ = 0.0695, rounded to the cent half to even. PMUS caps an order's total at the rounding of its cumulative exact fee, an adjustment that can only lower a fill's charge: so for a fill of an order with fills before it this is the charge before that adjustment, its greatest, until the fee is stated as a fold over the order's fills. The 70% API taker rebate is paid daily, as a posting of its own, not at the fill.",
+      "amount": {"kind": "mul", "a": {"kind": "const", "value": "0.0695"}, "b": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}},
+      "why": "An API taker fill is charged Θ × C × p × (1 − p) at Θ = 0.0695, the exact fee before any rounding: PMUS rounds each fill's fee to the cent half to even and holds an order's total to the rounding of its cumulative exact fee, which the order's fold states, so this term is the fold's input. The 70% API taker rebate is paid daily, as a posting of its own, not at the fill.",
       "by": [
         {"doc_key": "pmus_fees", "from": "**API traders:** A flat taker fee coefficient of 0.0695 applies to all API taker trades, with no minimum volume requirement.", "through": "**API traders:** A flat taker fee coefficient of 0.0695 applies to all API taker trades, with no minimum volume requirement."},
         {"doc_key": "pmus_fees", "from": "Standard taker fees and maker rebates are computed using a symmetric formula that scales with price uncertainty:", "through": "is the fee coefficient"},
@@ -862,6 +862,31 @@
       "why": "A maker fill on a straight is charged no fee, and earns a rebate only from maker Tier 2, at $10,000,000 of qualifying maker volume; below it, Tier 1, there is no maker rebate. The account's maker volume is far below that.",
       "by": [
         {"doc_key": "pmus_fees", "from": "Maker rebates apply to standard trades and are credited at the fill.", "through": "No maker rebate"}
+      ]
+    }
+  ],
+  "folds": [
+    {
+      "origin": "polymarket-us",
+      "kind": "order",
+      "asset": "USD",
+      "state": ["cumulative exact fee", "charged"],
+      "charge": {"kind": "least",
+        "a": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "input", "input": 0}},
+        "b": {"kind": "add",
+          "a": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "add", "a": {"kind": "input", "input": 3}, "b": {"kind": "input", "input": 0}}},
+          "b": {"kind": "neg", "a": {"kind": "input", "input": 4}}}},
+      "next": [
+        {"kind": "add", "a": {"kind": "input", "input": 3}, "b": {"kind": "input", "input": 0}},
+        {"kind": "add", "a": {"kind": "input", "input": 4}, "b": {"kind": "least",
+          "a": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "input", "input": 0}},
+          "b": {"kind": "add",
+            "a": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "add", "a": {"kind": "input", "input": 3}, "b": {"kind": "input", "input": 0}}},
+            "b": {"kind": "neg", "a": {"kind": "input", "input": 4}}}}}
+      ],
+      "why": "PMUS's order-level cap, per order across all its fills: each fill is charged its exact fee rounded to the cent half to even, unless that would take the order's total past the rounding of its cumulative exact fee, when it is charged what is left under that rounding. So a fill is charged the lesser of its own rounded fee and the rounded cumulative exact fee less what the order has been charged, and both amounts carry on. Input 0 the fill's exact fee (the charge on fills in force: 0.0695 x C x p x (1 - p) for an API taker, nothing for a maker below Tier 2), 1 its revenue, 2 the account's balance grid, 3 the cumulative exact fee carried, 4 the order's charge so far. The charge is never negative: what the order has been charged never exceeds the rounding of its cumulative exact fee, which only grows.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "* All fees and rebates are rounded to the nearest", "through": "The adjustment can only reduce a fill's charge, never increase it."}
       ]
     }
   ],
