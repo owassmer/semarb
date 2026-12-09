@@ -725,10 +725,7 @@ fn every_list_is_asked_page_after_page_to_its_end() {
         "the list ends where the returned cursor is empty"
     );
     assert!(
-        matches!(
-            view.coverage(paged.reply, &page.selection),
-            Opt::Some { .. }
-        ),
+        matches!(view.coverage(&page.scope), Opt::Some { .. }),
         "the view holds the open list whole"
     );
     let fourth = ask_the_next(
@@ -852,12 +849,8 @@ fn a_request_of_a_page_answered_without_its_page_is_owed_again_at_once() {
         .pages()
         .last()
         .expect("the view holds the list's pages");
-    let paged = open.paged.clone().expect("paged");
     assert!(
-        matches!(
-            view.coverage(paged.reply, &page.selection),
-            Opt::Some { .. }
-        ),
+        matches!(view.coverage(&page.scope), Opt::Some { .. }),
         "the list is whole"
     );
 

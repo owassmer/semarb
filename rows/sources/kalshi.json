@@ -737,6 +737,38 @@
   ],
   "writers": [
     {
+      "kind": "venue",
+      "registry": "kalshi event",
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "why": "Kalshi lists its markets under the events it defines and publishes the event’s terms.",
+      "by": [
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "Endpoint for getting data about an event by its ticker.",
+          "through": "Events contain one or more markets where users can place trades on different outcomes."
+        }
+      ]
+    },
+    {
+      "kind": "venue",
+      "registry": "kalshi series",
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "why": "Kalshi defines the series structure, settlement sources and terms that govern its events.",
+      "by": [
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "Endpoint for getting data about a specific series by its ticker.",
+          "through": "Series define the structure, settlement sources, and metadata that will be applied to each recurring event instance within that series."
+        }
+      ]
+    },
+    {
       "kind": "power",
       "registry": "kalshi market",
       "party": {
@@ -863,6 +895,156 @@
     ]
   },
   "takes": {
+    "kalshi_openapi.GetFills.request": [
+      {
+        "place": "query.cursor",
+        "kind": "cursor",
+        "from": {
+          "row": "kalshi_openapi.GetFills.200",
+          "place": "body.cursor"
+        },
+        "first": "leftOut",
+        "ends": "empty",
+        "why": "Kalshi takes the returned cursor on the next request and ends the traversal at an empty cursor.",
+        "by": [
+          {
+            "doc_key": "kalshi_openapi",
+            "from": "operationId: GetFills\n",
+            "through": "#/components/schemas/GetFillsResponse"
+          },
+          {
+            "doc_key": "kalshi_pagination",
+            "from": "Make your initial request without a cursor",
+            "through": "Continue until the cursor is an empty string (no more pages)"
+          }
+        ]
+      }
+    ],
+    "kalshi_openapi.GetFillsHistorical.request": [
+      {
+        "place": "query.cursor",
+        "kind": "cursor",
+        "from": {
+          "row": "kalshi_openapi.GetFillsHistorical.200",
+          "place": "body.cursor"
+        },
+        "first": "leftOut",
+        "ends": "empty",
+        "why": "Kalshi takes the returned cursor on the next request and ends the traversal at an empty cursor.",
+        "by": [
+          {
+            "doc_key": "kalshi_openapi",
+            "from": "operationId: GetFillsHistorical\n",
+            "through": "#/components/schemas/GetFillsResponse"
+          },
+          {
+            "doc_key": "kalshi_pagination",
+            "from": "Make your initial request without a cursor",
+            "through": "Continue until the cursor is an empty string (no more pages)"
+          }
+        ]
+      }
+    ],
+    "kalshi_openapi.GetSettlements.request": [
+      {
+        "place": "query.cursor",
+        "kind": "cursor",
+        "from": {
+          "row": "kalshi_openapi.GetSettlements.200",
+          "place": "body.cursor"
+        },
+        "first": "leftOut",
+        "ends": "emptyOrAbsent",
+        "why": "Kalshi’s optional cursor continues the traversal when it has a value. The pagination guide’s examples stop when the cursor is empty or omitted.",
+        "by": [
+          {
+            "doc_key": "kalshi_openapi",
+            "from": "operationId: GetSettlements\n",
+            "through": "#/components/schemas/GetSettlementsResponse"
+          },
+          {
+            "doc_key": "kalshi_pagination",
+            "from": "Make your initial request without a cursor",
+            "through": "if not cursor:"
+          }
+        ]
+      }
+    ],
+    "kalshi_openapi.GetDeposits.request": [
+      {
+        "place": "query.cursor",
+        "kind": "cursor",
+        "from": {
+          "row": "kalshi_openapi.GetDeposits.200",
+          "place": "body.cursor"
+        },
+        "first": "leftOut",
+        "ends": "emptyOrAbsent",
+        "why": "Kalshi’s optional cursor continues the traversal when it has a value. The pagination guide’s examples stop when the cursor is empty or omitted.",
+        "by": [
+          {
+            "doc_key": "kalshi_openapi",
+            "from": "operationId: GetDeposits\n",
+            "through": "#/components/schemas/GetDepositsResponse"
+          },
+          {
+            "doc_key": "kalshi_pagination",
+            "from": "Make your initial request without a cursor",
+            "through": "if not cursor:"
+          }
+        ]
+      }
+    ],
+    "kalshi_openapi.GetWithdrawals.request": [
+      {
+        "place": "query.cursor",
+        "kind": "cursor",
+        "from": {
+          "row": "kalshi_openapi.GetWithdrawals.200",
+          "place": "body.cursor"
+        },
+        "first": "leftOut",
+        "ends": "emptyOrAbsent",
+        "why": "Kalshi’s optional cursor continues the traversal when it has a value. The pagination guide’s examples stop when the cursor is empty or omitted.",
+        "by": [
+          {
+            "doc_key": "kalshi_openapi",
+            "from": "operationId: GetWithdrawals\n",
+            "through": "#/components/schemas/GetWithdrawalsResponse"
+          },
+          {
+            "doc_key": "kalshi_pagination",
+            "from": "Make your initial request without a cursor",
+            "through": "if not cursor:"
+          }
+        ]
+      }
+    ],
+    "kalshi_openapi.GetCreditHistory.request": [
+      {
+        "place": "query.cursor",
+        "kind": "cursor",
+        "from": {
+          "row": "kalshi_openapi.GetCreditHistory.200",
+          "place": "body.cursor"
+        },
+        "first": "leftOut",
+        "ends": "emptyOrAbsent",
+        "why": "Kalshi’s optional cursor continues the traversal when it has a value. The pagination guide’s examples stop when the cursor is empty or omitted.",
+        "by": [
+          {
+            "doc_key": "kalshi_openapi",
+            "from": "operationId: GetCreditHistory\n",
+            "through": "#/components/schemas/GetCreditHistoryResponse"
+          },
+          {
+            "doc_key": "kalshi_pagination",
+            "from": "Make your initial request without a cursor",
+            "through": "if not cursor:"
+          }
+        ]
+      }
+    ],
     "kalshi_openapi.GetMarkets.request": [
       {
         "place": "query.cursor",

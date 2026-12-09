@@ -1200,6 +1200,36 @@
       ]
     }
   ],
+  "takes": {
+    "pmus_portfolio_openapi.PortfolioService_GetActivities.request": [
+      {
+        "place": "query.cursor",
+        "kind": "cursor",
+        "from": {"row": "pmus_portfolio_openapi.PortfolioService_GetActivities.200", "place": "body.nextCursor"},
+        "first": "leftOut",
+        "ends": {"place": "body.eof", "is": true},
+        "why": "The account's activity traversal starts without a cursor, follows nextCursor, and ends when eof is true.",
+        "by": [
+          {"doc_key": "pmus_portfolio_openapi", "from": "Get activities for a user including trades, position resolutions, and account balance changes", "through": "Omit for the first request"},
+          {"doc_key": "pmus_portfolio_openapi", "from": "Pagination cursor for next page", "through": "True if this is the last page"}
+        ]
+      }
+    ],
+    "pmus_portfolio_openapi.PortfolioService_GetUserPositions.request": [
+      {
+        "place": "query.cursor",
+        "kind": "cursor",
+        "from": {"row": "pmus_portfolio_openapi.PortfolioService_GetUserPositions.200", "place": "body.nextCursor"},
+        "first": "leftOut",
+        "ends": {"place": "body.eof", "is": true},
+        "why": "Open positions use the publisher's nextCursor and true eof.",
+        "by": [
+          {"doc_key": "pmus_portfolio_openapi", "from": "Maximum number of positions to return per page", "through": "Omit for the first request"},
+          {"doc_key": "pmus_portfolio_openapi", "from": "Next cursor for pagination", "through": "True if this is the last page"}
+        ]
+      }
+    ]
+  },
   "channelServers": {
     "polymarket-us|polymarket-us/v1/ws/markets": [
       {

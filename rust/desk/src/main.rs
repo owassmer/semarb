@@ -257,6 +257,12 @@ fn book_read(reply: &Reply) -> String {
         Reply::NotFixed {
             wants: Lacks::Coverage { .. },
         } => "wanting coverage".to_owned(),
+        Reply::NotFixed {
+            wants: Lacks::Terms { .. },
+        } => "wanting the governing terms".to_owned(),
+        Reply::NotFixed {
+            wants: Lacks::TermPrecedence { .. },
+        } => "wanting the precedence of the governing terms".to_owned(),
         Reply::Fixed { .. } => "fixed as a log's entries, which a read of a book is not".to_owned(),
     }
 }

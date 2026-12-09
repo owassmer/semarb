@@ -41,7 +41,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use exact::evidence::selection_of;
+use exact::evidence::{selection_of, PageSelection};
 use exact::history::{ExerciseEntry, KeeperEntry, PartiesEntry, RailEntry, VenueEntry, Written};
 use exact::instruct::{Intent, Returned, Why};
 use exact::num::Mag;
@@ -255,8 +255,8 @@ pub struct Carried {
     connections: BTreeMap<(String, String), Vec<Connection>>,
     /// How many of the pages the view holds have been taken for the next page they ask.
     pages_seen: usize,
-    /// The act each paged list is asked by, by its reply row and its selection's bytes.
-    lists: BTreeMap<(usize, Vec<u8>), Asked>,
+    /// The first act for each paged list under its request and credential.
+    lists: BTreeMap<ListKey, Asked>,
     /// The rows that wait on names, in each scope the run carries.
     fills: Vec<Fill>,
     /// The names the records gave, by registry, in the order first given, of every registry a row
@@ -273,6 +273,7 @@ pub struct Carried {
 
 /// Registries or codes, in order, each its bytes.
 type Codes = Vec<Vec<u8>>;
+type ListKey = (usize, Option<Vec<u8>>, Vec<u8>);
 
 /// A stream's place, as a natural number the kernel holds; none past 64 bits.
 fn place(stream: &Mag) -> Option<u64> {
@@ -304,16 +305,32 @@ fn at<'a>(node: &'a Node, path: &[String]) -> Option<&'a Node> {
 
 /// The selection an act of a paged list asks, as a page of the list files it: none where its
 /// frame holds no object at the place its paging's value is asked under.
-fn selection(act: &Act, paged: &Paged) -> Option<Node> {
-    let (last, holder) = paged.place.split_last()?;
-    match at(&act.frame, holder)? {
-        Node::Object { members } => Some(selection_of(members, &Text::from_bytes(last.as_bytes()))),
-        Node::Array { .. }
-        | Node::Text { .. }
-        | Node::Number { .. }
-        | Node::Flag { .. }
-        | Node::Null => None,
-    }
+fn list_key(scope: &PageSelection) -> ListKey {
+    let credential = match &scope.credential {
+        Opt::None => None,
+        Opt::Some { value } => Some(value.bytes().to_vec()),
+    };
+    (scope.row, credential, statement::bytes_of(&scope.selection))
+}
+
+fn selection(wanted: &Wanted, paged: &Paged) -> Option<PageSelection> {
+    let path: Vec<_> = paged
+        .place
+        .iter()
+        .map(|part| Text::from_bytes(part.as_bytes()))
+        .collect();
+    let selection = selection_of(&wanted.act.frame, &path)?;
+    let credential = match &wanted.credential {
+        Some(key) => Opt::Some {
+            value: Text::from_bytes(key.as_bytes()),
+        },
+        None => Opt::None,
+    };
+    Some(PageSelection {
+        row: paged.reply,
+        selection,
+        credential,
+    })
 }
 
 /// Whether an act of a paged list asks its list's first page: it asks no cursor, or an offset
@@ -548,10 +565,12 @@ impl Carried {
                 continue;
             }
             if let Some(paged) = &wanted.act.paged {
-                if let Some(chosen) = selection(&wanted.act, paged) {
-                    self.lists
-                        .entry((paged.reply, statement::bytes_of(&chosen)))
-                        .or_insert_with(|| asked.clone());
+                if asks_the_first(&wanted.act, paged) {
+                    if let Some(chosen) = selection(&wanted, paged) {
+                        self.lists
+                            .entry(list_key(&chosen))
+                            .or_insert_with(|| asked.clone());
+                    }
                 }
             }
             self.wanted.insert(asked.clone(), wanted);
@@ -873,12 +892,8 @@ impl Carried {
     fn refused(&mut self, key: Key) {
         let first = match self.wanted.get(&key.asked) {
             Some(wanted) => match wanted.act.paged.as_ref() {
-                Some(paged) if !asks_the_first(&wanted.act, paged) => selection(&wanted.act, paged)
-                    .and_then(|chosen| {
-                        self.lists
-                            .get(&(paged.reply, statement::bytes_of(&chosen)))
-                            .cloned()
-                    }),
+                Some(paged) if !asks_the_first(&wanted.act, paged) => selection(wanted, paged)
+                    .and_then(|chosen| self.lists.get(&list_key(&chosen)).cloned()),
                 Some(_) | None => None,
             },
             None => None,
@@ -1063,10 +1078,10 @@ impl Carried {
         while self.pages_seen < pages.len() {
             let page = &pages[self.pages_seen];
             self.pages_seen += 1;
-            let Opt::Some { value } = view.going_on(page.row, &page.selection) else {
+            let Opt::Some { value } = view.going_on(&page.scope) else {
                 continue;
             };
-            let list = (page.row, statement::bytes_of(&page.selection));
+            let list = list_key(&page.scope);
             let Some(wanted) = self
                 .lists
                 .get(&list)

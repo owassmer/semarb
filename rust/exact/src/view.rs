@@ -141,7 +141,7 @@ use alloc::vec::Vec;
 use crate::description::{Citation, Code};
 use crate::evidence::{
     asks, cursor_asked, establishes, Arrived, Assertion, BootClock, Carriage, Descriptions, Ends,
-    Establishes, Flow, Page, Projected, Reading, Sequenced, Unframed, Writer,
+    Establishes, Flow, Page, PageSelection, Projected, Reading, Sequenced, Unframed, Writer,
 };
 use crate::funding::{funded, order_debit, Funded};
 use crate::history::{
@@ -402,12 +402,13 @@ impl Owed {
     }
 }
 
-/// The keys of a range: those of one of the writer's registries, with a stated instant no
-/// later than `through` where one is given.
+/// Keys the named list presents for a writer. A registry and an upper bound on entry times may
+/// restrict them further. Without a list, completeness still needs a witness.
 #[derive(Clone)]
 pub struct Range {
-    pub registry: Text,
+    pub registry: Opt<Text>,
     pub through: Opt<UtcInstant>,
+    pub list: Opt<PageSelection>,
 }
 
 /// A read of the world's logs. `Selection.lean`'s `Read`.
@@ -415,7 +416,7 @@ pub struct Range {
 pub enum Read {
     /// The entry a mechanism wrote under one key.
     Some { mechanism: Mechanism, key: EntryKey },
-    /// Every entry a mechanism wrote under the keys of a range.
+    /// The mechanism's entries at the view's cut for the keys of a covered publisher list.
     Whole { mechanism: Mechanism, range: Range },
     /// A listing's book under one protocol, as the streams still open carry it (the book law).
     Book {
@@ -1013,20 +1014,27 @@ fn is_obligation(written: &Written) -> bool {
 /// The record of obligations with one more assertion, where it is a constitutive statement of
 /// an obligation.
 fn kept_one(kept: Map<Entered>, one: &Held) -> Map<Entered> {
-    let occurrence = one.stated.occurrence();
-    let obligation = is_obligation(&occurrence.written);
-    let constitutive = one.force == Force::Constitutive;
-    if both(obligation, constitutive) {
-        let place = place_of(&occurrence.written.mechanism(), &occurrence.key);
-        kept_with(
+    match obligation_place(one) {
+        Some(place) => kept_with(
             kept,
             place,
-            occurrence.clone(),
+            one.stated.occurrence().clone(),
             one.stated.position().clone(),
             one.stated.valid().clone(),
-        )
+        ),
+        None => kept,
+    }
+}
+
+fn obligation_place(one: &Held) -> Option<Vec<u8>> {
+    let occurrence = one.stated.occurrence();
+    if both(
+        is_obligation(&occurrence.written),
+        one.force == Force::Constitutive,
+    ) {
+        Some(place_of(&occurrence.written.mechanism(), &occurrence.key))
     } else {
-        kept
+        None
     }
 }
 
@@ -6793,17 +6801,15 @@ pub struct View {
     pages: Vec<Page>,
 }
 
-/// A list read whole: for a reply row and a selection, a chain of pages from its first (one that
-/// asked no cursor, or skipped no item), each later one asking the value the one before gives
-/// the next (the cursor it returned, or the offset past its items), to a page at which the list
-/// ended as it states its end. The list is as of its first page's record, since a list is
-/// read in the order it states from where it stood then, and whole at its last page's.
+/// A traversal of a publisher's selected list to its stated end. The records say which pages
+/// arrived. The publisher's consistency guarantees determine what point in time they describe.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Coverage {
-    pub row: usize,
-    pub selection: Node,
-    pub as_of: Mag,
+    pub scope: PageSelection,
+    pub first: Mag,
     pub at: Mag,
+    pub records: Vec<Mag>,
+    party: Party,
 }
 
 /// The pages, with one more where a record gave one.
@@ -6815,105 +6821,63 @@ fn filed(pages: Vec<Page>, page: Option<Page>) -> Vec<Page> {
     out
 }
 
-/// A list's chain of pages in hand: its first page's record, and the value its latest page gives
-/// the next (the cursor it returned, or the offset past its items), where it gives one.
+/// A traversal in hand and the cursor or offset its latest page supplies.
 #[derive(Clone, PartialEq, Eq)]
 struct InHand {
-    first: Mag,
+    records: Vec<Mag>,
+    party: Party,
     next: Opt<Text>,
 }
 
-/// Where the pages of a list stand for a row and a selection: the chain in hand, where a first
-/// page has been seen since the latest chain found whole; and the latest chain found whole.
 struct Chained {
-    chain: Opt<InHand>,
+    chain: Option<InHand>,
     found: Option<Coverage>,
 }
 
-/// Whether two written values are one: each said, with the same bytes.
-fn same_written(asked: &Opt<Text>, expected: &Opt<Text>) -> bool {
-    match asked {
-        Opt::Some { value } => match expected {
-            Opt::Some { value: other } => value.is(other.bytes()),
-            Opt::None => false,
-        },
-        Opt::None => false,
-    }
-}
-
-/// A chain's first page's record, where a page goes on it.
-fn first_where(goes: bool, first: &Mag) -> Opt<Mag> {
-    if goes {
-        Opt::Some {
-            value: first.clone(),
+/// Follow one list from its first page to each stated continuation, retaining the most recent
+/// completed traversal even where the next one has begun.
+fn chained(pages: &[Page], scope: &PageSelection) -> Chained {
+    let mut chain: Option<InHand> = None;
+    let mut found = None;
+    for page in pages {
+        if page.scope != *scope {
+            continue;
         }
-    } else {
-        Opt::None
-    }
-}
-
-/// The first page's record of the chain in hand a later page goes on, where it asks the value that
-/// chain's latest page gives the next.
-fn goes_on_hand(page: &Page, chain: &Opt<InHand>) -> Opt<Mag> {
-    match chain {
-        Opt::Some { value } => first_where(same_written(&page.asked, &value.next), &value.first),
-        Opt::None => Opt::None,
-    }
-}
-
-/// The first page's record of the chain a page goes on: its own, where it is its list's first; the
-/// chain in hand's, where it asks the value that chain's latest page gives the next; none where
-/// it goes on no chain.
-fn goes_on(page: &Page, chain: &Opt<InHand>) -> Opt<Mag> {
-    if page.first {
-        Opt::Some {
-            value: page.at.clone(),
+        if page.first {
+            chain = Some(InHand {
+                records: Vec::new(),
+                party: page.party.clone(),
+                next: Opt::None,
+            });
         }
-    } else {
-        goes_on_hand(page, chain)
-    }
-}
-
-/// Where the pages of a list stand among these pages for a row and a selection, from `from` on,
-/// given the chain in hand and the latest chain found whole before it.
-fn chained(
-    pages: &[Page],
-    row: usize,
-    selection: &Node,
-    from: usize,
-    chain: Opt<InHand>,
-    found: Option<Coverage>,
-) -> Chained {
-    if from < pages.len() {
-        let page = &pages[from];
-        if page.row != row || page.selection != *selection {
-            return chained(pages, row, selection, from + 1, chain, found);
+        let Some(mut hand) = chain else { continue };
+        let continues = both(
+            hand.party == page.party,
+            both(
+                matches!(page.asked, Opt::Some { .. }),
+                page.asked == hand.next,
+            ),
+        );
+        if !either(page.first, continues) {
+            chain = Some(hand);
+            continue;
         }
-        match goes_on(page, &chain) {
-            Opt::Some { value: first } => {
-                if page.ended {
-                    let whole = Coverage {
-                        row,
-                        selection: selection.clone(),
-                        as_of: first,
-                        at: page.at.clone(),
-                    };
-                    chained(pages, row, selection, from + 1, Opt::None, Some(whole))
-                } else {
-                    let next = Opt::Some {
-                        value: InHand {
-                            first,
-                            next: page.returned.clone(),
-                        },
-                    };
-                    chained(pages, row, selection, from + 1, next, found)
-                }
-            }
-            Opt::None => chained(pages, row, selection, from + 1, chain, found),
+        hand.records.push(page.at.clone());
+        if page.ended {
+            found = Some(Coverage {
+                scope: scope.clone(),
+                first: hand.records[0].clone(),
+                at: page.at.clone(),
+                records: hand.records,
+                party: hand.party,
+            });
+            chain = None;
+        } else {
+            hand.next = page.returned.clone();
+            chain = Some(hand);
         }
-    } else {
-        Chained { chain, found }
     }
+    Chained { chain, found }
 }
 
 /// What came of an act, as the fold's own facts say it: the fact it asked obtained, at the record
@@ -7474,7 +7438,7 @@ fn refuses(status: &Mag) -> bool {
 fn page_filed(pages: &[Page], row: usize, cursor: &Opt<Text>, record: &Mag, from: usize) -> bool {
     if from < pages.len() {
         let page = &pages[from];
-        let of_the_row = page.row == row;
+        let of_the_row = page.scope.row == row;
         let asking_it = page.asked == *cursor;
         let at_the_record = page.at == *record;
         if both(of_the_row, both(asking_it, at_the_record)) {
@@ -7726,10 +7690,11 @@ fn of_world(
     match establishes(descriptions, arrived) {
         Establishes::What { assertions } => {
             let held = forced(assertions, known);
+            let page = page_with(descriptions.page_of(arrived), &held);
             OfWorld {
                 kept: with_obligations(kept, &held),
                 gave: Gave::World { held },
-                page: descriptions.page_of(arrived),
+                page,
             }
         }
         Establishes::NotAsDescribed { of, place } => OfWorld {
@@ -7745,6 +7710,17 @@ fn of_world(
             },
         },
     }
+}
+
+/// The covered list names the same canonical keys as the obligation fold.
+fn page_with(page: Option<Page>, held: &[Held]) -> Option<Page> {
+    let mut page = page?;
+    for one in held {
+        if let Some(place) = obligation_place(one) {
+            page.places.push(place);
+        }
+    }
+    Some(page)
 }
 
 /// A desk's state after a record judged, before its reading closes anything.
@@ -7929,6 +7905,59 @@ fn awaiting_on(due: &Map<Due>, acts: &Map<Instructed>, so_far: Vec<Digest>) -> V
 }
 
 impl View {
+    fn covered_reply(&self, read: &Read, mechanism: &Mechanism, range: &Range) -> Reply {
+        let Opt::Some { value: list } = &range.list else {
+            return wants_coverage(read);
+        };
+        let Opt::Some { value: coverage } = self.coverage(list) else {
+            return wants_coverage(read);
+        };
+        if force_where(writer_of(&self.known, mechanism), &coverage.party) != Force::Constitutive {
+            return wants_coverage(read);
+        }
+        let mut prefix = with_mechanism(Vec::new(), mechanism);
+        if let Opt::Some { value } = &range.registry {
+            prefix = with_run(prefix, value.bytes());
+        }
+        let mut entries = Vec::new();
+        let mut seen = Map::Empty;
+        let mut index = 0;
+        for page in &self.pages {
+            if index == coverage.records.len() {
+                break;
+            }
+            if page.at != coverage.records[index] {
+                continue;
+            }
+            index += 1;
+            for place in &page.places {
+                if !matches!(lies(place, &prefix), Lies::Among) || get(&seen, place).is_some() {
+                    continue;
+                }
+                seen = put(seen, place.clone(), true);
+                match get(&self.kept, place) {
+                    Some(Entered::One { entry, .. }) => {
+                        if at_most(&entry.key, &range.through) {
+                            entries.push(entry.clone());
+                        }
+                    }
+                    Some(Entered::Two { key, .. }) => {
+                        if at_most(key, &range.through) {
+                            return Reply::NotFixed {
+                                wants: Wanted::ReadBack {
+                                    mechanism: mechanism.clone(),
+                                    key: key.clone(),
+                                },
+                            };
+                        }
+                    }
+                    None => return wants_coverage(read),
+                }
+            }
+        }
+        Reply::Fixed { entries }
+    }
+
     /// The view of the empty prefix, under these descriptions, these writers and these terms.
     pub fn under(descriptions: Descriptions, known: Writers, terms_in_force: Terms) -> View {
         View {
@@ -8016,23 +8045,19 @@ impl View {
         }
     }
 
-    /// The latest list read whole for reply row `row` (by its place among the descriptions) and
-    /// `selection` (its members ordered by key, as a page files it), where its pages chain whole.
-    pub fn coverage(&self, row: usize, selection: &Node) -> Opt<Coverage> {
-        match chained(&self.pages, row, selection, 0, Opt::None, None).found {
+    /// The latest traversal of this exact request and credential which reached its stated end.
+    pub fn coverage(&self, scope: &PageSelection) -> Opt<Coverage> {
+        match chained(&self.pages, scope).found {
             Some(value) => Opt::Some { value },
             None => Opt::None,
         }
     }
 
-    /// The value the next page of a list asks, for reply row `row` and `selection` as
-    /// [`View::coverage`] takes them: the cursor the latest page of its chain in hand returned, or
-    /// the offset past its items. None where no chain is in hand (no first page seen, or the
-    /// latest chain ended) or its latest page gives the next none.
-    pub fn going_on(&self, row: usize, selection: &Node) -> Opt<Text> {
-        match chained(&self.pages, row, selection, 0, Opt::None, None).chain {
-            Opt::Some { value } => value.next,
-            Opt::None => Opt::None,
+    /// The cursor or offset supplied by the most recent unfinished traversal.
+    pub fn going_on(&self, scope: &PageSelection) -> Opt<Text> {
+        match chained(&self.pages, scope).chain {
+            Some(value) => value.next,
+            None => Opt::None,
         }
     }
 
@@ -8331,12 +8356,7 @@ impl View {
                     },
                 }
             }
-            Read::Whole {
-                mechanism: _,
-                range: _,
-            } => Reply::NotFixed {
-                wants: Wanted::Coverage { of: read.clone() },
-            },
+            Read::Whole { mechanism, range } => self.covered_reply(read, mechanism, range),
             Read::Book { listing, protocol } => {
                 let place = book_place(listing, protocol);
                 let covered = covered_in(&self.books.sequences, &place, Covered::NoRun);
@@ -8344,6 +8364,16 @@ impl View {
                 book_reply(covered, whole, read, listing, protocol, &self.books)
             }
         }
+    }
+}
+
+fn at_most(key: &EntryKey, through: &Opt<UtcInstant>) -> bool {
+    match through {
+        Opt::None => true,
+        Opt::Some { value: end } => match &key.at_utc {
+            Opt::None => false,
+            Opt::Some { value: at } => either(at == end, at.strictly_before(end)),
+        },
     }
 }
 
@@ -8721,68 +8751,54 @@ mod tests {
         }
     }
 
-    /// A list is read whole where its pages chain: a first page asking no cursor, each later one
-    /// asking the cursor the one before returned, to a page at which the list ended. A page asking
-    /// a cursor no page of the chain returned is no link of it, and the pages of another selection
-    /// or another row are another list's. The list is as of its first page and whole at its last,
-    /// and a list that has not ended goes on from the cursor its latest page returned.
     #[test]
-    fn a_list_is_whole_where_its_pages_chain_to_its_end() {
-        use crate::evidence::Page;
-        let selection = |status: &str| Node::Object {
-            members: vec![Member {
-                key: Text::from_bytes(b"status"),
-                value: Node::Array {
-                    items: vec![Node::Text {
-                        bytes: Text::from_bytes(status.as_bytes()),
-                    }],
-                },
-            }],
-        };
+    fn a_list_is_whole_where_its_pages_chain_under_one_request_and_credential() {
+        use crate::evidence::{Page, PageSelection};
         let cursor = |written: &str| Opt::Some {
-            value: Text::from_bytes(written.as_bytes()),
+            value: held(written),
         };
-        let page = |status: &str, asked: Opt<Text>, returned: &str, ended: bool, at: u64| Page {
-            row: 7,
-            selection: selection(status),
+        let scope = |row: usize, status: &str, key: &str| PageSelection {
+            row,
+            credential: cursor(key),
+            selection: Node::Text {
+                bytes: held(status),
+            },
+        };
+        let page = |scope, asked: Opt<Text>, returned: &str, ended, at| Page {
+            scope,
             first: matches!(asked, Opt::None),
             asked,
             returned: cursor(returned),
             ended,
             at: Mag::from_u64(at),
+            party: super::party_of(&code("party", "the keeper")),
+            places: Vec::new(),
         };
-        let pages = vec![
-            page("open", Opt::None, "a", false, 10),
-            page("settled", Opt::None, "x", false, 11),
-            page("open", cursor("zzz"), "b", false, 12),
-            page("open", cursor("a"), "b", false, 13),
-            page("open", cursor("b"), "", true, 14),
+        let open = scope(7, "open", "first credential");
+        let settled = scope(7, "settled", "first credential");
+        let other = scope(7, "open", "other credential");
+        let mut pages = vec![
+            page(open.clone(), Opt::None, "a", false, 10),
+            page(settled.clone(), Opt::None, "x", false, 11),
+            page(open.clone(), cursor("zzz"), "b", false, 12),
+            page(open.clone(), cursor("a"), "b", false, 13),
+            page(other.clone(), cursor("b"), "", true, 14),
         ];
-        let open = super::chained(&pages, 7, &selection("open"), 0, Opt::None, None);
-        let whole = open.found.expect("the open list is whole");
-        assert!(whole.as_of == Mag::from_u64(10), "as of its first page");
-        assert!(whole.at == Mag::from_u64(14), "whole at its last");
-        assert!(
-            matches!(open.chain, Opt::None),
-            "a list that ended has no chain in hand"
-        );
-        let settled = super::chained(&pages, 7, &selection("settled"), 0, Opt::None, None);
-        assert!(settled.found.is_none(), "the settled list has not ended");
-        assert!(
-            settled.chain
-                == Opt::Some {
-                    value: super::InHand {
-                        first: Mag::from_u64(11),
-                        next: cursor("x"),
-                    }
-                },
-            "the settled list goes on from the cursor its first page returned"
-        );
-        let other = super::chained(&pages, 8, &selection("open"), 0, Opt::None, None);
-        assert!(
-            other.found.is_none() && matches!(other.chain, Opt::None),
-            "another row's list"
-        );
+        assert!(super::chained(&pages, &open).found.is_none());
+        assert!(super::chained(&pages, &other).found.is_none());
+        pages.push(page(open.clone(), cursor("b"), "", true, 15));
+        let chain = super::chained(&pages, &open);
+        let whole = chain.found.expect("the open list reached its end");
+        assert!(whole.first == Mag::from_u64(10));
+        assert!(whole.at == Mag::from_u64(15));
+        assert!(whole.records == [Mag::from_u64(10), Mag::from_u64(13), Mag::from_u64(15)]);
+        assert!(chain.chain.is_none());
+        let waiting = super::chained(&pages, &settled);
+        assert!(waiting.found.is_none());
+        assert!(waiting.chain.unwrap().next == cursor("x"));
+        let another_row = scope(8, "open", "first credential");
+        let absent = super::chained(&pages, &another_row);
+        assert!(absent.found.is_none() && absent.chain.is_none());
     }
 
     fn received(channel: &str) -> Flow {
@@ -9271,8 +9287,11 @@ mod tests {
         let whole = Read::Whole {
             mechanism: venue_log("KXBTC"),
             range: Range {
-                registry: held("refusals"),
+                registry: Opt::Some {
+                    value: held("refusals"),
+                },
                 through: Opt::None,
+                list: Opt::None,
             },
         };
         assert!(wants_coverage(&seen.reply(&whole)));

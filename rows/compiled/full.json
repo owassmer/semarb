@@ -264128,7 +264128,59 @@
         "side": null,
         "fields": [],
         "terms": []
-      }
+      },
+      "takes": [
+        {
+          "path": [
+            {
+              "key": "query"
+            },
+            {
+              "key": "cursor"
+            }
+          ],
+          "kind": "cursor",
+          "from": {
+            "row": "kalshi_openapi.GetSettlements.200",
+            "path": [
+              {
+                "key": "body"
+              },
+              {
+                "key": "cursor"
+              }
+            ]
+          },
+          "first": "leftOut",
+          "ends": {
+            "kind": "emptyOrAbsent"
+          },
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 94217,
+                "stop": 95542
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_pagination"
+              },
+              "version": "65a4676dc7f0dea7e2d6a641042025634698aa46f9d936d60a1ebdfb99bb8620",
+              "span": {
+                "start": 1157,
+                "stop": 2472
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "rowId": {
@@ -267041,7 +267093,59 @@
         "side": null,
         "fields": [],
         "terms": []
-      }
+      },
+      "takes": [
+        {
+          "path": [
+            {
+              "key": "query"
+            },
+            {
+              "key": "cursor"
+            }
+          ],
+          "kind": "cursor",
+          "from": {
+            "row": "kalshi_openapi.GetCreditHistory.200",
+            "path": [
+              {
+                "key": "body"
+              },
+              {
+                "key": "cursor"
+              }
+            ]
+          },
+          "first": "leftOut",
+          "ends": {
+            "kind": "emptyOrAbsent"
+          },
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 95811,
+                "stop": 96678
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_pagination"
+              },
+              "version": "65a4676dc7f0dea7e2d6a641042025634698aa46f9d936d60a1ebdfb99bb8620",
+              "span": {
+                "start": 1157,
+                "stop": 2472
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "rowId": {
@@ -269293,7 +269397,59 @@
         "side": null,
         "fields": [],
         "terms": []
-      }
+      },
+      "takes": [
+        {
+          "path": [
+            {
+              "key": "query"
+            },
+            {
+              "key": "cursor"
+            }
+          ],
+          "kind": "cursor",
+          "from": {
+            "row": "kalshi_openapi.GetDeposits.200",
+            "path": [
+              {
+                "key": "body"
+              },
+              {
+                "key": "cursor"
+              }
+            ]
+          },
+          "first": "leftOut",
+          "ends": {
+            "kind": "emptyOrAbsent"
+          },
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 97012,
+                "stop": 97644
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_pagination"
+              },
+              "version": "65a4676dc7f0dea7e2d6a641042025634698aa46f9d936d60a1ebdfb99bb8620",
+              "span": {
+                "start": 1157,
+                "stop": 2472
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "rowId": {
@@ -271076,7 +271232,59 @@
         "side": null,
         "fields": [],
         "terms": []
-      }
+      },
+      "takes": [
+        {
+          "path": [
+            {
+              "key": "query"
+            },
+            {
+              "key": "cursor"
+            }
+          ],
+          "kind": "cursor",
+          "from": {
+            "row": "kalshi_openapi.GetWithdrawals.200",
+            "path": [
+              {
+                "key": "body"
+              },
+              {
+                "key": "cursor"
+              }
+            ]
+          },
+          "first": "leftOut",
+          "ends": {
+            "kind": "emptyOrAbsent"
+          },
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 97910,
+                "stop": 98557
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_pagination"
+              },
+              "version": "65a4676dc7f0dea7e2d6a641042025634698aa46f9d936d60a1ebdfb99bb8620",
+              "span": {
+                "start": 1157,
+                "stop": 2472
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "rowId": {
@@ -273923,7 +274131,59 @@
         "side": null,
         "fields": [],
         "terms": []
-      }
+      },
+      "takes": [
+        {
+          "path": [
+            {
+              "key": "query"
+            },
+            {
+              "key": "cursor"
+            }
+          ],
+          "kind": "cursor",
+          "from": {
+            "row": "kalshi_openapi.GetFills.200",
+            "path": [
+              {
+                "key": "body"
+              },
+              {
+                "key": "cursor"
+              }
+            ]
+          },
+          "first": "leftOut",
+          "ends": {
+            "kind": "empty"
+          },
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 99833,
+                "stop": 101527
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_pagination"
+              },
+              "version": "65a4676dc7f0dea7e2d6a641042025634698aa46f9d936d60a1ebdfb99bb8620",
+              "span": {
+                "start": 1157,
+                "stop": 1414
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "rowId": {
@@ -474755,7 +475015,59 @@
         "side": null,
         "fields": [],
         "terms": []
-      }
+      },
+      "takes": [
+        {
+          "path": [
+            {
+              "key": "query"
+            },
+            {
+              "key": "cursor"
+            }
+          ],
+          "kind": "cursor",
+          "from": {
+            "row": "kalshi_openapi.GetFillsHistorical.200",
+            "path": [
+              {
+                "key": "body"
+              },
+              {
+                "key": "cursor"
+              }
+            ]
+          },
+          "first": "leftOut",
+          "ends": {
+            "kind": "empty"
+          },
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 249429,
+                "stop": 250832
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_pagination"
+              },
+              "version": "65a4676dc7f0dea7e2d6a641042025634698aa46f9d936d60a1ebdfb99bb8620",
+              "span": {
+                "start": 1157,
+                "stop": 1414
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "rowId": {
@@ -624817,7 +625129,68 @@
         "side": null,
         "fields": [],
         "terms": []
-      }
+      },
+      "takes": [
+        {
+          "path": [
+            {
+              "key": "query"
+            },
+            {
+              "key": "cursor"
+            }
+          ],
+          "kind": "cursor",
+          "from": {
+            "row": "pmus_portfolio_openapi.PortfolioService_GetUserPositions.200",
+            "path": [
+              {
+                "key": "body"
+              },
+              {
+                "key": "nextCursor"
+              }
+            ]
+          },
+          "first": "leftOut",
+          "ends": {
+            "kind": "flag",
+            "path": [
+              {
+                "key": "body"
+              },
+              {
+                "key": "eof"
+              }
+            ],
+            "is": true
+          },
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_portfolio_openapi"
+              },
+              "version": "b4589054a412dfd634a31b3ba2a6f347c5eef8b18ec28787735f795e1de50baa",
+              "span": {
+                "start": 1311,
+                "stop": 1799
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_portfolio_openapi"
+              },
+              "version": "b4589054a412dfd634a31b3ba2a6f347c5eef8b18ec28787735f795e1de50baa",
+              "span": {
+                "start": 11458,
+                "stop": 11606
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "rowId": {
@@ -626355,6 +626728,67 @@
               "span": {
                 "start": 50925,
                 "stop": 50987
+              }
+            }
+          ]
+        }
+      ],
+      "takes": [
+        {
+          "path": [
+            {
+              "key": "query"
+            },
+            {
+              "key": "cursor"
+            }
+          ],
+          "kind": "cursor",
+          "from": {
+            "row": "pmus_portfolio_openapi.PortfolioService_GetActivities.200",
+            "path": [
+              {
+                "key": "body"
+              },
+              {
+                "key": "nextCursor"
+              }
+            ]
+          },
+          "first": "leftOut",
+          "ends": {
+            "kind": "flag",
+            "path": [
+              {
+                "key": "body"
+              },
+              {
+                "key": "eof"
+              }
+            ],
+            "is": true
+          },
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_portfolio_openapi"
+              },
+              "version": "b4589054a412dfd634a31b3ba2a6f347c5eef8b18ec28787735f795e1de50baa",
+              "span": {
+                "start": 2615,
+                "stop": 3377
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_portfolio_openapi"
+              },
+              "version": "b4589054a412dfd634a31b3ba2a6f347c5eef8b18ec28787735f795e1de50baa",
+              "span": {
+                "start": 17482,
+                "stop": 17635
               }
             }
           ]
@@ -712000,6 +712434,48 @@
     }
   ],
   "writers": [
+    {
+      "kind": "venue",
+      "registry": "kalshi event",
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "by": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_openapi"
+          },
+          "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "span": {
+            "start": 40484,
+            "stop": 40766
+          }
+        }
+      ]
+    },
+    {
+      "kind": "venue",
+      "registry": "kalshi series",
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "by": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_openapi"
+          },
+          "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+          "span": {
+            "start": 19204,
+            "stop": 19583
+          }
+        }
+      ]
+    },
     {
       "kind": "power",
       "registry": "kalshi market",

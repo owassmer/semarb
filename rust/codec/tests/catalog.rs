@@ -4151,8 +4151,7 @@ fn a_page_states_its_selection_and_both_its_cursors() {
         "the list has ended where the returned cursor is empty"
     );
     assert!(
-        first.selection == last.selection,
+        first.scope == last.scope,
         "one selection asked in two orders is one"
     );
-    assert!(first.row == last.row);
 }
