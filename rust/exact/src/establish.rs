@@ -1499,7 +1499,6 @@ mod tests {
             written: Written::Text,
             exponents: Exponents::None,
             scale: PosQ::one(),
-            from_total: Opt::None,
             measure,
         })
     }
@@ -2502,7 +2501,6 @@ mod tests {
                             written: Written::Number,
                             exponents: Exponents::None,
                             scale: PosQ::one(),
-                            from_total: Opt::None,
                             measure: Measure::Stated {
                                 numerator: StatedDimension::Count,
                                 denominator: Opt::None,

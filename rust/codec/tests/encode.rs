@@ -32,11 +32,12 @@ const STRESS: &str = "a b/c?d&e=f#g%h\"i\\j\u{e9}";
 /// The record a sent unit's first part is given here.
 const RECORD: u64 = 1;
 
-/// Which tree a witness is: the act, which leaves out each place its row carries (the tape's
-/// record, which framing writes), or the tree framing reads back, which holds it.
+/// Which tree a witness is: the unit the custodian sends, which leaves out the tape's record and
+/// holds the number the custodian counts on its connection (a command's sequence); or the tree
+/// framing reads back, which holds besides the tape's record, which framing writes.
 #[derive(Clone, Copy)]
 enum Side {
-    Act,
+    Sent,
     Read,
 }
 
@@ -90,12 +91,13 @@ fn routes(
                 .as_array()
                 .expect("a telling's path")
                 .iter()
-                .map(|step| {
-                    step["key"]
-                        .as_str()
-                        .expect("a telling steps by key")
-                        .to_owned()
-                })
+                .map(
+                    |step| match (step["key"].as_str(), step["position"].as_u64()) {
+                        (Some(key), _) => key.to_owned(),
+                        (None, Some(position)) => position.to_string(),
+                        (None, None) => panic!("a telling steps by key or by position"),
+                    },
+                )
                 .collect();
             for kind in telling["kinds"].as_array().expect("a telling's kinds") {
                 let mut next = so_far.to_vec();
@@ -154,12 +156,15 @@ fn witness(shape: &Value, side: Side, at: &mut Place, told: &[(Place, Value)]) -
                     if m["kind"].as_str() == Some("carries") {
                         return match m["coordinate"]["kind"].as_str() {
                             Some("record") => match side {
-                                Side::Act => None,
+                                Side::Sent => None,
                                 Side::Read => Some(member(
                                     key.as_bytes(),
                                     node_number_bytes(RECORD.to_string().as_bytes()),
                                 )),
                             },
+                            Some("sequence") => {
+                                Some(member(key.as_bytes(), node_number_bytes(b"1")))
+                            }
                             other => panic!("a carried place of coordinate {other:?}"),
                         };
                     }
@@ -241,11 +246,11 @@ fn transport_of(
     }
 }
 
-/// A request written here by hand, its members but the tape's place given as JSON text: the act,
-/// or the tree framing reads back, which holds the record framing writes.
+/// A request written here by hand, its members but the tape's place given as JSON text: the unit
+/// the custodian sends, or the tree framing reads back, which holds the record framing writes.
 fn request(side: Side, members: &str) -> Node {
     let text = match side {
-        Side::Act => format!("{{{members}}}"),
+        Side::Sent => format!("{{{members}}}"),
         Side::Read => format!("{{\"record\":{RECORD},{members}}}"),
     };
     parse_json_node(text.as_bytes()).expect("JSON")
@@ -367,8 +372,9 @@ fn said(result: &Establishes) -> String {
 
 /// Write an act on a channel, read it back from the frames its transport records, and say what it
 /// establishes: the tree read, or why it was not written or not read back as itself. `make` gives
-/// the unit's tree as the channel's row describes it: the act, and the tree framing reads back,
-/// with what framing writes at each place the row carries.
+/// the unit's tree as the channel's row describes it: the act; the unit the custodian sends, with
+/// the number it counts; and the tree framing reads back, with what framing writes at each place
+/// the row carries.
 fn write_and_read(
     catalog: &LoadedCatalog,
     origin: &str,
@@ -378,9 +384,9 @@ fn write_and_read(
 ) -> Result<Establishes, String> {
     let transport_name = transport_of(catalog, origin, channel, grammar);
     let witness = make(Side::Read);
-    let act = make(Side::Act);
-    let unit =
-        encode::unit(transport_name, grammar, &act).map_err(|err| format!("not written: {err}"))?;
+    let sent = make(Side::Sent);
+    let unit = encode::unit(transport_name, grammar, &sent)
+        .map_err(|err| format!("not written: {err}"))?;
     // A request states its body's media type, and only where it has a body.
     if let Unit::Http { fields, body, .. } = &unit {
         let stated: Vec<(&str, &str)> = fields
@@ -501,12 +507,14 @@ fn every_act_the_catalog_describes_is_written_and_read_back_as_itself() {
         failures.len(),
         failures.join("\n")
     );
-    // 138 flows of what the desk sends, and the rows their tellings lead to (Coinbase's subscribe
+    // The flows of what the desk sends, and the rows their tellings lead to (Coinbase's subscribe
     // and unsubscribe each its own row on both of its sockets; Kalshi's fourteen operations each
     // one channel served at both of its production hosts, its demo being another exchange
-    // instance, its deposits and withdrawals among them; TWS's four account reads, as IBKR's
-    // protobuf frames, the summary's tags a list; PMUS's four events reads): 159 acts.
-    assert_eq!(written, 159, "acts written and read back");
+    // instance, its deposits and withdrawals among them; Kalshi's socket compiled whole from its
+    // AsyncAPI document, 29 commands on each of its two channels, a subscribe for each of its
+    // fifteen channels and an update for each of twelve actions; TWS's four account reads, as
+    // IBKR's protobuf frames, the summary's tags a list; PMUS's four events reads): 201 acts.
+    assert_eq!(written, 201, "acts written and read back");
 }
 
 /// The tape's place is the tape's: an act that holds `record` is not written.

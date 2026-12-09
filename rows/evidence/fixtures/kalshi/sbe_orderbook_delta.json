@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T22:01:39Z",
-  "channel": "kalshi.predictions.sbe.v1;use_yes_price=true",
+  "channel": "kalshi.predictions.sbe.v1",
   "coordinate_basis": "Live binary SBE v1 OrderbookDelta YES side (templateId=2, blockLength=75) with use_yes_price=true",
   "encoding": "sbe",
   "fixture_id": "kalshi/sbe_orderbook_delta",

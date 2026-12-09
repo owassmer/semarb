@@ -119,7 +119,6 @@ pub fn number_scaled(measure: Measure, scale: PosQ) -> Shape {
         exponents: Exponents::None,
         scale,
         measure,
-        from_total: Opt::None,
     })
 }
 
@@ -134,7 +133,6 @@ pub fn epoch_seconds() -> Shape {
         written: Written::Number,
         exponents: Exponents::None,
         scale: PosQ::one(),
-        from_total: Opt::None,
         measure: Measure::Stated {
             numerator: StatedDimension::Count,
             denominator: Opt::None,

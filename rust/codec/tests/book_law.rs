@@ -48,7 +48,7 @@ fn fixture(name: &str) -> Value {
 }
 
 const ORIGIN: &str = "kalshi";
-const CHANNEL: &str = "kalshi/trade-api/ws/v2;use_yes_price=true";
+const CHANNEL: &str = "kalshi/trade-api/ws/v2";
 
 /// The run of the tape's appender that wrote every record here, the tape's first.
 fn the_writer() -> Writer {

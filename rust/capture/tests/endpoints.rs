@@ -17,7 +17,6 @@ fn channels() -> Vec<ChannelMeta> {
 }
 
 const KALSHI_SOCKET: &str = "kalshi/trade-api/ws/v2";
-const KALSHI_YES_SCALE: &str = "kalshi/trade-api/ws/v2;use_yes_price=true";
 const KALSHI_BALANCE: &str = "external-api.kalshi.com/trade-api/v2/portfolio/balance";
 
 fn no_hosts() -> BTreeMap<String, Vec<String>> {
@@ -193,10 +192,10 @@ fn a_gateway_s_socket_is_named_by_its_host_and_port() {
 
 /// An origin's channels served at both hosts of one exchange instance go to the host the run names
 /// for the origin, one for each transport where they differ: Kalshi's REST reads to its REST host
-/// and its socket to its socket host. A channel named for itself goes where it is named: the
-/// yes-scale socket to the other production server, so the two connections of the book take two
-/// paths. A host at which none of the origin's channels is served is refused, and so are two hosts
-/// that each pick out a server of one channel.
+/// and its socket to its socket host. A channel named for itself goes where it is named, over its
+/// origin's host: the socket to the other production server, so a second connection of the book
+/// takes another path. A host at which none of the origin's channels is served is refused, and so
+/// are two hosts that each pick out a server of one channel.
 #[test]
 fn an_origin_s_host_takes_each_of_its_channels_served_there() {
     let channels = channels();
@@ -207,12 +206,7 @@ fn an_origin_s_host_takes_each_of_its_channels_served_there() {
             "external-api-ws.kalshi.com".to_owned(),
         ],
     )]);
-    let opened = served(
-        &channels,
-        &naming(KALSHI_YES_SCALE, &["api.elections.kalshi.com"]),
-        &hosts,
-    )
-    .unwrap();
+    let opened = served(&channels, &BTreeMap::new(), &hosts).unwrap();
     assert_eq!(
         to(&opened, "kalshi", KALSHI_BALANCE),
         vec![(
@@ -229,8 +223,14 @@ fn an_origin_s_host_takes_each_of_its_channels_served_there() {
         to(&opened, "kalshi", KALSHI_SOCKET).as_slice(),
         [(_, 0, Endpoint::Ws { connect, .. })] if connect == "external-api-ws.kalshi.com:443"
     ));
+    let elections = served(
+        &channels,
+        &naming(KALSHI_SOCKET, &["api.elections.kalshi.com"]),
+        &hosts,
+    )
+    .unwrap();
     assert!(matches!(
-        to(&opened, "kalshi", KALSHI_YES_SCALE).as_slice(),
+        to(&elections, "kalshi", KALSHI_SOCKET).as_slice(),
         [(_, 0, Endpoint::Ws { connect, target, .. })]
             if connect == "api.elections.kalshi.com:443" && target == "/trade-api/ws/v2"
     ));

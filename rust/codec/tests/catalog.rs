@@ -255,7 +255,6 @@ fn every_channel_is_served_where_its_publisher_places_it() {
             "forecastex/public-s3/prices",
             "hermes.pyth.network/v2/price_feeds",
             "kalshi.predictions.sbe.v1",
-            "kalshi.predictions.sbe.v1;use_yes_price=true",
         ]
     );
     for meta in &catalog.channels {
@@ -324,63 +323,69 @@ fn each_kalshi_operation_is_one_channel_served_at_both_of_its_hosts() {
     assert_eq!(flows, 28);
 }
 
-/// Kalshi's default-scale sockets carry the messages its yes-scale ones do, the order book's
-/// no-side levels on the no scale: each is stated as the yes-scale one in another representation,
-/// so a reader of both (two connections, each covering the other's missed deliveries) pairs them
-/// and reads each in its own scale. A representation names a channel of its origin that is no
-/// representation itself, and a catalog that chains two is refused where the chain is.
-#[test]
-fn a_channel_in_another_representation_names_the_channel_it_represents() {
-    let catalog = full_catalog();
-    let mut stated: Vec<(String, String)> = Vec::new();
-    for meta in &catalog.channels {
-        if let Some(rep) = &meta.representation_of {
-            assert!(!rep.by.is_empty(), "{}", meta.channel);
-            stated.push((meta.channel.clone(), rep.channel.clone()));
-        }
-    }
-    stated.sort();
-    stated.dedup();
-    let yes = |channel: &str| (channel.to_owned(), format!("{channel};use_yes_price=true"));
-    assert_eq!(
-        stated,
-        vec![
-            yes("kalshi.predictions.sbe.v1"),
-            yes("kalshi/trade-api/ws/v2")
-        ]
-    );
+/// Kalshi's socket: one channel, served at both of its production servers, whose connections each
+/// carry every message of it.
+const SOCKET: &str = "kalshi/trade-api/ws/v2";
 
-    // The control: the yes-scale socket stated in its turn as the default-scale one's
-    // representation, a chain. The catalog written again unchanged is in force first, so the
-    // refusal is the chain's.
-    let bytes = fs::read(root().join("rows/compiled/full.json")).expect("full.json");
-    let mut json: serde_json::Value = serde_json::from_slice(&bytes).expect("full.json is JSON");
-    let rewritten = serde_json::to_vec(&json).expect("the catalog is written");
-    assert!(
-        LoadedCatalog::from_json_bytes(&rewritten).is_ok(),
-        "the catalog written again is in force"
+/// Kalshi's socket is compiled whole from the AsyncAPI document Kalshi serves: every message Kalshi
+/// sends on it is a row told by its `type`, and every command the desk sends a row told by its
+/// `cmd`, the subscribe one step deeper by the channel it names and the update by its action, so
+/// each channel's subscribe states what that channel takes. The counts are of the document as
+/// archived, so that a message it adds is seen.
+#[test]
+fn kalshi_s_socket_is_every_message_its_document_states() {
+    let json: serde_json::Value = serde_json::from_slice(
+        &fs::read(root().join("rows/compiled/full.json")).expect("full.json"),
+    )
+    .expect("the catalog is JSON");
+    let telling = |kind: &str| -> serde_json::Value {
+        json["channels"]
+            .as_array()
+            .expect("channels")
+            .iter()
+            .find(|ch| ch["flow"]["kind"] == kind && ch["flow"]["channel"] == SOCKET)
+            .expect("the socket's flow")["telling"]
+            .clone()
+    };
+    let received = telling("received");
+    assert_eq!(received["path"], serde_json::json!([{"key": "type"}]));
+    assert_eq!(received["kinds"].as_array().expect("kinds").len(), 39);
+    let sent = telling("sent");
+    assert_eq!(sent["path"], serde_json::json!([{"key": "cmd"}]));
+    let told = |command: &str| -> serde_json::Value {
+        sent["kinds"]
+            .as_array()
+            .expect("kinds")
+            .iter()
+            .find(|kind| kind["token"]["value"] == command)
+            .expect("a command")["telling"]
+            .clone()
+    };
+    let subscribe = told("subscribe");
+    assert_eq!(
+        subscribe["path"],
+        serde_json::json!([{"key": "params"}, {"key": "channels"}, {"position": 0}])
     );
-    let channels = json["channels"].as_array_mut().expect("channels");
-    let default = channels
-        .iter()
-        .find(|ch| ch["flow"]["channel"] == "kalshi/trade-api/ws/v2")
-        .map(|ch| ch["representationOf"].clone())
-        .expect("the default-scale socket");
-    for ch in channels.iter_mut() {
-        if ch["flow"]["channel"] == "kalshi/trade-api/ws/v2;use_yes_price=true" {
-            let mut chained = default.clone();
-            chained["channel"] = serde_json::Value::from("kalshi/trade-api/ws/v2");
-            ch["representationOf"] = chained;
-        }
+    let subscribes = subscribe["kinds"].as_array().expect("kinds");
+    assert_eq!(subscribes.len(), 15);
+    for kind in subscribes {
+        let channel = kind["token"]["value"].as_str().expect("a channel");
+        assert_eq!(
+            kind["telling"]["row"],
+            format!("kalshi.ws_v2.command.subscribe.{channel}")
+        );
     }
-    let chained = serde_json::to_vec(&json).expect("the chained catalog is written");
-    match LoadedCatalog::from_json_bytes(&chained) {
-        Ok(_) => panic!("a catalog whose representations chain is in force"),
-        Err(refusal) => assert_eq!(
-            refusal.path.rsplit('.').next(),
-            Some("representationOf"),
-            "{refusal}"
-        ),
+    let update = told("update_subscription");
+    assert_eq!(
+        update["path"],
+        serde_json::json!([{"key": "params"}, {"key": "action"}])
+    );
+    assert_eq!(update["kinds"].as_array().expect("kinds").len(), 12);
+    for command in ["unsubscribe", "list_subscriptions"] {
+        assert_eq!(
+            told(command)["row"],
+            format!("kalshi.ws_v2.command.{command}")
+        );
     }
 }
 
@@ -388,11 +393,11 @@ fn a_channel_in_another_representation_names_the_channel_it_represents() {
 fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     let catalog = catalog();
     // The counts are of the tree as committed, so that a catalog that lost a channel or a row
-    // is seen: what 141 channels' origins send; what the desk sends on 138 of them (each
+    // is seen: what 139 channels' origins send; what the desk sends on 136 of them (each
     // request as its operation states it, every operation of the archived API documents at
     // every exchange instance they state, PMUS's four events reads among them, and every
     // stream's commands and subscriptions, Coinbase's subscribe and unsubscribe each its own
-    // row); and 477 rows.
+    // row, Kalshi's socket's every command from its AsyncAPI document); and 512 rows.
     let flows = |kind: &str| {
         catalog
             .channels
@@ -402,14 +407,15 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     };
     // Kalshi's demo is another exchange instance, so none of its 24 places is a channel of
     // Kalshi's, and its two production hosts are one instance, so each of its fourteen
-    // operations is one channel served at both.
+    // operations is one channel served at both. Its socket is one channel, and its binary feed
+    // one more, the desk's commands sent on both.
     // TWS's requests are a sent flow of its own: the account read's four.
-    assert_eq!((flows("received"), flows("sent")), (141, 138));
-    assert_eq!(catalog.channels.len(), 279);
-    // Kalshi's socket commands are rows of their own on its yes-scale channels, whose subscribe
-    // states use_yes_price true where the default-scale one states false: four more rows; and the
-    // default-scale socket's book frames, read on the yes scale: two more.
-    assert_eq!(catalog.rows.len(), 477);
+    assert_eq!((flows("received"), flows("sent")), (139, 136));
+    assert_eq!(catalog.channels.len(), 275);
+    // Kalshi's socket compiled whole from its AsyncAPI document: 39 kinds of message it sends and
+    // 29 commands the desk does, in place of the rows transcribed from its pages and the commands
+    // of two scales.
+    assert_eq!(catalog.rows.len(), 512);
     // The channels whose sent side is not yet described, by name: no stream on them can be
     // read, and that is stated here so that it is seen when it changes.
     let mut unsent: Vec<&str> = catalog
@@ -464,11 +470,7 @@ fn a_stream_s_subscription_is_as_its_documents_state_it() {
         br#"{"type":"subscribe","product_ids":["BTC-USD"],"channel":"level2"}"#,
     );
     for (origin, channel, bytes) in [
-        (
-            "kalshi",
-            "kalshi/trade-api/ws/v2;use_yes_price=true",
-            &kalshi,
-        ),
+        ("kalshi", SOCKET, &kalshi),
         ("polymarket-us", "polymarket-us/v1/ws/markets", &pmus),
         ("coinbase", "coinbase/advanced-trade/ws/public", &coinbase),
     ] {
@@ -483,12 +485,7 @@ fn a_stream_s_subscription_is_as_its_documents_state_it() {
         codec::kalshi_ws_v2::GRAMMAR,
         br#"{"id":1,"cmd":"subscribe","params":{"channels":["orderbook_delta"],"market_tickers":["KXBTC15M-TEST"],"use_yes_price":true},"undocumented":1}"#,
     );
-    let result = sent_frame(
-        &catalog,
-        "kalshi",
-        "kalshi/trade-api/ws/v2;use_yes_price=true",
-        &extra,
-    );
+    let result = sent_frame(&catalog, "kalshi", SOCKET, &extra);
     assert!(
         matches!(
             result,
@@ -542,16 +539,13 @@ fn level_change(got: &Establishes) -> LevelRead {
     found.remove(0)
 }
 
-/// Kalshi's book frames on its two sockets are one change read on two scales: a no-side delta the
-/// yes-scale socket prices at the yes price 0.37 is the default-scale socket's no-leg 0.63
-/// (kalshi_order_direction, "Orderbook pricing convention"; the default-scale frame here is the
-/// captured yes-scale one with its price on the no leg, by that relation). Read each by its own
-/// channel's row, both give one change of the same level by the same amount, filed under one key
-/// whose price part is the yes price's value however it is written (0.3700 and 0.37 alike). The
-/// control is the yes-scale frame read as if the default-scale socket sent it: its price is the
-/// complement, a change of another level under another key.
+/// A Kalshi book delta files its change under one key whose price part is the price's value,
+/// however the frame writes it: a no-side delta at the yes price 0.37, written 0.3700 or 0.37, is
+/// one change of one level by one amount under one key, so the same change delivered on the
+/// socket's two connections (each a stream of the one channel) is one entry. The control is the
+/// same delta at the price 0.63, a change of another level under another key.
 #[test]
-fn a_book_change_is_one_entry_under_one_key_whichever_socket_delivers_it() {
+fn a_book_change_is_one_entry_under_one_key_however_its_price_is_written() {
     let catalog = full_catalog();
     let fixture: serde_json::Value = serde_json::from_slice(
         &fs::read(root().join("rows/evidence/fixtures/kalshi/orderbook_delta_no.json"))
@@ -563,57 +557,42 @@ fn a_book_change_is_one_entry_under_one_key_whichever_socket_delivers_it() {
         frame["msg"]["price_dollars"] = serde_json::Value::from(price);
         serde_json::to_vec(&frame).expect("a frame")
     };
-    let read = |channel: &str, bytes: &[u8]| -> LevelRead {
-        let node = codec::project_grammar_node("kalshi/trade-api/ws/v2", bytes)
-            .expect("a frame of Kalshi's socket");
-        level_change(&received(&catalog, "kalshi", channel, node, Opt::None))
+    let read = |bytes: &[u8]| -> LevelRead {
+        let node = codec::project_grammar_node(SOCKET, bytes).expect("a frame of Kalshi's socket");
+        level_change(&received(&catalog, "kalshi", SOCKET, node, Opt::None))
     };
-    let yes_scale = "kalshi/trade-api/ws/v2;use_yes_price=true";
-    let default_scale = "kalshi/trade-api/ws/v2";
-    let on_yes = read(yes_scale, &payload("0.3700"));
+    let change = read(&payload("0.3700"));
     let yes_price = Q::from_u64_ratio(Sign::Pos, 37, PosMag::from_u64(100).expect("not zero"));
+    assert!(change.price == yes_price, "the price is the yes price");
+    assert!(matches!(change.side, Side::Sell), "a no-side level sells");
+    let shorter = read(&payload("0.37"));
     assert!(
-        on_yes.price == yes_price,
-        "the yes-scale socket's price is the yes price"
+        shorter.side == change.side && shorter.price == change.price && shorter.by == change.by,
+        "written shorter: another entry"
     );
-    assert!(matches!(on_yes.side, Side::Sell), "a no-side level sells");
-    for (name, other) in [
-        ("written shorter", read(yes_scale, &payload("0.37"))),
-        (
-            "the default-scale socket's",
-            read(default_scale, &payload("0.6300")),
-        ),
-    ] {
-        assert!(
-            other.side == on_yes.side && other.price == on_yes.price && other.by == on_yes.by,
-            "{name}: another entry"
-        );
-        assert_eq!(
-            (&other.registry, &other.key),
-            (&on_yes.registry, &on_yes.key),
-            "{name}: another key"
-        );
-    }
-    let misread = read(default_scale, &payload("0.3700"));
+    assert_eq!(
+        (&shorter.registry, &shorter.key),
+        (&change.registry, &change.key),
+        "written shorter: another key"
+    );
+    let other = read(&payload("0.6300"));
     assert!(
-        misread.price != on_yes.price,
-        "the default scale was read as the yes scale"
+        other.price != change.price,
+        "another price is another level"
     );
-    assert_ne!(misread.key, on_yes.key);
+    assert_ne!(other.key, change.key, "another level is another key");
 }
 
-/// Kalshi's two sockets are told apart by the scale their subscribe asks for: on the yes-scale
-/// channel it states use_yes_price true, and on the default-scale channel false, each always
-/// (Kalshi states its default will flip to the yes scale, so a subscribe that leaves the flag out
-/// names no scale). A subscribe on either that states the other's scale, or leaves the flag out,
-/// is not as described there.
+/// Kalshi's socket subscribes its book on the yes scale, the one representation Kalshi says will
+/// stay (its AsyncAPI document's migration plan for use_yes_price): the book's subscribe states
+/// use_yes_price true, always, so one that states false or leaves the flag out is not as
+/// described. Its CF Benchmarks subscribes state the token for every index, ["all"], always: one
+/// that leaves it out, or names an index, is not as described.
 #[test]
-fn each_kalshi_socket_subscribes_in_its_own_scale() {
+fn kalshi_s_book_is_asked_on_the_yes_scale_and_its_index_feeds_for_every_index() {
     let catalog = full_catalog();
-    let subscribe = |flag: &str| -> Vec<u8> {
-        let act = format!(
-            r#"{{"id":1,"cmd":"subscribe","params":{{"channels":["orderbook_delta"],"market_tickers":["KXBTC15M-TEST"]{flag}}}}}"#
-        );
+    let subscribe = |params: &str| -> Vec<u8> {
+        let act = format!(r#"{{"id":1,"cmd":"subscribe","params":{{{params}}}}}"#);
         let tree = codec::tree::parse_json_node(act.as_bytes()).expect("an act's tree");
         match codec::encode::unit(
             codec::transport::ws::TRANSPORT,
@@ -624,20 +603,26 @@ fn each_kalshi_socket_subscribes_in_its_own_scale() {
             other => panic!("a subscribe is written as a text message: {other:?}"),
         }
     };
-    let yes = ",\"use_yes_price\":true";
-    let no = ",\"use_yes_price\":false";
-    for (channel, holds, fails) in [
-        ("kalshi/trade-api/ws/v2;use_yes_price=true", yes, [no, ""]),
-        ("kalshi/trade-api/ws/v2", no, [yes, ""]),
+    let book = r#""channels":["orderbook_delta"],"market_tickers":["KXBTC15M-TEST"]"#;
+    let index = r#""channels":["cfbenchmarks_value"]"#;
+    for (holds, fails) in [
+        (
+            format!(r#"{book},"use_yes_price":true"#),
+            [format!(r#"{book},"use_yes_price":false"#), book.to_owned()],
+        ),
+        (
+            format!(r#"{index},"index_ids":["all"]"#),
+            [index.to_owned(), format!(r#"{index},"index_ids":["BRTI"]"#)],
+        ),
     ] {
-        let result = sent_frame(&catalog, "kalshi", channel, &subscribe(holds));
+        let result = sent_frame(&catalog, "kalshi", SOCKET, &subscribe(&holds));
         assert!(
             matches!(result, Establishes::What { .. }),
-            "{channel}: {}",
+            "{holds}: {}",
             said(&result)
         );
-        for flag in fails {
-            let result = sent_frame(&catalog, "kalshi", channel, &subscribe(flag));
+        for params in fails {
+            let result = sent_frame(&catalog, "kalshi", SOCKET, &subscribe(&params));
             assert!(
                 matches!(
                     result,
@@ -646,7 +631,7 @@ fn each_kalshi_socket_subscribes_in_its_own_scale() {
                         ..
                     }
                 ),
-                "{channel} {flag:?}: {}",
+                "{params}: {}",
                 said(&result)
             );
         }
@@ -1420,8 +1405,9 @@ fn pmus_s_account_capture_is_as_its_documents_describe_it() {
 
 /// Every request the desk may send states whether its frames must be authenticated, by the
 /// operation's own terms: Kalshi's balance read must be (its document requires its three headers),
-/// its markets read and PMUS's gateway markets and events reads need not, and NWS's reads need
-/// not, since the
+/// and so must every command on Kalshi's socket (its connection is authenticated at the
+/// handshake); its markets read and PMUS's gateway markets and events reads need not, and NWS's
+/// reads need not, since the
 /// scheme NWS names besides an optional key is a User-Agent its document says identifies the
 /// application, and BLS's series read need not, since its page states what unregistered users
 /// may query. The writers name PMUS's channels as the keeper of the accounts their keys act for.
@@ -1447,13 +1433,13 @@ fn every_request_states_whether_it_is_authenticated() {
         };
         stated.insert(code, authenticated);
     }
-    assert_eq!(stated.len(), 120, "requests");
+    assert_eq!(stated.len(), 141, "requests");
     assert_eq!(
         stated
             .values()
             .filter(|authenticated| **authenticated)
             .count(),
-        58,
+        79,
         "authenticated requests"
     );
     for (row, expected) in [
@@ -1482,6 +1468,7 @@ fn every_request_states_whether_it_is_authenticated() {
             "pmus_orders_openapi.OrdersService_CancelOrder.request",
             true,
         ),
+        ("kalshi.ws_v2.command.subscribe.orderbook_delta", true),
     ] {
         assert_eq!(stated.get(row), Some(&expected), "{row}");
     }
@@ -1730,24 +1717,30 @@ fn pmus_s_account_ties_to_its_own_balance() {
 }
 
 /// Each list of table values in a message the desk sends states how its elements are asked, so
-/// the desk knows how many requests an act makes and against which limit. Kalshi's channels are
-/// asked apart, each a subscription of its own with its own sid; IBKR's account summary tags
-/// together, one comma separated list in one request, against a limit of two active summaries;
-/// and every list in an HTTP query together, as part of one request's target. No other list of
-/// table values is sent.
+/// the desk knows how many requests an act makes and against which limit, and a list of other
+/// values may state it too. Kalshi's book subscribe names its markets together, one subscription
+/// a connection of at most 500,000 markets, and its CF Benchmarks subscribes their indices
+/// together; IBKR's account summary tags together, one comma separated list in one request,
+/// against a limit of two active summaries; and every list in an HTTP query together, as part of
+/// one request's target. No other list states it.
 #[test]
 fn every_list_the_desk_sends_states_how_its_elements_are_asked() {
     let catalog = full_catalog();
     for (row, place, asked) in [
         (
-            "kalshi.ws_v2.command.subscribe",
-            "params.channels",
-            Asked::Apart,
+            "kalshi.ws_v2.command.subscribe.orderbook_delta",
+            "params.market_tickers",
+            Asked::Together,
         ),
         (
-            "kalshi.ws_v2.yes_scale.command.subscribe",
-            "params.channels",
-            Asked::Apart,
+            "kalshi.ws_v2.command.subscribe.cfbenchmarks_value",
+            "params.index_ids",
+            Asked::Together,
+        ),
+        (
+            "kalshi.ws_v2.command.subscribe.cfbenchmarks_value_5hz",
+            "params.index_ids",
+            Asked::Together,
         ),
         (
             "ibkr.tws_proto.req_account_summary",
@@ -1779,8 +1772,8 @@ fn every_list_the_desk_sends_states_how_its_elements_are_asked() {
     }
     let stated: usize = catalog.rows.iter().map(|row| row.asked.len()).sum();
     assert_eq!(
-        stated, 7,
-        "every list of table values the desk sends, and no other"
+        stated, 8,
+        "every list of table values the desk sends, and the lists that state it besides"
     );
 }
 

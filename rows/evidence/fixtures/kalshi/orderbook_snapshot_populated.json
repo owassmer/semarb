@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T22:00:31Z",
-  "channel": "kalshi/trade-api/ws/v2;use_yes_price=true",
+  "channel": "kalshi/trade-api/ws/v2",
   "coordinate_basis": "Live populated L2 orderbook snapshot with use_yes_price=true (NO levels priced on YES scale)",
   "encoding": "json",
   "fixture_id": "kalshi/orderbook_snapshot_populated",

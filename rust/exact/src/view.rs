@@ -4321,7 +4321,6 @@ mod tests {
             written: Written::Text,
             exponents: Exponents::None,
             scale: PosQ::one(),
-            from_total: Opt::None,
             measure,
         })
     }

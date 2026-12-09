@@ -61,11 +61,11 @@ ORIGIN_LISTS = (
     "channels",
     "rows",
     "apis",
+    "asyncapis",
     "sent",
     "schedules",
     "writers",
     "protocols",
-    "representations",
     "fillPay",
     "draws",
     "folds",
@@ -231,6 +231,10 @@ class SchemaStore:
             ytxt, s0, s1 = extract_yaml_fence(txt)
             parsed = yaml.safe_load(ytxt)
             span = (s0, s1)
+        elif ext in (".yaml", ".yml"):
+            # A YAML document whole: a publisher's machine-readable specification as it serves it.
+            parsed = yaml.safe_load(raw_bytes.decode("utf-8"))
+            span = (0, len(raw_bytes))
         elif ext == ".xml":
             parsed = ET.fromstring(raw_bytes)
             span = (0, len(raw_bytes))
@@ -460,6 +464,23 @@ class SchemaStore:
             dk = spec["messages"][0]["doc_key"]
             _, span = self.load_doc(dk)
             return merge_variants(schemas), dk, span
+
+        if kind == "asyncapi3":
+            # Messages of an AsyncAPI 3.0 document (its components' messages): the variants of one
+            # kind merged, each place the row is told by held to its value, and each member an act
+            # carries marked so.
+            dk = spec["doc_key"]
+            doc, span = self.load_doc(dk)
+            messages = doc["components"]["messages"]
+            merged = merge_variants([self.expand_schema(messages[name]["payload"], doc) for name in spec["messages"]])
+            for cut in spec.get("restrict", []):
+                merged = held_to(merged, cut["path"], cut["value"])
+            for key, coordinate in spec.get("carries", {}).items():
+                props = merged.get("properties")
+                if not isinstance(props, dict) or key not in props:
+                    raise KeyError(f"{dk} {spec['messages']}: an act carries {key!r}, which the message does not state")
+                props[key] = dict(props[key], _carries=copy.deepcopy(coordinate))
+            return merged, dk, span
 
         if kind == "asyncapi":
             dk = spec["doc_key"]
@@ -756,7 +777,13 @@ def merge_variants(schemas: list[dict[str, Any]]) -> dict[str, Any]:
         if len(types) == 1:
             merged = {k: v for k, v in schemas[0].items() if k not in ("enum", "const", "default", "description")}
             return merged
-        raise ValueError(f"variants of different forms {sorted(map(str, types))}")
+        # Variants that state one place in different forms (an object in one, a list in another)
+        # and are told apart by nothing at it: a union the place's shape cannot read apart.
+        return {
+            "_union_types": sorted(str(t) for t in types),
+            "_union_count": len(schemas),
+            "nullable": any(is_schema_nullable(s) for s in schemas),
+        }
     keys: list[str] = []
     for s in schemas:
         for k in s["properties"]:
@@ -1585,7 +1612,13 @@ def open_dialect(spec: dict[str, Any], store: SchemaStore) -> str | None:
     version. A source in no such dialect (a publisher's prose, a CSV header, an SBE layout, and
     every request the desk sends) has none."""
     kind = spec["source"]
-    if kind not in ("openapi", "asyncapi"):
+    if kind == "asyncapi3":
+        # What the desk sends is its own frame, closed; what it receives is read in the document's
+        # dialect.
+        if spec.get("direction") != "received":
+            return None
+        kind = "asyncapi"
+    elif kind not in ("openapi", "asyncapi"):
         return None
     doc, _ = store.load_doc(spec["doc_key"])
     declared = doc.get(kind) if isinstance(doc, dict) else None
@@ -1688,17 +1721,6 @@ def rows_told(telling: dict[str, Any]) -> list[str]:
             if row not in found:
                 found.append(row)
     return found
-
-
-def told_kinds(telling: dict[str, Any]) -> set[tuple[str, str]]:
-    """The kinds of message a telling tells apart at its first step: each token's kind and value
-    where it tells by a token, each key where it tells by a key, and the one row it tells every
-    message to where it tells none apart."""
-    if telling["kind"] == "byToken":
-        return {(entry["token"]["kind"], str(entry["token"]["value"])) for entry in telling["kinds"]}
-    if telling["kind"] == "byKey":
-        return {("key", entry["key"]) for entry in telling["kinds"]}
-    return {("row", telling["row"])}
 
 
 def sent_flow(origin: str, channel: str, grammar: str, telling: dict[str, Any]) -> dict[str, Any]:
@@ -1852,6 +1874,271 @@ def generated_sent(sources_cfg: dict[str, Any], store: SchemaStore) -> tuple[lis
                 }
             )
     return channels, rows
+
+
+def schema_at(schema: Any, steps: list[str]) -> Any:
+    """The schema a message states at a path of steps: each key a property of an object, and each
+    position (`0`, `1`, ...) or `*` an element of a list, a tuple's part where it states parts.
+    None where the message states no such place."""
+    cur = schema
+    for step in steps:
+        if not isinstance(cur, dict):
+            return None
+        props = cur.get("properties")
+        if isinstance(props, dict) and step in props:
+            cur = props[step]
+        elif step == "*" and isinstance(cur.get("items"), dict):
+            cur = cur["items"]
+        elif step.isdigit() and isinstance(cur.get("prefixItems"), list) and int(step) < len(cur["prefixItems"]):
+            cur = cur["prefixItems"][int(step)]
+        elif step.isdigit() and isinstance(cur.get("items"), dict):
+            cur = cur["items"]
+        else:
+            return None
+    return cur
+
+
+def path_values(schema: Any, steps: list[str]) -> list[str] | None:
+    """The values a message admits at a path of steps (`schema_at`): its const, or each of its
+    enum's, in order. None where it states no place there, or no values."""
+    cur = schema_at(schema, steps)
+    if not isinstance(cur, dict):
+        return None
+    if "const" in cur:
+        return [str(cur["const"])]
+    if isinstance(cur.get("enum"), list) and cur["enum"]:
+        return [str(v) for v in cur["enum"]]
+    return None
+
+
+def text_at(schema: Any, steps: list[str]) -> bool:
+    """Whether a message states a text at a path of steps: a string, or a string or null."""
+    cur = schema_at(schema, steps)
+    if not isinstance(cur, dict):
+        return False
+    stated = cur.get("type")
+    return stated == "string" or (isinstance(stated, list) and "string" in stated)
+
+
+def held_to(schema: dict[str, Any], steps: list[str], value: str) -> dict[str, Any]:
+    """A message's schema cut to the messages whose place at a path of keys holds one told value: a
+    scalar there admits that value alone, and a list told by its first element becomes a list of
+    that one element, holding the value (the desk names one value where the place tells its row)."""
+    root = copy.deepcopy(schema)
+    if not steps or steps[0].isdigit():
+        raise ValueError(f"a told path {steps} begins at no key of the message")
+    holder: dict[str, Any] = root
+    for at, step in enumerate(steps):
+        last = at == len(steps) - 1
+        props = holder.get("properties") if isinstance(holder, dict) else None
+        if isinstance(props, dict) and step in props:
+            if last:
+                props[step] = dict({k: v for k, v in props[step].items() if k != "const"}, enum=[value])
+                return root
+            nxt = steps[at + 1]
+            if nxt == "0" and at + 1 == len(steps) - 1 and isinstance(props[step].get("items"), dict):
+                item = {k: v for k, v in props[step]["items"].items() if k != "const"}
+                item["enum"] = [value]
+                props[step] = {"type": "array", "prefixItems": [item], "minItems": 1, "maxItems": 1}
+                return root
+            holder = props[step]
+        else:
+            raise KeyError(f"a told path {steps} leads to no place of the message at {step!r}")
+    raise ValueError(f"a told path {steps} holds no value")
+
+
+def telling_segment(step: str) -> dict[str, Any]:
+    """A step of a telling's path: a position where it is a numeral, a key otherwise."""
+    return {"position": int(step)} if step.isdigit() else {"key": step}
+
+
+def message_component(doc: Any, ref: str) -> str:
+    """The component message an operation's reference names (`#/channels/<c>/messages/<m>`), which
+    is itself a reference to `#/components/messages/<name>` or the message whole, by its key."""
+    tokens = ref.split("/")
+    if len(tokens) != 5 or tokens[0] != "#" or tokens[1] != "channels" or tokens[3] != "messages":
+        raise ValueError(f"an operation names {ref!r}, which is no channel's message")
+    held = doc["channels"][tokens[2]]["messages"][tokens[4]]
+    target = held.get("$ref") if isinstance(held, dict) else None
+    if target is None:
+        return tokens[4]
+    parts = target.split("/")
+    if len(parts) != 4 or parts[:3] != ["#", "components", "messages"]:
+        raise ValueError(f"{ref} names {target!r}, which is no component message")
+    return parts[3]
+
+
+ASYNCAPI_ENTRY = {
+    "origin", "party", "grammar", "channel", "document", "accept", "rowPrefix", "received", "sent",
+    "slicedDateTimes", "embeddedJson", "why",
+}
+ASYNCAPI_SENT = {"tell", "deeper", "carries", "steps", "states", "account", "authenticated", "alsoOn"}
+
+
+def generated_asyncapis(
+    sources_cfg: dict[str, Any], store: SchemaStore
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Every message each AsyncAPI 3.0 document states (the sources' `asyncapis`), on its channel,
+    in both directions. An operation whose action is `send` is the server's to send, so its
+    messages are what the desk receives; one whose action is `receive` is the server's to take, so
+    its messages are what the desk sends.
+
+    The desk's received messages are told apart by the values their payloads admit at the entry's
+    received path, and its sent ones by those at the sent path, then, for a kind the entry splits
+    deeper, by the values each variant admits at that kind's deeper path: one row for each value,
+    the variants that admit it merged, and each place the row is told by held to its value. A sent
+    row is a step of the kind it is, as the entry states the steps, and every member the entry says
+    an act carries is carried there, cited. A date-time the grammar slices is sliced in a row
+    exactly where its message states a text at that path.
+
+    A message offered in a type the channel's grammar does not read (a control frame), or one that
+    admits no value where its kind is told, is described by no row: each is returned by name, with
+    why."""
+    channels: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    undescribed: list[str] = []
+    for entry in sources_cfg.get("asyncapis", []):
+        unread = sorted(set(entry) - ASYNCAPI_ENTRY)
+        if unread:
+            raise ValueError(f"an asyncapis entry with members no reader reads: {unread}")
+        sent_spec = entry["sent"]
+        unread = sorted(set(sent_spec) - ASYNCAPI_SENT)
+        if unread:
+            raise ValueError(f"an asyncapis entry's sent with members no reader reads: {unread}")
+        dk = entry["document"]
+        doc, _ = store.load_doc(dk)
+        components = (doc.get("components") or {}).get("messages") or {}
+        default_type = doc.get("defaultContentType")
+        actions: dict[str, set[str]] = {}
+        for op in (doc.get("operations") or {}).values():
+            for ref in op.get("messages") or []:
+                actions.setdefault(message_component(doc, ref["$ref"]), set()).add(op["action"])
+        payloads: dict[str, Any] = {}
+        received: dict[str, list[str]] = {}
+        sent: dict[str, list[str]] = {}
+        for name, acts in actions.items():
+            message = components[name]
+            content = message.get("contentType", default_type)
+            if content not in entry["accept"]:
+                undescribed.append(f"{dk} {name}: offered as {content}, which the channel's grammar does not read")
+                continue
+            payload = store.expand_schema(message["payload"], doc)
+            payloads[name] = payload
+            for action, side, groups in (("send", entry["received"], received), ("receive", sent_spec, sent)):
+                if action not in acts:
+                    continue
+                values = path_values(payload, side["tell"])
+                if values is None:
+                    undescribed.append(f"{dk} {name}: admits no value at {'.'.join(side['tell'])}, where its kind is told")
+                    continue
+                for value in values:
+                    held = groups.setdefault(value, [])
+                    if name not in held:
+                        held.append(name)
+        prefix = entry["rowPrefix"]
+        channel = entry["channel"]
+        embedded = entry.get("embeddedJson", {})
+        stray = sorted(set(embedded) - set(received))
+        if stray:
+            raise ValueError(f"{dk}: embedded JSON stated for kinds it sends none of: {stray}")
+        kinds = []
+        for value, names in received.items():
+            row_id = f"{prefix}.{value}"
+            merged = merge_variants([payloads[n] for n in names])
+            row: dict[str, Any] = {
+                "rowId": row_id,
+                "origin": entry["origin"],
+                "channels": [channel],
+                "schema": {"source": "asyncapi3", "doc_key": dk, "messages": names, "direction": "received"},
+                "additional": {"kind": "absent"},
+                "fixtures": [],
+                "slicedDateTimes": {
+                    spec["path"]: spec["grammar"]
+                    for spec in entry.get("slicedDateTimes", [])
+                    if text_at(merged, step_path(spec["path"]))
+                },
+            }
+            if value in embedded:
+                row["embeddedJson"] = copy.deepcopy(embedded[value])
+            rows.append(row)
+            kinds.append({"token": {"kind": "text", "value": value}, "telling": {"kind": "row", "row": row_id}})
+        channels.append(
+            {
+                "flow": {"kind": "received", "origin": entry["origin"], "channel": channel},
+                "party": copy.deepcopy(entry["party"]),
+                "grammar": entry["grammar"],
+                "httpExchange": False,
+                "telling": {"kind": "byToken", "path": [{"key": k} for k in entry["received"]["tell"]], "kinds": kinds},
+            }
+        )
+
+        carries: dict[str, Any] = {}
+        for key, carried in sent_spec.get("carries", {}).items():
+            if not carried.get("by"):
+                raise ValueError(f"{dk}: an act carries {key!r} on no passage")
+            for spec in carried["by"]:
+                resolve_citation_spec(store.manifest, spec)
+            carries[key] = copy.deepcopy(carried["coordinate"])
+        deeper = sent_spec.get("deeper", {})
+        stray = sorted(set(deeper) - set(sent))
+        if stray:
+            raise ValueError(f"{dk}: told deeper for kinds it takes none of: {stray}")
+        sent_channels = [channel] + list(sent_spec.get("alsoOn", []))
+
+        def sent_row(row_id: str, kind: str, names: list[str], restrict: list[dict[str, Any]]) -> dict[str, Any]:
+            return {
+                "rowId": row_id,
+                "origin": entry["origin"],
+                "channels": list(sent_channels),
+                "schema": {
+                    "source": "asyncapi3",
+                    "doc_key": dk,
+                    "messages": names,
+                    "direction": "sent",
+                    "restrict": restrict,
+                    "carries": copy.deepcopy(carries),
+                },
+                "additional": {"kind": "absent"},
+                "fixtures": [],
+                "sent": {
+                    "kind": kind,
+                    "steps": sent_spec["steps"],
+                    "states": sent_spec["states"],
+                    "account": sent_spec.get("account"),
+                    "authenticated": sent_spec["authenticated"],
+                },
+            }
+
+        sent_kinds = []
+        for kind, names in sent.items():
+            steps = deeper.get(kind)
+            if steps is None:
+                row_id = f"{prefix}.command.{kind}"
+                rows.append(sent_row(row_id, kind, names, []))
+                sent_kinds.append({"token": {"kind": "text", "value": kind}, "telling": {"kind": "row", "row": row_id}})
+                continue
+            split: dict[str, list[str]] = {}
+            for name in names:
+                values = path_values(payloads[name], steps)
+                if values is None:
+                    raise ValueError(f"{dk} {name}: admits no value at {'.'.join(steps)}, where {kind} is told apart")
+                for value in values:
+                    split.setdefault(value, []).append(name)
+            inner = []
+            for value, held in split.items():
+                row_id = f"{prefix}.command.{kind}.{value}"
+                rows.append(sent_row(row_id, kind, held, [{"path": steps, "value": value}]))
+                inner.append({"token": {"kind": "text", "value": value}, "telling": {"kind": "row", "row": row_id}})
+            sent_kinds.append(
+                {
+                    "token": {"kind": "text", "value": kind},
+                    "telling": {"kind": "byToken", "path": [telling_segment(s) for s in steps], "kinds": inner},
+                }
+            )
+        telling = {"kind": "byToken", "path": [{"key": k} for k in sent_spec["tell"]], "kinds": sent_kinds}
+        for each in sent_channels:
+            channels.append(sent_flow(entry["origin"], each, entry["grammar"], copy.deepcopy(telling)))
+    return channels, rows, undescribed
 
 
 METHODS = ("get", "put", "post", "delete", "patch", "head", "options", "trace")
@@ -2704,6 +2991,20 @@ def licensed_outputs(
     return licensed
 
 
+class Remembered(dict):
+    """A row's meaning by place, which remembers each place a compile read it at: meaning stated at
+    a place the row's shape does not have is never read, and is refused by name."""
+
+    def __init__(self, held: dict[str, Any]) -> None:
+        super().__init__(held)
+        self.read: set[str] = set()
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if key in self:
+            self.read.add(key)
+        return super().get(key, default)
+
+
 def load_meaning(meaning_dir: pathlib.Path) -> dict[str, dict[str, Any]]:
     """Each row's meaning, from its own file in `meaning_dir`: `<rowId>.json`, holding the row's
     `fields`, `instants` and `outputs`. Anything else there is refused, so nothing meant for a row
@@ -2740,17 +3041,35 @@ def table_list_places(shape: dict[str, Any], path: str = "") -> list[str]:
     return places
 
 
+def list_places(shape: dict[str, Any], path: str = "") -> list[str]:
+    """The dotted place of every list in a message's shape, whatever its elements are."""
+    places: list[str] = []
+    kind = shape.get("kind")
+    if kind == "object":
+        for member in shape.get("members", []):
+            key = member["key"]
+            places += list_places(member.get("shape", {}), f"{path}.{key}" if path else key)
+    elif kind == "tuple":
+        for index, part in enumerate(shape.get("parts", [])):
+            places += list_places(part, f"{path}.{index}")
+    elif kind == "list":
+        places.append(path)
+        places += list_places(shape.get("element", {}).get("shape", {}), f"{path}.*")
+    return places
+
+
 def stated_asking(
     sources_cfg: dict[str, Any],
     manifest: dict[str, Any],
     requests: dict[str, Any],
     row_objs: dict[str, dict[str, Any]],
 ) -> dict[str, list[dict[str, Any]]]:
-    """How the elements of each list of table values in each row the desk sends are asked, as the
-    sources state it: `apart` (each a request or subscription of its own at the venue) or
-    `together` (the whole list one request), each citing its passages. A list in an HTTP query
-    is asked together, by the query's being part of one request's target. Any other such list
-    with no statement is refused by name, as is a statement for no such list."""
+    """How the elements of a list in a row the desk sends are asked, as the sources state it:
+    `apart` (each a request or subscription of its own at the venue) or `together` (the whole
+    list one request), each citing its passages. A statement may stand at any list the row sends,
+    and a list of table values must have one: a list in an HTTP query is asked together, by the
+    query's being part of one request's target, and any other such list with no statement is
+    refused by name, as is a statement at no list."""
     stated = sources_cfg.get("asked", {})
     unknown = sorted(set(stated) - set(requests))
     if unknown:
@@ -2759,13 +3078,17 @@ def stated_asking(
     query_by = [resolve_citation_spec(manifest, spec) for spec in in_query["by"]]
     asked_rows: dict[str, list[dict[str, Any]]] = {}
     for rid in sorted(requests):
-        places = table_list_places(row_objs[rid]["group"]["shape"])
+        shape = row_objs[rid]["group"]["shape"]
+        tables = table_list_places(shape)
+        lists = list_places(shape)
         entries = {entry["place"]: entry for entry in stated.get(rid, [])}
-        stray = sorted(set(entries) - set(places))
+        stray = sorted(set(entries) - set(lists))
         if stray:
-            raise ValueError(f"{rid}: how a list is asked is stated at {stray}, which hold no list of table values")
+            raise ValueError(f"{rid}: how a list is asked is stated at {stray}, which hold no list")
         asked: list[dict[str, Any]] = []
-        for place in places:
+        for place in lists:
+            if place not in entries and place not in tables:
+                continue
             entry = entries.get(place)
             if entry is not None:
                 unread = sorted(set(entry) - {"place", "elements", "why", "by"})
@@ -2930,11 +3253,14 @@ def compile_catalog(
     http_channels, http_rows = derived_http_sent(sources_cfg, store)
     stream_channels, stream_rows = generated_sent(sources_cfg, store)
     api_channels, api_rows, undescribed = generated_apis(sources_cfg, store)
-    for line in undescribed:
+    async_channels, async_rows, async_undescribed = generated_asyncapis(sources_cfg, store)
+    for line in undescribed + async_undescribed:
         print(f"undescribed: {line}", file=sys.stderr)
     sources_cfg = dict(sources_cfg)
-    sources_cfg["channels"] = list(sources_cfg["channels"]) + http_channels + stream_channels + api_channels
-    sources_cfg["rows"] = list(sources_cfg["rows"]) + http_rows + stream_rows + api_rows
+    sources_cfg["channels"] = (
+        list(sources_cfg["channels"]) + http_channels + stream_channels + api_channels + async_channels
+    )
+    sources_cfg["rows"] = list(sources_cfg["rows"]) + http_rows + stream_rows + api_rows + async_rows
     # Where each channel is served, as its publisher writes it: a generated channel's server comes
     # with it, and a channel stated by hand has its servers in `channelServers`, by origin and
     # name. Both flows of a channel are served at the same places. A channel no document places
@@ -2986,39 +3312,6 @@ def compile_catalog(
             }
         )
 
-    # A channel that carries another's messages in another representation, as the venue states it
-    # (`representations`): the two carry the same facts, each in its own scale, so a reader of
-    # both can match one's frames to the other's, and the representation tells no kind of message
-    # the other does not. A representation of itself, of no channel, or of another representation
-    # is refused.
-    flows_of: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for out in channels_out:
-        flows_of.setdefault((out["flow"]["origin"], out["flow"]["channel"]), []).append(out)
-    represented: dict[tuple[str, str], dict[str, Any]] = {}
-    for spec in sources_cfg.get("representations", []):
-        key, of = (spec["origin"], spec["channel"]), (spec["origin"], spec["of"])
-        if key not in flows_of or of not in flows_of:
-            raise ValueError(f"representations: {spec['channel']!r} or {spec['of']!r} is no channel of {spec['origin']}")
-        if key == of or key in represented:
-            raise ValueError(f"representations: {spec['channel']!r} is stated twice, or as its own")
-        if not spec.get("by"):
-            raise ValueError(f"representations: {spec['channel']!r} rests on no passage")
-        represented[key] = {"channel": spec["of"], "by": [resolve_citation_spec(manifest, each) for each in spec["by"]]}
-    for key, rep in represented.items():
-        if (key[0], rep["channel"]) in represented:
-            raise ValueError(f"{key[1]}: a representation of {rep['channel']}, which is itself a representation")
-        for out in flows_of[key]:
-            there: set[tuple[str, str]] = set()
-            for other in flows_of[(key[0], rep["channel"])]:
-                if other["flow"]["kind"] == out["flow"]["kind"]:
-                    there |= told_kinds(other["telling"])
-            beyond = told_kinds(out["telling"]) - there
-            if beyond:
-                raise ValueError(f"{key[1]}: tells {sorted(beyond)}, which {rep['channel']} does not")
-    for out in channels_out:
-        rep = represented.get((out["flow"]["origin"], out["flow"]["channel"]))
-        out["representationOf"] = copy.deepcopy(rep) if rep else None
-
     telling_paths_by_row, telling_keys_by_row = collect_telling_paths_by_row(channels_out)
 
     rows_out = []
@@ -3060,21 +3353,27 @@ def compile_catalog(
             for p, dt_kind in rspec.get("slicedDateTimes", {}).items()
         }
         rm = meaning_by_row.get(rid, {})
+        fields_read = Remembered(rm.get("fields", {}))
+        instants_read = Remembered(rm.get("instants", {}))
         try:
             group = compile_group(
-            schema=raw_schema,
-            origin=origin,
-            additional_policy=add_policy,
-            telling_paths=telling_paths_by_row.get(rid, set()),
-            telling_key_paths=telling_keys_by_row.get(rid, set()),
-            sliced_dt_paths=sliced_dt,
-            meaning_fields=rm.get("fields", {}),
-                meaning_instants=rm.get("instants", {}),
+                schema=raw_schema,
+                origin=origin,
+                additional_policy=add_policy,
+                telling_paths=telling_paths_by_row.get(rid, set()),
+                telling_key_paths=telling_keys_by_row.get(rid, set()),
+                sliced_dt_paths=sliced_dt,
+                meaning_fields=fields_read,
+                meaning_instants=instants_read,
                 manifest=manifest,
                 mode=mode,
             )
         except ValueError as error:
             raise ValueError(f"{rid}: {error}") from error
+        if mode == "full":
+            unplaced = sorted(set(fields_read) - fields_read.read) + sorted(set(instants_read) - instants_read.read)
+            if unplaced:
+                raise ValueError(f"{rid}: meaning stated at {unplaced}, places its row's shape does not have")
         for where in add_policy.get("typed", []):
             print(f"typed extras, closed: {rid}: {where}", file=sys.stderr)
 

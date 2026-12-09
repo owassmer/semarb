@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T22:00:31Z",
-  "channel": "kalshi/trade-api/ws/v2;use_yes_price=true",
+  "channel": "kalshi/trade-api/ws/v2",
   "coordinate_basis": "Live incremental L2 orderbook YES-side delta with use_yes_price=true",
   "encoding": "json",
   "fixture_id": "kalshi/orderbook_delta",

@@ -120,24 +120,6 @@ pub struct ChannelMeta {
     /// exchange instance that serves it. None where no document places it, and then no stream
     /// opens on it.
     pub servers: Vec<Server>,
-    /// The channel whose messages this one carries in another representation, as the venue states
-    /// it: each frame of one is a frame of the other, read in its own scale. None for a channel
-    /// that is no other's representation.
-    pub representation_of: Option<Representation>,
-}
-
-/// The channel a channel carries the messages of in another representation, and the passages
-/// that state it, at least one.
-#[derive(Clone)]
-pub struct Representation {
-    pub channel: String,
-    pub by: Vec<Citation>,
-}
-
-impl std::fmt::Debug for Representation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} ({} passages)", self.channel, self.by.len())
-    }
 }
 
 /// A place a channel is served: the transport its units travel by, in [`crate::transport`]'s
@@ -349,10 +331,6 @@ impl LoadedCatalog {
             let grammar = req_str(cm, "grammar", &cp)?.to_owned();
             let http_exchange = req_bool(cm, "httpExchange", &cp)?;
             let servers = parse_servers(req_array(cm, "servers", &cp)?, &format!("{cp}.servers"))?;
-            let representation_of = parse_representation(
-                req_member(cm, "representationOf", &cp)?,
-                &format!("{cp}.representationOf"),
-            )?;
             let telling_node = req_member(cm, "telling", &cp)?;
             let telling = parse_telling(telling_node, &row_index_by_id, &format!("{cp}.telling"))?;
             collect_telling_rows(&telling, &mut reachable_rows);
@@ -370,28 +348,7 @@ impl LoadedCatalog {
                 grammar,
                 http_exchange,
                 servers,
-                representation_of,
             });
-        }
-
-        // A representation is of a channel of its own origin that is no representation itself.
-        for (idx, meta) in channel_metas.iter().enumerate() {
-            if let Some(rep) = &meta.representation_of {
-                let canonical = channel_metas.iter().any(|other| {
-                    other.origin == meta.origin
-                        && other.channel == rep.channel
-                        && other.representation_of.is_none()
-                });
-                if !canonical {
-                    return Err(DescriptionError::new(
-                        format!("$.channels[{idx}].representationOf"),
-                        format!(
-                            "{} is no channel of its origin that is none's representation",
-                            rep.channel
-                        ),
-                    ));
-                }
-            }
         }
 
         for (idx, row) in rows.iter().enumerate() {
@@ -616,7 +573,7 @@ impl ScopeBuilder {
     /// the record is a count, the identity a digest, and a credential's token is no binding.
     fn add_carried(&mut self, coordinate: Coordinate) {
         match coordinate {
-            Coordinate::Record => self.counts += 1,
+            Coordinate::Record | Coordinate::Sequence => self.counts += 1,
             Coordinate::Identity { form: _ } => self.digests += 1,
             Coordinate::Credential => {}
         }
@@ -1054,29 +1011,6 @@ fn parse_servers(nodes: &[Node], path: &str) -> Result<Vec<Server>, DescriptionE
         });
     }
     Ok(out)
-}
-
-/// Whether a channel carries another's messages in another representation: null where it does
-/// not, and otherwise the channel the desk takes and at least one passage that states it.
-fn parse_representation(
-    node: &Node,
-    path: &str,
-) -> Result<Option<Representation>, DescriptionError> {
-    if matches!(node, Node::Null) {
-        return Ok(None);
-    }
-    let m = expect_object(node, path)?;
-    let by = req_array(m, "by", path)?;
-    if by.is_empty() {
-        return Err(DescriptionError::new(
-            format!("{path}.by"),
-            "a representation cites the passage that states it",
-        ));
-    }
-    Ok(Some(Representation {
-        channel: req_str(m, "channel", path)?.to_owned(),
-        by: cited(by, &format!("{path}.by"))?,
-    }))
 }
 
 /// How the elements of each list of table values in a sent row are asked: each entry a place,
@@ -1618,6 +1552,7 @@ fn parse_coordinate(node: &Node, path: &str) -> Result<Coordinate, DescriptionEr
             form: parse_key_form(req_member(m, "form", path)?, &format!("{path}.form"))?,
         }),
         "credential" => Ok(Coordinate::Credential),
+        "sequence" => Ok(Coordinate::Sequence),
         other => Err(DescriptionError::new(
             format!("{path}.kind"),
             format!("unknown coordinate kind {other:?}"),
@@ -1930,22 +1865,11 @@ fn parse_binding(
                 env,
                 &format!("{path}.measure"),
             )?;
-            // A numeral written as the value's complement within a total: a decimal, the total.
-            let from_total = match opt_member(m, "fromTotal", path)? {
-                Some(Node::Null) | None => Opt::None,
-                Some(total) => Opt::Some {
-                    value: parse_token_number(
-                        expect_str(total, &format!("{path}.fromTotal"))?,
-                        &format!("{path}.fromTotal"),
-                    )?,
-                },
-            };
             Ok(Binding::Number {
                 written,
                 exponents,
                 scale,
                 measure,
-                from_total,
             })
         }
         "count" => {

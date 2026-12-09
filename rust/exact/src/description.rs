@@ -613,6 +613,10 @@ pub enum Coordinate {
     /// as wire's marker, which framing reads into the record's credential and leaves out of the
     /// tree: so no tree holds it.
     Credential,
+    /// The act's number among the commands its connection carries, counted from 1 on each
+    /// connection, which the custodian writes as it encodes the unit: the venue answers a command
+    /// under the number it was sent with. A natural numeral there.
+    Sequence,
 }
 
 /// How a protocol writes a key: the form a digest takes there.
@@ -729,15 +733,12 @@ pub enum Binding {
     /// A writer's code for a thing: the token's bytes, in this registry. What kind of thing it
     /// names is said by what it fills.
     Key { registry: Text, written: Written },
-    /// A decimal numeral: its value times the scale, in the measure the row names; and where the
-    /// numeral is written as the value's complement within a total (a binary contract's price on
-    /// its other leg), that total less it.
+    /// A decimal numeral: its value times the scale, in the measure the row names.
     Number {
         written: Written,
         exponents: Exponents,
         scale: PosQ,
         measure: Measure,
-        from_total: Opt<Q>,
     },
     /// A decimal numeral whose value is a natural number.
     Count {

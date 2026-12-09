@@ -63,11 +63,27 @@ fn find<'a>(recording: &'a Recording, channel: &str, frame: &Node) -> Option<&'a
         .find(|act| act.channel == channel && act.frame == *frame)
 }
 
-/// Kalshi's command, as its row states it, to subscribe its default-scale socket to one channel of
-/// messages: the scale stated, use_yes_price false, since Kalshi's default is to flip.
+/// Kalshi's command, as its row states it, to subscribe its socket to one channel of messages. The
+/// act leaves out the command's number, which the custodian counts on each connection.
 fn subscribe(channel: &str) -> Node {
     object(vec![
-        ("id", number("1")),
+        ("cmd", token("subscribe")),
+        (
+            "params",
+            object(vec![(
+                "channels",
+                Node::Array {
+                    items: vec![token(channel)],
+                },
+            )]),
+        ),
+    ])
+}
+
+/// Kalshi's command to subscribe its socket to a CF Benchmarks channel for every index, by the
+/// token Kalshi states for every index.
+fn subscribe_every_index(channel: &str) -> Node {
+    object(vec![
         ("cmd", token("subscribe")),
         (
             "params",
@@ -78,7 +94,12 @@ fn subscribe(channel: &str) -> Node {
                         items: vec![token(channel)],
                     },
                 ),
-                ("use_yes_price", Node::Flag { value: false }),
+                (
+                    "index_ids",
+                    Node::Array {
+                        items: vec![token("all")],
+                    },
+                ),
             ]),
         ),
     ])
@@ -129,13 +150,16 @@ fn each_scope_records_what_the_catalog_states_every_value_of() {
     assert_eq!(read.opens, Opens::Exchange);
 
     let kalshi = recording::of(&catalog, "kalshi", true).unwrap();
-    for channel in [
-        "trade",
-        "ticker",
-        "market_lifecycle_v2",
-        "cfbenchmarks_value_5hz",
+    for (channel, frame) in [
+        ("trade", subscribe("trade")),
+        ("ticker", subscribe("ticker")),
+        ("market_lifecycle_v2", subscribe("market_lifecycle_v2")),
+        (
+            "cfbenchmarks_value_5hz",
+            subscribe_every_index("cfbenchmarks_value_5hz"),
+        ),
     ] {
-        let Some(act) = find(&kalshi, "kalshi/trade-api/ws/v2", &subscribe(channel)) else {
+        let Some(act) = find(&kalshi, "kalshi/trade-api/ws/v2", &frame) else {
             panic!("no subscription to {channel}");
         };
         assert_eq!(act.opens, Opens::Subscription);
@@ -258,44 +282,31 @@ fn a_step_that_acts_is_never_taken() {
 
 const SOCKET: &str = "kalshi/trade-api/ws/v2";
 
-/// The shape of the member of this key in an object's shape.
-fn member_shape<'a>(shape: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
-    &shape["members"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|member| member["key"] == key)
-        .unwrap()["shape"]
-}
-
-/// The row Kalshi's default-scale socket tells a subscribe as, and the channels its table names.
-fn subscribe_row(json: &serde_json::Value) -> (String, Vec<String>) {
+/// The socket's subscribe, told one step deeper than its command by the first channel it names:
+/// each channel the telling names, with the row it leads to.
+fn subscribe_rows(json: &serde_json::Value) -> Vec<(String, String)> {
     let socket = json["channels"]
         .as_array()
         .unwrap()
         .iter()
         .find(|channel| channel["flow"]["kind"] == "sent" && channel["flow"]["channel"] == SOCKET)
         .unwrap();
-    let row = socket["telling"]["kinds"]
+    socket["telling"]["kinds"]
         .as_array()
         .unwrap()
         .iter()
         .find(|kind| kind["token"]["value"] == "subscribe")
-        .unwrap()["telling"]["row"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let params = member_shape(
-        &json["rows"][row_at(json, &row)]["group"]["shape"],
-        "params",
-    );
-    let channels = member_shape(params, "channels")["element"]["shape"]["read"]["table"]
+        .unwrap()["telling"]["kinds"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|entry| entry["token"]["value"].as_str().unwrap().to_owned())
-        .collect();
-    (row, channels)
+        .map(|kind| {
+            (
+                kind["token"]["value"].as_str().unwrap().to_owned(),
+                kind["telling"]["row"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
 }
 
 /// The socket's subscribe told one step deeper, by the first channel it names: each of `channels`
@@ -330,16 +341,24 @@ fn told_by_first_channel(
     });
 }
 
-/// A channel may tell a row one step deeper than its command, by the first channel a subscribe
-/// names, so that many tokens lead to one row: the row is still taken once, each of its acts once,
-/// and they are the acts its command alone told. A way that leads to the row but to none of its
-/// frames (a channel its table doesn't name) doesn't make it a row left out, since it gives acts.
+/// Kalshi's socket tells its subscribe one step deeper than its command, by the first channel it
+/// names, each channel to a row of its own, and the member that is the telling is given the token
+/// that leads there: so each row is taken once, with one act, the subscribe its channel names.
+/// Where a second token leads to a row, one Kalshi's document does not name, the row is still
+/// taken once and gives one act for each token, each once, and it is not left out.
 #[test]
 fn a_row_its_channel_tells_many_ways_is_taken_once() {
     let catalog = catalog();
     let json: serde_json::Value = serde_json::from_slice(&catalog).unwrap();
-    let (row, channels) = subscribe_row(&json);
-    let frames = |recording: &Recording| -> Vec<Node> {
+    let rows = subscribe_rows(&json);
+    let row_of = |channel: &str| -> String {
+        rows.iter()
+            .find(|(told, _)| told == channel)
+            .unwrap()
+            .1
+            .clone()
+    };
+    let acts_of = |recording: &Recording, row: &str| -> Vec<Node> {
         recording
             .acts
             .iter()
@@ -347,55 +366,52 @@ fn a_row_its_channel_tells_many_ways_is_taken_once() {
             .map(|act| act.frame.clone())
             .collect()
     };
-    let before = frames(&recording::of(&catalog, "kalshi", true).unwrap());
-    assert!(!before.is_empty(), "the command alone tells subscriptions");
-    let mut told = channels.clone();
-    told.push("a_channel_its_row_does_not_name".to_owned());
-    let retold = edited(|json| told_by_first_channel(json, &told, |_| row.clone()));
-    let derived = recording::of(&retold, "kalshi", true).unwrap();
-    let after = frames(&derived);
-    assert_eq!(after.len(), before.len(), "each act once");
-    for frame in &before {
-        assert!(after.contains(frame), "the same acts");
+    let kalshi = recording::of(&catalog, "kalshi", true).unwrap();
+    for channel in ["trade", "ticker", "market_lifecycle_v2"] {
+        assert!(
+            acts_of(&kalshi, &row_of(channel)) == vec![subscribe(channel)],
+            "{channel}: one act, the subscribe its channel names"
+        );
     }
+    let trade = row_of("trade");
+    let stray = "a_channel_its_document_does_not_name";
+    let mut told: Vec<String> = rows.iter().map(|(channel, _)| channel.clone()).collect();
+    told.push(stray.to_owned());
+    let retold = edited(|json| {
+        told_by_first_channel(json, &told, |channel| {
+            match rows.iter().find(|(named, _)| named == channel) {
+                Some((_, row)) => row.clone(),
+                None => trade.clone(),
+            }
+        })
+    });
+    let derived = recording::of(&retold, "kalshi", true).unwrap();
+    let after = acts_of(&derived, &trade);
+    assert_eq!(after.len(), 2, "an act for each token, each once");
+    assert!(after.contains(&subscribe("trade")));
+    assert!(after.contains(&subscribe(stray)));
     assert!(
         !derived
             .left_out
             .iter()
-            .any(|left| left.row == row && left.channel == SOCKET),
+            .any(|left| left.row == trade && left.channel == SOCKET),
         "a row that gives acts on its channel is not left out there"
     );
 }
 
-/// A frame its channel tells as another row is that row's: where the first channel trade leads to a
-/// row of its own, the subscribe to trade is that row's one act, and the subscribe row, whose table
-/// still names trade, has no act for it.
+/// A frame its channel tells as one row is that row's alone: the subscribe to trade is the trade
+/// row's one act, and no other subscribe row, though its schema admits trade among the channels
+/// Kalshi names, has an act for it.
 #[test]
 fn a_frame_its_channel_tells_as_another_row_is_that_row_s() {
-    let json: serde_json::Value = serde_json::from_slice(&catalog()).unwrap();
-    let (row, channels) = subscribe_row(&json);
-    let own = "a.row.of.its.own".to_owned();
-    let retold = edited(|json| {
-        let mut copy = json["rows"][row_at(json, &row)].clone();
-        copy["rowId"]["code"] = serde_json::Value::String(own.clone());
-        json["rows"].as_array_mut().unwrap().push(copy);
-        told_by_first_channel(json, &channels, |channel| {
-            if channel == "trade" {
-                own.clone()
-            } else {
-                row.clone()
-            }
-        });
-    });
-    let kalshi = recording::of(&retold, "kalshi", true).unwrap();
+    let kalshi = recording::of(&catalog(), "kalshi", true).unwrap();
     let trade: Vec<&Act> = kalshi
         .acts
         .iter()
         .filter(|act| act.channel == SOCKET && act.frame == subscribe("trade"))
         .collect();
     assert_eq!(trade.len(), 1, "one subscribe to trade");
-    assert_eq!(trade[0].row, own);
-    assert_eq!(kalshi.acts.iter().filter(|act| act.row == own).count(), 1);
+    assert_eq!(trade[0].row, "kalshi.ws_v2.command.subscribe.trade");
 }
 
 /// A channel the catalog says is served nowhere leaves its rows out, named so: no run can open its
