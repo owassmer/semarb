@@ -41,12 +41,25 @@ def pin(revision: str) -> dict[str, str]:
     }
 
 
+def share_lake_packages(root: Path, source: Path) -> None:
+    """Reuse package builds of precisely the toolchain and dependencies in this commit."""
+    current, staged = root / "lean", source / "lean"
+    cache = current / ".lake" / "packages"
+    if cache.is_dir() and all(
+        (staged / name).read_bytes() == (current / name).read_bytes()
+        for name in ("lean-toolchain", "lake-manifest.json")
+    ):
+        (staged / ".lake").mkdir(exist_ok=True)
+        (staged / ".lake" / "packages").symlink_to(cache, target_is_directory=True)
+
+
 def build(root: Path, revision: str) -> None:
     """The worker operates on one commit and publishes the gate receipt last."""
     with tempfile.TemporaryDirectory(prefix="recorder-build-", dir=root / "data") as scratch:
         source = Path(scratch) / "source"
         git(root, "worktree", "add", "--detach", str(source), revision)
         try:
+            share_lake_packages(root, source)
             cargo = Path.home() / ".cargo" / "bin" / "cargo"
             target = root / "rust" / "target" / "recorder"
             environment = os.environ | {

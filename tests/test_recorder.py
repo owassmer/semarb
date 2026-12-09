@@ -116,3 +116,23 @@ def test_ready_requires_a_marked_cut_from_a_living_pair(tmp_path):
     assert run.ready_cut() == 42
     run.desk = SimpleNamespace(poll=lambda: 1)
     assert run.ready_cut() is None
+
+
+@pytest.mark.parametrize("different", [None, "lean-toolchain", "lake-manifest.json"])
+def test_release_can_share_only_matching_lean_dependencies(tmp_path, different):
+    recorder = load_recorder()
+    current, staged = tmp_path / "current", tmp_path / "staged"
+    packages = current / "lean" / ".lake" / "packages"
+    packages.mkdir(parents=True)
+    (staged / "lean").mkdir(parents=True)
+    for name in ("lean-toolchain", "lake-manifest.json"):
+        (current / "lean" / name).write_text(name)
+        (staged / "lean" / name).write_text("different" if name == different else name)
+
+    recorder.share_lake_packages(current, staged)
+
+    linked = staged / "lean" / ".lake" / "packages"
+    if different is None:
+        assert linked.is_symlink() and linked.resolve() == packages
+    else:
+        assert not linked.exists()

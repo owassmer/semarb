@@ -67,7 +67,8 @@ fn replay_reply(
     let path = reply["path"].as_str().unwrap();
     let status = reply["http_status"].as_u64().unwrap();
     let bytes = fs::read(archive.join(reply["file"].as_str().unwrap())).unwrap();
-    assert_eq!(reply["bytes"].as_u64().unwrap(), bytes.len() as u64);
+    let length = u64::try_from(bytes.len()).unwrap();
+    assert_eq!(reply["bytes"].as_u64(), Some(length));
     let stream = receipt
         .open(
             origin,
@@ -132,7 +133,7 @@ fn replay_reply(
     stream
         .received(frame(http1::RESPONSE_HEAD_END, b""), clock())
         .unwrap();
-    let end = BodyEnd::StatedLength(u64::try_from(bytes.len()).unwrap()).encode();
+    let end = BodyEnd::StatedLength(length).encode();
     stream
         .received(frame(http1::BODY_PART, bytes), clock())
         .unwrap();
