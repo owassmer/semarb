@@ -1,9 +1,10 @@
 //! The book law, on Kalshi's own captured frames read by the catalog the desk reads: a market's
 //! book is the venue's snapshot of it and every change the venue states after it on one run of
 //! its sequence (a stream, and the subscription Kalshi numbers within on it). A delivery missed
-//! leaves the book unknown until the next snapshot; the stream's end ends what its runs say; two
-//! runs that disagree want the venue's read-back; a change that would rest less than nothing is no
-//! book; and a relay's statement of a book folds nothing. A book Kalshi states whole in every
+//! leaves the book unknown until the next snapshot; the stream's end ends what its runs say; of two
+//! runs, the one folded through the later clock is the book and the other is behind, and only two
+//! at one clock that differ want the venue's read-back; a clock that falls on a run leaves every
+//! book it folded unknown; a change that would rest less than nothing is no book; and a relay's statement of a book folds nothing. A book Kalshi states whole in every
 //! message (its ticker, each market's best level on each side) is the latest statement by Kalshi's
 //! instant, while a stream that stated it is open, and two statements at one instant that differ
 //! want the read-back; a run that covers a book is read before any statement of its top. Each law
@@ -450,16 +451,50 @@ fn the_end_of_a_stream_ends_what_its_runs_say() {
     );
 }
 
-/// Two runs that fold one book alike fix it; where one has folded a change the other has not,
-/// they disagree, and what would fix the book is Kalshi's read-back of it. Once the other folds
-/// the change too, they agree again.
+/// The same captured frame at another exchange clock.
+fn with_clock(mut payload: Value, clock: u64) -> Value {
+    payload["msg"]["clock"] = Value::from(clock);
+    payload
+}
+
+/// The desk's two connections each carry a run of one book. Kalshi's clock is the same on every
+/// connection, so a run that has folded a change the other has not yet is ahead, not in
+/// disagreement: the fold through the later clock is the book, whichever connection is ahead.
+/// Once the other folds the change too, they agree at it.
 #[test]
-fn two_runs_that_disagree_want_the_venue_s_read_back() {
+fn a_run_behind_another_is_behind_and_not_in_disagreement() {
+    for (ahead, behind) in [(3, 5), (5, 3)] {
+        let mut tape = Tape::new(true);
+        tape.received(ahead, &snapshot(1, 1));
+        tape.received(behind, &snapshot(1, 1));
+        fixed(&tape.book());
+        tape.received(ahead, &bid_change(1, 2, None));
+        let read = tape.book();
+        assert!(
+            is_fixed(&read),
+            "a run one change behind another was read as disagreeing with it"
+        );
+        let (bids, _) = sides(fixed(&read));
+        assert!(
+            resting(bids, &ratio(29, 100)) == Some(ratio(268_820, 100)),
+            "the book is not the fold through the later clock"
+        );
+        tape.received(behind, &bid_change(1, 2, None));
+        let level = tape.book();
+        let (bids, _) = sides(fixed(&level));
+        assert!(resting(bids, &ratio(29, 100)) == Some(ratio(268_820, 100)));
+    }
+}
+
+/// Two folds at one clock that show the book differently leave it not known, and what would fix
+/// it is Kalshi's read-back of it; a change folded through a later clock fixes it again.
+#[test]
+fn two_runs_at_one_clock_that_show_differently_want_the_venue_s_read_back() {
     let mut tape = Tape::new(true);
     tape.received(3, &snapshot(1, 1));
-    tape.received(5, &snapshot(1, 1));
-    fixed(&tape.book());
-    tape.received(3, &bid_change(1, 2, None));
+    let mut other = snapshot(1, 1);
+    other["msg"]["yes_dollars_fp"][0][1] = Value::from("5.00");
+    tape.received(5, &other);
     assert!(
         matches!(
             tape.book(),
@@ -467,12 +502,40 @@ fn two_runs_that_disagree_want_the_venue_s_read_back() {
                 wants: Wanted::ReadBack { .. }
             }
         ),
-        "two runs that disagree fixed the book"
+        "two folds at one clock that differ fixed the book"
     );
-    tape.received(5, &bid_change(1, 2, None));
-    let agreed = tape.book();
-    let (bids, _) = sides(fixed(&agreed));
-    assert!(resting(bids, &ratio(29, 100)) == Some(ratio(268_820, 100)));
+    tape.received(3, &bid_change(1, 2, None));
+    assert!(
+        is_fixed(&tape.book()),
+        "a fold through a later clock did not fix the book"
+    );
+}
+
+/// Kalshi's clocks never go down outside an exchange maintenance period, so a change stated at a
+/// clock below its book's on a live run means one lies between them: every book the run folded is
+/// of the period before, and unknown until its next snapshot. The control is the first law: a
+/// change at a later clock folds.
+#[test]
+fn a_clock_that_falls_on_a_run_leaves_every_book_it_folded_unknown() {
+    let mut tape = Tape::new(true);
+    tape.received(3, &snapshot(1, 1));
+    tape.received(3, &of_market(snapshot(1, 2), OTHER));
+    fixed(&tape.book_of(0));
+    fixed(&tape.book_of(1));
+    tape.received(3, &with_clock(bid_change(1, 3, None), 34_123_693_000));
+    assert!(
+        wants_coverage(&tape.book_of(0)),
+        "a book was read across a clock that fell"
+    );
+    assert!(
+        wants_coverage(&tape.book_of(1)),
+        "another book of the run was read across a clock that fell on it"
+    );
+    tape.received(3, &snapshot(1, 4));
+    assert!(
+        is_fixed(&tape.book_of(0)),
+        "the next snapshot did not anchor the book again"
+    );
 }
 
 /// A change that would leave less than nothing resting at a level is no book Kalshi keeps: the

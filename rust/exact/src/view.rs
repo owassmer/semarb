@@ -788,7 +788,17 @@ fn with_obligations(kept: Map<Entered>, held: &[Held]) -> Map<Entered> {
 // more than the last, so a number that is not the next is a delivery missed, and every book the
 // run folded is unknown from there until the venue's next snapshot of it on the run. The run's
 // stream ending, or its writer's run stopping, ends what it can say. A book is read fixed where a
-// run covers it, and where two runs cover it and disagree the venue's read-back fixes it.
+// run covers it. Where several runs cover it (the desk's connections to one venue), the fold
+// through the latest position its keys state is the book (for Kalshi, the exchange's clock of the
+// last change folded, the same on every connection): a run folded through an earlier one is
+// behind, not in disagreement, and only two folds at one position that show the book differently
+// want the venue's read-back. A change stated at a position before its book's on a live run is a
+// clock that fell, which Kalshi allows only across an exchange maintenance period ("don't compare
+// clocks from before a maintenance period with clocks after it"), so every book the run folded is
+// of the period before and unknown until its next snapshot. What this does not yet see is a run
+// that crossed a maintenance period and states no change of a book after it: its fold of that book
+// stands at the old period's clock, which the operator's statement of its maintenance periods
+// places.
 //
 // A venue may also state a book whole within its extent in every message and number none of its
 // deliveries: Kalshi's ticker states each market's best level on each side, PMUS's markets socket
@@ -1094,9 +1104,55 @@ fn with_level_stated(
     key: &EntryKey,
 ) -> Map<Folded> {
     let place = book_place(listing, protocol);
-    let Taken { rest, value } = take(books, &place);
-    let changed = book_changed(value, side, price, qty, key);
-    put_or_leave(rest, place, changed)
+    let fell = falls_on(&books, &place, key);
+    level_stated_unless_fell(books, place, side, price, qty, key, fell)
+}
+
+/// Whether a statement of a level is placed before the last entry its book folded on the run: a
+/// clock that fell on a live run.
+fn falls_on(books: &Map<Folded>, place: &[u8], key: &EntryKey) -> bool {
+    match get(books, place) {
+        Some(book) => fell_below(&book.through, &key.seq),
+        None => false,
+    }
+}
+
+fn fell_below(through: &Opt<Mag>, at: &Opt<Mag>) -> bool {
+    match through {
+        Opt::Some { value: through } => match at {
+            Opt::Some { value: at } => is_less(at.compare(through)),
+            Opt::None => false,
+        },
+        Opt::None => false,
+    }
+}
+
+fn is_less(order: Cmp) -> bool {
+    match order {
+        Cmp::Less => true,
+        Cmp::Equal | Cmp::Greater => false,
+    }
+}
+
+/// A run's books after one level is stated: none of them where its clock fell below its book's,
+/// since an exchange maintenance period lies between and every book the run folded is of the
+/// period before it; otherwise each as `book_changed` takes it.
+fn level_stated_unless_fell(
+    books: Map<Folded>,
+    place: Vec<u8>,
+    side: Side,
+    price: &Q,
+    qty: LevelIs,
+    key: &EntryKey,
+    fell: bool,
+) -> Map<Folded> {
+    if fell {
+        Map::Empty
+    } else {
+        let Taken { rest, value } = take(books, &place);
+        let changed = book_changed(value, side, price, qty, key);
+        put_or_leave(rest, place, changed)
+    }
 }
 
 /// A book a run has folded, after a level of it is stated; none where the run has folded none,
@@ -1891,45 +1947,109 @@ fn showing_of_shown(shown: &Shown) -> Showing {
     }
 }
 
-/// What the runs say of one book so far: no run folds it; every run that folds it shows the same
-/// as the first, whose fold is this entry; or two show differently.
+/// What the runs say of one book so far: no run folds it; or the fold through the latest position
+/// any run has folded it through, which is the book, with whether every fold at that position
+/// shows the same. A run folded through an earlier position is behind, not in disagreement.
 #[allow(
     clippy::large_enum_variant,
     reason = "one of these is carried through one walk of the runs and taken apart at once"
 )]
 enum Covered {
     NoRun,
-    Agreed { book: Occurrence, showing: Showing },
-    Disagreed,
+    At {
+        book: Occurrence,
+        showing: Showing,
+        through: Opt<Mag>,
+        agreed: bool,
+    },
+}
+
+/// Where one run's fold of a book stands against the latest held: past it, behind it, or at its
+/// position. Folds whose keys state no position are at one: only their agreement fixes the book.
+enum Ahead {
+    Past,
+    Behind,
+    Level,
+}
+
+fn ahead_of(held: &Opt<Mag>, fold: &Opt<Mag>) -> Ahead {
+    match held {
+        Opt::Some { value: held } => match fold {
+            Opt::Some { value: fold } => ahead_by(held.compare(fold)),
+            Opt::None => Ahead::Level,
+        },
+        Opt::None => Ahead::Level,
+    }
+}
+
+/// How a fold stands, from how the held position compares with it.
+fn ahead_by(held: Cmp) -> Ahead {
+    match held {
+        Cmp::Less => Ahead::Past,
+        Cmp::Greater => Ahead::Behind,
+        Cmp::Equal => Ahead::Level,
+    }
 }
 
 /// What the runs say of a book, with one more run's fold of it.
 fn covered_fold(so_far: Covered, fold: &Folded) -> Covered {
     let showing = showing_of(fold);
     match so_far {
-        Covered::NoRun => Covered::Agreed {
+        Covered::NoRun => Covered::At {
             book: book_occurrence(fold),
             showing,
+            through: fold.through.clone(),
+            agreed: true,
         },
-        Covered::Agreed {
+        Covered::At {
             book,
-            showing: first,
-        } => agreed_if(book, first, &showing),
-        Covered::Disagreed => Covered::Disagreed,
+            showing: held,
+            through,
+            agreed,
+        } => {
+            let ahead = ahead_of(&through, &fold.through);
+            let same = same_showing(&held, &showing);
+            let fresh = Covered::At {
+                book: book_occurrence(fold),
+                showing,
+                through: fold.through.clone(),
+                agreed: true,
+            };
+            let kept = Covered::At {
+                book,
+                showing: held,
+                through,
+                agreed,
+            };
+            covered_after(kept, fresh, ahead, same)
+        }
     }
 }
 
-/// The first fold of a book, where a later fold shows the same, and two that disagree where it
-/// does not.
-fn agreed_if(book: Occurrence, first: Showing, later: &Showing) -> Covered {
-    let same = same_showing(&first, later);
-    if same {
-        Covered::Agreed {
+/// The book after one more fold of it: the fold where it is past the one held, the one held where
+/// the fold is behind it, and at one position the one held, agreed only where both show the same.
+fn covered_after(held: Covered, fresh: Covered, ahead: Ahead, same: bool) -> Covered {
+    match ahead {
+        Ahead::Past => fresh,
+        Ahead::Behind => held,
+        Ahead::Level => agreed_with(held, same),
+    }
+}
+
+fn agreed_with(held: Covered, same: bool) -> Covered {
+    match held {
+        Covered::NoRun => Covered::NoRun,
+        Covered::At {
             book,
-            showing: first,
-        }
-    } else {
-        Covered::Disagreed
+            showing,
+            through,
+            agreed,
+        } => Covered::At {
+            book,
+            showing,
+            through,
+            agreed: both(agreed, same),
+        },
     }
 }
 
@@ -2136,9 +2256,10 @@ fn shown_entry(protocol: &Protocol, shown: &Shown) -> VenueEntry {
     }
 }
 
-/// The reply to a read of a book, from what the runs say of it: fixed where every run that folds
-/// it agrees, and the venue's read-back where two disagree; and where no run folds it, from the
-/// latest of the venue's whole statements of it, where an open stream has stated it.
+/// The reply to a read of a book, from what the runs say of it: the fold through the latest
+/// position, fixed where every fold at that position shows the same and the venue's read-back
+/// where two there differ; and where no run folds it, from the latest of the venue's whole
+/// statements of it, where an open stream has stated it.
 fn book_reply(
     covered: Covered,
     whole: Option<&Stated>,
@@ -2148,10 +2269,12 @@ fn book_reply(
 ) -> Reply {
     match covered {
         Covered::NoRun => whole_reply(whole, read, listing, protocol),
-        Covered::Agreed { book, showing: _ } => Reply::Fixed {
-            entries: with_entry(Vec::new(), book),
-        },
-        Covered::Disagreed => read_back(listing, protocol),
+        Covered::At {
+            book,
+            showing: _,
+            through: _,
+            agreed,
+        } => reply_if_agreed(agreed, book, listing, protocol),
     }
 }
 
