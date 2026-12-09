@@ -47,6 +47,9 @@ pub enum Unit {
     Datagram(Vec<u8>),
     /// The line of an FTP command, without its end.
     Command(String),
+    /// A TWS API request: its payload, `[u32_be wire_msg_id][protobuf]`, which the transport frames
+    /// with its 4-byte length.
+    Session(Vec<u8>),
 }
 
 /// An act bound to the one right that may send it: what a transport writes, and the only thing it
@@ -75,11 +78,31 @@ pub fn unit(transport: &str, grammar: &str, act: &Node) -> Result<Unit, Refusal>
         transport::ws::TRANSPORT => message(grammar, act).map(Unit::Text),
         transport::ntp::TRANSPORT => datagram(grammar, act).map(Unit::Datagram),
         transport::ftp::TRANSPORT => command(act).map(Unit::Command),
+        transport::tws::TRANSPORT => session_request(grammar, act).map(Unit::Session),
         other => Err(Refusal::UnknownVariant {
             field: "sent_transport",
             value: other.to_owned(),
         }),
     }
+}
+
+/// A TWS request's payload, where the act is one: written by [`crate::ibkr_tws::Request`] and
+/// refused unless it reads back as exactly the act.
+fn session_request(grammar: &str, act: &Node) -> Result<Vec<u8>, Refusal> {
+    if grammar != crate::ibkr_tws::SENT_GRAMMAR {
+        return Err(Refusal::UnknownVariant {
+            field: "sent_grammar",
+            value: grammar.to_owned(),
+        });
+    }
+    let payload = crate::ibkr_tws::request_of(act)?.to_v228_payload()?;
+    if crate::ibkr_tws::project_request_node(&payload)? != *act {
+        return Err(Refusal::BadFraming {
+            part: "tws_request",
+            detail: "the request written does not read back as the act".to_owned(),
+        });
+    }
+    Ok(payload)
 }
 
 /// The text of a tree's text token, for `field`.

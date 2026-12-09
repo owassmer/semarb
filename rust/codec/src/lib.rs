@@ -237,6 +237,7 @@ pub fn project_grammar_node(grammar: &str, bytes: &[u8]) -> Result<exact::tree::
         }
         coinbase_rest_v3::GRAMMAR => coinbase_rest_v3::project_node(bytes),
         ibkr_tws::GRAMMAR => ibkr_tws::project_node(bytes),
+        ibkr_tws::SENT_GRAMMAR => ibkr_tws::project_request_node(bytes),
         aws_s3::GRAMMAR_LIST_OBJECTS_V2 => aws_s3::project_list_objects_v2_node(bytes),
         catalog_sources::GRAMMAR_FORECASTEX_S3 => catalog_sources::project_forecastex_node(bytes),
         primary_sources::GRAMMAR_NTP_V4 => primary_sources::project_ntp_v4_node(bytes),

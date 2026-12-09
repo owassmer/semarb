@@ -2481,6 +2481,140 @@ fn parse_v228_proto_fields<'a>(
 /// Project one raw IBKR TWS frame (handshake, `v100..187` NUL-delimited text, or `v226..228`
 /// native protobuf) directly into a whole [`exact::tree::Node`], or return [`Refusal`] when the
 /// frame is not of the TWS grammar.
+/// Grammar of what the desk sends on a TWS session: its requests, each a protobuf frame
+/// `[u32_be wire_msg_id][protobuf]` whose `wire_msg_id` is the request's canonical id plus
+/// [`PROTOBUF_MSG_ID_OFFSET`], read into the tree its row describes. The exact inverse of
+/// [`Request::to_v228_payload`], so an act is written and read back as itself.
+pub const SENT_GRAMMAR: &str = "ibkr/tws-api/sent";
+
+/// A member of an act's tree, by its key.
+fn act_member<'a>(act: &'a Node, key: &'static str) -> Result<&'a Node, Refusal> {
+    let Node::Object { members } = act else {
+        return Err(Refusal::BadFieldType {
+            field: "tws_request",
+            expected: "object",
+        });
+    };
+    members
+        .iter()
+        .find(|m| m.key.bytes() == key.as_bytes())
+        .map(|m| &m.value)
+        .ok_or(Refusal::MissingField { field: key })
+}
+
+fn act_i32(act: &Node, key: &'static str) -> Result<i32, Refusal> {
+    match act_member(act, key)? {
+        Node::Number { bytes } => match std::str::from_utf8(bytes.bytes()).map(str::parse::<i32>) {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(_)) | Err(_) => Err(Refusal::BadFieldType {
+                field: key,
+                expected: "int32",
+            }),
+        },
+        Node::Object { .. }
+        | Node::Array { .. }
+        | Node::Text { .. }
+        | Node::Flag { .. }
+        | Node::Null => Err(Refusal::BadFieldType {
+            field: key,
+            expected: "number",
+        }),
+    }
+}
+
+fn act_text(act: &Node, key: &'static str) -> Result<String, Refusal> {
+    match act_member(act, key)? {
+        Node::Text { bytes } => {
+            String::from_utf8(bytes.bytes().to_vec()).map_err(|_| Refusal::InvalidUtf8)
+        }
+        Node::Object { .. }
+        | Node::Array { .. }
+        | Node::Number { .. }
+        | Node::Flag { .. }
+        | Node::Null => Err(Refusal::BadFieldType {
+            field: key,
+            expected: "text",
+        }),
+    }
+}
+
+/// The request an act in [`SENT_GRAMMAR`] is, by its canonical message id: the requests whose
+/// rows the catalog describes.
+pub fn request_of(act: &Node) -> Result<Request, Refusal> {
+    match act_i32(act, "canonicalMsgId")? {
+        62 => Ok(Request::ReqAccountSummary {
+            req_id: act_i32(act, "reqId")?,
+            group: act_text(act, "group")?,
+            tags: act_text(act, "tags")?,
+        }),
+        63 => Ok(Request::CancelAccountSummary {
+            req_id: act_i32(act, "reqId")?,
+        }),
+        61 => Ok(Request::ReqPositions),
+        64 => Ok(Request::CancelPositions),
+        other => Err(Refusal::UnknownVariant {
+            field: "canonicalMsgId",
+            value: other.to_string(),
+        }),
+    }
+}
+
+/// The tree of a request the desk sent on a TWS session ([`SENT_GRAMMAR`]): its frame's ids,
+/// and each field its message states, by the field numbers [`Request::to_v228_payload`] writes.
+/// A field a request's message does not state, or a message of no request described, is refused.
+pub fn project_request_node(payload: &[u8]) -> Result<Node, Refusal> {
+    let Some((id, body)) = payload.split_first_chunk::<4>() else {
+        return Err(Refusal::Truncated {
+            part: "tws_v228_wire_msg_id",
+            needed: 4,
+            actual: payload.len(),
+        });
+    };
+    let wire_id = u32::from_be_bytes(*id);
+    if wire_id <= PROTOBUF_MSG_ID_OFFSET {
+        return Err(Refusal::BadFraming {
+            part: "tws_v228_wire_msg_id",
+            detail: format!(
+                "a request's wire_msg_id is above {PROTOBUF_MSG_ID_OFFSET}, not {wire_id}"
+            ),
+        });
+    }
+    let canonical_id = wire_id - PROTOBUF_MSG_ID_OFFSET;
+    let mut members = vec![
+        member(b"handshake", node_flag(false)),
+        member(b"wireMsgId", node_num(wire_id)),
+        member(b"canonicalMsgId", node_num(canonical_id)),
+        member(b"isProtobuf", node_flag(true)),
+    ];
+    let mut reader = PbReader::new(body);
+    while let Some((field, value)) = reader.next_field()? {
+        match (canonical_id, field) {
+            (62 | 63, 1) => push_num(&mut members, b"reqId", pb_as_i32(value, "reqId")?),
+            (62, 2) => push_text(&mut members, b"group", pb_as_str(value, "group")?),
+            (62, 3) => push_text(&mut members, b"tags", pb_as_str(value, "tags")?),
+            (61..=64, other) => {
+                return Err(Refusal::BadFraming {
+                    part: "tws_request_field",
+                    detail: format!("request {canonical_id} states no field {other}"),
+                })
+            }
+            (other, _) => {
+                return Err(Refusal::UnknownVariant {
+                    field: "canonicalMsgId",
+                    value: other.to_string(),
+                })
+            }
+        }
+    }
+    if !matches!(canonical_id, 61..=64) {
+        return Err(Refusal::UnknownVariant {
+            field: "canonicalMsgId",
+            value: canonical_id.to_string(),
+        });
+    }
+    Ok(Node::Object { members })
+}
+
 pub fn project_node(payload: &[u8]) -> Result<Node, Refusal> {
     if let Some(&first) = payload.first() {
         if first.is_ascii_digit() && payload.contains(&0u8) {
@@ -2949,4 +3083,55 @@ pub fn project_node(payload: &[u8]) -> Result<Node, Refusal> {
     }
 
     Ok(Node::Object { members })
+}
+
+#[cfg(test)]
+mod sent_tests {
+    use super::{project_request_node, PROTOBUF_MSG_ID_OFFSET, SENT_GRAMMAR};
+    use crate::encode::{unit, Unit};
+    use crate::transport::tws::TRANSPORT;
+    use crate::tree::{member, node_flag, node_num, node_text, Member, Node};
+
+    fn act(canonical: u32, fields: Vec<Member>) -> Node {
+        let mut members = vec![
+            member(b"handshake", node_flag(false)),
+            member(b"wireMsgId", node_num(canonical + PROTOBUF_MSG_ID_OFFSET)),
+            member(b"canonicalMsgId", node_num(canonical)),
+            member(b"isProtobuf", node_flag(true)),
+        ];
+        members.extend(fields);
+        Node::Object { members }
+    }
+
+    /// The account read's requests are written as IBKR's protobuf frames and read back as
+    /// themselves. Controls: a frame stating a field its request does not state is refused, and
+    /// so is a request no row describes.
+    #[test]
+    fn the_account_reads_are_written_and_read_back_as_themselves() {
+        for act in [
+            act(
+                62,
+                vec![
+                    member(b"reqId", node_num(9001u32)),
+                    member(b"group", node_text(b"All")),
+                    member(b"tags", node_text(b"NetLiquidation,TotalCashValue")),
+                ],
+            ),
+            act(63, vec![member(b"reqId", node_num(9001u32))]),
+            act(61, vec![]),
+            act(64, vec![]),
+        ] {
+            let Ok(Unit::Session(payload)) = unit(TRANSPORT, SENT_GRAMMAR, &act) else {
+                panic!("a TWS act is written as a session unit");
+            };
+            match project_request_node(&payload) {
+                Ok(read) => assert!(read == act, "the request read back is another act"),
+                Err(refusal) => panic!("the request does not read back: {refusal}"),
+            }
+        }
+        let mut stray = (61 + PROTOBUF_MSG_ID_OFFSET).to_be_bytes().to_vec();
+        stray.extend_from_slice(&[0x08, 0x01]);
+        assert!(project_request_node(&stray).is_err());
+        assert!(unit(TRANSPORT, SENT_GRAMMAR, &act(99, vec![])).is_err());
+    }
 }

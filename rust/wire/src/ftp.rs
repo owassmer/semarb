@@ -298,9 +298,12 @@ impl Session {
         }
         let command = match encode::unit(TRANSPORT, right.grammar(), right.act()) {
             Ok(encode::Unit::Command(command)) => command,
-            Ok(encode::Unit::Http { .. } | encode::Unit::Text(_) | encode::Unit::Datagram(_)) => {
-                return Err(gate::unready(right, "the act is no command"))
-            }
+            Ok(
+                encode::Unit::Http { .. }
+                | encode::Unit::Text(_)
+                | encode::Unit::Datagram(_)
+                | encode::Unit::Session(_),
+            ) => return Err(gate::unready(right, "the act is no command")),
             Err(refusal) => {
                 let reason = format!("the act does not encode as a command: {refusal}");
                 return Err(gate::unready(right, reason));

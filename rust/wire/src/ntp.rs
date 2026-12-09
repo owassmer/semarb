@@ -136,9 +136,12 @@ impl Exchange {
         }
         let datagram = match encode::unit(TRANSPORT, right.grammar(), right.act()) {
             Ok(encode::Unit::Datagram(datagram)) => datagram,
-            Ok(encode::Unit::Http { .. } | encode::Unit::Text(_) | encode::Unit::Command(_)) => {
-                return Err(gate::unready(right, "the act is no datagram"))
-            }
+            Ok(
+                encode::Unit::Http { .. }
+                | encode::Unit::Text(_)
+                | encode::Unit::Command(_)
+                | encode::Unit::Session(_),
+            ) => return Err(gate::unready(right, "the act is no datagram")),
             Err(refusal) => {
                 let reason = format!("the act does not encode as a datagram: {refusal}");
                 return Err(gate::unready(right, reason));

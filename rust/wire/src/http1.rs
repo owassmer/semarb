@@ -317,7 +317,10 @@ impl Connection {
                     body,
                 }) => (method, target, fields, body),
                 Ok(
-                    encode::Unit::Text(_) | encode::Unit::Datagram(_) | encode::Unit::Command(_),
+                    encode::Unit::Text(_)
+                    | encode::Unit::Datagram(_)
+                    | encode::Unit::Command(_)
+                    | encode::Unit::Session(_),
                 ) => return Err(gate::unready(right, "the act is no request")),
                 Err(refusal) => {
                     let reason = format!("the act does not encode as a request: {refusal}");

@@ -281,6 +281,10 @@ fn frames(unit: &Unit) -> Vec<(u8, Vec<u8>)> {
             ),
             (transport::ftp::TRANSFER_COMMAND_END, Vec::new()),
         ],
+        Unit::Session(payload) => vec![
+            (transport::tws::UNIT_PART, payload.clone()),
+            (transport::tws::UNIT_END, Vec::new()),
+        ],
     }
 }
 

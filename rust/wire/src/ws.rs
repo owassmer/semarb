@@ -518,7 +518,10 @@ impl Connection {
         let text = match encode::unit(TRANSPORT, right.grammar(), right.act()) {
             Ok(encode::Unit::Text(text)) => text,
             Ok(
-                encode::Unit::Http { .. } | encode::Unit::Datagram(_) | encode::Unit::Command(_),
+                encode::Unit::Http { .. }
+                | encode::Unit::Datagram(_)
+                | encode::Unit::Command(_)
+                | encode::Unit::Session(_),
             ) => return Err(gate::unready(right, "the act is no message")),
             Err(refusal) => {
                 let reason = format!("the act does not encode as a message: {refusal}");
