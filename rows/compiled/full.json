@@ -99874,7 +99874,33 @@
                             }
                           }
                         },
-                        "instants": []
+                        "instants": [
+                          {
+                            "label": "change_updated",
+                            "clock": {
+                              "registry": "clock",
+                              "code": "polymarket-us"
+                            },
+                            "precision": {
+                              "stepNs": 1
+                            },
+                            "made": {
+                              "kind": "dateTime",
+                              "year": "updateTime_year",
+                              "month": "updateTime_month",
+                              "day": "updateTime_day",
+                              "hour": "updateTime_hour",
+                              "minute": "updateTime_minute",
+                              "second": "updateTime_second",
+                              "offset": {
+                                "kind": "message",
+                                "direction": "updateTime_offset_dir",
+                                "hours": "updateTime_offset_hours",
+                                "minutes": "updateTime_offset_minutes"
+                              }
+                            }
+                          }
+                        ]
                       }
                     }
                   },
@@ -100672,7 +100698,7 @@
             "registry": "polymarket-us balance change",
             "first": "balance_change",
             "more": [],
-            "at": null,
+            "at": "change_updated",
             "seq": null
           },
           "valid": null,
@@ -100754,7 +100780,7 @@
             "registry": "polymarket-us balance change",
             "first": "balance_change",
             "more": [],
-            "at": null,
+            "at": "change_updated",
             "seq": null
           },
           "valid": null,
@@ -100835,7 +100861,7 @@
             "registry": "polymarket-us balance change",
             "first": "balance_change",
             "more": [],
-            "at": null,
+            "at": "change_updated",
             "seq": null
           },
           "valid": null,
@@ -100910,7 +100936,7 @@
             "registry": "polymarket-us balance change",
             "first": "balance_change",
             "more": [],
-            "at": null,
+            "at": "change_updated",
             "seq": null
           },
           "valid": null,
@@ -100991,7 +101017,7 @@
             "registry": "polymarket-us balance change",
             "first": "balance_change",
             "more": [],
-            "at": null,
+            "at": "change_updated",
             "seq": null
           },
           "valid": null,
@@ -264516,6 +264542,27 @@
             "span": {
               "start": 1027,
               "stop": 1072
+            }
+          }
+        ]
+      },
+      {
+        "protocols": [
+          {
+            "registry": "protocol",
+            "code": "nws request"
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "nws_api_openapi"
+            },
+            "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+            "span": {
+              "start": 122593,
+              "stop": 122692
             }
           }
         ]

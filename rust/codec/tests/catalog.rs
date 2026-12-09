@@ -723,6 +723,14 @@ fn keep(kept: &mut Kept, catalog: &LoadedCatalog, captured: &Captured) {
             utf8(occurrence.key.id.registry()),
             utf8(occurrence.key.id.code()),
         );
+        // A balance change is revised in place as its status moves, so it is filed at the time PMUS
+        // last updated it, the coordinate a later revision supersedes an earlier one by.
+        if key.0 == "polymarket-us balance change" {
+            assert!(
+                matches!(occurrence.key.at_utc, Opt::Some { .. }),
+                "a balance change is filed at the time PMUS last updated it"
+            );
+        }
         match entry {
             KeeperEntry::Posting {
                 amount,

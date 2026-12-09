@@ -32,6 +32,11 @@
     "body.activities.*.accountBalanceChange.transactions.*.advancedAmount.value": {"kind": "token", "read": {"label": "advanced", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}}},
     "body.activities.*.accountBalanceChange.transactions.*.advancedAmount.currency": {"kind": "token", "read": {"label": "advanced_currency", "kind": "keyOf", "registry": "asset", "table": [{"token": {"kind": "text", "value": "USD"}, "symbol": "USD"}]}}
   },
+  "instants": {
+    "body.activities.*": [
+      {"label": "change_updated", "clock": {"registry": "clock", "code": "polymarket-us"}, "precision": {"stepNs": 1}, "made": {"kind": "slicedDateTime", "path": "body.activities.*.accountBalanceChange.updateTime"}}
+    ]
+  },
   "outputs": [
     {
       "by": [{"doc_key": "pmus_rulebook_2026_09_30_pdf"}, {"doc_key": "pmus_ws_private", "from": "## Order Intent", "through": "| `ORDER_INTENT_SELL_SHORT` | Sell NO contracts |"}],
@@ -92,7 +97,7 @@
       "by": [{"doc_key": "pmus_participant_agreement_2026_08_06_pdf"}],
       "scope": [1],
       "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"}, "right": {"kind": "isCode", "key": "status", "is": "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED"}},
-      "key": {"registry": "polymarket-us balance change", "first": "balance_change", "more": [], "at": null, "seq": null},
+      "key": {"registry": "polymarket-us balance change", "first": "balance_change", "more": [], "at": "change_updated", "seq": null},
       "valid": null,
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "pmus_participant_agreement_2026_08_06_pdf"}}, "locator": {"kind": "stated", "stated": "11: collateral transferred to or deposited with Polymarket Clearing"}}, "cause": {"kind": "at", "key": "balance_change"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "input", "binding": "change_amount"}, "resultingBalance": null}}
     },
@@ -100,7 +105,7 @@
       "by": [{"doc_key": "pmus_participant_agreement_2026_08_06_pdf"}],
       "scope": [1, 1],
       "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"}, "right": {"kind": "isCode", "key": "status", "is": "ACCOUNT_BALANCE_CHANGE_STATUS_PENDING"}},
-      "key": {"registry": "polymarket-us balance change", "first": "balance_change", "more": [], "at": null, "seq": null},
+      "key": {"registry": "polymarket-us balance change", "first": "balance_change", "more": [], "at": "change_updated", "seq": null},
       "valid": null,
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "pmus_participant_agreement_2026_08_06_pdf"}}, "locator": {"kind": "stated", "stated": "11: collateral transferred to or deposited with Polymarket Clearing"}}, "cause": {"kind": "at", "key": "balance_change"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "input", "binding": "advanced"}, "resultingBalance": null}}
     },
@@ -108,14 +113,14 @@
       "by": [{"doc_key": "pmus_participant_agreement_2026_08_06_pdf"}],
       "scope": [1],
       "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"}, "right": {"kind": "isCode", "key": "status", "is": "ACCOUNT_BALANCE_CHANGE_STATUS_REJECTED"}},
-      "key": {"registry": "polymarket-us balance change", "first": "balance_change", "more": [], "at": null, "seq": null},
+      "key": {"registry": "polymarket-us balance change", "first": "balance_change", "more": [], "at": "change_updated", "seq": null},
       "valid": null,
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "pmus_participant_agreement_2026_08_06_pdf"}}, "locator": {"kind": "stated", "stated": "11: collateral transferred to or deposited with Polymarket Clearing"}}, "cause": {"kind": "at", "key": "balance_change"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "mul", "a": {"kind": "input", "binding": "change_amount"}, "b": {"kind": "const", "value": "0"}}, "resultingBalance": null}}
     },
     {
       "scope": [1],
       "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_REFERRAL_BONUS"}, "right": {"kind": "isCode", "key": "status", "is": "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED"}},
-      "key": {"registry": "polymarket-us balance change", "first": "balance_change", "more": [], "at": null, "seq": null},
+      "key": {"registry": "polymarket-us balance change", "first": "balance_change", "more": [], "at": "change_updated", "seq": null},
       "valid": null,
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "polymarket-us promotion", "code": "referral bonus"}}, "locator": {"kind": "stated", "stated": "the bonus credited to the account"}}, "cause": {"kind": "at", "key": "balance_change"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "input", "binding": "change_amount"}, "resultingBalance": null}}
     },
@@ -123,7 +128,7 @@
       "by": [{"doc_key": "pmus_fees", "from": "#### Taker rebate tiers", "through": "This includes the 70% API taker rebate."}],
       "scope": [1],
       "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_TAKER_FEE_REBATE"}, "right": {"kind": "isCode", "key": "status", "is": "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED"}},
-      "key": {"registry": "polymarket-us balance change", "first": "balance_change", "more": [], "at": null, "seq": null},
+      "key": {"registry": "polymarket-us balance change", "first": "balance_change", "more": [], "at": "change_updated", "seq": null},
       "valid": null,
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "pmus_fees"}}, "locator": {"kind": "stated", "stated": "Taker rebate tiers"}}, "cause": {"kind": "at", "key": "balance_change"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "input", "binding": "change_amount"}, "resultingBalance": null}}
     }

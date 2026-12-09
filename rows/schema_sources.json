@@ -5111,6 +5111,20 @@
           "through": "Cloudflare offers its version of NTP for free"
         }
       ]
+    },
+    {
+      "origin": "nws",
+      "protocols": [
+        "request"
+      ],
+      "why": "NWS's API document states that the API is open and free to use, with no limits imposed by its optional key, so its reads are charged nothing.",
+      "passages": [
+        {
+          "doc_key": "nws_api_openapi",
+          "start": 122593,
+          "stop": 122692
+        }
+      ]
     }
   ],
   "writers": [

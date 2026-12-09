@@ -262371,6 +262371,27 @@
             }
           }
         ]
+      },
+      {
+        "protocols": [
+          {
+            "registry": "protocol",
+            "code": "nws request"
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "nws_api_openapi"
+            },
+            "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+            "span": {
+              "start": 122593,
+              "stop": 122692
+            }
+          }
+        ]
       }
     ]
   }
