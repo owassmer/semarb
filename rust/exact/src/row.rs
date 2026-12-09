@@ -37,10 +37,11 @@ use crate::amount::{ScalarExpr, Shapes};
 use crate::description::{
     BasisAt, BasisSlot, Binding, Choice, CodeSlot, Condition, Coordinate, CountAt, CountSlot,
     Description, DigestAt, DirectionAt, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant,
-    InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt, Legs, Levels, Made, Measure, NameSlot,
-    NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part, PartiesTemplate, Place,
-    ProvisionSlot, ReportTemplate, Request, Shape, SideAt, SideSlot, StatedDimension, TargetSlot,
-    Template, TextAt, TextSlot, Token, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot,
+    InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt, Legs, Levels, Made, Measure, NamePart,
+    NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part,
+    PartiesTemplate, Place, ProvisionSlot, ReportTemplate, Request, Shape, SideAt, SideSlot,
+    StatedDimension, TargetSlot, Template, TextAt, TextSlot, Token, UnitSlot, Unsaid, ValueSlot,
+    VenueTemplate, VersionSlot,
 };
 use crate::name::{Asset, Scoped};
 use crate::opt::Opt;
@@ -656,14 +657,18 @@ struct Counted {
 
 /// What a name slot calls a thing by, read from the group `depth` lists from the root: the
 /// code it states, or the key binding at its place. There is no group further out than the
-/// root. A credential names an account and is known only of a record, so it calls nothing a
-/// number is measured in.
+/// root. A credential, or a name made of parts, names an account and is known only of a record,
+/// so it calls nothing a number is measured in.
 fn called(slot: &NameSlot, depth: usize) -> Option<Called> {
     match slot {
         NameSlot::Stated { code } => Some(Called::Code {
             id: Scoped::of(code.registry.bytes(), code.code.bytes()),
         }),
         NameSlot::Credential { registry: _ } => None,
+        NameSlot::Parts {
+            registry: _,
+            parts: _,
+        } => None,
         NameSlot::At { key } => {
             if key.out <= depth {
                 Some(Called::At {
@@ -1087,7 +1092,27 @@ fn name_is_placed(slot: &NameSlot, env: &[Counts]) -> bool {
         NameSlot::At { key } => is_key(env, *key),
         NameSlot::Stated { code: _ } => true,
         NameSlot::Credential { registry: _ } => true,
+        NameSlot::Parts { registry: _, parts } => parts_are_placed(parts, env),
     }
+}
+
+fn part_is_placed(part: &NamePart, env: &[Counts]) -> bool {
+    match part {
+        NamePart::At { key } => is_key(env, *key),
+        NamePart::Stated { code: _ } => true,
+        NamePart::Credential { registry: _ } => true,
+    }
+}
+
+/// A name made of parts has at least one, and every one is placed.
+fn parts_are_placed(parts: &[NamePart], env: &[Counts]) -> bool {
+    let mut all = !parts.is_empty();
+    let mut i: usize = 0;
+    while i < parts.len() {
+        all = both(all, part_is_placed(&parts[i], env));
+        i += 1;
+    }
+    all
 }
 
 fn code_is_placed(slot: &CodeSlot, env: &[Counts]) -> bool {
@@ -1274,6 +1299,13 @@ fn basis_is_placed(slot: &BasisSlot, env: &[Counts]) -> bool {
     match slot {
         BasisSlot::At { basis } => is_basis(env, *basis),
         BasisSlot::Stated { basis: _ } => true,
+    }
+}
+
+fn optional_basis_is_placed(slot: &Opt<BasisSlot>, env: &[Counts]) -> bool {
+    match slot {
+        Opt::None => true,
+        Opt::Some { value } => basis_is_placed(value, env),
     }
 }
 
@@ -1941,6 +1973,17 @@ fn around_path() -> Vec<usize> {
     Vec::new()
 }
 
+/// Every output cites at least one passage that licenses what it establishes.
+fn outputs_are_cited(outputs: &[Output]) -> bool {
+    let mut all = true;
+    let mut i: usize = 0;
+    while i < outputs.len() {
+        all = both(all, !outputs[i].by.is_empty());
+        i += 1;
+    }
+    all
+}
+
 /// A description as a row, where it is one.
 pub fn compile(written: Description) -> Option<Row> {
     let around: Vec<Counts> = Vec::new();
@@ -1950,8 +1993,12 @@ pub fn compile(written: Description) -> Option<Row> {
     let root = tree_of(&written.message, own, Vec::new(), 0);
     let given = outputs_are_sound(&written.outputs, &root);
     let dimensioned = outputs_are_measured(&written.outputs, &root);
+    let cited = outputs_are_cited(&written.outputs);
     let asked = request_is_sound(&written.request, &root);
-    if both(both(shaped, carried), both(both(given, dimensioned), asked)) {
+    if both(
+        both(shaped, carried),
+        both(both(given, dimensioned), both(cited, asked)),
+    ) {
         Some(Row { written })
     } else {
         None
@@ -2290,6 +2337,7 @@ mod tests {
     /// An output keyed by the key at a place, given in the group a chain of lists leads to.
     fn output(scope: Vec<usize>, first: KeyAt, written: Template) -> Output {
         Output {
+            by: vec![passage()],
             scope,
             condition: Condition::Always,
             key: Key {

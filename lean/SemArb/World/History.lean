@@ -103,12 +103,12 @@ inductive FixBasis where
 /-- What the holder of a power writes when exercising it. -/
 inductive ExerciseEntry where
   /-- Fixing a claim's payout. `resultLabel` (e.g., `"yes"`, `"no"`, `"scalar"`) is kept
-  independent of graded `value` (e.g., `0` or `1` under a scalar label). `preliminary` is `some`
-  only when the source positively states preliminary/final status. -/
+  independent of graded `value` (e.g., `0` or `1` under a scalar label). `basis` and
+  `preliminary` are each `some` only when the source positively states them. -/
   | fix
       (value : ℚ)
       (unit : UnitSpec)
-      (basis : FixBasis)
+      (basis : Option FixBasis)
       (preliminary : Option Bool)
       (revises : Option ScopedName)
       (resultLabel : Option String)

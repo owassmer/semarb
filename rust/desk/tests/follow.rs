@@ -23,7 +23,7 @@ use exact::opt::Opt;
 use exact::terms::Terms;
 use exact::text::Text;
 use exact::tree::{Member, Node};
-use exact::view::{writers, Desk as Channels, View};
+use exact::view::{Desk as Channels, View, Writers};
 use intake::count::Count;
 use intake::door::{INSTRUCTS_ON, SENDS_ON};
 use intake::fold::Fold;
@@ -99,13 +99,13 @@ fn catalog() -> Vec<u8> {
 }
 
 /// The view of the empty prefix of a desk whose channels are the door's, under a catalog's
-/// descriptions and terms, with no writer stated.
-fn view(descriptions: Descriptions, terms: Terms) -> View {
+/// descriptions, the writers it states for each log, and its terms, as the desk makes it.
+fn view(descriptions: Descriptions, writers: Writers, terms: Terms) -> View {
     let channels = Channels {
         instructs_on: Text::from_bytes(INSTRUCTS_ON.as_bytes()),
         sends_on: Text::from_bytes(SENDS_ON.as_bytes()),
     };
-    View::of_desk(descriptions, writers(Vec::new()).unwrap(), terms, channels).unwrap()
+    View::of_desk(descriptions, writers, terms, channels).unwrap()
 }
 
 /// The desk's instruction to read PMUS's balances under the test's key, resting on the law that a
@@ -281,13 +281,13 @@ fn following_a_tape_as_it_is_written_reaches_what_reading_it_whole_reaches() {
     let closed = tape.close().unwrap();
     assert_eq!(desk.catch_up().unwrap(), End::Closed(closed));
 
-    let (descriptions, terms) = LoadedCatalog::from_json_bytes(&catalog)
+    let (descriptions, writers, terms) = LoadedCatalog::from_json_bytes(&catalog)
         .unwrap()
-        .into_descriptions_and_terms();
+        .into_view_parts();
     let whole = Count::of(
         &directory,
         LoadedCatalog::from_json_bytes(&catalog).unwrap(),
-        view(descriptions, terms),
+        view(descriptions, writers, terms),
     )
     .unwrap();
     assert_eq!(*desk.count(), whole);

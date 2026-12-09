@@ -360,6 +360,17 @@ impl<'a> Builder<'a> {
         self.extend(&one_hot(index, 3));
     }
 
+    /// A basis, where the writer says it: whether it does, and which.
+    fn opt_basis(&mut self, b: &Opt<FixBasis>) {
+        match b {
+            Opt::None => self.zeros(4),
+            Opt::Some { value } => {
+                self.flag(true);
+                self.basis(*value);
+            }
+        }
+    }
+
     fn opt_flag(&mut self, f: &Opt<bool>) {
         match f {
             Opt::None => self.zeros(2),
@@ -783,7 +794,7 @@ fn exercise(b: &mut Builder, entry: &ExerciseEntry) -> Kind {
             result_label,
         } => {
             b.valued(value, unit);
-            b.basis(*basis);
+            b.opt_basis(basis);
             b.opt_flag(preliminary);
             b.said(revises);
             b.opt_text(result_label);

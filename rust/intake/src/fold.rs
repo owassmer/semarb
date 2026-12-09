@@ -273,14 +273,15 @@ impl Fold {
     }
 
     /// The fold at a tape's first record, by a compiled catalog: the door reads streams by its
-    /// channels, and the view is the caller's, made under its descriptions and its terms.
+    /// channels, and the view is the caller's, made under its descriptions, the writers it
+    /// states for each log, and its terms.
     pub fn of_catalog(
         catalog: &[u8],
-        view: impl FnOnce(Descriptions, Terms) -> View,
+        view: impl FnOnce(Descriptions, exact::view::Writers, Terms) -> View,
     ) -> Result<Fold, NotACatalog> {
         let door = Door::new(loaded(catalog)?);
-        let (descriptions, terms) = loaded(catalog)?.into_descriptions_and_terms();
-        Ok(Fold::new(door, view(descriptions, terms)))
+        let (descriptions, writers, terms) = loaded(catalog)?.into_view_parts();
+        Ok(Fold::new(door, view(descriptions, writers, terms)))
     }
 
     /// The door the fold reads its tape through.

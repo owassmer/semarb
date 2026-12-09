@@ -156,11 +156,12 @@ pub enum FixBasis {
 #[derive(Clone, PartialEq, Eq)]
 pub enum ExerciseEntry {
     /// A claim's payout fixed. The label its source gives the result is kept apart from the
-    /// value, and whether it is preliminary is said only where the source says.
+    /// value, and the basis it was fixed on and whether it is preliminary are each said only
+    /// where the source says them.
     Fix {
         value: Q,
         unit: UnitSpec,
-        basis: FixBasis,
+        basis: Opt<FixBasis>,
         preliminary: Opt<bool>,
         revises: Opt<Scoped>,
         result_label: Opt<Text>,

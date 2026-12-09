@@ -23,7 +23,7 @@ use exact::num::Mag;
 use exact::opt::Opt;
 use exact::text::Text;
 use exact::tree::{Member, Node};
-use exact::view::{writers, Desk, View};
+use exact::view::{Desk, View};
 use intake::count::{Count, FlowName, Going};
 use intake::door::{Door, INSTRUCTS_ON, SENDS_ON};
 use intake::fold::Fold;
@@ -136,14 +136,16 @@ pub fn catalog(bytes: &[u8]) -> LoadedCatalog {
     LoadedCatalog::from_json_bytes(bytes).unwrap()
 }
 
-/// The view of the empty prefix of a desk whose channels are the door's.
+/// The view of the empty prefix of a desk whose channels are the door's, under the catalog's
+/// descriptions, the writers it states for each log, and its terms, as the desk and the custodian
+/// make it.
 pub fn desk_view(bytes: &[u8]) -> View {
     let desk = Desk {
         instructs_on: Text::from_bytes(INSTRUCTS_ON.as_bytes()),
         sends_on: Text::from_bytes(SENDS_ON.as_bytes()),
     };
-    let (descriptions, terms) = catalog(bytes).into_descriptions_and_terms();
-    View::of_desk(descriptions, writers(Vec::new()).unwrap(), terms, desk).unwrap()
+    let (descriptions, writers, terms) = catalog(bytes).into_view_parts();
+    View::of_desk(descriptions, writers, terms, desk).unwrap()
 }
 
 /// The flow the desk's processes state on a channel of their own.

@@ -29,7 +29,7 @@
 //! | `name(K)` | a key binding or a stated code | the name of kind `K` |
 //! | `opt_agreement`, `opt_interest`, `opt_role`, `opt_state` | the same, optionally | `Opt` of that name |
 //! | `code`, `opt_code` | a key binding or a stated code | a writer's code for another entry |
-//! | `side`, `flag`, `opt_flag`, `basis`, `count` | a binding or a stated symbol | the symbol |
+//! | `side`, `flag`, `opt_flag`, `basis`, `opt_basis`, `count` | a binding or a stated symbol | the symbol |
 //! | `text`, `opt_text` | a text binding or stated text | text |
 //! | `instant`, `opt_instant` | an instant of the group | the instant |
 //! | `unit` | stated dimensions, an asset by code or by key | a unit at a scale of one |
@@ -139,7 +139,7 @@ macro_rules! exercise_entries {
             ExerciseTemplate => ExerciseEntry, exercise_is_placed, exercise_of,
                 exercise_is_measured;
             Fix {
-                value: valued(in_unit), in_unit: unit, basis: basis, preliminary: opt_flag,
+                value: valued(in_unit), in_unit: unit, basis: opt_basis, preliminary: opt_flag,
                 revises: opt_code, result_label: opt_text
             } => ExerciseEntry::Fix {
                 value, unit: in_unit, basis, preliminary, revises, result_label
@@ -225,6 +225,7 @@ macro_rules! slot_type {
     (flag) => { FlagSlot };
     (opt_flag) => { Opt<FlagSlot> };
     (basis) => { BasisSlot };
+    (opt_basis) => { Opt<BasisSlot> };
     (count) => { CountSlot };
     (text) => { TextSlot };
     (opt_text) => { Opt<TextSlot> };
@@ -310,6 +311,9 @@ macro_rules! slot_is_placed {
     };
     (basis, $slot:ident, $here:ident, $env:ident) => {
         basis_is_placed($slot, $env)
+    };
+    (opt_basis, $slot:ident, $here:ident, $env:ident) => {
+        optional_basis_is_placed($slot, $env)
     };
     (count, $slot:ident, $here:ident, $env:ident) => {
         count_is_placed($slot, $env)
@@ -447,6 +451,9 @@ macro_rules! slot_is_measured {
         true
     };
     (basis, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (opt_basis, $slot:ident, $root:ident, $path:ident) => {
         true
     };
     (count, $slot:ident, $root:ident, $path:ident) => {
@@ -596,6 +603,10 @@ macro_rules! said_all {
             Some($field) => said_all!($env, $own ; $done ; $($rest)*),
         }
     };
+    ( $env:ident, $own:ident ; $done:expr ; $field:ident : opt_basis , $($rest:tt)* ) => {{
+        let $field = optional_basis_of($field, $env);
+        said_all!($env, $own ; $done ; $($rest)*)
+    }};
     ( $env:ident, $own:ident ; $done:expr ; $field:ident : count , $($rest:tt)* ) => {
         match count_of($field, $env) {
             None => None,

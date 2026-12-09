@@ -24,7 +24,7 @@ use exact::description::{
     Coordinate, CountAt, CountSlot, Description, DigestAt, Direction, DirectionAt,
     ExerciseTemplate, FlagAt, FlagSlot, Form, Group, Instant, InstantAt, IssuerTemplate,
     KeeperTemplate, Key, KeyAt, KeyForm, LegSlots, Legs, LevelSlots, Levels, Made, Measure,
-    NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part,
+    NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part,
     PartiesTemplate, Place, Presence, ProvisionSlot, ReportTemplate, Request, Shape, SideAt,
     SideSlot, StatedDimension, TargetSlot, Telling, Template, TextAt, TextSlot, Token, Told,
     ToldByKey, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot, Written,
@@ -41,6 +41,7 @@ use exact::terms::{
 };
 use exact::text::Text;
 use exact::tree::{held_under, Held, Member, Node, Segment};
+use exact::view::{LogKind, Writers, Writes};
 
 use crate::tree::parse_json_node;
 
@@ -165,6 +166,8 @@ pub struct LoadedCatalog {
     pub rows: Vec<RowMeta>,
     row_index_by_id: BTreeMap<String, usize>,
     descriptions: Descriptions,
+    /// Who writes each log, as the catalog states it: no writer where it states none.
+    writers: Writers,
     /// The terms in force the catalog states: none where it states none.
     terms: Terms,
 }
@@ -299,11 +302,17 @@ impl LoadedCatalog {
             Some(tn) => parse_terms(tn, "$.terms")?,
         };
 
+        let writers = match opt_member(root_m, "writers", "$")? {
+            Some(Node::Null) | None => no_writers()?,
+            Some(wn) => parse_writers(wn, "$.writers")?,
+        };
+
         Ok(Self {
             channels: channel_metas,
             rows,
             row_index_by_id,
             descriptions: in_force_desc,
+            writers,
             terms,
         })
     }
@@ -318,10 +327,15 @@ impl LoadedCatalog {
         &self.terms
     }
 
-    /// Consume this loader and return what a view is made under: the validated descriptions and
-    /// the terms in force.
-    pub fn into_descriptions_and_terms(self) -> (Descriptions, Terms) {
-        (self.descriptions, self.terms)
+    /// Who writes each log, as the catalog states it.
+    pub fn writers(&self) -> &Writers {
+        &self.writers
+    }
+
+    /// Consume this loader and return what a view is made under: the validated descriptions,
+    /// who writes each log, and the terms in force.
+    pub fn into_view_parts(self) -> (Descriptions, Writers, Terms) {
+        (self.descriptions, self.writers, self.terms)
     }
 
     /// Evaluate an [`Arrived`] record via [`exact::evidence::establishes`].
@@ -860,6 +874,68 @@ fn parse_citations(nodes: &[Node], path: &str) -> Result<Vec<Citation>, Descript
         out.push(parse_citation(node, &format!("{path}[{i}]"))?);
     }
     Ok(out)
+}
+
+/// The writers of a catalog that states none: no log's writer is established by a statement.
+fn no_writers() -> Result<Writers, DescriptionError> {
+    exact::view::writers(Vec::new())
+        .ok_or_else(|| DescriptionError::new("$.writers", "no statement is a table of writers"))
+}
+
+/// Who writes each log, as the catalog states it: one statement to a kind of log and a registry,
+/// each citing the passages that make its party the writer.
+fn parse_writers(node: &Node, path: &str) -> Result<Writers, DescriptionError> {
+    let arr = expect_array(node, path)?;
+    let mut stated: Vec<Writes> = Vec::with_capacity(arr.len());
+    for (i, wn) in arr.iter().enumerate() {
+        let wp = format!("{path}[{i}]");
+        let m = expect_object(wn, &wp)?;
+        let kind_text = req_str(m, "kind", &wp)?;
+        let kind = match kind_text {
+            "power" => LogKind::Power,
+            "venue" => LogKind::Venue,
+            "rail" => LogKind::Rail,
+            "keeper" => LogKind::Keeper,
+            "issuer" => LogKind::Issuer,
+            "parties" => LogKind::Parties,
+            other => {
+                return Err(DescriptionError::new(
+                    format!("{wp}.kind"),
+                    format!("unknown kind of log {other:?}"),
+                ))
+            }
+        };
+        let registry = req_str(m, "registry", &wp)?;
+        let party = parse_code(req_member(m, "party", &wp)?, &format!("{wp}.party"))?;
+        let by = parse_citations(req_array(m, "by", &wp)?, &format!("{wp}.by"))?;
+        if by.is_empty() {
+            return Err(DescriptionError::new(
+                format!("{wp}.by"),
+                format!("the {kind_text} of registry `{registry}` cites no passage"),
+            ));
+        }
+        if let Some(j) = stated
+            .iter()
+            .position(|s| s.kind == kind && s.registry.is(registry.as_bytes()))
+        {
+            return Err(DescriptionError::new(
+                &wp,
+                format!("the {kind_text} of registry `{registry}` is stated twice, first at {path}[{j}]"),
+            ));
+        }
+        stated.push(Writes {
+            kind,
+            registry: Text::from_bytes(registry.as_bytes()),
+            party,
+            by,
+        });
+    }
+    exact::view::writers(stated).ok_or_else(|| {
+        DescriptionError::new(
+            path,
+            "exact::view::writers refused statements in which no fault was found",
+        )
+    })
 }
 
 fn parse_segment(node: &Node, path: &str) -> Result<Segment, DescriptionError> {
@@ -1986,12 +2062,20 @@ fn parse_output(
         cur,
         &format!("{path}.written"),
     )?;
+    let by = parse_citations(req_array(m, "by", path)?, &format!("{path}.by"))?;
+    if by.is_empty() {
+        return Err(DescriptionError::new(
+            format!("{path}.by"),
+            "the output cites no passage",
+        ));
+    }
     Ok(Output {
         scope,
         condition,
         key,
         valid,
         written,
+        by,
     })
 }
 
@@ -2236,6 +2320,35 @@ fn parse_name_slot(
         "credential" => Ok(NameSlot::Credential {
             registry: Text::from_bytes(req_str(m, "registry", path)?.as_bytes()),
         }),
+        "parts" => {
+            let parts_arr = req_array(m, "parts", path)?;
+            if parts_arr.is_empty() {
+                return Err(DescriptionError::new(
+                    format!("{path}.parts"),
+                    "a name made of parts has at least one",
+                ));
+            }
+            let mut parts = Vec::with_capacity(parts_arr.len());
+            for (i, part) in parts_arr.iter().enumerate() {
+                let pp = format!("{path}.parts[{i}]");
+                let part = match parse_name_slot(part, env, &pp)? {
+                    NameSlot::At { key } => NamePart::At { key },
+                    NameSlot::Stated { code } => NamePart::Stated { code },
+                    NameSlot::Credential { registry } => NamePart::Credential { registry },
+                    NameSlot::Parts { .. } => {
+                        return Err(DescriptionError::new(
+                            pp,
+                            "a part of a name is not itself made of parts",
+                        ))
+                    }
+                };
+                parts.push(part);
+            }
+            Ok(NameSlot::Parts {
+                registry: Text::from_bytes(req_str(m, "registry", path)?.as_bytes()),
+                parts,
+            })
+        }
         other => Err(DescriptionError::new(
             format!("{path}.kind"),
             format!("unknown NameSlot kind {other:?}"),
@@ -2952,6 +3065,9 @@ macro_rules! slot_read {
     (basis, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
         slot_read!(@req parse_basis_slot, $m, $key, $env, $path)
     };
+    (opt_basis, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@opt parse_basis_slot, $m, $key, $env, $path)
+    };
     (count, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
         slot_read!(@req parse_count_slot, $m, $key, $env, $path)
     };
@@ -3164,6 +3280,7 @@ fn parse_request(node: &Node, root: &GroupLabels, path: &str) -> Result<Request,
             &format!("{path}.protocol"),
         )?,
         step: parse_code(req_member(m, "step", path)?, &format!("{path}.step"))?,
+        authenticated: req_bool(m, "authenticated", path)?,
         interest: name("interest")?,
         account: name("account")?,
         listing: name("listing")?,

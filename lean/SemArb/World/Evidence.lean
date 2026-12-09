@@ -1028,8 +1028,8 @@ theorem witness2_absent_field_does_not_establish_finality
     (attr : WriterAttribution) (a : Name .agreement) (prov : ProvisionId)
     (k : EntryKey) (unit : UnitSpec) :
     let v : View := ⟨Cut.empty, [], witnessPrefixCut Cut.empty, attr, []⟩
-    let ePrelim : ExerciseEntry := .fix 1 unit .nominal (some true) none none
-    let eFinal  : ExerciseEntry := .fix 1 unit .nominal (some false) none none
+    let ePrelim : ExerciseEntry := .fix 1 unit (some .nominal) (some true) none none
+    let eFinal  : ExerciseEntry := .fix 1 unit (some .nominal) (some false) none none
     let hPrelim := History.apply History.empty ⟨.power a prov, (k, ePrelim)⟩
     let hFinal  := History.apply History.empty ⟨.power a prov, (k, eFinal)⟩
     Compatible v hPrelim ∧ Compatible v hFinal ∧
@@ -1075,8 +1075,8 @@ theorem witness3_daily_mark_does_not_establish_settlement
     let sa : StampedAssertion :=
       ⟨.occurrence markOcc none, 0, attr.writerOf (.venue a), ⟨"r", "mark"⟩, .recordObs, 1, []⟩
     let v : View := ⟨⟨1, Digest.zero⟩, [], witnessPrefixCut ⟨1, Digest.zero⟩, attr, [sa]⟩
-    let eZero : ExerciseEntry := .fix 0 unit .nominal (some false) none none
-    let eOne  : ExerciseEntry := .fix 1 unit .nominal (some false) none none
+    let eZero : ExerciseEntry := .fix 0 unit (some .nominal) (some false) none none
+    let eOne  : ExerciseEntry := .fix 1 unit (some .nominal) (some false) none none
     let hZero := History.apply (History.apply History.empty markOcc) ⟨.power a prov, (kFix, eZero)⟩
     let hOne  := History.apply (History.apply History.empty markOcc) ⟨.power a prov, (kFix, eOne)⟩
     Compatible v hZero ∧ Compatible v hOne ∧
@@ -1328,8 +1328,8 @@ theorem view_conflict_under_whole_coverage_leaves_resolution_open
     (attr : WriterAttribution) (a : Name .agreement) (prov : ProvisionId)
     (k : EntryKey) (unit : UnitSpec) :
     let m := Mechanism.power a prov
-    let e₁ : ExerciseEntry := .fix 0 unit .nominal (some false) none none
-    let e₂ : ExerciseEntry := .fix 1 unit .nominal (some false) none none
+    let e₁ : ExerciseEntry := .fix 0 unit (some .nominal) (some false) none none
+    let e₂ : ExerciseEntry := .fix 1 unit (some .nominal) (some false) none none
     let w := attr.writerOf m
     let sa₁ : StampedAssertion := ⟨.occurrence ⟨m, (k, e₁)⟩ none, 0, w, ⟨"r", "1"⟩, .recordObs, 1, []⟩
     let sa₂ : StampedAssertion := ⟨.occurrence ⟨m, (k, e₂)⟩ none, 1, w, ⟨"r", "2"⟩, .recordObs, 2, []⟩

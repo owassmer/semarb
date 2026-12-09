@@ -211,6 +211,10 @@ pub struct Description {
 pub struct Request {
     pub protocol: Code,
     pub step: Code,
+    /// Whether the origin requires the frame to be authenticated, by the operation's own
+    /// security requirement. A frame of such a request sent under no credential asks nothing:
+    /// the origin answers it for no one.
+    pub authenticated: bool,
     pub interest: Opt<NameSlot>,
     pub account: Opt<NameSlot>,
     pub listing: Opt<NameSlot>,
@@ -317,6 +321,24 @@ pub enum NameSlot {
     Credential {
         registry: Text,
     },
+    /// A name made of parts, in this registry: each part's bytes after their length, so that no
+    /// two lists of parts make one name, and said only where every part is said. It names an
+    /// account where the key alone does not: the credential, and each selector the keeper's
+    /// terms say picks a ledger under it.
+    Parts {
+        registry: Text,
+        parts: Vec<NamePart>,
+    },
+}
+
+/// One part of a name made of parts, filled as the name slot of its kind is filled: a key
+/// binding, a code the row states, or the credential that authenticated the frame's unit. A part
+/// is never itself made of parts.
+#[derive(Clone)]
+pub enum NamePart {
+    At { key: KeyAt },
+    Stated { code: Code },
+    Credential { registry: Text },
 }
 
 /// What fills a number: an expression over number bindings. `Input { name: i }` is the binding
@@ -490,6 +512,8 @@ pub struct Output {
     /// The instant the entry is valid at, where the message says one.
     pub valid: Opt<InstantAt>,
     pub written: Template,
+    /// The passages that license what this output establishes: at least one.
+    pub by: Vec<Citation>,
 }
 
 /// What a part the desk does not hold is, so far as its row says.

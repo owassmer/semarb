@@ -1263,6 +1263,16 @@ mod tests {
                 instants: Vec::new(),
             },
             outputs: vec![Output {
+                by: vec![crate::description::Citation {
+                    source: code("sources", "a venue's documents"),
+                    version: crate::schema::Digest::from_bytes(&[7u8; 32])
+                        .expect("32 bytes are a digest"),
+                    span: crate::schema::ByteSpan::of(
+                        crate::num::Mag::from_u64(1),
+                        crate::num::Mag::from_u64(9),
+                    )
+                    .expect("a span"),
+                }],
                 scope: Vec::new(),
                 condition: Condition::Always,
                 key: Key {

@@ -161,12 +161,12 @@ pub enum LogKind {
 }
 
 /// A reader's statement of who writes logs: those of this kind whose subject is named in this
-/// registry are written by this party, by this passage of a source.
+/// registry are written by this party, by these passages of the sources, at least one.
 pub struct Writes {
     pub kind: LogKind,
     pub registry: Text,
     pub party: Code,
-    pub by: Citation,
+    pub by: Vec<Citation>,
 }
 
 /// Who writes each log, as the desk's readers have stated it: one statement to a kind and a
@@ -221,9 +221,21 @@ fn each_is_stated_once(stated: &[Writes]) -> bool {
     !twice
 }
 
-/// These statements as who writes each log, where a kind of log in a registry has one writer.
+/// Every statement cites at least one passage that makes its party the writer.
+fn each_cites(stated: &[Writes]) -> bool {
+    let mut all = true;
+    let mut i: usize = 0;
+    while i < stated.len() {
+        all = both(all, !stated[i].by.is_empty());
+        i += 1;
+    }
+    all
+}
+
+/// These statements as who writes each log, where a kind of log in a registry has one writer
+/// and each statement cites the passages that make it so.
 pub fn writers(stated: Vec<Writes>) -> Option<Writers> {
-    if each_is_stated_once(&stated) {
+    if both(each_is_stated_once(&stated), each_cites(&stated)) {
         Some(Writers { stated })
     } else {
         None
@@ -2459,6 +2471,7 @@ mod tests {
                 instants: Vec::new(),
             },
             outputs: vec![Output {
+                by: vec![passage()],
                 scope: Vec::new(),
                 condition: Condition::Always,
                 key: Key {
@@ -2502,6 +2515,7 @@ mod tests {
                 instants: Vec::new(),
             },
             outputs: vec![Output {
+                by: vec![passage()],
                 scope: Vec::new(),
                 condition: Condition::Always,
                 key: Key {
@@ -2547,6 +2561,16 @@ mod tests {
         read
     }
 
+    /// A read the venue answers only to an authenticated request, which names no account (as
+    /// Kalshi's read of a balance names none).
+    fn authenticated_request() -> Description {
+        let mut read = request("a venue request", "GetPortfolio");
+        if let Opt::Some { value } = &mut read.request {
+            value.authenticated = true;
+        }
+        read
+    }
+
     /// A request the desk sends: its method, which no law reads, and the place of its first sent
     /// part, which framing writes in the unit it reads back. It asks one step of a protocol.
     fn request(protocol: &str, step: &str) -> Description {
@@ -2569,6 +2593,7 @@ mod tests {
                 value: Request {
                     protocol: code("protocol", protocol),
                     step: code(protocol, step),
+                    authenticated: false,
                     interest: Opt::None,
                     account: Opt::None,
                     listing: Opt::None,
@@ -2586,10 +2611,10 @@ mod tests {
         }
     }
 
-    /// Four channels of two rows, and four the desk sends on. The venue speaks on two, its book
+    /// Four channels of two rows, and five the desk sends on. The venue speaks on two, its book
     /// and its refusals, and a relay on the other two, of the same. The desk asks the venue for
-    /// its balances, its positions and the account its credential authenticates, each a read, and
-    /// places orders.
+    /// its balances, its positions, the account its credential authenticates and its portfolio,
+    /// which it answers only to an authenticated request, each a read, and places orders.
     fn descriptions() -> Descriptions {
         let channel = |name: &str, party: &str, row: usize| Channel {
             flow: received(name),
@@ -2614,6 +2639,7 @@ mod tests {
                 sent("the venue's positions", 3),
                 sent("the venue's orders", 4),
                 sent("the venue's account", 5),
+                sent("the venue's portfolio", 6),
             ],
             vec![
                 level(),
@@ -2622,14 +2648,15 @@ mod tests {
                 request("a venue request", "GetPositions"),
                 request("a venue order", "CreateOrder"),
                 account_request(),
+                authenticated_request(),
             ],
         )
         .expect("the descriptions are in force")
     }
 
-    /// The venue's terms: its request and reply, whose three reads only inform, and its orders,
-    /// whose create acts. It charges nothing for a read of balances or of the account, or for an
-    /// order's create, and 5 USD for a read of positions.
+    /// The venue's terms: its request and reply, whose four reads only inform, and its orders,
+    /// whose create acts. It charges nothing for a read of balances, of the account or of the
+    /// portfolio, or for an order's create, and 5 USD for a read of positions.
     fn the_terms() -> Terms {
         let step = |protocol: &str, name: &str, to: &str, effect: StepEffect| StepWritten {
             step: code(protocol, name),
@@ -2675,6 +2702,12 @@ mod tests {
                             "answered",
                             StepEffect::Informs,
                         ),
+                        step(
+                            "a venue request",
+                            "GetPortfolio",
+                            "answered",
+                            StepEffect::Informs,
+                        ),
                     ],
                     passages: vec![passage()],
                 },
@@ -2703,6 +2736,7 @@ mod tests {
             vec![
                 pay("a venue request", "GetBalances", 0),
                 pay("a venue request", "GetPositions", 5),
+                pay("a venue request", "GetPortfolio", 0),
                 pay("a venue order", "CreateOrder", 0),
             ],
         )
@@ -2714,7 +2748,7 @@ mod tests {
             kind,
             registry: held("listing"),
             party: code("party", "the venue"),
-            by: passage(),
+            by: vec![passage()],
         }
     }
 
@@ -3126,9 +3160,13 @@ mod tests {
         assert!(matches!(owed_by(&gave).reading(), Reading::Channel));
     }
 
-    /// A kind of log in a registry has one writer: two statements of it are not who writes.
+    /// A kind of log in a registry has one writer: two statements of it are not who writes, and
+    /// neither is a statement that cites no passage making its party the writer.
     #[test]
     fn a_kind_of_log_in_a_registry_has_one_writer() {
+        let mut uncited = venue_writes(LogKind::Venue);
+        uncited.by = Vec::new();
+        assert!(writers(vec![uncited]).is_none());
         assert!(writers(vec![
             venue_writes(LogKind::Venue),
             venue_writes(LogKind::Venue)
@@ -3783,6 +3821,28 @@ mod tests {
     fn an_account_read_goes_under_its_credential() {
         let under = |credential: Opt<Text>| {
             let mut act = sending("the venue's account");
+            act.credential = credential;
+            instructing(act, on(first_boot(), 1_000))
+        };
+        let (seen, gave) = applied(a_desk_s_view(), instructed(0, 100, 11, &under(Opt::None)));
+        assert!(matches!(judged(&gave), Judged::Refused));
+        let keyed = Opt::Some {
+            value: held("a key's public identifier"),
+        };
+        let (seen, gave) = applied(seen, instructed(1, 110, 12, &under(keyed)));
+        assert!(matches!(judged(&gave), Judged::Admitted));
+        let (_, gave) = applied(seen, instructed(2, 120, 13, &a_read(1_000)));
+        assert!(matches!(judged(&gave), Judged::Admitted));
+    }
+
+    /// An operation the origin requires to be authenticated, whose row names no account, asks
+    /// nothing under no credential: the origin answers it for no one. Under a credential the same
+    /// read is admitted, and a read the origin does not require to be authenticated is admitted
+    /// under none.
+    #[test]
+    fn an_authenticated_operation_goes_under_a_credential() {
+        let under = |credential: Opt<Text>| {
+            let mut act = sending("the venue's portfolio");
             act.credential = credential;
             instructing(act, on(first_boot(), 1_000))
         };

@@ -67,9 +67,10 @@ fn without_balances_sent() -> Vec<u8> {
     serde_json::to_vec(&catalog).unwrap()
 }
 
-/// The view of the empty prefix under a catalog's descriptions and terms, with no writer stated.
+/// The view of the empty prefix under a catalog's descriptions and terms, with no writer stated:
+/// the door's claims stand on what the door gives, whoever writes each log.
 fn view(bytes: &[u8]) -> View {
-    let (descriptions, terms) = catalog(bytes).into_descriptions_and_terms();
+    let (descriptions, _, terms) = catalog(bytes).into_view_parts();
     View::under(descriptions, writers(Vec::new()).unwrap(), terms)
 }
 
@@ -177,9 +178,10 @@ fn a_tape_with_a_channel_nobody_reads_is_refused_naming_each_channel_once() {
 }
 
 /// A tape of one HTTP exchange on PMUS's balances, written as the custodian writes it: the
-/// request the desk sent, in one part, and PMUS's reply as archived, its head and its body in two
+/// request the desk sent, in one part, under a key where one is named (its head carrying the
+/// key's marker, as wire writes it), and PMUS's reply as archived, its head and its body in two
 /// parts.
-fn write_an_exchange(directory: &Path) {
+fn write_an_exchange(directory: &Path, key: Option<&str>) {
     let clock = clock();
     let (tape, _) = receipt::open(directory, &settings(), run(), clock.clone()).unwrap();
     let receipt = tape.receipt();
@@ -193,9 +195,19 @@ fn write_an_exchange(directory: &Path) {
     stream
         .received(frame(http1::ADDRESSES, &addresses.encode()), clock())
         .unwrap();
-    let request = b"GET /v1/account/balances HTTP/1.1\r\nHost: api.polymarket.us\r\n\r\n";
+    // The head's marker line where the request goes under a key, and no line where it goes under
+    // none.
+    let marked = match key {
+        Some(key) => format!(
+            "X-PM-Signature: <redacted scheme=PMUS-ED25519 version=1 reusable=false wire_len=88 \
+             spki_sha256={key}>\r\n"
+        ),
+        None => String::new(),
+    };
+    let request =
+        format!("GET /v1/account/balances HTTP/1.1\r\nHost: api.polymarket.us\r\n{marked}\r\n");
     stream
-        .sent(frame(http1::REQUEST_PART, request), clock())
+        .sent(frame(http1::REQUEST_PART, request.as_bytes()), clock())
         .unwrap();
     stream
         .sent(frame(http1::REQUEST_END, b""), clock())
@@ -237,7 +249,7 @@ fn write_an_exchange(directory: &Path) {
 #[test]
 fn an_exchange_reaches_the_view_as_its_two_flows_and_every_record_is_filed_once() {
     let directory = scratch("exchange");
-    write_an_exchange(&directory);
+    write_an_exchange(&directory, None);
     let full = full();
     let count = Count::of(&directory, catalog(&full), view(&full)).unwrap();
     // The writer's beginning, the opening, eight frames, the end and the writer's stop.
@@ -292,6 +304,38 @@ fn an_exchange_reaches_the_view_as_its_two_flows_and_every_record_is_filed_once(
     fs::remove_dir_all(&directory).unwrap();
 }
 
+/// The catalog states who writes each log, and the desk's view is made under it. PMUS's reply of
+/// its balances to a request under a key is the keeper's own statement of the account the key acts
+/// for: under the catalog's writers its statements are constitutive, and where no writer is stated
+/// the same statements are only reportive.
+#[test]
+fn the_keeper_s_statements_are_constitutive_under_the_catalog_s_writers() {
+    let directory = scratch("keeper");
+    write_an_exchange(&directory, Some(KEY));
+    let full = full();
+    let flow = FlowName {
+        going: Going::Received,
+        origin: PMUS.to_owned(),
+        channel: BALANCES.to_owned(),
+    };
+    let under_writers = Count::of(&directory, catalog(&full), desk_view(&full)).unwrap();
+    let stated = &under_writers.flows[&flow];
+    assert!(stated.owed.is_empty(), "{:?}", stated.owed);
+    let unstated = Count::of(&directory, catalog(&full), view(&full)).unwrap();
+    let reported = &unstated.flows[&flow];
+    assert!(stated.constitutive > 0, "{stated:?}");
+    assert_eq!(
+        stated.constitutive + stated.reportive,
+        reported.constitutive + reported.reportive
+    );
+    assert_eq!(
+        reported.constitutive + stated.constitutive,
+        stated.constitutive,
+        "no writer stated, no statement of the keeper's is constitutive: {reported:?}"
+    );
+    fs::remove_dir_all(&directory).unwrap();
+}
+
 /// The fold takes a record only at the view's cut, and neither the door nor the view moves for a
 /// record before it. Given the first part of an exchange's body again, right after itself, the
 /// fold takes the exchange as it takes the tape once: the same reading of the reply and the same
@@ -299,7 +343,7 @@ fn an_exchange_reaches_the_view_as_its_two_flows_and_every_record_is_filed_once(
 #[test]
 fn a_record_given_again_moves_neither_the_door_nor_the_view() {
     let directory = scratch("again");
-    write_an_exchange(&directory);
+    write_an_exchange(&directory, None);
     let records = deliveries(&directory);
     let first_part = records
         .iter()
@@ -337,7 +381,7 @@ fn a_record_given_again_moves_neither_the_door_nor_the_view() {
 #[test]
 fn a_record_past_the_cut_stops_the_fold() {
     let directory = scratch("ahead");
-    write_an_exchange(&directory);
+    write_an_exchange(&directory, None);
     let records = deliveries(&directory);
     let full = full();
     let mut fold = Fold::new(Door::new(catalog(&full)), desk_view(&full));

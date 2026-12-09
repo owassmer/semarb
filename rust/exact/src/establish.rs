@@ -26,9 +26,9 @@ use crate::amount::Inputs;
 use crate::description::{
     BasisAt, BasisSlot, CodeSlot, Condition, CountAt, CountSlot, DigestAt, DirectionAt,
     ExerciseTemplate, FlagAt, FlagSlot, InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt,
-    Legs, Levels, NameSlot, NamedSlot, NumberAt, NumberSlot, Output, ParamSlot, PartiesTemplate,
-    Place, ProvisionSlot, ReportTemplate, SideAt, SideSlot, StatedDimension, TargetSlot, Template,
-    TextAt, TextSlot, UnitSlot, ValueSlot, VenueTemplate, VersionSlot,
+    Legs, Levels, NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, Output, ParamSlot,
+    PartiesTemplate, Place, ProvisionSlot, ReportTemplate, SideAt, SideSlot, StatedDimension,
+    TargetSlot, Template, TextAt, TextSlot, UnitSlot, ValueSlot, VenueTemplate, VersionSlot,
 };
 use crate::fit::{group_at, within, Scope, Values};
 use crate::history::{
@@ -262,6 +262,7 @@ fn code_of_name(slot: &NameSlot, env: &[Values]) -> Option<Scoped> {
         NameSlot::At { key } => key_at(env, *key),
         NameSlot::Stated { code } => Some(Scoped::of(code.registry.bytes(), code.code.bytes())),
         NameSlot::Credential { registry } => credential_in(registry, env),
+        NameSlot::Parts { registry, parts } => parts_code(registry, parts, env),
     }
 }
 
@@ -271,6 +272,42 @@ fn credential_in(registry: &Text, env: &[Values]) -> Option<Scoped> {
     match &group_at(env, env.len() - 1).credential {
         Opt::Some { value } => Some(Scoped::of(registry.bytes(), value.bytes())),
         Opt::None => None,
+    }
+}
+
+/// What one part of a name made of parts gives, as the name slot of its kind gives it.
+fn part_code(part: &NamePart, env: &[Values]) -> Option<Scoped> {
+    match part {
+        NamePart::At { key } => key_at(env, *key),
+        NamePart::Stated { code } => Some(Scoped::of(code.registry.bytes(), code.code.bytes())),
+        NamePart::Credential { registry } => credential_in(registry, env),
+    }
+}
+
+/// A name made of parts, in its registry: each part's bytes after their length, where every
+/// part is said.
+fn parts_code(registry: &Text, parts: &[NamePart], env: &[Values]) -> Option<Scoped> {
+    let mut so_far = Some(Vec::new());
+    let mut i: usize = 0;
+    while i < parts.len() {
+        so_far = and_part(so_far, part_code(&parts[i], env));
+        i += 1;
+    }
+    in_registry(registry, so_far)
+}
+
+fn in_registry(registry: &Text, identifier: Option<Vec<u8>>) -> Option<Scoped> {
+    match identifier {
+        Some(bytes) => Some(Scoped::of(registry.bytes(), &bytes)),
+        None => None,
+    }
+}
+
+/// Whether the record carries the credential that authenticated the unit.
+fn credential_said(env: &[Values]) -> bool {
+    match &group_at(env, env.len() - 1).credential {
+        Opt::Some { value: _ } => true,
+        Opt::None => false,
     }
 }
 
@@ -673,6 +710,13 @@ fn basis_of(slot: &BasisSlot, env: &[Values]) -> Option<FixBasis> {
     }
 }
 
+fn optional_basis_of(slot: &Opt<BasisSlot>, env: &[Values]) -> Opt<FixBasis> {
+    match slot {
+        Opt::None => Opt::None,
+        Opt::Some { value } => or_none(basis_of(value, env)),
+    }
+}
+
 fn text_of(slot: &TextSlot, env: &[Values]) -> Option<Text> {
     match slot {
         TextSlot::At { at } => text_at(env, *at),
@@ -1033,6 +1077,25 @@ fn given_in(
     }
 }
 
+/// Whether a request asks nothing a law can read. Either the origin answers it for no one,
+/// since it requires the frame to be authenticated and the frame goes under no credential. Or
+/// its row names the account the origin acts for, and the frame does not say it.
+fn asks_nothing(
+    request: &crate::description::Request,
+    account: &Opt<Agreement>,
+    env: &[Values],
+) -> bool {
+    if request.authenticated {
+        if credential_said(env) {
+            account_unsaid(&request.account, account)
+        } else {
+            true
+        }
+    } else {
+        account_unsaid(&request.account, account)
+    }
+}
+
 /// Whether a row names the account its request acts for, and the frame, with the credential it
 /// goes under, does not say it.
 fn account_unsaid(slot: &Opt<NameSlot>, said: &Opt<Agreement>) -> bool {
@@ -1045,10 +1108,11 @@ fn account_unsaid(slot: &Opt<NameSlot>, said: &Opt<Agreement>) -> bool {
 /// What a frame the desk sends asks of its origin, where its row says what its frames ask: the
 /// one step of one protocol the row names, with each part the frame says. A part the frame does
 /// not say is not said, and the request is given all the same, since it is the frame's: the
-/// claim's law reads what it needs of it. The account is the one exception. Where the row names
-/// the account the origin acts for, a frame that does not say it (a read of an authenticated
-/// account sent under no credential) asks for no account the origin acts for, and no agreement's
-/// terms apply to it, so it asks nothing a law can read.
+/// claim's law reads what it needs of it. There are two exceptions, and each asks nothing a law
+/// can read. A frame of an operation the origin requires to be authenticated, sent under no
+/// credential, is answered for no one. And where the row names the account the origin acts for,
+/// a frame that does not say it asks for no account the origin acts for, and no agreement's
+/// terms apply to it.
 pub fn requested(described: &Row, bound: &Scope) -> Option<DeskEntry> {
     match &described.written().request {
         Opt::None => None,
@@ -1056,7 +1120,7 @@ pub fn requested(described: &Row, bound: &Scope) -> Option<DeskEntry> {
             let around: Vec<Values> = Vec::new();
             let env = within(&around, &bound.values);
             let account = optional_agreement_of(&value.account, &env);
-            if account_unsaid(&value.account, &account) {
+            if asks_nothing(value, &account, &env) {
                 None
             } else {
                 Some(DeskEntry::Requested {
@@ -1102,8 +1166,8 @@ mod tests {
     use crate::description::{
         Additional, BasisAt, BasisSlot, Binding, Choice, Citation, Code, CodeSlot, Condition,
         Description, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant, InstantAt, KeeperTemplate,
-        Key, KeyAt, LegSlots, Legs, LevelSlots, Levels, Made, Measure, NameSlot, NamedSlot,
-        NumberAt, NumberSlot, Output, ParamSlot, Part, Place, Presence, ProvisionSlot,
+        Key, KeyAt, LegSlots, Legs, LevelSlots, Levels, Made, Measure, NamePart, NameSlot,
+        NamedSlot, NumberAt, NumberSlot, Output, ParamSlot, Part, Place, Presence, ProvisionSlot,
         ReportTemplate, Shape, SideAt, SideSlot, StatedDimension, Template, TextAt, TextSlot,
         Token, UnitSlot, ValueSlot, VenueTemplate, Written,
     };
@@ -1341,6 +1405,7 @@ mod tests {
                 instants: Vec::new(),
             },
             outputs: vec![Output {
+                by: vec![passage()],
                 scope: Vec::new(),
                 condition: Condition::Always,
                 // The ticker is the second key the root binds, after the subscription's.
@@ -1424,6 +1489,7 @@ mod tests {
             instants: Vec::new(),
         };
         let level_now = |when: Condition, registry: &str| Output {
+            by: vec![passage()],
             scope: vec![0],
             condition: when,
             // From an update's group, the product is one group outward.
@@ -1599,6 +1665,7 @@ mod tests {
             },
             outputs: vec![
                 Output {
+                    by: vec![passage()],
                     scope: Vec::new(),
                     condition: Condition::Said {
                         place: Place::Number {
@@ -1639,6 +1706,7 @@ mod tests {
                     },
                 },
                 Output {
+                    by: vec![passage()],
                     scope: Vec::new(),
                     condition: Condition::Always,
                     key: key("kalshi book change", KeyAt { out: 0, at: 0 }, Vec::new()),
@@ -1747,6 +1815,7 @@ mod tests {
 
     fn at_root(registry: &str, first: usize, written: Template) -> Output {
         Output {
+            by: vec![passage()],
             scope: Vec::new(),
             condition: Condition::Always,
             key: key(registry, KeyAt { out: 0, at: first }, Vec::new()),
@@ -1840,8 +1909,10 @@ mod tests {
                         entry: ExerciseTemplate::Fix {
                             value: the_number(0, 1),
                             in_unit: dollars(),
-                            basis: BasisSlot::At {
-                                basis: BasisAt { out: 0, at: 0 },
+                            basis: Opt::Some {
+                                value: BasisSlot::At {
+                                    basis: BasisAt { out: 0, at: 0 },
+                                },
                             },
                             preliminary: Opt::None,
                             revises: Opt::None,
@@ -1948,7 +2019,9 @@ mod tests {
                 let fixed = ExerciseEntry::Fix {
                     value: Q::one(),
                     unit: in_dollars(),
-                    basis: FixBasis::Nominal,
+                    basis: Opt::Some {
+                        value: FixBasis::Nominal,
+                    },
                     // The message did not say whether the fix is preliminary.
                     preliminary: Opt::None,
                     revises: Opt::None,
@@ -1993,6 +2066,159 @@ mod tests {
             | VenueEntry::ListingTerms { .. }
             | VenueEntry::Attestation { .. } => panic!("the fourth entry is a step"),
         }
+    }
+
+    /// A keeper's report of a balance in an account its key does not name alone, and a fix of
+    /// the same number whose writer states no basis.
+    fn credentialed_accounts() -> Description {
+        Description {
+            request: Opt::None,
+            message: Group {
+                shape: of(vec![
+                    always("id", key_in("a keeper's report", Written::Text)),
+                    member(
+                        "subaccount",
+                        Presence::MayBeLeftOut,
+                        key_in("a venue's subaccount", Written::Text),
+                    ),
+                    always("balance", amount(in_dollars())),
+                ]),
+                instants: Vec::new(),
+            },
+            outputs: vec![
+                at_root(
+                    "attested",
+                    0,
+                    Template::Keeper {
+                        account: NameSlot::Parts {
+                            registry: held("a venue's account"),
+                            parts: vec![
+                                NamePart::Credential {
+                                    registry: held("a venue's credential"),
+                                },
+                                NamePart::At {
+                                    key: KeyAt { out: 0, at: 1 },
+                                },
+                            ],
+                        },
+                        entry: KeeperTemplate::Attestation {
+                            projection: stated("quantity", "balance"),
+                            asset: stated("asset", "USD"),
+                            valuation_basis: stated("quantity", "cash"),
+                            value: the_number(0, 0),
+                            in_unit: dollars(),
+                            prospective_act: Opt::None,
+                        },
+                    },
+                ),
+                at_root(
+                    "fixed",
+                    0,
+                    Template::Power {
+                        agreement: stated("kalshi market", "KXBTC"),
+                        provision: ProvisionSlot {
+                            source: stated("source", "a rulebook"),
+                            locator: TextSlot::Stated {
+                                stated: held("rule 6.3"),
+                            },
+                        },
+                        entry: ExerciseTemplate::Fix {
+                            value: the_number(0, 0),
+                            in_unit: dollars(),
+                            basis: Opt::None,
+                            preliminary: Opt::None,
+                            revises: Opt::None,
+                            result_label: Opt::None,
+                        },
+                    },
+                ),
+            ],
+        }
+    }
+
+    /// The account is the credential and the subaccount the frame states, each part after its
+    /// length: under one key, two subaccounts are two accounts, and a frame that leaves its
+    /// subaccount out names no account, so its attestation is not given. The fix is given with
+    /// its basis unsaid, never taken to be the nominal one.
+    #[test]
+    fn an_account_of_parts_and_a_basis_left_unsaid() {
+        let row = compile(credentialed_accounts()).expect("the description is a row");
+        let key = Opt::Some {
+            value: held("a key's public identifier"),
+        };
+        let given = |frame: &Node| match fit(&row, frame, &key) {
+            Fitted::As { scope } => establish(&row, &scope).entries,
+            Fitted::Not { .. } => panic!("the frame is not as described"),
+        };
+        let account_of = |given: &[Given]| {
+            given.iter().find_map(|one| {
+                if let Entry::Keeper { account, entry: _ } = &one.occurrence.written {
+                    Some(account.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        let fixed_unsaid = |given: &[Given]| {
+            given.iter().any(|one| {
+                matches!(
+                    &one.occurrence.written,
+                    Entry::Power {
+                        entry: ExerciseEntry::Fix {
+                            basis: Opt::None,
+                            ..
+                        },
+                        ..
+                    }
+                )
+            })
+        };
+        let report = |id: &str, subaccount: Option<&str>| {
+            let mut members = vec![("id", text(id))];
+            if let Some(subaccount) = subaccount {
+                members.push(("subaccount", text(subaccount)));
+            }
+            members.push(("balance", text("12.50")));
+            given(&object(members))
+        };
+        let first = report("r-1", Some("0"));
+        let second = report("r-2", Some("1"));
+        let unnamed = report("r-3", None);
+        let zeroth = Agreement::of(Scoped::of(
+            b"a venue's account",
+            b"25:a key's public identifier1:0",
+        ));
+        assert!(account_of(&first) == Some(zeroth));
+        assert!(account_of(&second).is_some());
+        assert!(account_of(&second) != account_of(&first));
+        assert!(account_of(&unnamed).is_none());
+        assert!(fixed_unsaid(&first) && fixed_unsaid(&unnamed));
+    }
+
+    /// What is no row: an output that cites no passage licensing what it establishes, and a name
+    /// of no parts. The same description citing its passage and naming its account by two parts
+    /// is one.
+    #[test]
+    fn an_output_cites_its_licence_and_a_name_has_parts() {
+        assert!(compile(credentialed_accounts()).is_some());
+        let mut uncited = credentialed_accounts();
+        uncited.outputs[0].by = Vec::new();
+        assert!(compile(uncited).is_none());
+        let named_by = |parts: Vec<NamePart>| {
+            let mut described = credentialed_accounts();
+            if let Template::Keeper { account, entry: _ } = &mut described.outputs[0].written {
+                *account = NameSlot::Parts {
+                    registry: held("a venue's account"),
+                    parts,
+                };
+            }
+            described
+        };
+        assert!(compile(named_by(Vec::new())).is_none());
+        let one = vec![NamePart::Credential {
+            registry: held("a venue's credential"),
+        }];
+        assert!(compile(named_by(one)).is_some());
     }
 
     /// A product as a venue's catalog states it: a tick, a floor strike its source may leave
@@ -2046,6 +2272,7 @@ mod tests {
                 }],
             },
             outputs: vec![Output {
+                by: vec![passage()],
                 scope: Vec::new(),
                 condition: Condition::Always,
                 key: key(
@@ -2216,6 +2443,7 @@ mod tests {
     #[test]
     fn a_venue_s_statement_of_a_quantity_of_its_logs_is_an_attestation() {
         let stated_of = |projection: &str, at: usize| Output {
+            by: vec![passage()],
             scope: Vec::new(),
             condition: Condition::Always,
             key: key(projection, KeyAt { out: 0, at: 0 }, Vec::new()),

@@ -22,10 +22,10 @@
 use exact::amount::ScalarExpr;
 use exact::decimal::Exponents;
 use exact::description::{
-    Additional, BasisSlot, Binding, Code, CodeSlot, Condition, CountAt, CountSlot, Description,
-    DigestAt, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant, InstantAt, IssuerTemplate,
-    KeeperTemplate, Key, KeyAt, LegSlots, Legs, LevelSlots, Levels, Made, Measure, NameSlot,
-    NamedSlot, NumberAt, NumberSlot, Output, ParamSlot, Part, PartiesTemplate, Presence,
+    Additional, BasisSlot, Binding, Citation, Code, CodeSlot, Condition, CountAt, CountSlot,
+    Description, DigestAt, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant, InstantAt,
+    IssuerTemplate, KeeperTemplate, Key, KeyAt, LegSlots, Legs, LevelSlots, Levels, Made, Measure,
+    NameSlot, NamedSlot, NumberAt, NumberSlot, Output, ParamSlot, Part, PartiesTemplate, Presence,
     ProvisionSlot, ReportTemplate, Shape, SideSlot, StatedDimension, TargetSlot, Template, TextAt,
     TextSlot, UnitSlot, ValueSlot, VenueTemplate, VersionSlot, Written,
 };
@@ -33,9 +33,10 @@ use exact::establish::{establish, Given};
 use exact::fit::{fit, Fitted};
 use exact::history::{FixBasis, Side};
 use exact::instant::Precision;
-use exact::num::{PosMag, PosQ};
+use exact::num::{Mag, PosMag, PosQ};
 use exact::opt::Opt;
 use exact::row::compile;
+use exact::schema::{ByteSpan, Digest};
 use exact::text::Text;
 use exact::tree::{Member, Node};
 
@@ -241,10 +242,23 @@ pub fn at_instant(at: usize) -> Opt<InstantAt> {
     }
 }
 
+/// A passage of a source, as an output cites what licenses it.
+fn licence() -> Citation {
+    Citation {
+        source: Code {
+            registry: text("sources"),
+            code: text("a writer's documents"),
+        },
+        version: Digest::from_bytes(&[7u8; 32]).expect("32 bytes are a digest"),
+        span: ByteSpan::of(Mag::from_u64(1), Mag::from_u64(9)).expect("a span"),
+    }
+}
+
 /// One entry a message gives, once, filed in a registry under the key at a place of the root's
 /// keys.
 pub fn output(registry: &str, key: usize, valid: Opt<InstantAt>, written: Template) -> Output {
     Output {
+        by: vec![licence()],
         scope: Vec::new(),
         condition: Condition::Always,
         key: Key {
@@ -439,8 +453,10 @@ fn power() -> (Description, Node) {
                 ExerciseTemplate::Fix {
                     value: the_number(0, 0),
                     in_unit: unit_of(usd()),
-                    basis: BasisSlot::Stated {
-                        basis: FixBasis::Nominal,
+                    basis: Opt::Some {
+                        value: BasisSlot::Stated {
+                            basis: FixBasis::Nominal,
+                        },
                     },
                     preliminary: Opt::Some {
                         value: FlagSlot::Stated { flag: false },

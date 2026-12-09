@@ -54,7 +54,7 @@ use std::time::{Duration, Instant};
 use exact::evidence::Descriptions;
 use exact::terms::Terms;
 use exact::text::Text;
-use exact::view::{writers, Desk, View};
+use exact::view::{Desk, View, Writers};
 use intake::door::{INSTRUCTS_ON, SENDS_ON};
 use intake::fold::{Fold, NotACatalog, NotOwn, NotTaken, Own, Took};
 use tape::directory::Delivered;
@@ -62,14 +62,14 @@ use tape::receipt::{self, Clock, Receipt, Settings, Shut, Tape};
 use tape::record::{Cut, Run};
 use tape::submission::Submissions;
 
-/// The view of the empty prefix of the desk the custodian serves, under the catalog's descriptions
-/// and terms, whose channels are the door's.
-pub fn view(descriptions: Descriptions, terms: Terms) -> View {
+/// The view of the empty prefix of the desk the custodian serves, under the catalog's
+/// descriptions, the writers it states for each log, and its terms, whose channels are the
+/// door's.
+pub fn view(descriptions: Descriptions, writers: Writers, terms: Terms) -> View {
     let desk = Desk {
         instructs_on: Text::from_bytes(INSTRUCTS_ON.as_bytes()),
         sends_on: Text::from_bytes(SENDS_ON.as_bytes()),
     };
-    let writers = writers(Vec::new()).expect("no writer stated is a table of writers");
     View::of_desk(descriptions, writers, terms, desk).expect("the desk's two channels are two")
 }
 
