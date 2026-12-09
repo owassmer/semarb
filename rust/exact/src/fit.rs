@@ -68,8 +68,8 @@ use alloc::vec::Vec;
 use crate::decimal::{read, Exponents};
 use crate::description::{
     Additional, Binding, Choice, Code, Coordinate, CountAt, Direction, DirectionAt, Form, Group,
-    Instant, KeyForm, Made, NumberAt, OffsetFrom, Part, Presence, Shape, Telling, Token, Told,
-    ToldByKey, Unsaid, Written,
+    HttpStatus, Instant, KeyForm, Made, NumberAt, OffsetFrom, Part, Presence, Shape, Telling,
+    Token, Told, ToldByKey, ToldByStatus, Unsaid, Written,
 };
 use crate::history::{FixBasis, Side};
 use crate::instant::{civil, counted, Date, Offset, Time, TimeOfDay, UtcInstant};
@@ -462,6 +462,7 @@ fn fit_reading(kind: &Binding, node: &Node, walking: Walking) -> Walked {
             exponents,
             scale,
             measure: _,
+            unbound_text,
         } => match numeral(*written, *exponents, node) {
             Some(value) => bound(with_number(
                 walking,
@@ -469,7 +470,13 @@ fn fit_reading(kind: &Binding, node: &Node, walking: Walking) -> Walked {
                     value: value.scaled(Sign::Pos, scale),
                 },
             )),
-            None => not_here(),
+            None => {
+                if *unbound_text && matches!(node, Node::Text { .. }) {
+                    bound(with_number(walking, Opt::None))
+                } else {
+                    not_here()
+                }
+            }
         },
         Binding::Count { written, exponents } => match count(*written, *exponents, node) {
             Some(value) => bound(with_count(walking, Opt::Some { value })),
@@ -646,6 +653,7 @@ fn unsaid_reading(kind: &Binding, walking: Walking) -> Walking {
             exponents: _,
             scale: _,
             measure: _,
+            unbound_text: _,
         } => with_number(walking, Opt::None),
         Binding::Count {
             written: _,
@@ -1655,6 +1663,63 @@ fn kind_by_key(kinds: &[ToldByKey], path: &[Segment], node: &Node, root: &Node) 
     }
 }
 
+/// The wire gives precisely three ASCII digits with a first digit between one and five.
+fn http_status(node: &Node) -> Option<u16> {
+    if let Node::Number { bytes } = node {
+        let digits = bytes.bytes();
+        if digits.len() == 3 {
+            let first = digits[0];
+            let second = digits[1];
+            let third = digits[2];
+            if first >= b'1'
+                && first <= b'5'
+                && second >= b'0'
+                && second <= b'9'
+                && third >= b'0'
+                && third <= b'9'
+            {
+                return Some(
+                    u16::from(first - b'0') * 100
+                        + u16::from(second - b'0') * 10
+                        + u16::from(third - b'0'),
+                );
+            }
+        }
+    }
+    None
+}
+
+fn status_priority(status: HttpStatus, code: u16) -> u8 {
+    match status {
+        HttpStatus::Code { code: declared } if declared == code => 3,
+        HttpStatus::Class { digit } if digit == code / 100 => 2,
+        HttpStatus::Default => 1,
+        _ => 0,
+    }
+}
+
+fn kind_by_status(kinds: &[ToldByStatus], path: &[Segment], node: &Node) -> Kinded {
+    if let Some(code) = http_status(node) {
+        let mut priority = 0;
+        let mut at = kinds.len();
+        let mut i = 0;
+        while i < kinds.len() {
+            let matched = status_priority(kinds[i].status, code);
+            if matched > priority {
+                priority = matched;
+                at = i;
+            }
+            i += 1;
+        }
+        if at < kinds.len() {
+            if let Opt::Some { value } = &kinds[at].row {
+                return Kinded::Row { row: *value };
+            }
+        }
+    }
+    untold(path)
+}
+
 /// Which row is of the frame with this root: the row its channel's telling leads to.
 pub fn kind_of(telling: &Telling, root: &Node) -> Kinded {
     match telling {
@@ -1662,6 +1727,10 @@ pub fn kind_of(telling: &Telling, root: &Node) -> Kinded {
         Telling::ByToken { path, kinds } => match root.follow(path) {
             None => untold(path),
             Some(node) => kind_by(kinds, path, node, root),
+        },
+        Telling::ByStatus { path, kinds } => match root.follow(path) {
+            None => untold(path),
+            Some(node) => kind_by_status(kinds, path, node),
         },
         Telling::ByKey { path, kinds } => match root.follow(path) {
             None => untold(path),
@@ -1783,6 +1852,7 @@ mod tests {
             exponents: Exponents::None,
             scale: PosQ::one(),
             measure,
+            unbound_text: false,
         }
     }
 
@@ -2327,6 +2397,7 @@ mod tests {
                             numerator: crate::description::StatedDimension::Count,
                             denominator: Opt::None,
                         },
+                        unbound_text: false,
                     }),
                 ),
                 may(
@@ -2348,6 +2419,7 @@ mod tests {
                                     numerator: crate::description::StatedDimension::Ratio,
                                     denominator: Opt::None,
                                 },
+                                unbound_text: false,
                             }),
                         ),
                         always(
@@ -2528,6 +2600,7 @@ mod tests {
                             numerator: crate::description::StatedDimension::Ratio,
                             denominator: Opt::None,
                         },
+                        unbound_text: false,
                     }),
                 ),
             ]),
@@ -2641,6 +2714,37 @@ mod tests {
     }
 
     /// One row is of a frame, by the token its source tells its kinds apart by.
+    #[test]
+    fn a_published_http_status_shadows_its_class_and_default() {
+        use crate::description::{HttpStatus, ToldByStatus};
+        let row = |status: HttpStatus, value: usize| ToldByStatus {
+            status,
+            row: Opt::Some { value },
+        };
+        let telling = Telling::ByStatus {
+            path: vec![Segment::Key {
+                name: held("status"),
+            }],
+            kinds: vec![
+                row(HttpStatus::Default, 1),
+                row(HttpStatus::Class { digit: 4 }, 2),
+                ToldByStatus {
+                    status: HttpStatus::Code { code: 404 },
+                    row: Opt::None,
+                },
+                row(HttpStatus::Code { code: 403 }, 3),
+            ],
+        };
+        for (code, expected) in [("100", 1), ("599", 1), ("400", 2), ("403", 3)] {
+            let frame = object(vec![("status", number(code))]);
+            assert!(matches!(kind_of(&telling, &frame), Kinded::Row { row } if row == expected));
+        }
+        for code in ["0403", "099", "404", "599.0", "600"] {
+            let frame = object(vec![("status", number(code))]);
+            assert!(matches!(kind_of(&telling, &frame), Kinded::Not { .. }));
+        }
+    }
+
     #[test]
     fn a_frame_is_of_the_row_its_source_s_own_telling_leads_to() {
         assert!(row_of(&snapshot()) == 0);

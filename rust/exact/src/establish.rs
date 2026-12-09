@@ -1557,6 +1557,7 @@ mod tests {
             exponents: Exponents::None,
             scale: PosQ::one(),
             measure,
+            unbound_text: false,
         })
     }
 
@@ -2587,6 +2588,7 @@ mod tests {
                                 numerator: StatedDimension::Count,
                                 denominator: Opt::None,
                             },
+                            unbound_text: false,
                         }),
                     ),
                     always("event", key_in("a venue's event", Written::Text)),

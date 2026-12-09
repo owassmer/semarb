@@ -1,0 +1,5 @@
+{
+  "fields": {
+    "product_ids.*": {"kind": "token", "read": {"label": "product", "kind": "key", "registry": "coinbase product", "written": "text"}}
+  }
+}

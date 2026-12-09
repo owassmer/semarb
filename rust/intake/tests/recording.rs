@@ -182,6 +182,22 @@ fn coinbase_s_public_schedule_carries_anonymous_reads_only() {
     assert!(anonymous.acts.iter().any(|act| {
         act.row == "coinbase.ws.command.subscribe.heartbeats" && act.opens == Opens::Subscription
     }));
+    for (row, opens) in [
+        (
+            "coinbase_advanced_openapi.RetailBrokerageApi_GetPublicProductBook.request",
+            Opens::Exchange,
+        ),
+        ("coinbase.ws.command.subscribe.level2", Opens::Subscription),
+    ] {
+        assert!(
+            anonymous.waiting.iter().any(|wanted| {
+                wanted.row == row
+                    && wanted.opens == opens
+                    && wanted.registries.contains("coinbase product")
+            }),
+            "the product's own name fills {row}"
+        );
+    }
     assert!(anonymous
         .left_out
         .iter()

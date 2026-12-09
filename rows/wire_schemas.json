@@ -2277,5 +2277,68 @@
         "argument"
       ]
     }
+  },
+  "ibkr_tws_proto_position_end": {
+    "doc_key": "ibkr_twsapi_1053_01_proto_PositionEnd",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "wireMsgId": {
+          "type": "integer"
+        },
+        "canonicalMsgId": {
+          "type": "integer",
+          "const": 62
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "handshake",
+        "wireMsgId",
+        "canonicalMsgId",
+        "isProtobuf"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "ibkr_tws_proto_account_summary_end": {
+    "doc_key": "ibkr_twsapi_1053_01_proto_AccountSummaryEnd",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "handshake": {
+          "type": "boolean",
+          "const": false
+        },
+        "wireMsgId": {
+          "type": "integer"
+        },
+        "canonicalMsgId": {
+          "type": "integer",
+          "const": 64
+        },
+        "isProtobuf": {
+          "type": "boolean",
+          "const": true
+        },
+        "reqId": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "handshake",
+        "wireMsgId",
+        "canonicalMsgId",
+        "isProtobuf"
+      ],
+      "additionalProperties": false
+    }
   }
 }

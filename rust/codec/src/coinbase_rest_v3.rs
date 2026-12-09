@@ -173,14 +173,20 @@ pub fn decode_products_page(bytes: &[u8]) -> Result<ProductsPage, Refusal> {
 /// The date-time strings this grammar's projection slices into verbatim calendar field tokens
 /// (§3.3), each by its path from a body's root. This is their one statement: the row compiler's
 /// copy (`apis` in `rows/sources/<origin>.json`) is held to it by `codec`'s catalog test.
-pub const DATE_TIME_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[(
-    &[
-        SliceStep::Key(b"accounts"),
-        SliceStep::EachElement,
-        SliceStep::Key(b"updated_at"),
-    ],
-    DateTimeGrammar::Rfc3339,
-)];
+pub const DATE_TIME_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
+    (
+        &[
+            SliceStep::Key(b"accounts"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"updated_at"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[SliceStep::Key(b"account"), SliceStep::Key(b"updated_at")],
+        DateTimeGrammar::Rfc3339,
+    ),
+];
 
 /// Project one Coinbase Advanced Trade REST v3 JSON body directly into [`Node`], with
 /// [`DATE_TIME_PATHS`] sliced.

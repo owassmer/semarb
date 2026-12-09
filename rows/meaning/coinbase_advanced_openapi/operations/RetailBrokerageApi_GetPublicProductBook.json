@@ -1,0 +1,7 @@
+{
+  "request": {
+    "fields": {
+      "query.product_id.0": {"kind": "token", "read": {"label": "product", "kind": "key", "registry": "coinbase product", "written": "text"}}
+    }
+  }
+}

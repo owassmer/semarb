@@ -1,0 +1,27 @@
+{
+  "why": "The account names its available amount and pending-transfer hold with their own currencies.",
+  "fields": {
+    "uuid": {"kind": "token", "read": {"label": "account", "kind": "key", "registry": "coinbase account", "written": "text"}},
+    "available_balance.currency": {"kind": "token", "read": {"label": "available_asset", "kind": "key", "registry": "asset", "written": "text"}},
+    "available_balance.value": {"kind": "token", "read": {"label": "available", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "at", "key": "available_asset"}}, "denominator": null}}},
+    "hold.currency": {"kind": "token", "read": {"label": "held_asset", "kind": "key", "registry": "asset", "written": "text"}},
+    "hold.value": {"kind": "token", "read": {"label": "held", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "at", "key": "held_asset"}}, "denominator": null}}}
+  },
+  "instants": {"": [{"label": "account_updated", "clock": {"registry": "clock", "code": "coinbase"}, "precision": {"stepNs": 1000000}, "made": {"kind": "slicedDateTime", "path": "updated_at"}}]},
+  "outputs": [
+    {
+      "by": [{"doc_key": "coinbase_advanced_openapi", "from": "coinbase.public_api.authed.retail_brokerage_api.Account:", "through": "Available balance in the account."}],
+      "condition": {"kind": "always"},
+      "key": {"registry": "coinbase available balance", "first": "account", "more": ["available_asset"], "at": "account_updated", "seq": null},
+      "valid": "account_updated",
+      "written": {"kind": "keeper", "account": {"kind": "at", "key": "account"}, "entry": {"kind": "attestation", "projection": {"kind": "stated", "code": {"registry": "quantity", "code": "available balance"}}, "asset": {"kind": "at", "key": "available_asset"}, "valuationBasis": {"kind": "stated", "code": {"registry": "quantity", "code": "available"}}, "value": {"kind": "input", "binding": "available"}, "inUnit": {"numerator": {"kind": "asset", "asset": {"kind": "at", "key": "available_asset"}}, "denominator": null}, "prospectiveAct": null}}
+    },
+    {
+      "by": [{"doc_key": "coinbase_advanced_openapi", "from": "coinbase.public_api.authed.retail_brokerage_api.Account:", "through": "Amount that is being held for pending transfers against the"}],
+      "condition": {"kind": "always"},
+      "key": {"registry": "coinbase pending transfer hold", "first": "account", "more": ["held_asset"], "at": "account_updated", "seq": null},
+      "valid": "account_updated",
+      "written": {"kind": "keeper", "account": {"kind": "at", "key": "account"}, "entry": {"kind": "attestation", "projection": {"kind": "stated", "code": {"registry": "quantity", "code": "pending transfer hold"}}, "asset": {"kind": "at", "key": "held_asset"}, "valuationBasis": {"kind": "stated", "code": {"registry": "quantity", "code": "pending transfer"}}, "value": {"kind": "input", "binding": "held"}, "inUnit": {"numerator": {"kind": "asset", "asset": {"kind": "at", "key": "held_asset"}}, "denominator": null}, "prospectiveAct": null}}
+    }
+  ]
+}
