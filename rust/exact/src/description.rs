@@ -207,7 +207,9 @@ pub struct Description {
 /// documents name them; on the interest the step acts on, where it acts on one (a cancel's
 /// order); for the account the origin acts for, where it acts for one (named by the credential
 /// the frame goes under); on a listing and a side, where the frame names them; with the step's
-/// named numbers. Every place it reads is of the root group: a frame asks one step.
+/// named numbers; and with the terms the step asks the interest to have, typed as a listing's
+/// parameters are (how long an order lives, whether it may only reduce a position). Every place
+/// it reads is of the root group: a frame asks one step.
 pub struct Request {
     pub protocol: Code,
     pub step: Code,
@@ -220,6 +222,7 @@ pub struct Request {
     pub listing: Opt<NameSlot>,
     pub side: Opt<SideSlot>,
     pub fields: Vec<NamedSlot>,
+    pub terms: Vec<ParamSlot>,
 }
 
 // What a message establishes.

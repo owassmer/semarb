@@ -400,8 +400,9 @@ pub enum PartiesEntry {
 /// What the desk's log holds: what a frame the desk sends asks of its origin, as the frame's row
 /// reads it (`establish::requested`). One step of one protocol; on the interest the step acts
 /// on, where it acts on one; for the account the origin acts for, where it acts for one; on a
-/// listing and a side, where the frame names them; with the step's named numbers the frame says.
-/// `History.lean`'s `DeskEntry`. The desk's own work has no kind of entry of its own: a read, a
+/// listing and a side, where the frame names them; with the step's named numbers the frame says;
+/// and with the terms the step asks the interest to have, each a parameter as a listing's are,
+/// those the frame says. `History.lean`'s `DeskEntry`. The desk's own work has no kind of entry of its own: a read, a
 /// computation bought from an origin, a transfer, are each a step of the origin's protocol.
 #[derive(Clone, PartialEq, Eq)]
 pub enum DeskEntry {
@@ -413,6 +414,7 @@ pub enum DeskEntry {
         listing: Opt<Agreement>,
         side: Opt<Side>,
         fields: Vec<NamedNumber>,
+        terms: Vec<Param>,
     },
 }
 

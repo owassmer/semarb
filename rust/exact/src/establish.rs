@@ -1308,6 +1308,7 @@ pub fn requested(described: &Row, bound: &Scope) -> Option<DeskEntry> {
                     listing: optional_agreement_of(&value.listing, &env),
                     side: optional_side_of(&value.side, &env),
                     fields: named_of(&value.fields, &env),
+                    terms: params_of(&value.terms, &env),
                 })
             }
         }

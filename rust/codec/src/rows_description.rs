@@ -3550,6 +3550,11 @@ fn parse_request(node: &Node, root: &GroupLabels, path: &str) -> Result<Request,
             &env,
             &format!("{path}.fields"),
         )?,
+        terms: parse_param_slots(
+            req_member(m, "terms", path)?,
+            &env,
+            &format!("{path}.terms"),
+        )?,
     })
 }
 

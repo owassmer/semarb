@@ -2358,7 +2358,7 @@ def requests_and_terms(
                     notes.append(f"not actable: {rid}: what its step acts on is read by meaning")
                     continue
                 name, step_code, slots = performed[rid]
-                unread = sorted(set(slots) - {"account", "listing", "interest", "side", "fields"})
+                unread = sorted(set(slots) - {"account", "listing", "interest", "side", "fields", "terms"})
                 if unread:
                     raise ValueError(f"{rid}: request slots no reader reads: {unread}")
                 requests[rid] = {
@@ -2370,6 +2370,7 @@ def requests_and_terms(
                     "interest": copy.deepcopy(slots.get("interest")),
                     "side": copy.deepcopy(slots.get("side")),
                     "fields": copy.deepcopy(slots.get("fields", [])),
+                    "terms": copy.deepcopy(slots.get("terms", [])),
                 }
                 continue
             kind, states, step, before, after = "request", ANSWERED, op["operationId"], None, "answered"
@@ -2423,6 +2424,7 @@ def requests_and_terms(
             "interest": None,
             "side": None,
             "fields": [],
+            "terms": [],
         }
 
     # Protocols the sources state whole: an interest's lifecycle at its origin, as a state machine

@@ -177,6 +177,7 @@ pub fn admits(asked: &DeskEntry, claim: &Claim, terms_in_force: &Terms) -> bool 
                 listing: _,
                 side: _,
                 fields,
+                terms: _,
             } => {
                 let informs = only_informs(terms_in_force.effect(protocol, step));
                 let free = terms_in_force.charges_nothing(protocol, step, fields);
@@ -200,6 +201,7 @@ pub fn lasts(asked: &DeskEntry, terms_in_force: &Terms) -> bool {
             listing: _,
             side: _,
             fields: _,
+            terms: _,
         } => !only_informs(terms_in_force.effect(protocol, step)),
     }
 }
@@ -1272,6 +1274,7 @@ mod tests {
             listing: Opt::None,
             side: Opt::None,
             fields,
+            terms: Vec::new(),
         }
     }
 

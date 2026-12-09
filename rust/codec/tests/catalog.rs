@@ -16,10 +16,10 @@ use std::path::{Path, PathBuf};
 use codec::rows_description::{Asked, LoadedCatalog};
 use exact::cumulative::{cumulative, Cumulative};
 use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading, Stamp, Writer};
-use exact::history::{KeeperEntry, Side, VenueEntry, Written};
+use exact::history::{DeskEntry, KeeperEntry, Side, VenueEntry, Written};
 use exact::num::{Mag, PosMag, Sign, Q};
 use exact::opt::Opt;
-use exact::schema::PostingTarget;
+use exact::schema::{ParamValue, PostingTarget};
 use exact::text::Text;
 use exact::tree::{Member, Node, Segment};
 
@@ -749,6 +749,120 @@ fn a_request_is_as_its_operation_states_it_and_no_more() {
             said(&refused)
         );
     }
+}
+
+/// What a Kalshi create the desk sends asks, read as admission reads an act: one create of
+/// Kalshi's order, on its market and side, with the terms the order is asked to have, typed as a
+/// listing's parameters are. An ask taken immediate-or-cancel, which may open a position, cannot
+/// rest, and so stays whatever pauses trading, asks those five terms. Kalshi's create requires
+/// time_in_force, and the desk always states it: the control leaves it out, and the frame asks
+/// nothing a law can read.
+#[test]
+fn a_kalshi_create_asks_its_order_s_terms() {
+    let catalog = full_catalog();
+    let channel = "external-api.kalshi.com/trade-api/v2/portfolio/events/orders";
+    let Some(meta) = catalog.sent_channel("kalshi", channel) else {
+        panic!("the catalog describes nothing the desk sends on kalshi | {channel}");
+    };
+    let grammar = meta.grammar.clone();
+    let descriptions = catalog.descriptions();
+    let asked = |body: &serde_json::Value| {
+        let bytes = serde_json::to_vec(body).expect("a body");
+        let node = match codec::project_grammar_node(&grammar, &bytes) {
+            Ok(node) => node,
+            Err(err) => panic!("not of the grammar {grammar}: {err}"),
+        };
+        let mut request = codec::tree::http_request_node(
+            45,
+            "POST",
+            "/trade-api/v2/portfolio/events/orders",
+            Some(node),
+        )
+        .expect("a request");
+        // An act's frame is the request as instructed: the record number it is sent as is the
+        // custodian's to carry, so the frame leaves it out.
+        if let Node::Object { members } = &mut request {
+            members.retain(|member| !member.key.is(b"record"));
+        }
+        exact::evidence::asks(
+            descriptions,
+            &Flow::Sent {
+                origin: Text::from_bytes(b"kalshi"),
+                channel: Text::from_bytes(channel.as_bytes()),
+            },
+            &Opt::Some {
+                value: Text::from_bytes(b"a kalshi key"),
+            },
+            &request,
+        )
+    };
+    let mut body = serde_json::json!({
+        "ticker": "KXBTC15M-26DEC090315-15",
+        "client_order_id": "5f0c8a7e2b1d4c6f9a3e0b7d1c2f4a6e8b0d2c4f6a8e0b2d4c6f8a0e2b4d6c8f",
+        "side": "ask",
+        "count": "3.00",
+        "price": "0.4100",
+        "time_in_force": "immediate_or_cancel",
+        "self_trade_prevention_type": "taker_at_cross",
+        "post_only": false,
+        "cancel_order_on_pause": false,
+        "reduce_only": false,
+        "subaccount": 0
+    });
+    let Some(DeskEntry::Requested { side, terms, .. }) = asked(&body) else {
+        panic!("a create the desk sends asks a step of Kalshi's order");
+    };
+    assert!(
+        matches!(side, Opt::Some { value: Side::Sell }),
+        "an ask sells YES"
+    );
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let said: Vec<(String, String, String)> = terms
+        .iter()
+        .map(|param| {
+            let value = match &param.value {
+                ParamValue::Quantity { quantity } => format!(
+                    "{}: {}",
+                    text(quantity.id().registry()),
+                    text(quantity.id().code())
+                ),
+                ParamValue::Flag { value } => format!("{value}"),
+                ParamValue::Scalar { .. }
+                | ParamValue::Instant { .. }
+                | ParamValue::Asset { .. }
+                | ParamValue::Agreement { .. }
+                | ParamValue::Legs { .. } => panic!("a create's term is a quantity or a flag"),
+            };
+            (
+                text(param.quantity.id().registry()),
+                text(param.quantity.id().code()),
+                value,
+            )
+        })
+        .collect();
+    let term = |code: &str, value: &str| ("term".to_owned(), code.to_owned(), value.to_owned());
+    assert_eq!(
+        said,
+        vec![
+            term("time in force", "kalshi time in force: immediate_or_cancel"),
+            term(
+                "self trade prevention",
+                "kalshi self trade prevention: taker_at_cross"
+            ),
+            term("reduce only", "false"),
+            term("post only", "false"),
+            term("cancel order on pause", "false"),
+        ],
+        "the create's terms"
+    );
+
+    body.as_object_mut()
+        .expect("the body is an object")
+        .remove("time_in_force");
+    assert!(
+        asked(&body).is_none(),
+        "a create that leaves out its time in force asks nothing"
+    );
 }
 
 /// The exchange tree `codec::tree::http_exchange_node` builds is the message its endpoint's

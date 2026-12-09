@@ -89,6 +89,7 @@ fn request(protocol: &str, step: &str, listing: Option<&str>, side: Option<Side>
                     None => Opt::None,
                 },
                 fields: Vec::new(),
+                terms: Vec::new(),
             },
         },
     }

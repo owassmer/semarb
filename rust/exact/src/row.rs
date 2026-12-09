@@ -1975,7 +1975,8 @@ fn optional_side_is_placed(slot: &Opt<SideSlot>, env: &[Counts]) -> bool {
 }
 
 /// What a row's frames ask of their origin reads places of the root group, and each of the
-/// step's named numbers is of the quantity it is named for.
+/// step's named numbers, and each of its terms that is a number, is of the quantity it is named
+/// for.
 fn request_is_sound(request: &Opt<Request>, root: &Counted) -> bool {
     match request {
         Opt::None => true,
@@ -1992,7 +1993,12 @@ fn request_is_sound(request: &Opt<Request>, root: &Counted) -> bool {
             let sided = optional_side_is_placed(&value.side, &env);
             let fielded = named_are_placed(&value.fields, &env);
             let measured = named_are_measured(&value.fields, root, &around_path());
-            both(both(named, sided), both(fielded, measured))
+            let termed = params_are_placed(&value.terms, &env);
+            let terms_measured = params_are_measured(&value.terms, root, &around_path());
+            both(
+                both(both(named, sided), both(fielded, measured)),
+                both(termed, terms_measured),
+            )
         }
     }
 }

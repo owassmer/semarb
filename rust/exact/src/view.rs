@@ -3540,6 +3540,7 @@ mod tests {
                     listing: Opt::None,
                     side: Opt::None,
                     fields: Vec::new(),
+                    terms: Vec::new(),
                 },
             },
         }

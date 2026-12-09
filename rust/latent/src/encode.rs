@@ -708,6 +708,7 @@ impl<'a> Builder<'a> {
                         listing,
                         side,
                         fields,
+                        terms: _,
                     },
             } => {
                 self.flag(true);

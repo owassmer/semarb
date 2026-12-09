@@ -1180,7 +1180,7 @@ fn parts_leave_carried(parts: &[Shape], items: &[Node], from: usize) -> bool {
 /// credential it goes under: the request its row reads of it, where the frame is as that flow's
 /// description says, leaves out every place that carries one of the act's coordinates, and is of
 /// a row that says what its frames ask. Otherwise nothing is asked that a law can read.
-pub(crate) fn asks(
+pub fn asks(
     descriptions: &Descriptions,
     flow: &Flow,
     credential: &Opt<Text>,
