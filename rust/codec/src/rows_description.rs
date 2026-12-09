@@ -2001,11 +2001,22 @@ fn parse_binding(
                 env,
                 &format!("{path}.measure"),
             )?;
+            let unbound_text = match opt_member(m, "unboundText", path)? {
+                Some(node) => expect_bool(node, &format!("{path}.unboundText"))?,
+                None => false,
+            };
+            if unbound_text && !matches!(written, Written::Text) {
+                return Err(DescriptionError::new(
+                    path,
+                    "only a text field can leave other text unbound",
+                ));
+            }
             Ok(Binding::Number {
                 written,
                 exponents,
                 scale,
                 measure,
+                unbound_text,
             })
         }
         "count" => {

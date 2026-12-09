@@ -376,3 +376,74 @@ fn an_events_page_declares_its_markets_before_their_books() {
         assert!(fold.view().listing(&listing.agreement).is_some());
     }
 }
+
+#[test]
+fn coinbase_names_the_cash_projection_and_each_listed_product() {
+    let directory = scratch("coinbase-products-and-balances");
+    let clock = clock();
+    let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
+    let receipt = tape.receipt();
+    let archive = evidence().join("fixtures/coinbase");
+    for (name, signed) in [
+        ("account/rest_accounts.json", true),
+        ("rest_product_spot.json", false),
+        ("rest_product_cde_future.json", false),
+    ] {
+        let capture = json(&archive.join(name));
+        let body = serde_json::to_vec(&capture["payload"]).unwrap();
+        exchange(
+            &receipt,
+            &clock,
+            "coinbase",
+            capture["channel"].as_str().unwrap(),
+            capture["http_exchange"]["target"].as_str().unwrap(),
+            (200, &body),
+            signed,
+        );
+    }
+    tape.close().unwrap();
+    let (fold, accounts) = read_tape(&directory);
+    fs::remove_dir_all(&directory).unwrap();
+    let view = fold.view();
+    let reported = |name| DrawnOn {
+        asset: Code {
+            registry: Text::from_bytes(b"asset"),
+            code: Text::from_bytes(b"CBETH"),
+        },
+        projection: Code {
+            registry: Text::from_bytes(b"quantity"),
+            code: Text::from_bytes(name),
+        },
+    };
+    assert_eq!(accounts.len(), 3);
+    let matching = accounts
+        .iter()
+        .find(|account| {
+            matches!(
+                view.cash_attestation(account, &reported(b"available balance")),
+                Opt::Some { .. }
+            )
+        })
+        .unwrap();
+    let Opt::Some { value: available } =
+        view.cash_attestation(matching, &reported(b"available balance"))
+    else {
+        panic!("CBETH available")
+    };
+    let Opt::Some { value: held } =
+        view.cash_attestation(matching, &reported(b"pending transfer hold"))
+    else {
+        panic!("CBETH hold")
+    };
+    assert!(available.value == amount(Sign::Pos, 42_673_136, 10_000_000_000_000_000));
+    assert!(held.value.is_zero());
+    let products = view.listings();
+    assert_eq!(products.len(), 2);
+    for product in products {
+        assert!(matches!(
+            product.agreement.id().code(),
+            b"BTC-USD" | b"BIP-20DEC30-CDE"
+        ));
+        assert!(!product.terms.is_empty());
+    }
+}

@@ -776,6 +776,8 @@ pub enum Binding {
         exponents: Exponents,
         scale: PosQ,
         measure: Measure,
+        /// Whether the publisher uses the same text field for values that have no numeric form.
+        unbound_text: bool,
     },
     /// A decimal numeral whose value is a natural number.
     Count {

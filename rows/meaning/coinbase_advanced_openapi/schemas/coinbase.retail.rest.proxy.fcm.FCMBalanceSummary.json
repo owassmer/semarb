@@ -1,0 +1,25 @@
+{
+  "why": "The CFM account attests its own held USD and buying power. The aggregate including spot is a separate quantity.",
+  "fields": {
+    "cfm_usd_balance.currency": {"kind": "token", "read": {"label": "futures_cash_asset", "kind": "key", "registry": "asset", "written": "text"}},
+    "cfm_usd_balance.value": {"kind": "token", "read": {"label": "futures_cash", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "at", "key": "futures_cash_asset"}}, "denominator": null}}},
+    "futures_buying_power.currency": {"kind": "token", "read": {"label": "buying_power_asset", "kind": "key", "registry": "asset", "written": "text"}},
+    "futures_buying_power.value": {"kind": "token", "read": {"label": "buying_power", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "at", "key": "buying_power_asset"}}, "denominator": null}}}
+  },
+  "outputs": [
+    {
+      "by": [{"doc_key": "coinbase_advanced_openapi", "from": "coinbase.retail.rest.proxy.fcm.FCMBalanceSummary:", "through": "held in your futures account are not available to trade spot"}],
+      "condition": {"kind": "always"},
+      "key": {"registry": "coinbase cfm balance", "first": "futures_cash_asset", "more": [], "at": null, "seq": null},
+      "valid": null,
+      "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "coinbase cfm credential"}, "entry": {"kind": "attestation", "projection": {"kind": "stated", "code": {"registry": "quantity", "code": "balance"}}, "asset": {"kind": "at", "key": "futures_cash_asset"}, "valuationBasis": {"kind": "stated", "code": {"registry": "quantity", "code": "cash"}}, "value": {"kind": "input", "binding": "futures_cash"}, "inUnit": {"numerator": {"kind": "asset", "asset": {"kind": "at", "key": "futures_cash_asset"}}, "denominator": null}, "prospectiveAct": null}}
+    },
+    {
+      "by": [{"doc_key": "coinbase_advanced_openapi", "from": "coinbase.retail.rest.proxy.fcm.FCMBalanceSummary:", "through": "held in your futures account are not available to trade spot"}],
+      "condition": {"kind": "always"},
+      "key": {"registry": "coinbase cfm buying power", "first": "buying_power_asset", "more": [], "at": null, "seq": null},
+      "valid": null,
+      "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "coinbase cfm credential"}, "entry": {"kind": "attestation", "projection": {"kind": "stated", "code": {"registry": "quantity", "code": "buying power"}}, "asset": {"kind": "at", "key": "buying_power_asset"}, "valuationBasis": {"kind": "stated", "code": {"registry": "quantity", "code": "cash available for futures"}}, "value": {"kind": "input", "binding": "buying_power"}, "inUnit": {"numerator": {"kind": "asset", "asset": {"kind": "at", "key": "buying_power_asset"}}, "denominator": null}, "prospectiveAct": null}}
+    }
+  ]
+}

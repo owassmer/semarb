@@ -6905,7 +6905,9 @@ enum PageEntries {
         seen: Map<bool>,
         entries: Vec<Occurrence>,
     },
-    Disputed { key: EntryKey },
+    Disputed {
+        key: EntryKey,
+    },
     Missing,
 }
 
@@ -6916,7 +6918,11 @@ fn read_page_entry(
     prefix: &[u8],
     through: &Opt<UtcInstant>,
 ) -> PageEntries {
-    let PageEntries::Reading { mut seen, mut entries } = reading else {
+    let PageEntries::Reading {
+        mut seen,
+        mut entries,
+    } = reading
+    else {
         return reading;
     };
     if matches!(lies(place, prefix), Lies::Among) && get(&seen, place).is_none() {
@@ -8637,6 +8643,7 @@ mod tests {
             exponents: Exponents::None,
             scale: PosQ::one(),
             measure,
+            unbound_text: false,
         })
     }
 
@@ -11133,6 +11140,7 @@ mod tests {
                         code: code("quantity", name),
                     },
                 },
+                unbound_text: false,
             })
         };
         let field = |name: &str, at: usize| crate::description::NamedSlot {

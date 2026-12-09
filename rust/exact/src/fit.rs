@@ -462,6 +462,7 @@ fn fit_reading(kind: &Binding, node: &Node, walking: Walking) -> Walked {
             exponents,
             scale,
             measure: _,
+            unbound_text,
         } => match numeral(*written, *exponents, node) {
             Some(value) => bound(with_number(
                 walking,
@@ -469,7 +470,13 @@ fn fit_reading(kind: &Binding, node: &Node, walking: Walking) -> Walked {
                     value: value.scaled(Sign::Pos, scale),
                 },
             )),
-            None => not_here(),
+            None => {
+                if *unbound_text && matches!(node, Node::Text { .. }) {
+                    bound(with_number(walking, Opt::None))
+                } else {
+                    not_here()
+                }
+            }
         },
         Binding::Count { written, exponents } => match count(*written, *exponents, node) {
             Some(value) => bound(with_count(walking, Opt::Some { value })),
@@ -646,6 +653,7 @@ fn unsaid_reading(kind: &Binding, walking: Walking) -> Walking {
             exponents: _,
             scale: _,
             measure: _,
+            unbound_text: _,
         } => with_number(walking, Opt::None),
         Binding::Count {
             written: _,
@@ -1783,6 +1791,7 @@ mod tests {
             exponents: Exponents::None,
             scale: PosQ::one(),
             measure,
+            unbound_text: false,
         }
     }
 
@@ -2327,6 +2336,7 @@ mod tests {
                             numerator: crate::description::StatedDimension::Count,
                             denominator: Opt::None,
                         },
+                        unbound_text: false,
                     }),
                 ),
                 may(
@@ -2348,6 +2358,7 @@ mod tests {
                                     numerator: crate::description::StatedDimension::Ratio,
                                     denominator: Opt::None,
                                 },
+                                unbound_text: false,
                             }),
                         ),
                         always(
@@ -2528,6 +2539,7 @@ mod tests {
                             numerator: crate::description::StatedDimension::Ratio,
                             denominator: Opt::None,
                         },
+                        unbound_text: false,
                     }),
                 ),
             ]),

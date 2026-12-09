@@ -4061,8 +4061,11 @@ def compile_catalog(
     sources_cfg, asked_by = load_sources(sources_dir)
     wire_schemas = json.loads(wire_schemas_path.read_text(encoding="utf-8"))
     departures_by_row: dict[str, list[dict[str, Any]]] = {}
+    departures_by_component: dict[str, list[dict[str, Any]]] = {}
     if mode == "full" and departures_path is not None and departures_path.exists():
-        departures_by_row = json.loads(departures_path.read_text(encoding="utf-8")).get("rows", {})
+        departures = json.loads(departures_path.read_text(encoding="utf-8"))
+        departures_by_row = departures.get("rows", {})
+        departures_by_component = departures.get("components", {})
     meaning_by_row: dict[str, dict[str, Any]] = {}
     component_meaning: dict[str, dict[str, Any]] = {}
     operation_meaning: dict[str, dict[str, Any]] = {}
@@ -4143,6 +4146,7 @@ def compile_catalog(
     # statement about every row read in it.
     raw_by_row: dict[str, Any] = {}
     source_by_row: dict[str, tuple[str, tuple[int, int]]] = {}
+    components_with_departures: set[str] = set()
     for rspec in sources_cfg["rows"]:
         rid = rspec["rowId"]
         raw_schema, schema_dk, schema_span = store.extract_source_schema(rspec["schema"])
@@ -4154,10 +4158,22 @@ def compile_catalog(
                 for p, sc in rspec["embeddedJson"].items()
             ]
             raw_schema = apply_departures(raw_schema, emb_ops)
-        if mode == "full" and rid in departures_by_row:
-            raw_schema = apply_departures(raw_schema, departures_by_row[rid])
+        corrections = []
+        if departures_by_component:
+            for component, place in occurrences(raw_schema):
+                if component in departures_by_component:
+                    components_with_departures.add(component)
+                    corrections.extend(
+                        {**change, "path": [*place, *change.get("path", [])]}
+                        for change in departures_by_component[component]
+                    )
+        corrections.extend(departures_by_row.get(rid, []))
+        if corrections:
+            raw_schema = apply_departures(raw_schema, corrections)
         raw_by_row[rid] = raw_schema
         source_by_row[rid] = (schema_dk, schema_span)
+    if uncovered_departures := sorted(departures_by_component.keys() - components_with_departures):
+        raise ValueError(f"schema departures name no compiled component: {uncovered_departures}")
     grammar_places, sliced_by_row = date_time_places(sources_cfg["rows"], raw_by_row, row_grammars)
 
     rows_out = []

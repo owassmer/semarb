@@ -110,6 +110,7 @@ fn with_binding(so_far: Counts, kind: &Binding) -> Counts {
             exponents: _,
             scale: _,
             measure: _,
+            unbound_text: _,
         } => Counts {
             numbers: so_far.numbers + 1,
             ..so_far
@@ -432,6 +433,7 @@ fn binding_has_one_reading(kind: &Binding) -> bool {
             exponents: _,
             scale: _,
             measure: _,
+            unbound_text: _,
         }
         | Binding::Count {
             written: _,
@@ -461,6 +463,7 @@ fn binding_chooses(kind: &Binding, token: &Token) -> bool {
             exponents: _,
             scale: _,
             measure: _,
+            unbound_text: _,
         }
         | Binding::Count {
             written: _,
@@ -788,6 +791,7 @@ fn with_number(
             exponents: _,
             scale: _,
             measure,
+            unbound_text: _,
         } => {
             let mut held = so_far;
             held.push(measure_shape(measure, depth));
@@ -1424,6 +1428,7 @@ fn binding_is_placed(kind: &Binding, env: &[Counts]) -> bool {
             exponents: _,
             scale: _,
             measure,
+            unbound_text: _,
         } => measure_is_placed(measure, env),
         Binding::Key {
             registry: _,
@@ -2380,6 +2385,7 @@ mod tests {
             exponents: Exponents::None,
             scale: PosQ::one(),
             measure,
+            unbound_text: false,
         })
     }
 
@@ -2876,6 +2882,7 @@ mod tests {
             exponents: Exponents::None,
             scale: PosQ::one(),
             measure,
+            unbound_text: false,
         };
         // One token read as a quantity and also as a price.
         let twice_read = |price: NumberSlot, qty: NumberSlot| {

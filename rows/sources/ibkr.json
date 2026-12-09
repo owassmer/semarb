@@ -290,11 +290,31 @@
                       {
                         "token": {
                           "kind": "number",
+                          "value": "62"
+                        },
+                        "telling": {
+                          "kind": "row",
+                          "row": "ibkr.tws_proto.position_end"
+                        }
+                      },
+                      {
+                        "token": {
+                          "kind": "number",
                           "value": "63"
                         },
                         "telling": {
                           "kind": "row",
                           "row": "ibkr.tws_proto.account_summary"
+                        }
+                      },
+                      {
+                        "token": {
+                          "kind": "number",
+                          "value": "64"
+                        },
+                        "telling": {
+                          "kind": "row",
+                          "row": "ibkr.tws_proto.account_summary_end"
                         }
                       }
                     ]
@@ -1118,6 +1138,56 @@
       "fixtures": [
         "ibkr/account/tws_v228_account_value"
       ]
+    },
+    {
+      "rowId": "ibkr.tws_proto.position_end",
+      "origin": "ibkr",
+      "channels": [
+        "ibkr/tws-api"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "ibkr_tws_proto_position_end"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "passages": [
+        {
+          "doc_key": "ibkr_twsapi_1053_01_proto_PositionEnd"
+        },
+        {
+          "doc_key": "ibkr_twsapi_1053_01_python_message",
+          "from": "POSITION_END = 62",
+          "through": "POSITION_END = 62"
+        }
+      ],
+      "fixtures": []
+    },
+    {
+      "rowId": "ibkr.tws_proto.account_summary_end",
+      "origin": "ibkr",
+      "channels": [
+        "ibkr/tws-api"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "ibkr_tws_proto_account_summary_end"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "passages": [
+        {
+          "doc_key": "ibkr_twsapi_1053_01_proto_AccountSummaryEnd"
+        },
+        {
+          "doc_key": "ibkr_twsapi_1053_01_python_message",
+          "from": "ACCOUNT_SUMMARY_END = 64",
+          "through": "ACCOUNT_SUMMARY_END = 64"
+        }
+      ],
+      "fixtures": []
     }
   ],
   "schedules": [
@@ -1154,6 +1224,25 @@
       }
     ]
   },
+  "writers": [
+    {
+      "kind": "keeper",
+      "registry": "ibkr account",
+      "party": {
+        "registry": "party",
+        "code": "ibkr"
+      },
+      "why": "The signed-in broker session identifies its managed account and states its available funds, cash and other account values.",
+      "by": [
+        {
+          "doc_key": "ibkr_tws_accounts_summary"
+        },
+        {
+          "doc_key": "ibkr_twsapi_1053_01_proto_AccountSummary"
+        }
+      ]
+    }
+  ],
   "channelServers": {
     "ibkr|ibkr/tws-api": [
       {

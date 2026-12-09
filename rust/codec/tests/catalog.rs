@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use codec::rows_description::{Asked, LoadedCatalog};
 use exact::amount::Rounding;
 use exact::cumulative::{cumulative, Cumulative};
@@ -413,14 +414,14 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     // OpenAPI document states is one channel served at both. Its socket is one channel, and its binary feed
     // one more, the desk's commands sent on both.
     // TWS's requests are a sent flow of its own: the account read's four.
-    assert_eq!((flows("received"), flows("sent")), (250, 247));
-    assert_eq!(catalog.channels.len(), 497);
+    assert_eq!((flows("received"), flows("sent")), (283, 280));
+    assert_eq!(catalog.channels.len(), 563);
     // Kalshi's socket compiled whole from its AsyncAPI document: 39 kinds of message it sends and
     // 29 commands the desk does, in place of the rows transcribed from its pages and the commands
     // of two scales; and Kalshi's REST compiled whole from its OpenAPI document, every one of its
     // 147 operations in both directions; its market lifecycle told one step deeper, by the event
     // each message is of, eight rows in place of one.
-    assert_eq!(catalog.rows.len(), 1357);
+    assert_eq!(catalog.rows.len(), 1437);
     // The channels whose sent side is not yet described, by name: no stream on them can be
     // read, and that is stated here so that it is seen when it changes.
     let mut unsent: Vec<&str> = catalog
@@ -1524,13 +1525,13 @@ fn every_request_states_whether_it_is_authenticated() {
         };
         stated.insert(code, authenticated);
     }
-    assert_eq!(stated.len(), 237, "requests");
+    assert_eq!(stated.len(), 263, "requests");
     assert_eq!(
         stated
             .values()
             .filter(|authenticated| **authenticated)
             .count(),
-        122,
+        144,
         "authenticated requests"
     );
     for (row, expected) in [
@@ -2324,12 +2325,12 @@ fn every_list_the_desk_sends_states_how_its_elements_are_asked() {
             Asked::Together,
         ),
         (
-            "coinbase_rest_list_fills.RetailBrokerageApi_GetFills.request",
+            "coinbase_advanced_openapi.RetailBrokerageApi_GetFills.request",
             "query.order_types",
             Asked::Together,
         ),
         (
-            "coinbase_rest_list_fills.RetailBrokerageApi_GetFills.request",
+            "coinbase_advanced_openapi.RetailBrokerageApi_GetFills.request",
             "query.product_types",
             Asked::Together,
         ),
@@ -2338,7 +2339,7 @@ fn every_list_the_desk_sends_states_how_its_elements_are_asked() {
     }
     let stated: usize = catalog.rows.iter().map(|row| row.asked.len()).sum();
     assert_eq!(
-        stated, 8,
+        stated, 12,
         "every list of table values the desk sends, and the lists that state it besides"
     );
 }
@@ -3464,6 +3465,7 @@ fn the_bucket_listing_is_as_its_row_describes() {
 #[test]
 fn coinbase_s_product_list_departs_from_its_published_schema() {
     let catalog = catalog();
+    let full = full_catalog();
     let channel = "api.coinbase.com/api/v3/brokerage/market/products";
     for (doc_key, target, departs_at) in [
         (
@@ -3480,15 +3482,102 @@ fn coinbase_s_product_list_departs_from_its_published_schema() {
         let body = body_of(&catalog, "coinbase", channel, &source_document(doc_key));
         let result = reply(&catalog, "coinbase", channel, target, &[], body, true);
         let row = catalog
-            .row_index(
-                "coinbase_rest_list_public_products.RetailBrokerageApi_GetPublicProducts.200",
-            )
+            .row_index("coinbase_advanced_openapi.RetailBrokerageApi_GetPublicProducts.200")
             .expect("the product list's row");
         assert_eq!(
             said(&result),
             format!("not as described, of row {row}, at {departs_at}"),
             "{doc_key}"
         );
+        let bytes = source_document(doc_key);
+        let count = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["products"]
+            .as_array()
+            .unwrap()
+            .len();
+        let body = body_of(&full, "coinbase", channel, &bytes);
+        let result = reply(&full, "coinbase", channel, target, &[], body, true);
+        let Establishes::What { assertions } = result else {
+            panic!("{doc_key}: {}", said(&result))
+        };
+        assert_eq!(assertions.len(), count);
+        assert!(assertions.iter().all(|assertion| matches!(
+            assertion.occurrence().written,
+            Written::Venue {
+                entry: VenueEntry::ListingTerms { .. },
+                ..
+            }
+        )));
+    }
+}
+
+#[test]
+fn ibkr_states_monetary_account_values_beside_other_account_tags() {
+    let catalog = full_catalog();
+    let path = root().join("rows/evidence/fixtures/ibkr/account/tws_v228_account_summary.json");
+    let fixture: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let channel = "ibkr/tws-api";
+    let raw = STANDARD
+        .decode(fixture["payload_b64"].as_str().unwrap())
+        .unwrap();
+    let frame = body_of(&catalog, "ibkr", channel, &raw);
+    let got = received(&catalog, "ibkr", channel, frame.clone(), Opt::None);
+    let Establishes::What { assertions } = got else {
+        panic!("{}", said(&got))
+    };
+    let [assertion] = assertions.as_slice() else {
+        panic!("one available-funds attestation")
+    };
+    let Written::Keeper {
+        entry:
+            KeeperEntry::Attestation {
+                projection,
+                asset,
+                value,
+                ..
+            },
+        ..
+    } = &assertion.occurrence().written
+    else {
+        panic!("keeper attestation")
+    };
+    assert!(projection.id().code() == b"available funds");
+    assert!(asset.id().code() == b"USD");
+    assert!(*value == Q::from_u64_ratio(Sign::Pos, 1_000_000, PosMag::one()));
+
+    let Node::Object { mut members } = frame else {
+        panic!("a TWS account summary object")
+    };
+    for (name, text) in [
+        (b"tag".as_slice(), b"AccountType".as_slice()),
+        (b"value", b"INDIVIDUAL"),
+        (b"currency", b""),
+    ] {
+        members.iter_mut().find(|m| m.key.is(name)).unwrap().value = Node::Text {
+            bytes: Text::from_bytes(text),
+        };
+    }
+    let got = received(
+        &catalog,
+        "ibkr",
+        channel,
+        Node::Object { members },
+        Opt::None,
+    );
+    assert!(
+        matches!(&got, Establishes::What { assertions } if assertions.is_empty()),
+        "{}",
+        said(&got)
+    );
+}
+
+#[test]
+fn ibkr_states_the_end_of_initial_position_and_summary_transmissions() {
+    let catalog = full_catalog();
+    let channel = "ibkr/tws-api";
+    for wire in [&[0, 0, 1, 6][..], &[0, 0, 1, 8, 8, 7][..]] {
+        let body = body_of(&catalog, "ibkr", channel, wire);
+        let got = received(&catalog, "ibkr", channel, body, Opt::None);
+        assert!(matches!(got, Establishes::What { .. }), "{}", said(&got));
     }
 }
 

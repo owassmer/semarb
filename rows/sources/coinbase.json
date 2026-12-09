@@ -464,22 +464,14 @@
         {
           "path": "accounts.*.updated_at",
           "grammar": "rfc3339"
+        },
+        {
+          "path": "account.updated_at",
+          "grammar": "rfc3339"
         }
       ],
-      "documents": [
-        "coinbase_rest_list_public_products",
-        "coinbase_rest_get_public_product",
-        "coinbase_rest_accounts",
-        "coinbase_rest_tx_summary",
-        "coinbase_rest_cfm_balance",
-        "coinbase_rest_cfm_positions",
-        "coinbase_rest_list_fills",
-        "coinbase_rest_margin_window",
-        "coinbase_rest_create_order",
-        "coinbase_rest_cancel_order",
-        "coinbase_rest_edit_order",
-        "coinbase_rest_preview_orders"
-      ]
+      "documents": ["coinbase_advanced_openapi"],
+      "account": {"kind": "credential", "registry": "coinbase credential"}
     }
   ],
   "sent": [
@@ -633,6 +625,68 @@
       ]
     }
   ],
+  "writers": [
+    {
+      "kind": "venue",
+      "registry": "coinbase product",
+      "party": {"registry": "party", "code": "coinbase"},
+      "why": "Coinbase's Advanced Trade product endpoints publish the exchange's own listed product definitions.",
+      "by": [{"doc_key": "coinbase_advanced_openapi", "from": "summary: Get Public Product\n", "through": "operationId: RetailBrokerageApi_GetPublicProduct\n"}]
+    },
+    {
+      "kind": "keeper",
+      "registry": "coinbase account",
+      "party": {"registry": "party", "code": "coinbase"},
+      "why": "The authenticated account endpoint names each account and states its own available balance and holds.",
+      "by": [{"doc_key": "coinbase_advanced_openapi", "from": "summary: List Accounts", "through": "operationId: RetailBrokerageApi_GetAccounts"}]
+    },
+    {
+      "kind": "keeper",
+      "registry": "coinbase cfm credential",
+      "party": {"registry": "party", "code": "coinbase"},
+      "why": "The futures balance summary states the USD maintained in the account authenticated for Coinbase's regulated futures service, as well as its buying power.",
+      "by": [{"doc_key": "coinbase_advanced_openapi", "from": "coinbase.retail.rest.proxy.fcm.FCMBalanceSummary:", "through": "held in your futures account are not available to trade spot"}]
+    }
+  ],
+  "asked": {
+    "coinbase.ws.command.subscribe.level2": [
+      {
+        "place": "product_ids",
+        "elements": "together",
+        "why": "One Level 2 subscription's product_ids names the products it serves on that socket.",
+        "by": [{"doc_key": "coinbase_ws_level2", "from": "default: level2", "through": "Products to subscribe to, for example BTC-USD."}]
+      }
+    ]
+  },
+  "takes": {
+    "coinbase_advanced_openapi.RetailBrokerageApi_GetAccounts.request": [
+      {
+        "place": "query.cursor", "kind": "cursor", "first": "leftOut",
+        "from": {"row": "coinbase_advanced_openapi.RetailBrokerageApi_GetAccounts.200", "place": "body.cursor"},
+        "ends": {"place": "body.has_next", "is": false},
+        "why": "The account list continues from its returned cursor while has_next is true.",
+        "by": [{"doc_key": "coinbase_advanced_openapi", "from": "The number of accounts to display per page.", "through": "For paginated responses, returns all responses that come after"}]
+      }
+    ],
+    "coinbase_advanced_openapi.RetailBrokerageApi_GetPublicProducts.request": [
+      {
+        "place": "query.cursor", "kind": "cursor", "first": "leftOut",
+        "from": {"row": "coinbase_advanced_openapi.RetailBrokerageApi_GetPublicProducts.200", "place": "body.pagination.next_cursor"},
+        "ends": {"place": "body.pagination.has_next", "is": false},
+        "why": "The public Products reply supplies the cursor for its next page and states whether one remains.",
+        "by": [{"doc_key": "coinbase_advanced_openapi", "from": "coinbase.public_api.authed.retail_brokerage_api.PaginationMetadata:", "through": "Pagination metadata for paginated responses."}]
+      }
+    ],
+    "coinbase_advanced_openapi.RetailBrokerageApi_GetProducts.request": [
+      {
+        "place": "query.cursor", "kind": "cursor", "first": "leftOut",
+        "from": {"row": "coinbase_advanced_openapi.RetailBrokerageApi_GetProducts.200", "place": "body.pagination.next_cursor"},
+        "ends": {"place": "body.pagination.has_next", "is": false},
+        "why": "The private Products reply supplies the cursor for its next page and states whether one remains.",
+        "by": [{"doc_key": "coinbase_advanced_openapi", "from": "coinbase.public_api.authed.retail_brokerage_api.PaginationMetadata:", "through": "Pagination metadata for paginated responses."}]
+      }
+    ]
+  },
   "channelServers": {
     "coinbase|coinbase/advanced-trade/ws/public": [
       {
