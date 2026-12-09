@@ -1,0 +1,37 @@
+/*
+ * Protobuf TWS API
+ *
+ * Copyright (C) 2013-2026  Interactive Brokers LLC
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+syntax = "proto3";
+
+package protobuf;
+
+import "Contract.proto";
+
+option java_outer_classname = "PositionMultiProto";
+option java_package = "com.ib.client.protobuf";
+option csharp_namespace = "IBApi.protobuf";
+
+message PositionMulti {
+    optional int32 reqId = 1; // Unique request identifier used for tracking across EWrapper.
+    optional string account = 2; // The IBKR account identifier to affiliate the request with.
+	optional Contract contract = 3; // Contract object containing defining characteristics for ticker.
+    optional string position = 4; // The number of shares held.
+    optional double avgCost = 5; // Average cost of the overall position.
+    optional string modelCode = 6; // Financial advisor model portfolio code identifier. Individual accounts should pass an empty string.
+}

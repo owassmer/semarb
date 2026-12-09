@@ -1,0 +1,35 @@
+/*
+ * Protobuf TWS API
+ *
+ * Copyright (C) 2013-2026  Interactive Brokers LLC
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+syntax = "proto3";
+
+package protobuf;
+
+option java_outer_classname = "CommissionAndFeesReportProto";
+option java_package = "com.ib.client.protobuf";
+option csharp_namespace = "IBApi.protobuf";
+
+message CommissionAndFeesReport {
+    optional string execId = 1; // The execution's identifier affiliated with this commission.
+    optional double commissionAndFees = 2; // The combined cost of commissions and fees.
+    optional string currency = 3; // The currency denoting the value of the commissionAndFees.
+    optional double realizedPNL = 4; // The realized profit and loss from the execution.
+    optional double bondYield = 5; // Annual interest divided by mark price.
+    optional string yieldRedemptionDate = 6; // date expressed in yyyymmdd format.
+}

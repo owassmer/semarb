@@ -1,0 +1,40 @@
+/*
+ * Protobuf TWS API
+ *
+ * Copyright (C) 2013-2026  Interactive Brokers LLC
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+syntax = "proto3";
+
+package protobuf;
+
+import "HistoricalTickLast.proto";
+import "HistoricalTickBidAsk.proto";
+import "HistoricalTick.proto";
+
+option java_outer_classname = "TickByTickDataProto";
+option java_package = "com.ib.client.protobuf";
+option csharp_namespace = "IBApi.protobuf";
+
+message TickByTickData {
+    optional int32 reqId = 1; // Unique request identifier used for tracking across EWrapper.
+    optional int32 tickType = 2; // Type of data the tick represents.
+	oneof tick {
+		HistoricalTickLast historicalTickLast = 3; // Requesting the last trade price.
+		HistoricalTickBidAsk historicalTickBidAsk = 4; // Requesting bid and ask data.
+		HistoricalTick historicalTickMidPoint = 5; // Requesting the midpoint between bid and ask values.
+	}
+}
