@@ -158,6 +158,26 @@ pub struct RowMeta {
     pub channels: Vec<String>,
     pub fixtures: Vec<String>,
     pub labels: GroupLabels,
+    /// How the elements of each list of table values in the message are asked, where the row is
+    /// one the desk sends: none for a row the desk receives.
+    pub asked: Vec<AskedPlace>,
+}
+
+/// How the elements of a list in a message the desk sends are asked at the venue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// Each element is a request or a subscription of its own at the venue, so asking each one
+    /// alone opens no more of them than asking all at once.
+    Apart,
+    /// The whole list is one request at the venue.
+    Together,
+}
+
+/// A list of table values in a sent row, by its dotted place, and how its elements are asked.
+#[derive(Debug, Clone)]
+pub struct AskedPlace {
+    pub place: String,
+    pub elements: Asked,
 }
 
 /// Full validated catalog of channel tellings and rows backed by [`exact::evidence::Descriptions`].
@@ -221,6 +241,10 @@ impl LoadedCatalog {
                     value: parse_request(qn, &labels, &format!("{rp}.request"))?,
                 },
             };
+            let asked = match opt_member(rm, "asked", &rp)? {
+                Some(Node::Null) | None => Vec::new(),
+                Some(an) => parse_asked(an, &format!("{rp}.asked"))?,
+            };
             if row_index_by_id.insert(row_id.clone(), idx).is_some() {
                 return Err(DescriptionError::new(
                     &rp,
@@ -238,6 +262,7 @@ impl LoadedCatalog {
                 channels: ch_list,
                 fixtures: fx_list,
                 labels,
+                asked,
             });
         }
 
@@ -315,6 +340,17 @@ impl LoadedCatalog {
             writers,
             terms,
         })
+    }
+
+    /// How the elements of the list at `place` (its dotted path) in row `row_id`'s message are
+    /// asked, where the catalog states it: apart, each a request or subscription of its own at the
+    /// venue, or together, the whole list one request.
+    pub fn asked(&self, row_id: &str, place: &str) -> Option<Asked> {
+        let row = self.rows.get(*self.row_index_by_id.get(row_id)?)?;
+        row.asked
+            .iter()
+            .find(|stated| stated.place == place)
+            .map(|stated| stated.elements)
     }
 
     /// Borrow the validated [`exact::evidence::Descriptions`].
@@ -864,6 +900,38 @@ fn parse_servers(nodes: &[Node], path: &str) -> Result<Vec<Server>, DescriptionE
             query,
             by: cited(req_array(m, "by", &sp)?, &format!("{sp}.by"))?,
         });
+    }
+    Ok(out)
+}
+
+/// How the elements of each list of table values in a sent row are asked: each entry a place,
+/// `apart` or `together`, and the passages that state it, at least one.
+fn parse_asked(node: &Node, path: &str) -> Result<Vec<AskedPlace>, DescriptionError> {
+    let arr = expect_array(node, path)?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, an) in arr.iter().enumerate() {
+        let ap = format!("{path}[{i}]");
+        let am = expect_object(an, &ap)?;
+        let place = req_str(am, "place", &ap)?.to_owned();
+        let elements = match req_str(am, "elements", &ap)? {
+            "apart" => Asked::Apart,
+            "together" => Asked::Together,
+            other => {
+                return Err(DescriptionError::new(
+                    format!("{ap}.elements"),
+                    format!("a list's elements are asked apart or together, not {other:?}"),
+                ))
+            }
+        };
+        let by = req_array(am, "by", &ap)?;
+        if by.is_empty() {
+            return Err(DescriptionError::new(
+                format!("{ap}.by"),
+                "how a list's elements are asked cites the passage that states it",
+            ));
+        }
+        parse_citations(by, &format!("{ap}.by"))?;
+        out.push(AskedPlace { place, elements });
     }
     Ok(out)
 }

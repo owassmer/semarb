@@ -5183,6 +5183,18 @@
       ]
     }
   ],
+  "asked": {
+    "kalshi.ws_v2.command.subscribe": [
+      {"place": "params.channels", "elements": "apart", "why": "Kalshi holds one subscription per channel on a connection, each identified by its own sid: subscribing to each channel alone opens no more subscriptions than naming them all in one command.", "by": [{"doc_key": "kalshi_ws_connection", "from": "**One subscription per channel:** a connection holds at most one subscription to each channel.", "through": "It is applied to the existing `sid`:"}]}
+    ],
+    "ibkr.tws_proto.req_account_summary": [
+      {"place": "tags", "elements": "together", "why": "IBKR takes the tags as one comma separated list in one request, and allows two active summary subscriptions at a time: one request per tag would be refused past the second.", "by": [{"doc_key": "ibkr_tws_accounts_summary", "from": "Only **two** active summary subscriptions are allowed at a time.", "through": "A comma separated list with the [desired tags](#account-summary-tags)."}]}
+    ]
+  },
+  "queryListsAsked": {
+    "why": "A list in an HTTP request's query is part of that one request's target URI: its elements are asked together.",
+    "by": [{"doc_key": "ietf_rfc9110_http", "from": "https-URI = \"https\" \"://\" authority path-abempty [ \"?\" query ]", "through": "https-URI = \"https\" \"://\" authority path-abempty [ \"?\" query ]"}]
+  },
   "channelServers": {
     "kalshi|kalshi/trade-api/ws/v2": [
       {"url": "wss://external-api-ws.kalshi.com/trade-api/ws/v2", "by": [{"doc_key": "kalshi_api_environments", "from": "## WebSocket API", "through": "| Production | `wss://external-api-ws.kalshi.com/trade-api/ws/v2` | `wss://api.elections.kalshi.com/trade-api/ws/v2` |"}]},

@@ -48866,7 +48866,7 @@
       ],
       "schemaSource": {
         "kind": "wire_schema",
-        "docKey": "ibkr_tws_account_summary"
+        "docKey": "ibkr_tws_accounts_summary"
       },
       "passages": [
         {
@@ -48914,10 +48914,23 @@
               "key": "group",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "text"
-                }
+                "kind": "token",
+                "read": {
+                  "label": "group",
+                  "kind": "keyOf",
+                  "registry": "ibkr.group",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "text",
+                        "value": "All"
+                      },
+                      "symbol": "All"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -48925,9 +48938,238 @@
               "key": "tags",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "text"
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "token",
+                    "read": {
+                      "label": "b",
+                      "kind": "keyOf",
+                      "registry": "ibkr.*",
+                      "table": [
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "AccountType"
+                          },
+                          "symbol": "AccountType"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "NetLiquidation"
+                          },
+                          "symbol": "NetLiquidation"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "TotalCashValue"
+                          },
+                          "symbol": "TotalCashValue"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "SettledCash"
+                          },
+                          "symbol": "SettledCash"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "AccruedCash"
+                          },
+                          "symbol": "AccruedCash"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "BuyingPower"
+                          },
+                          "symbol": "BuyingPower"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "EquityWithLoanValue"
+                          },
+                          "symbol": "EquityWithLoanValue"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "PreviousEquityWithLoanValue"
+                          },
+                          "symbol": "PreviousEquityWithLoanValue"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "GrossPositionValue"
+                          },
+                          "symbol": "GrossPositionValue"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "RegTEquity"
+                          },
+                          "symbol": "RegTEquity"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "RegTMargin"
+                          },
+                          "symbol": "RegTMargin"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "SMA"
+                          },
+                          "symbol": "SMA"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "InitMarginReq"
+                          },
+                          "symbol": "InitMarginReq"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "MaintMarginReq"
+                          },
+                          "symbol": "MaintMarginReq"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "AvailableFunds"
+                          },
+                          "symbol": "AvailableFunds"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "ExcessLiquidity"
+                          },
+                          "symbol": "ExcessLiquidity"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "Cushion"
+                          },
+                          "symbol": "Cushion"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "FullInitMarginReq"
+                          },
+                          "symbol": "FullInitMarginReq"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "FullMaintMarginReq"
+                          },
+                          "symbol": "FullMaintMarginReq"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "FullAvailableFunds"
+                          },
+                          "symbol": "FullAvailableFunds"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "FullExcessLiquidity"
+                          },
+                          "symbol": "FullExcessLiquidity"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "LookAheadNextChange"
+                          },
+                          "symbol": "LookAheadNextChange"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "LookAheadInitMarginReq"
+                          },
+                          "symbol": "LookAheadInitMarginReq"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "LookAheadMaintMarginReq"
+                          },
+                          "symbol": "LookAheadMaintMarginReq"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "LookAheadAvailableFunds"
+                          },
+                          "symbol": "LookAheadAvailableFunds"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "LookAheadExcessLiquidity"
+                          },
+                          "symbol": "LookAheadExcessLiquidity"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "HighestSeverity"
+                          },
+                          "symbol": "HighestSeverity"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "DayTradesRemaining"
+                          },
+                          "symbol": "DayTradesRemaining"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "Leverage"
+                          },
+                          "symbol": "Leverage"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "$LEDGER"
+                          },
+                          "symbol": "$LEDGER"
+                        },
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "$LEDGER:ALL"
+                          },
+                          "symbol": "$LEDGER:ALL"
+                        }
+                      ]
+                    },
+                    "also": [],
+                    "unsaid": null
+                  },
+                  "instants": []
                 }
               }
             }
@@ -48954,7 +49196,26 @@
         "interest": null,
         "side": null,
         "fields": []
-      }
+      },
+      "asked": [
+        {
+          "place": "tags",
+          "elements": "together",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "ibkr_tws_accounts_summary"
+              },
+              "version": "775a989559b798e8798e2376a9c84eca8f8162bab111de8fd6f1e264eee1764e",
+              "span": {
+                "start": 1009,
+                "stop": 1421
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "rowId": {
@@ -48967,7 +49228,7 @@
       ],
       "schemaSource": {
         "kind": "wire_schema",
-        "docKey": "ibkr_tws_account_summary"
+        "docKey": "ibkr_tws_accounts_summary"
       },
       "passages": [
         {
@@ -55589,7 +55850,26 @@
         "interest": null,
         "side": null,
         "fields": []
-      }
+      },
+      "asked": [
+        {
+          "place": "params.channels",
+          "elements": "apart",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_ws_connection"
+              },
+              "version": "0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad",
+              "span": {
+                "start": 1203,
+                "stop": 1457
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "rowId": {
@@ -101196,7 +101476,26 @@
         "interest": null,
         "side": null,
         "fields": []
-      }
+      },
+      "asked": [
+        {
+          "place": "query.sportsMarketTypes",
+          "elements": "together",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "ietf_rfc9110_http"
+              },
+              "version": "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a",
+              "span": {
+                "start": 50925,
+                "stop": 50987
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "rowId": {
@@ -111751,7 +112050,26 @@
         "interest": null,
         "side": null,
         "fields": []
-      }
+      },
+      "asked": [
+        {
+          "place": "query.types",
+          "elements": "together",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "ietf_rfc9110_http"
+              },
+              "version": "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a",
+              "span": {
+                "start": 50925,
+                "stop": 50987
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "rowId": {
@@ -171594,7 +171912,43 @@
         "interest": null,
         "side": null,
         "fields": []
-      }
+      },
+      "asked": [
+        {
+          "place": "query.order_types",
+          "elements": "together",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "ietf_rfc9110_http"
+              },
+              "version": "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a",
+              "span": {
+                "start": 50925,
+                "stop": 50987
+              }
+            }
+          ]
+        },
+        {
+          "place": "query.product_types",
+          "elements": "together",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "ietf_rfc9110_http"
+              },
+              "version": "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a",
+              "span": {
+                "start": 50925,
+                "stop": 50987
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "rowId": {

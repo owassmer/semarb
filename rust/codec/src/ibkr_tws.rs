@@ -2524,6 +2524,34 @@ fn act_i32(act: &Node, key: &'static str) -> Result<i32, Refusal> {
     }
 }
 
+/// An act's list of texts, joined by IBKR's separator for such a list: the comma.
+fn act_list_text(act: &Node, key: &'static str) -> Result<String, Refusal> {
+    let Node::Array { items } = act_member(act, key)? else {
+        return Err(Refusal::BadFieldType {
+            field: key,
+            expected: "list",
+        });
+    };
+    let mut texts = Vec::with_capacity(items.len());
+    for item in items {
+        let Node::Text { bytes } = item else {
+            return Err(Refusal::BadFieldType {
+                field: key,
+                expected: "text",
+            });
+        };
+        // A tag holds no separator, so the joined list reads back as the same tags.
+        if bytes.bytes().contains(&b',') {
+            return Err(Refusal::BadFieldType {
+                field: key,
+                expected: "a tag without a comma",
+            });
+        }
+        texts.push(std::str::from_utf8(bytes.bytes()).map_err(|_| Refusal::InvalidUtf8)?);
+    }
+    Ok(texts.join(","))
+}
+
 fn act_text(act: &Node, key: &'static str) -> Result<String, Refusal> {
     match act_member(act, key)? {
         Node::Text { bytes } => {
@@ -2547,7 +2575,7 @@ pub fn request_of(act: &Node) -> Result<Request, Refusal> {
         62 => Ok(Request::ReqAccountSummary {
             req_id: act_i32(act, "reqId")?,
             group: act_text(act, "group")?,
-            tags: act_text(act, "tags")?,
+            tags: act_list_text(act, "tags")?,
         }),
         63 => Ok(Request::CancelAccountSummary {
             req_id: act_i32(act, "reqId")?,
@@ -2588,7 +2616,15 @@ pub fn project_request_node(payload: &[u8]) -> Result<Node, Refusal> {
         match (canonical_id, field) {
             (62 | 63, 1) => push_num(&mut members, b"reqId", pb_as_i32(value, "reqId")?),
             (62, 2) => push_text(&mut members, b"group", pb_as_str(value, "group")?),
-            (62, 3) => push_text(&mut members, b"tags", pb_as_str(value, "tags")?),
+            // IBKR states the tags as "a comma separated list with the desired tags": the tree holds
+            // that list, each tag a text, and the act's tags are joined back with the comma.
+            (62, 3) => {
+                let items = pb_as_str(value, "tags")?
+                    .split(',')
+                    .map(|tag| node_text(tag.as_bytes()))
+                    .collect();
+                members.push(member(b"tags", Node::Array { items }));
+            }
             (61..=64, other) => {
                 return Err(Refusal::BadFraming {
                     part: "tws_request_field",
@@ -3106,7 +3142,16 @@ mod sent_tests {
                 vec![
                     member(b"reqId", node_num(9001u32)),
                     member(b"group", node_text(b"All")),
-                    member(b"tags", node_text(b"NetLiquidation,TotalCashValue")),
+                    member(
+                        b"tags",
+                        Node::Array {
+                            items: vec![
+                                node_text(b"NetLiquidation"),
+                                node_text(b"TotalCashValue"),
+                                node_text(b"$LEDGER:ALL"),
+                            ],
+                        },
+                    ),
                 ],
             ),
             act(63, vec![member(b"reqId", node_num(9001u32))]),

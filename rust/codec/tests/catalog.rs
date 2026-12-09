@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use codec::rows_description::LoadedCatalog;
+use codec::rows_description::{Asked, LoadedCatalog};
 use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading, Stamp, Writer};
 use exact::history::{KeeperEntry, Written};
 use exact::num::{Mag, PosMag, Sign, Q};
@@ -914,6 +914,56 @@ fn pmus_s_account_ties_to_its_own_balance() {
             .sub(&Q::from_u64(10))
             .is_zero(),
         "without its advance the balance is 10 above the postings"
+    );
+}
+
+/// Each list of table values in a message the desk sends states how its elements are asked, so
+/// the desk knows how many requests an act makes and against which limit. Kalshi's channels are
+/// asked apart, each a subscription of its own with its own sid; IBKR's account summary tags
+/// together, one comma separated list in one request, against a limit of two active summaries;
+/// and every list in an HTTP query together, as part of one request's target. No other list of
+/// table values is sent.
+#[test]
+fn every_list_the_desk_sends_states_how_its_elements_are_asked() {
+    let catalog = full_catalog();
+    for (row, place, asked) in [
+        (
+            "kalshi.ws_v2.command.subscribe",
+            "params.channels",
+            Asked::Apart,
+        ),
+        (
+            "ibkr.tws_proto.req_account_summary",
+            "tags",
+            Asked::Together,
+        ),
+        (
+            "pmus_portfolio_openapi.PortfolioService_GetActivities.request",
+            "query.types",
+            Asked::Together,
+        ),
+        (
+            "pmus_markets_openapi.MarketService_GetMarkets.request",
+            "query.sportsMarketTypes",
+            Asked::Together,
+        ),
+        (
+            "coinbase_rest_list_fills.RetailBrokerageApi_GetFills.request",
+            "query.order_types",
+            Asked::Together,
+        ),
+        (
+            "coinbase_rest_list_fills.RetailBrokerageApi_GetFills.request",
+            "query.product_types",
+            Asked::Together,
+        ),
+    ] {
+        assert_eq!(catalog.asked(row, place), Some(asked), "{row} {place}");
+    }
+    let stated: usize = catalog.rows.iter().map(|row| row.asked.len()).sum();
+    assert_eq!(
+        stated, 6,
+        "every list of table values the desk sends, and no other"
     );
 }
 

@@ -2403,6 +2403,79 @@ def load_meaning(meaning_dir: pathlib.Path) -> dict[str, dict[str, Any]]:
     return meaning
 
 
+def table_list_places(shape: dict[str, Any], path: str = "") -> list[str]:
+    """The dotted place of every list in a message's shape whose elements are table values (a
+    token read by keyOf): the lists a desk's act could fill with one or several of them."""
+    places: list[str] = []
+    kind = shape.get("kind")
+    if kind == "object":
+        for member in shape.get("members", []):
+            key = member["key"]
+            places += table_list_places(member.get("shape", {}), f"{path}.{key}" if path else key)
+    elif kind == "tuple":
+        for index, part in enumerate(shape.get("parts", [])):
+            places += table_list_places(part, f"{path}.{index}")
+    elif kind == "list":
+        element = shape.get("element", {}).get("shape", {})
+        if element.get("kind") == "token" and element.get("read", {}).get("kind") == "keyOf":
+            places.append(path)
+        places += table_list_places(element, f"{path}.*")
+    return places
+
+
+def stated_asking(
+    sources_cfg: dict[str, Any],
+    manifest: dict[str, Any],
+    requests: dict[str, Any],
+    row_objs: dict[str, dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """How the elements of each list of table values in each row the desk sends are asked, as the
+    sources state it: `apart` (each a request or subscription of its own at the venue) or
+    `together` (the whole list one request), each citing its passages. A list in an HTTP query
+    is asked together, by the query's being part of one request's target. Any other such list
+    with no statement is refused by name, as is a statement for no such list."""
+    stated = sources_cfg.get("asked", {})
+    unknown = sorted(set(stated) - set(requests))
+    if unknown:
+        raise ValueError(f"how a list is asked is stated for no row the desk sends: {', '.join(unknown)}")
+    in_query = sources_cfg["queryListsAsked"]
+    query_by = [resolve_citation_spec(manifest, spec) for spec in in_query["by"]]
+    asked_rows: dict[str, list[dict[str, Any]]] = {}
+    for rid in sorted(requests):
+        places = table_list_places(row_objs[rid]["group"]["shape"])
+        entries = {entry["place"]: entry for entry in stated.get(rid, [])}
+        stray = sorted(set(entries) - set(places))
+        if stray:
+            raise ValueError(f"{rid}: how a list is asked is stated at {stray}, which hold no list of table values")
+        asked: list[dict[str, Any]] = []
+        for place in places:
+            entry = entries.get(place)
+            if entry is not None:
+                unread = sorted(set(entry) - {"place", "elements", "why", "by"})
+                if unread:
+                    raise ValueError(f"{rid}: {place}: members no reader reads: {unread}")
+                if entry["elements"] not in ("apart", "together"):
+                    raise ValueError(f"{rid}: {place}: elements are asked apart or together, not {entry['elements']!r}")
+                if not entry.get("by"):
+                    raise ValueError(f"{rid}: {place}: how its elements are asked cites no passage")
+                asked.append(
+                    {
+                        "place": place,
+                        "elements": entry["elements"],
+                        "by": [resolve_citation_spec(manifest, spec) for spec in entry["by"]],
+                    }
+                )
+            elif place.split(".")[0] == "query":
+                asked.append({"place": place, "elements": "together", "by": copy.deepcopy(query_by)})
+            else:
+                raise ValueError(
+                    f"{rid}: the list at {place} holds table values and states no way its elements are asked (apart or together)"
+                )
+        if asked:
+            asked_rows[rid] = asked
+    return asked_rows
+
+
 def compile_catalog(
     mode: str,
     sources_path: pathlib.Path,
@@ -2570,6 +2643,8 @@ def compile_catalog(
         print(line, file=sys.stderr)
     for rid, request in requests.items():
         row_objs[rid]["request"] = request
+    for rid, asked in stated_asking(sources_cfg, manifest, requests, row_objs).items():
+        row_objs[rid]["asked"] = asked
 
     return {
         "schema": "semarb.establishes.v6",
