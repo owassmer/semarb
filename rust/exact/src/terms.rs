@@ -679,7 +679,17 @@ fn fill_pay_fault(
     let twice = fill_pay_before(fill_pay, at, &term.protocol, &term.role);
     let within = reads_within(&term.amount, 2);
     let cited = !term.passages.is_empty();
-    let rule = if !stated {
+    match fill_pay_rule(stated, twice, within, cited) {
+        Some(rule) => Some(Fault::FillPay { at, rule }),
+        None => None,
+    }
+}
+
+/// The rule a charge on fills breaks, from what holds of it: whether its protocol is stated,
+/// whether a charge of the same protocol and role came before it, whether its amount reads within
+/// the fill's numbers, and whether it cites a passage.
+fn fill_pay_rule(stated: bool, twice: bool, within: bool, cited: bool) -> Option<Rule> {
+    if !stated {
         Some(Rule::NoSuchProtocol)
     } else if twice {
         Some(Rule::SaidTwice)
@@ -689,10 +699,56 @@ fn fill_pay_fault(
         None
     } else {
         Some(Rule::Uncited)
-    };
-    match rule {
-        Some(rule) => Some(Fault::FillPay { at, rule }),
-        None => None,
+    }
+}
+
+/// Whether a charge on fills is of this protocol and role.
+fn is_fill_pay_of(term: &FillPayWritten, protocol: &Protocol, role: &Role) -> bool {
+    let of_protocol = names(
+        &term.protocol,
+        protocol.id().registry(),
+        protocol.id().code(),
+    );
+    let of_role = names(&term.role, role.id().registry(), role.id().code());
+    both(of_protocol, of_role)
+}
+
+/// What a charge on fills charges a fill of this quantity at this price.
+fn fill_pay_amount(term: &FillPayWritten, qty: &Q, price: &Q) -> Q {
+    let values: Vec<Q> = alloc::vec![qty.clone(), price.clone()];
+    term.amount.eval(&Read { values })
+}
+
+/// The charge on a fill of this term, where the term is of the fill's protocol and role, or the
+/// charge found so far.
+fn charged_if(
+    term: &FillPayWritten,
+    protocol: &Protocol,
+    role: &Role,
+    qty: &Q,
+    price: &Q,
+    so_far: Opt<Q>,
+) -> Opt<Q> {
+    if is_fill_pay_of(term, protocol, role) {
+        Opt::Some {
+            value: fill_pay_amount(term, qty, price),
+        }
+    } else {
+        so_far
+    }
+}
+
+/// The charge found; or nothing, where none is and a schedule covers the protocol; or no charge.
+fn charge_or_nothing(charged: Opt<Q>, is_covered: bool) -> Opt<Q> {
+    match charged {
+        Opt::Some { value } => Opt::Some { value },
+        Opt::None => {
+            if is_covered {
+                Opt::Some { value: Q::zero() }
+            } else {
+                Opt::None
+            }
+        }
     }
 }
 
@@ -954,31 +1010,11 @@ impl Terms {
         let mut charged: Opt<Q> = Opt::None;
         let mut i: usize = 0;
         while i < self.fill_pay.len() {
-            let term = &self.fill_pay[i];
-            let of_protocol = names(
-                &term.protocol,
-                protocol.id().registry(),
-                protocol.id().code(),
-            );
-            let of_role = names(&term.role, role.id().registry(), role.id().code());
-            if both(of_protocol, of_role) {
-                let values: Vec<Q> = alloc::vec![qty.clone(), price.clone()];
-                charged = Opt::Some {
-                    value: term.amount.eval(&Read { values }),
-                };
-            }
+            charged = charged_if(&self.fill_pay[i], protocol, role, qty, price, charged);
             i += 1;
         }
-        match charged {
-            Opt::Some { value } => Opt::Some { value },
-            Opt::None => {
-                if covered(&self.schedules, protocol) {
-                    Opt::Some { value: Q::zero() }
-                } else {
-                    Opt::None
-                }
-            }
-        }
+        let is_covered = covered(&self.schedules, protocol);
+        charge_or_nothing(charged, is_covered)
     }
 
     /// What a step of a protocol asks of its origin, where the terms state the step.
