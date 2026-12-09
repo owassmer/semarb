@@ -2318,6 +2318,53 @@ def licensed_outputs(
     return licensed
 
 
+# The members of a product's payout terms, as law::payout reads them.
+PAYOUT_MEMBERS = {"params", "constants", "unit", "settles", "forms", "owed", "by"}
+
+
+def cited_payout(manifest: dict[str, dict[str, Any]], node: Any, where: str) -> Any:
+    """A payout record with every `by` in it resolved into the catalog's one citation form. A `by`
+    that cites nothing is refused, by its place, and so is a citation of a document not archived."""
+    if isinstance(node, dict):
+        out = {}
+        for key, value in node.items():
+            if key == "by":
+                if not isinstance(value, list) or not value:
+                    raise ValueError(f"{where}: a `by` that cites nothing")
+                for spec in value:
+                    if spec.get("doc_key") not in manifest:
+                        raise ValueError(f"{where}: cites {spec.get('doc_key')!r}, which is not archived")
+                out[key] = [resolve_citation_spec(manifest, spec) for spec in value]
+            else:
+                out[key] = cited_payout(manifest, value, f"{where}.{key}")
+        return out
+    if isinstance(node, list):
+        return [cited_payout(manifest, item, f"{where}[{at}]") for at, item in enumerate(node)]
+    return node
+
+
+def load_payouts(payouts_dir: pathlib.Path, manifest: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Each product's payout terms, from its own file in `payouts_dir`: `<registry>.<code>.json`,
+    the product named by its registry (which holds no `.`) and its code. Anything else there, a
+    member law::payout does not read, a record that cites nothing, and a citation of a document not
+    archived are refused, so nothing meant for a product is passed over unread."""
+    records = []
+    for path in sorted(payouts_dir.iterdir()):
+        if not path.is_file() or path.suffix != ".json":
+            raise ValueError(f"{path}: the payouts directory holds only <registry>.<code>.json files")
+        registry, dot, code = path.stem.partition(".")
+        if not dot or not registry or not code:
+            raise ValueError(f"{path}: a payout file is named <registry>.<code>.json")
+        held = json.loads(path.read_text(encoding="utf-8"))
+        unread = sorted(set(held) - PAYOUT_MEMBERS)
+        if unread:
+            raise ValueError(f"{path}: {unread} are no members of a product's payout terms")
+        if not held.get("by"):
+            raise ValueError(f"{path}: its payout terms cite nothing")
+        records.append({"product": {"registry": registry, "code": code}, **cited_payout(manifest, held, path.name)})
+    return records
+
+
 def load_meaning(meaning_dir: pathlib.Path) -> dict[str, dict[str, Any]]:
     """Each row's meaning, from its own file in `meaning_dir`: `<rowId>.json`, holding the row's
     `fields`, `instants` and `outputs`. Anything else there is refused, so nothing meant for a row
@@ -2350,6 +2397,9 @@ def compile_catalog(
     meaning_by_row: dict[str, dict[str, Any]] = {}
     if mode == "full" and meaning_dir is not None and meaning_dir.exists():
         meaning_by_row = load_meaning(meaning_dir)
+    # Each product's payout terms: meaning, like the rows', so in full mode only.
+    payouts_dir = sources_path.parent / "payouts"
+    payouts = load_payouts(payouts_dir, manifest) if mode == "full" and payouts_dir.exists() else []
 
     store = SchemaStore(manifest, wire_schemas)
     http_channels, http_rows = derived_http_sent(sources_cfg, store)
@@ -2519,6 +2569,7 @@ def compile_catalog(
             for writer in sources_cfg.get("writers", [])
         ],
         "terms": terms,
+        "payouts": payouts,
     }
 
 
