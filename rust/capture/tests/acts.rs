@@ -128,6 +128,7 @@ fn carrying(peer: String, io_timeout: Duration) -> Carrying {
         trust: TrustStore::webpki_mozilla(),
         connect_timeout: Duration::from_secs(5),
         io_timeout,
+        tws: None,
     }
 }
 

@@ -40,7 +40,7 @@
 pub mod acts;
 pub mod endpoints;
 
-pub use acts::{Carrying, ChannelEndpoints, Endpoint, Stop};
+pub use acts::{Carrying, ChannelEndpoints, Endpoint, Stop, TwsStart};
 
 use std::collections::VecDeque;
 use std::fmt;

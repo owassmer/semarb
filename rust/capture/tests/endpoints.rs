@@ -56,3 +56,21 @@ fn a_channel_goes_where_the_catalog_serves_it_and_among_several_where_the_run_na
         Err(NotServed { channel, host }) if channel == KALSHI_SOCKET && host == "demo-api.kalshi.co"
     ));
 }
+
+/// IBKR's gateway is served at four sockets on one host, so a run names its socket by host and
+/// port: the gateway's session goes to the one named; a socket the catalog does not state is
+/// refused, and so is the host alone, which names all four and so no one of them.
+#[test]
+fn a_gateway_s_socket_is_named_by_its_host_and_port() {
+    let channels = channels();
+    let named = |server: &str| BTreeMap::from([("ibkr/tws-api".to_owned(), server.to_owned())]);
+    let endpoint = served(&channels, &named("127.0.0.1:4001")).unwrap();
+    assert_eq!(
+        endpoint("ibkr", "ibkr/tws-api"),
+        Some(Endpoint::Tws {
+            connect: "127.0.0.1:4001".to_owned(),
+        })
+    );
+    assert!(served(&channels, &named("127.0.0.1:4003")).is_err());
+    assert!(served(&channels, &named("127.0.0.1")).is_err());
+}

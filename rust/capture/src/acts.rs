@@ -54,7 +54,7 @@ use wire::poll::{WakeHandle, WakeablePoll};
 use wire::ring::Ring;
 use wire::tls::{Peer, TrustStore};
 use wire::ws::{self, Upgrade};
-use wire::{http1, ntp, Opening};
+use wire::{http1, ntp, tws, Opening};
 
 use crate::{Custodian, Stopped};
 
@@ -77,6 +77,8 @@ pub enum Endpoint {
     },
     /// An NTP exchange over UDP (RFC 5905): the address of the time server.
     Ntp { connect: String },
+    /// A TWS API session with IBKR's gateway: the address of its socket.
+    Tws { connect: String },
 }
 
 impl Endpoint {
@@ -85,8 +87,51 @@ impl Endpoint {
         match self {
             Endpoint::Http { connect, .. }
             | Endpoint::Ws { connect, .. }
-            | Endpoint::Ntp { connect } => connect,
+            | Endpoint::Ntp { connect }
+            | Endpoint::Tws { connect } => connect,
         }
+    }
+}
+
+/// How a run opens a TWS API session: the range of the API's versions it offers, the least server
+/// version the gateway's reply must state for the session's requests to be read as they are
+/// written, and the client's identifier its start names. Codec writes the session's units at
+/// server version 228, the version its fixtures were read at (the gateway's replies of 7 December),
+/// so a run offers `v228..228` and refuses a reply under 228.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TwsStart {
+    pub versions: String,
+    pub minimum: u32,
+    pub client_id: i32,
+}
+
+impl TwsStart {
+    /// The API's start, made from the gateway's reply (its server version, then the connection's
+    /// time, each NUL-terminated): codec's start of the API at server version 228, naming the
+    /// client and no optional capabilities, refused where the reply's server version is under the
+    /// minimum.
+    fn start_api(&self, reply: &[u8]) -> Result<Vec<u8>, String> {
+        let field = reply
+            .split(|byte| *byte == 0)
+            .next()
+            .ok_or_else(|| "the gateway's reply states no server version".to_owned())?;
+        let version: u32 = std::str::from_utf8(field)
+            .map_err(|_| "the gateway's server version is not text".to_owned())?
+            .parse()
+            .map_err(|_| "the gateway's server version is not a number".to_owned())?;
+        if version < self.minimum {
+            return Err(format!(
+                "the gateway's server version {version} is under {}, so it would not read the \
+                 session's requests as they are written",
+                self.minimum
+            ));
+        }
+        codec::ibkr_tws::Request::StartApi {
+            client_id: self.client_id,
+            optional_capabilities: String::new(),
+        }
+        .to_v228_payload()
+        .map_err(|refusal| format!("the API's start does not encode: {refusal:?}"))
     }
 }
 
@@ -110,6 +155,8 @@ pub struct Carrying {
     pub connect_timeout: Duration,
     /// How long a read or a write on a connection may wait.
     pub io_timeout: Duration,
+    /// How the run opens a TWS API session, where it opens one.
+    pub tws: Option<TwsStart>,
 }
 
 /// A way for another thread (a signal's handler, the watch, a test) to stop a run that carries its
@@ -240,6 +287,7 @@ struct Owners {
     io_timeout: Duration,
     /// The run has begun to stop: every right an owner still holds is withheld, unsent.
     stopping: Arc<AtomicBool>,
+    tws: Option<TwsStart>,
 }
 
 impl Owners {
@@ -285,7 +333,7 @@ fn owner(
 ) -> io::Result<Owner> {
     let (rights, given) = mpsc::channel();
     let (poll, wake) = match endpoint {
-        Endpoint::Ws { .. } => {
+        Endpoint::Ws { .. } | Endpoint::Tws { .. } => {
             let (poll, wake) = WakeablePoll::new()?;
             (Some(poll), Some(wake))
         }
@@ -339,8 +387,11 @@ fn owner(
                     };
                     socket.own(&owners, &given, &poll);
                 }
-                (Endpoint::Ws { .. }, None) => {
-                    unreachable!("a WebSocket's owner is given its poll")
+                (Endpoint::Tws { connect }, Some(poll)) => {
+                    session(&owners, &opening, connect, &given, &poll);
+                }
+                (Endpoint::Ws { .. } | Endpoint::Tws { .. }, None) => {
+                    unreachable!("an owner that waits on its socket is given its poll")
                 }
             }
         })?;
@@ -450,6 +501,99 @@ impl Socket<'_> {
         let sent = made.send(right);
         stated(&owners.receipt, use_of(sent, stream));
     }
+}
+
+/// The owner of a TWS API session with IBKR's gateway: it opens the session when a right comes and
+/// none is open, sends each request and states its use, and between rights reads every unit the
+/// session receives, waiting on its socket and on the fold's wake at once. A session lost is
+/// opened again for the next right; at the stop its stream ends.
+fn session(
+    owners: &Owners,
+    opening: &Opening<'_>,
+    connect: &str,
+    given: &Receiver<Right>,
+    poll: &WakeablePoll,
+) {
+    let mut connection: Option<tws::Connection> = None;
+    'run: loop {
+        loop {
+            match given.try_recv() {
+                Ok(right) => spend_on_session(owners, opening, connect, right, &mut connection),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break 'run,
+            }
+        }
+        let Some(made) = connection.as_mut() else {
+            match given.recv() {
+                Ok(right) => spend_on_session(owners, opening, connect, right, &mut connection),
+                Err(_) => break 'run,
+            }
+            continue;
+        };
+        let lost = match made.wait(poll, None) {
+            // The transport puts what arrives on the tape; a fault has ended the stream.
+            Ok(ready) if ready.socket_readable || ready.socket_hangup_or_err => {
+                made.recv().is_err()
+            }
+            Ok(_) => false,
+            Err(_) => true,
+        };
+        if lost {
+            if let Some(made) = connection.take() {
+                match made.end() {
+                    Ok(()) | Err(_) => {}
+                }
+            }
+        }
+    }
+    if let Some(made) = connection {
+        match made.end() {
+            Ok(()) | Err(_) => {}
+        }
+    }
+}
+
+/// Spend a right on the session, opening it first where none is open, and state its use.
+fn spend_on_session(
+    owners: &Owners,
+    opening: &Opening<'_>,
+    connect: &str,
+    right: Right,
+    connection: &mut Option<tws::Connection>,
+) {
+    if owners.stopping() {
+        owners.withhold(right, STOPPING.to_owned());
+        return;
+    }
+    if connection.is_none() {
+        let Some(start) = &owners.tws else {
+            owners.withhold(right, "the run states no TWS start".to_owned());
+            return;
+        };
+        let begun = tws::Connection::connect(
+            &owners.receipt,
+            opening,
+            connect,
+            owners.connect_timeout,
+            tws::Start {
+                versions: &start.versions,
+                start_api: |reply: &[u8]| start.start_api(reply),
+            },
+        );
+        match begun {
+            Ok(made) => *connection = Some(made),
+            Err(error) => {
+                owners.withhold(right, format!("the session did not open: {error}"));
+                return;
+            }
+        }
+    }
+    let Some(made) = connection.as_mut() else {
+        unreachable!("a session was opened above");
+    };
+    let stream = made.stream();
+    let sent = made.send(right);
+    stated(&owners.receipt, use_of(sent, stream));
 }
 
 /// The owner of an HTTP/1.1 connection: it connects when a right comes and none is open that can
@@ -645,6 +789,7 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
         trust,
         connect_timeout,
         io_timeout,
+        tws,
     } = carrying;
     // Every scope the run carries, stated before any tie: each key it holds, under its origin, and
     // each origin it reads under no key.
@@ -679,6 +824,7 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
             connect_timeout,
             io_timeout,
             stopping: Arc::new(AtomicBool::new(false)),
+            tws,
         },
         open: BTreeMap::new(),
         waiting: BTreeMap::new(),

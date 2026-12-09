@@ -340,7 +340,32 @@ fn record(tape: &Path) -> ExitCode {
     }
 }
 
+/// The stack of the thread that folds the tape, whose fold walks each tree it reads by calls as
+/// deep as the tree is wide in places: a venue's page of thousands of listings overflows the main
+/// thread's eight megabytes. Reserved, not used, until a tree needs it.
+const STACK: usize = 1 << 30;
+
 fn main() -> ExitCode {
+    let folding = thread::Builder::new()
+        .name("desk".to_owned())
+        .stack_size(STACK)
+        .spawn(run);
+    match folding {
+        Ok(thread) => match thread.join() {
+            Ok(code) => code,
+            Err(_) => {
+                eprintln!("desk: the fold's thread panicked");
+                ExitCode::FAILURE
+            }
+        },
+        Err(error) => {
+            eprintln!("desk: the fold's thread did not start: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [word, tape] if word == "count" => count(Path::new(tape)),

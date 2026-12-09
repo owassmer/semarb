@@ -15,7 +15,8 @@ use codec::transport;
 
 use crate::acts::{ChannelEndpoints, Endpoint};
 
-/// A server the run names for a channel that the catalog does not state is served there.
+/// A name the run gives a channel's server that names no one server the catalog states the channel
+/// is served at: none of them, or several (a host alone, where the servers share it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotServed {
     pub channel: String,
@@ -26,7 +27,7 @@ impl fmt::Display for NotServed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "the catalog states no server {} for the channel {}",
+            "{} names no one of the servers the catalog states for the channel {}",
             self.host, self.channel
         )
     }
@@ -73,8 +74,19 @@ fn endpoint(server: &Server) -> Option<Endpoint> {
         })
     } else if server.transport == transport::ntp::TRANSPORT {
         Some(Endpoint::Ntp { connect })
+    } else if server.transport == transport::tws::TRANSPORT {
+        Some(Endpoint::Tws { connect })
     } else {
         None
+    }
+}
+
+/// Whether a server is the one a run names: by its host, or, where the name ends in a port, by its
+/// host and that port, as for a gateway's sockets on one host.
+fn is_named(server: &Server, name: &str) -> bool {
+    match name.rsplit_once(':') {
+        Some((host, port)) if port == server.port.to_string() => server.host == host,
+        Some(_) | None => server.host == name,
     }
 }
 
@@ -86,10 +98,19 @@ pub fn served(
     named: &BTreeMap<String, String>,
 ) -> Result<ChannelEndpoints, NotServed> {
     for (channel, host) in named {
-        let stated = channels.iter().any(|meta| {
-            meta.channel == *channel && meta.servers.iter().any(|server| server.host == *host)
-        });
-        if !stated {
+        // Each flow of the channel states its servers; a name must pick out one of them.
+        let one = channels
+            .iter()
+            .filter(|meta| meta.channel == *channel)
+            .all(|meta| {
+                meta.servers
+                    .iter()
+                    .filter(|server| is_named(server, host))
+                    .count()
+                    == 1
+            });
+        let stated = channels.iter().any(|meta| meta.channel == *channel);
+        if !(stated && one) {
             return Err(NotServed {
                 channel: channel.clone(),
                 host: host.clone(),
@@ -104,7 +125,7 @@ pub fn served(
         let server = match (meta.servers.as_slice(), named.get(&meta.channel)) {
             ([], _) | ([_, _, ..], None) => continue,
             ([only], _) => only,
-            (several, Some(host)) => match several.iter().find(|server| server.host == *host) {
+            (several, Some(host)) => match several.iter().find(|server| is_named(server, host)) {
                 Some(server) => server,
                 None => continue,
             },

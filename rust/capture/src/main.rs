@@ -11,7 +11,11 @@
 //!   issued it under, in the environment variable ID_VAR, and the key in KEY_VAR, a PEM document or
 //!   an Ed25519 key as the base64 of its seed (or of its seed and its public key). A key crosses
 //!   only to the socket; the program prints, and the tape holds, its public identifier.
-//! - `--server CHANNEL=HOST`: the server a channel the catalog serves at several is connected to.
+//! - `--server CHANNEL=HOST[:PORT]`: the server a channel the catalog serves at several is
+//!   connected to, by its host, or by its host and port where its servers share a host.
+//! - `--tws VERSIONS,MINIMUM,CLIENT_ID`: how the run opens a TWS API session with IBKR's gateway:
+//!   the API versions it offers (`v100..N +PACEAPI`), the least server version the gateway's reply
+//!   must state, and the client identifier its start names.
 //! - `--stop-file PATH`: the run stops, in order, once PATH exists.
 //! - `--floor BYTES`: the run stops, in order, once the free space of the tape's volume is under
 //!   BYTES, so it ends at a stop and never at a failed write (one gigabyte where none is given).
@@ -29,7 +33,7 @@ use std::thread;
 use std::time::Duration;
 
 use capture::endpoints::served;
-use capture::{Carrying, Custodian, Stop};
+use capture::{Carrying, Custodian, Stop, TwsStart};
 use codec::rows_description::LoadedCatalog;
 use tape::receipt::{Clock, Settings};
 use tape::record::Cut;
@@ -55,6 +59,7 @@ struct Arguments {
     servers: BTreeMap<String, String>,
     stop_file: Option<PathBuf>,
     floor: u64,
+    tws: Option<TwsStart>,
 }
 
 fn arguments() -> Result<Arguments, String> {
@@ -70,6 +75,7 @@ fn arguments() -> Result<Arguments, String> {
         servers: BTreeMap::new(),
         stop_file: None,
         floor: FLOOR,
+        tws: None,
     };
     while let Some(flag) = given.next() {
         let value = given
@@ -88,7 +94,8 @@ fn arguments() -> Result<Arguments, String> {
                 arguments.keys.push(named);
             }
             "--server" => {
-                let Some((channel, host)) = value.split_once('=') else {
+                // A channel's name may hold `=` (a query of its own); a host never does.
+                let Some((channel, host)) = value.rsplit_once('=') else {
                     return Err(format!("--server {value} is not CHANNEL=HOST"));
                 };
                 arguments
@@ -96,6 +103,21 @@ fn arguments() -> Result<Arguments, String> {
                     .insert(channel.to_owned(), host.to_owned());
             }
             "--stop-file" => arguments.stop_file = Some(PathBuf::from(value)),
+            "--tws" => {
+                let parts: Vec<&str> = value.split(',').collect();
+                let [versions, minimum, client_id] = parts.as_slice() else {
+                    return Err(format!("--tws {value} is not VERSIONS,MINIMUM,CLIENT_ID"));
+                };
+                arguments.tws = Some(TwsStart {
+                    versions: (*versions).to_owned(),
+                    minimum: minimum
+                        .parse()
+                        .map_err(|_| format!("--tws: the minimum {minimum} is not a number"))?,
+                    client_id: client_id
+                        .parse()
+                        .map_err(|_| format!("--tws: the client id {client_id} is not a number"))?,
+                });
+            }
             "--floor" => {
                 arguments.floor = value
                     .parse()
@@ -246,14 +268,31 @@ fn carry() -> Result<Cut, String> {
         trust: TrustStore::webpki_mozilla(),
         connect_timeout: Duration::from_secs(10),
         io_timeout: Duration::from_secs(15),
+        tws: arguments.tws,
     };
     let carried = custodian.carry(carrying).map_err(|error| error.to_string());
     drop(watch);
     carried
 }
 
+/// The stack of the thread that runs the run, whose fold walks each tree it reads by calls as deep
+/// as the tree is wide in places: a venue's page of thousands of listings overflowed the main
+/// thread's eight megabytes in the second run. Reserved, not used, until a tree needs it.
+const STACK: usize = 1 << 30;
+
 fn main() -> ExitCode {
-    match carry() {
+    let run = thread::Builder::new()
+        .name("custodian".to_owned())
+        .stack_size(STACK)
+        .spawn(carry);
+    let carried = match run {
+        Ok(thread) => match thread.join() {
+            Ok(carried) => carried,
+            Err(_) => Err("the run's thread panicked".to_owned()),
+        },
+        Err(error) => Err(format!("the run's thread did not start: {error}")),
+    };
+    match carried {
         Ok(cut) => {
             println!("the run stopped at record {}", cut.next.0);
             ExitCode::SUCCESS
