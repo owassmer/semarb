@@ -30,7 +30,10 @@ use exact::description::{
     TextSlot, Token, Told, ToldByKey, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot,
     Written,
 };
-use exact::evidence::{establishes, in_force, Arrived, Channel, Descriptions, Establishes, Flow};
+use exact::evidence::{
+    establishes, in_force, Arrived, Channel, Descriptions, Establishes, Flow, ListEnds, PagedRow,
+    Pages,
+};
 use exact::history::{BookExtent, FixBasis, Side};
 use exact::instant::{Offset, Precision};
 use exact::num::{Mag, PosMag, PosQ, Q};
@@ -406,6 +409,54 @@ impl LoadedCatalog {
             return Err(DescriptionError::new(
                 "$",
                 "exact::evidence::in_force rejected catalog (row compilation, duplicate flow/token/key, or telling-shape coherence failed)",
+            ));
+        };
+        // Each reply row of a list a request pages by a cursor, with where its exchange holds the
+        // cursor its request asked (under the exchange's `request`, at the request's own place)
+        // and the cursor it returns.
+        let mut paged: Vec<PagedRow> = Vec::new();
+        for row in &rows {
+            for takes in &row.takes {
+                let TakesFrom::Cursor {
+                    row: reply,
+                    path,
+                    ends,
+                } = &takes.from;
+                let Some(at) = row_index_by_id.get(reply) else {
+                    return Err(DescriptionError::new(
+                        format!("$.rows[{}].takes", row.row_id),
+                        format!("its cursor is taken from {reply}, which is no row"),
+                    ));
+                };
+                let texts = |keys: &[String]| -> Vec<Text> {
+                    keys.iter()
+                        .map(|key| Text::from_bytes(key.as_bytes()))
+                        .collect()
+                };
+                let mut asked = vec![Text::from_bytes(b"request")];
+                asked.extend(texts(&takes.path));
+                paged.push(PagedRow {
+                    row: *at,
+                    pages: Pages {
+                        asked,
+                        returned: texts(path),
+                        ends: match ends {
+                            Ends::Empty => ListEnds::Empty,
+                            Ends::Absent => ListEnds::Absent,
+                            Ends::EmptyOrAbsent => ListEnds::EmptyOrAbsent,
+                            Ends::Flag { path, is } => ListEnds::Flag {
+                                path: texts(path),
+                                is: *is,
+                            },
+                        },
+                    },
+                });
+            }
+        }
+        let Some(in_force_desc) = in_force_desc.with_pages(paged) else {
+            return Err(DescriptionError::new(
+                "$",
+                "a reply row's list is paged by two requests' cursors",
             ));
         };
 

@@ -85,10 +85,56 @@ pub struct Channel {
     pub telling: Telling,
 }
 
-/// The descriptions in force: rows, and the channels whose tellings lead to them.
+/// The descriptions in force: rows, the channels whose tellings lead to them, and how the lists
+/// some reply rows belong to are paged.
 pub struct Descriptions {
     rows: Vec<Row>,
     channels: Vec<Channel>,
+    pages: Vec<PagedRow>,
+}
+
+/// How the list a reply row belongs to is paged, as the catalog states it for the request that
+/// asks it (`takes`): where in the reply's exchange the cursor its request asked sits, where the
+/// cursor it returns sits, and how the list states its end. Each place is a path of members'
+/// keys from the exchange's root.
+pub struct Pages {
+    pub asked: Vec<Text>,
+    pub returned: Vec<Text>,
+    pub ends: ListEnds,
+}
+
+/// How a list paged by a cursor states its end.
+pub enum ListEnds {
+    /// The returned cursor is empty.
+    Empty,
+    /// The reply returns no cursor.
+    Absent,
+    /// The returned cursor is empty, or the reply returns none.
+    EmptyOrAbsent,
+    /// A flag of the reply, at a path of members' keys, holds `is`.
+    Flag { path: Vec<Text>, is: bool },
+}
+
+/// The paging of one reply row: the row, by its place among the descriptions, and its pages.
+pub struct PagedRow {
+    pub row: usize,
+    pub pages: Pages,
+}
+
+/// One page of a paged list, as its reply states it: the reply row, by its place among the
+/// descriptions; the selection its request asked, which is the members of the object that holds
+/// its cursor with the cursor left out, ordered by key and each key's values kept in their order,
+/// so one selection asked in two orders is one; the cursor its request asked, where it asked one;
+/// the cursor its reply returned, where it returned one; whether the list ended at it, as the list
+/// states its end; and the record that states it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Page {
+    pub row: usize,
+    pub selection: Node,
+    pub asked: Opt<Text>,
+    pub returned: Opt<Text>,
+    pub ended: bool,
+    pub at: Mag,
 }
 
 /// What a codec made of a frame: its tree, or that the frame is not of the codec's grammar.
@@ -972,7 +1018,11 @@ pub fn in_force(channels: Vec<Channel>, descriptions: Vec<Description>) -> Optio
         None => None,
         Some(rows) => {
             if channels_are_sound(&channels, &rows) {
-                Some(Descriptions { rows, channels })
+                Some(Descriptions {
+                    rows,
+                    channels,
+                    pages: Vec::new(),
+                })
             } else {
                 None
             }
@@ -1089,6 +1139,243 @@ impl Descriptions {
             Found::NotYet => false,
         }
     }
+
+    /// These descriptions with the paging of their reply rows: none where a row named is not
+    /// among them, or is named twice.
+    pub fn with_pages(self, paged: Vec<PagedRow>) -> Option<Descriptions> {
+        let Descriptions {
+            rows,
+            channels,
+            pages,
+        } = self;
+        let mut all = pages;
+        for each in paged {
+            if each.row >= rows.len() || is_paged(&all, each.row, 0) {
+                return None;
+            }
+            all.push(each);
+        }
+        Some(Descriptions {
+            rows,
+            channels,
+            pages: all,
+        })
+    }
+
+    /// The page a frame states, where it is a frame of a reply row whose list is paged, its
+    /// cursors are each absent or text, and the object holding its asked cursor is an object.
+    /// The view asks it only of a frame read as described.
+    pub fn page_of(&self, arrived: &Arrived) -> Option<Page> {
+        match channel_of(&self.channels, &arrived.flow) {
+            Found::NotYet => None,
+            Found::At { place } => match &arrived.frame {
+                Projected::NotOfItsGrammar => None,
+                Projected::Tree { root } => match kind_of(&self.channels[place].telling, root) {
+                    Kinded::Not { place: _ } => None,
+                    Kinded::Row { row } => match paging_of(&self.pages, row, 0) {
+                        None => None,
+                        Some(paged) => page_at(row, &paged.pages, root, arrived.position()),
+                    },
+                },
+            },
+        }
+    }
+}
+
+/// The page a reply of a paged row states, where the object holding its asked cursor is an
+/// object and its cursors are each absent or text.
+fn page_at(row: usize, pages: &Pages, root: &Node, at: &Mag) -> Option<Page> {
+    match pages.asked.split_last() {
+        None => None,
+        Some((last, holder)) => match at_path(root, holder, 0) {
+            Some(Node::Object { members }) => match cursor_of(at_path(root, &pages.asked, 0)) {
+                None => None,
+                Some(asked) => match cursor_of(at_path(root, &pages.returned, 0)) {
+                    None => None,
+                    Some(returned) => {
+                        let ended = list_ended(&pages.ends, &returned, root);
+                        Some(Page {
+                            row,
+                            selection: Node::Object {
+                                members: sorted_without(members, last),
+                            },
+                            asked,
+                            returned,
+                            ended,
+                            at: at.clone(),
+                        })
+                    }
+                },
+            },
+            Some(
+                Node::Array { items: _ }
+                | Node::Text { bytes: _ }
+                | Node::Number { bytes: _ }
+                | Node::Flag { value: _ }
+                | Node::Null,
+            )
+            | None => None,
+        },
+    }
+}
+
+/// Whether a row is among those paged, from `from` on.
+fn is_paged(paged: &[PagedRow], row: usize, from: usize) -> bool {
+    if from < paged.len() {
+        either(paged[from].row == row, is_paged(paged, row, from + 1))
+    } else {
+        false
+    }
+}
+
+/// The paging of a row, from `from` on.
+fn paging_of(paged: &[PagedRow], row: usize, from: usize) -> Option<&PagedRow> {
+    if from < paged.len() {
+        if paged[from].row == row {
+            Some(&paged[from])
+        } else {
+            paging_of(paged, row, from + 1)
+        }
+    } else {
+        None
+    }
+}
+
+/// What a tree holds at a path of members' keys, from step `from` on: none where a step names
+/// no member, or a key held twice.
+fn at_path<'a>(node: &'a Node, path: &[Text], from: usize) -> Option<&'a Node> {
+    if from < path.len() {
+        match node {
+            Node::Object { members } => match held_under(members, path[from].bytes()) {
+                Held::Once { value } => at_path(value, path, from + 1),
+                Held::Never | Held::Twice => None,
+            },
+            Node::Array { items: _ }
+            | Node::Text { bytes: _ }
+            | Node::Number { bytes: _ }
+            | Node::Flag { value: _ }
+            | Node::Null => None,
+        }
+    } else {
+        Some(node)
+    }
+}
+
+/// A cursor as a frame holds it: absent where nothing is held; its text, held alone or as the one
+/// part of a request's query member; and none where what is held is no cursor.
+fn cursor_of(held: Option<&Node>) -> Option<Opt<Text>> {
+    match held {
+        None => Some(Opt::None),
+        Some(Node::Text { bytes }) => Some(Opt::Some {
+            value: bytes.clone(),
+        }),
+        Some(Node::Array { items }) => {
+            if items.len() == 1 {
+                match &items[0] {
+                    Node::Text { bytes } => Some(Opt::Some {
+                        value: bytes.clone(),
+                    }),
+                    Node::Object { members: _ }
+                    | Node::Array { items: _ }
+                    | Node::Number { bytes: _ }
+                    | Node::Flag { value: _ }
+                    | Node::Null => None,
+                }
+            } else {
+                None
+            }
+        }
+        Some(
+            Node::Object { members: _ }
+            | Node::Number { bytes: _ }
+            | Node::Flag { value: _ }
+            | Node::Null,
+        ) => None,
+    }
+}
+
+/// Whether a list ended at a reply, as the list states its end.
+fn list_ended(ends: &ListEnds, returned: &Opt<Text>, root: &Node) -> bool {
+    let empty = match returned {
+        Opt::Some { value } => value.bytes().is_empty(),
+        Opt::None => false,
+    };
+    let absent = match returned {
+        Opt::Some { value: _ } => false,
+        Opt::None => true,
+    };
+    match ends {
+        ListEnds::Empty => empty,
+        ListEnds::Absent => absent,
+        ListEnds::EmptyOrAbsent => either(empty, absent),
+        ListEnds::Flag { path, is } => match at_path(root, path, 0) {
+            Some(Node::Flag { value }) => *value == *is,
+            Some(
+                Node::Object { members: _ }
+                | Node::Array { items: _ }
+                | Node::Text { bytes: _ }
+                | Node::Number { bytes: _ }
+                | Node::Null,
+            )
+            | None => false,
+        },
+    }
+}
+
+/// Whether one key's bytes come after another's, byte by byte, a key that is a prefix of another
+/// before it.
+fn key_after(a: &[u8], b: &[u8], from: usize) -> bool {
+    if from < a.len() {
+        if from < b.len() {
+            if a[from] == b[from] {
+                key_after(a, b, from + 1)
+            } else {
+                a[from] > b[from]
+            }
+        } else {
+            true
+        }
+    } else {
+        false
+    }
+}
+
+/// Members in order of their keys, one more put after every member whose key is not after its
+/// own, so members of one key keep the order they came in.
+fn inserted(sorted: Vec<Member>, member: Member) -> Vec<Member> {
+    let mut out: Vec<Member> = Vec::new();
+    let mut placed = false;
+    for held in sorted {
+        if !placed && key_after(held.key.bytes(), member.key.bytes(), 0) {
+            out.push(Member {
+                key: member.key.clone(),
+                value: member.value.clone(),
+            });
+            placed = true;
+        }
+        out.push(held);
+    }
+    if !placed {
+        out.push(member);
+    }
+    out
+}
+
+/// An object's members but the one keyed `left_out`, in order of their keys.
+fn sorted_without(members: &[Member], left_out: &Text) -> Vec<Member> {
+    let mut sorted: Vec<Member> = Vec::new();
+    for member in members {
+        if !member.key.is(left_out.bytes()) {
+            sorted = inserted(
+                sorted,
+                Member {
+                    key: member.key.clone(),
+                    value: member.value.clone(),
+                },
+            );
+        }
+    }
+    sorted
 }
 
 // An act's frame leaves out every place that carries one of the act's coordinates. These call one

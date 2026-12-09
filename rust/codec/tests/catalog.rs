@@ -2720,3 +2720,85 @@ fn kalshi_s_fills_are_charged_by_their_series_fee_through_the_order_s_fold() {
         67
     );
 }
+
+/// A page of Kalshi's markets, as its reply states it: the selection its request asked (its query
+/// with the cursor left out, ordered by key, so the same selection asked in two orders is one),
+/// the cursor it asked and the cursor it returned, and that the list ended where the returned
+/// cursor is empty.
+#[test]
+fn a_page_states_its_selection_and_both_its_cursors() {
+    let catalog = full_catalog();
+    let channel = "external-api.kalshi.com/trade-api/v2/markets";
+    let page = |target: &str, returned: &str| {
+        let body = Node::Object {
+            members: vec![
+                Member {
+                    key: Text::from_bytes(b"markets"),
+                    value: Node::Array { items: Vec::new() },
+                },
+                Member {
+                    key: Text::from_bytes(b"cursor"),
+                    value: Node::Text {
+                        bytes: Text::from_bytes(returned.as_bytes()),
+                    },
+                },
+            ],
+        };
+        let arrived = Arrived::from_delivered(
+            Mag::from_u64(42),
+            Flow::Received {
+                origin: Text::from_bytes(b"kalshi"),
+                channel: Text::from_bytes(channel.as_bytes()),
+            },
+            Opt::Some {
+                value: Mag::from_u64(1),
+            },
+            Stamp {
+                wall_ns: Mag::from_u64(0),
+                monotonic_ns: Mag::from_u64(0),
+            },
+            a_writer(),
+            Opt::None,
+            Opt::None,
+            Projected::Tree {
+                root: exchange(target, &[], body),
+            },
+        );
+        assert!(
+            matches!(catalog.establishes(&arrived), Establishes::What { .. }),
+            "{target}: {}",
+            said(&catalog.establishes(&arrived))
+        );
+        catalog
+            .descriptions()
+            .page_of(&arrived)
+            .expect("a page of a paged list")
+    };
+    let first = page("/trade-api/v2/markets?status=open&mve_filter=exclude", "c1");
+    let last = page(
+        "/trade-api/v2/markets?mve_filter=exclude&cursor=c1&status=open",
+        "",
+    );
+    let text = |written: &str| Opt::Some {
+        value: Text::from_bytes(written.as_bytes()),
+    };
+    assert!(first.asked == Opt::None, "the first page asks no cursor");
+    assert!(first.returned == text("c1"));
+    assert!(
+        !first.ended,
+        "a list goes on past a cursor that is not empty"
+    );
+    assert!(
+        last.asked == text("c1"),
+        "the next page asks the cursor returned"
+    );
+    assert!(
+        last.ended,
+        "the list has ended where the returned cursor is empty"
+    );
+    assert!(
+        first.selection == last.selection,
+        "one selection asked in two orders is one"
+    );
+    assert!(first.row == last.row);
+}

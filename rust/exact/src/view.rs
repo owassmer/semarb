@@ -139,7 +139,7 @@ use alloc::vec::Vec;
 
 use crate::description::{Citation, Code};
 use crate::evidence::{
-    asks, establishes, Arrived, Assertion, BootClock, Descriptions, Ends, Establishes, Flow,
+    asks, establishes, Arrived, Assertion, BootClock, Descriptions, Ends, Establishes, Flow, Page,
     Projected, Reading, Sequenced, Unframed, Writer,
 };
 use crate::history::{
@@ -157,7 +157,7 @@ use crate::ordered::{first, get, put, take, take_first, Map, Taken};
 use crate::schema::Digest;
 use crate::terms::Terms;
 use crate::text::Text;
-use crate::tree::Segment;
+use crate::tree::{Node, Segment};
 
 /// A kind of log that a counterparty writes for a subject it names.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3506,6 +3506,79 @@ pub struct View {
     kept: Map<Entered>,
     sequences: Map<Sequence>,
     stated: Map<Stated>,
+    /// Every page of a paged list, as its reply read as described states it, in the order the
+    /// replies were taken: the chains a list's Coverage is derived from.
+    pages: Vec<Page>,
+}
+
+/// A list read whole: for a reply row and a selection, a chain of pages from a first that asked
+/// no cursor, each later one asking the cursor the one before returned, to a page at which the
+/// list ended as it states its end. The list is as of its first page's record, since a list is
+/// read in the order it states from where it stood then, and whole at its last page's.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Coverage {
+    pub row: usize,
+    pub selection: Node,
+    pub as_of: Mag,
+    pub at: Mag,
+}
+
+/// The pages, with one more where a record gave one.
+fn filed(pages: Vec<Page>, page: Option<Page>) -> Vec<Page> {
+    let mut out = pages;
+    if let Some(page) = page {
+        out.push(page);
+    }
+    out
+}
+
+/// The latest list read whole among these pages for a row and a selection, from `from` on: the
+/// chain in hand (its first page's record and the cursor its last page returned, where a first
+/// page has been seen), and the latest chain found whole.
+fn covered(
+    pages: &[Page],
+    row: usize,
+    selection: &Node,
+    from: usize,
+    chain: Option<(Mag, Opt<Text>)>,
+    found: Option<Coverage>,
+) -> Option<Coverage> {
+    if from < pages.len() {
+        let page = &pages[from];
+        if page.row != row || page.selection != *selection {
+            return covered(pages, row, selection, from + 1, chain, found);
+        }
+        let continued = match (&page.asked, &chain) {
+            (Opt::None, _) => Some(page.at.clone()),
+            (Opt::Some { value }, Some((first, Opt::Some { value: expected }))) => {
+                if value.is(expected.bytes()) {
+                    Some(first.clone())
+                } else {
+                    None
+                }
+            }
+            (Opt::Some { value: _ }, Some((_, Opt::None)) | None) => None,
+        };
+        match continued {
+            Some(first) => {
+                if page.ended {
+                    let whole = Coverage {
+                        row,
+                        selection: selection.clone(),
+                        as_of: first,
+                        at: page.at.clone(),
+                    };
+                    covered(pages, row, selection, from + 1, None, Some(whole))
+                } else {
+                    let next = Some((first, page.returned.clone()));
+                    covered(pages, row, selection, from + 1, next, found)
+                }
+            }
+            None => covered(pages, row, selection, from + 1, chain, found),
+        }
+    } else {
+        found
+    }
 }
 
 /// What one record gave the view.
@@ -3643,6 +3716,7 @@ fn forced(assertions: Vec<Assertion>, known: &Writers) -> Vec<Held> {
 struct OfWorld {
     kept: Map<Entered>,
     gave: Gave,
+    page: Option<Page>,
 }
 
 fn of_world(
@@ -3657,10 +3731,12 @@ fn of_world(
             OfWorld {
                 kept: with_obligations(kept, &held),
                 gave: Gave::World { held },
+                page: descriptions.page_of(arrived),
             }
         }
         Establishes::NotAsDescribed { of, place } => OfWorld {
             kept,
+            page: None,
             gave: Gave::Owed {
                 owed: Owed {
                     position: arrived.position().clone(),
@@ -3679,6 +3755,7 @@ struct Stepped {
     clocks: Vec<Seen>,
     kept: Map<Entered>,
     gave: Gave,
+    page: Option<Page>,
 }
 
 /// The view with one more record, which is after every record it has applied.
@@ -3692,11 +3769,12 @@ fn extended(before: View, arrived: Arrived) -> Extended {
         kept,
         sequences,
         stated,
+        pages,
     } = before;
     let after = arrived.position().add(&Mag::one());
     match own {
         Opt::None => {
-            let OfWorld { kept, gave } = of_world(&descriptions, &known, kept, &arrived);
+            let OfWorld { kept, gave, page } = of_world(&descriptions, &known, kept, &arrived);
             let sequences = with_gave(sequences, &gave, &arrived.writer().run);
             let stated = with_gave_whole(stated, &gave, arrived.stream(), &arrived.writer().run);
             Extended {
@@ -3709,6 +3787,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                     kept,
                     sequences,
                     stated,
+                    pages: filed(pages, page),
                 },
                 gave,
                 expired: Vec::new(),
@@ -3740,6 +3819,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                 clocks,
                 kept,
                 gave,
+                page,
             } = if on_instructions {
                 let Judging { acts, clocks, gave } =
                     instructed(acts, clocks, &arrived, &descriptions, &terms_in_force);
@@ -3748,6 +3828,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                     clocks,
                     kept,
                     gave,
+                    page: None,
                 }
             } else if on_custody {
                 let Judging { acts, clocks, gave } = custodied(acts, clocks, &scope, &arrived);
@@ -3756,14 +3837,16 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                     clocks,
                     kept,
                     gave,
+                    page: None,
                 }
             } else {
-                let OfWorld { kept, gave } = of_world(&descriptions, &known, kept, &arrived);
+                let OfWorld { kept, gave, page } = of_world(&descriptions, &known, kept, &arrived);
                 Stepped {
                     acts,
                     clocks,
                     kept,
                     gave,
+                    page,
                 }
             };
             let Swept {
@@ -3798,6 +3881,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                     kept,
                     sequences,
                     stated,
+                    pages: filed(pages, page),
                 },
                 gave,
                 expired,
@@ -3852,6 +3936,21 @@ impl View {
             kept: Map::Empty,
             sequences: Map::Empty,
             stated: Map::Empty,
+            pages: Vec::new(),
+        }
+    }
+
+    /// Every page of a paged list the view holds, in the order their replies were taken.
+    pub fn pages(&self) -> &[Page] {
+        &self.pages
+    }
+
+    /// The latest list read whole for reply row `row` (by its place among the descriptions) and
+    /// `selection` (its members ordered by key, as a page files it), where its pages chain whole.
+    pub fn coverage(&self, row: usize, selection: &Node) -> Opt<Coverage> {
+        match covered(&self.pages, row, selection, 0, None, None) {
+            Some(value) => Opt::Some { value },
+            None => Opt::None,
         }
     }
 
@@ -3897,6 +3996,7 @@ impl View {
                 kept: Map::Empty,
                 sequences: Map::Empty,
                 stated: Map::Empty,
+                pages: Vec::new(),
             })
         }
     }
@@ -4016,6 +4116,7 @@ impl View {
                     kept,
                     sequences,
                     stated,
+                    pages,
                 } = self;
                 let after = unframed.position().add(&Mag::one());
                 let sequences = ended(sequences, unframed.ends());
@@ -4031,6 +4132,7 @@ impl View {
                             kept,
                             sequences,
                             stated,
+                            pages,
                         },
                         expired: Vec::new(),
                     },
@@ -4082,6 +4184,7 @@ impl View {
                                 kept,
                                 sequences,
                                 stated,
+                                pages,
                             },
                             expired,
                         }
@@ -4376,6 +4479,55 @@ mod tests {
                 },
             },
         }
+    }
+
+    /// A list is read whole where its pages chain: a first page asking no cursor, each later one
+    /// asking the cursor the one before returned, to a page at which the list ended. A page asking
+    /// a cursor no page of the chain returned is no link of it, and the pages of another selection
+    /// or another row are another list's. The list is as of its first page and whole at its last.
+    #[test]
+    fn a_list_is_whole_where_its_pages_chain_to_its_end() {
+        use crate::evidence::Page;
+        let selection = |status: &str| Node::Object {
+            members: vec![Member {
+                key: Text::from_bytes(b"status"),
+                value: Node::Array {
+                    items: vec![Node::Text {
+                        bytes: Text::from_bytes(status.as_bytes()),
+                    }],
+                },
+            }],
+        };
+        let cursor = |written: &str| Opt::Some {
+            value: Text::from_bytes(written.as_bytes()),
+        };
+        let page = |status: &str, asked: Opt<Text>, returned: &str, ended: bool, at: u64| Page {
+            row: 7,
+            selection: selection(status),
+            asked,
+            returned: cursor(returned),
+            ended,
+            at: Mag::from_u64(at),
+        };
+        let pages = vec![
+            page("open", Opt::None, "a", false, 10),
+            page("settled", Opt::None, "x", false, 11),
+            page("open", cursor("zzz"), "b", false, 12),
+            page("open", cursor("a"), "b", false, 13),
+            page("open", cursor("b"), "", true, 14),
+        ];
+        let whole = super::covered(&pages, 7, &selection("open"), 0, None, None)
+            .expect("the open list is whole");
+        assert!(whole.as_of == Mag::from_u64(10), "as of its first page");
+        assert!(whole.at == Mag::from_u64(14), "whole at its last");
+        assert!(
+            super::covered(&pages, 7, &selection("settled"), 0, None, None).is_none(),
+            "the settled list has not ended"
+        );
+        assert!(
+            super::covered(&pages, 8, &selection("open"), 0, None, None).is_none(),
+            "another row's list"
+        );
     }
 
     fn received(channel: &str) -> Flow {
