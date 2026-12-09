@@ -59,8 +59,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::amount::{Inputs, ScalarExpr};
-use crate::description::{Citation, Code};
-use crate::history::FixBasis;
+use crate::schema::{Citation, Code, FixBasis};
 use crate::instant::UtcInstant;
 use crate::num::{Cmp, Mag, PosMag, PosQ, Sign, Q};
 use crate::opt::Opt;
@@ -3018,13 +3017,11 @@ mod tests {
     };
     use crate::amount::ScalarExpr;
     use crate::decimal::{read, Exponents};
-    use crate::description::{Citation, Code};
-    use crate::history::FixBasis;
     use crate::instant::{Precision, UtcInstant};
     use crate::name::{Clock, Scoped};
     use crate::num::{Int, Mag, PosMag, Sign, Q};
     use crate::opt::Opt;
-    use crate::schema::{ByteSpan, Digest};
+    use crate::schema::{ByteSpan, Citation, Code, Digest, FixBasis};
     use crate::text::Text;
 
     fn text(written: &str) -> Text {

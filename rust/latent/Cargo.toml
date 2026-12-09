@@ -16,6 +16,7 @@ publish.workspace = true
 burn = { version = "=0.22.1", default-features = false, features = ["std", "autodiff", "optim", "flex", "simd", "rayon"] }
 exact = { path = "../exact" }
 sha2 = "0.10"
+view = { path = "../view" }
 
 [lints]
 workspace = true

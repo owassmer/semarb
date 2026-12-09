@@ -196,12 +196,18 @@ impl<'a> SourceText<'a> {
                 }
             }
             if let Some(previous) = sections.last_mut() {
-                let stop = headings.first().map_or(page.len(), |heading| heading.start);
+                let stop = match headings.first() {
+                    Some(heading) => heading.start,
+                    None => page.len(),
+                };
                 self.add_body(previous, number, 0..stop)?;
             }
             for (at, heading) in headings.iter().enumerate() {
                 let start = heading.end + 1;
-                let stop = headings.get(at + 1).map_or(page.len(), |next| next.start);
+                let stop = match headings.get(at + 1) {
+                    Some(next) => next.start,
+                    None => page.len(),
+                };
                 let mut section = Section {
                     heading: self.cite(number, heading.clone())?,
                     body: Vec::new(),
@@ -244,32 +250,54 @@ impl<'a> SourceText<'a> {
 }
 
 fn is_heading(label: &str) -> bool {
-    label.starts_with(|c: char| c.is_uppercase() || c == '<')
+    let Some(first) = label.chars().next() else {
+        return false;
+    };
+    (first.is_uppercase() || first == '<')
         && label
             .chars()
             .all(|c| c.is_alphabetic() || matches!(c, ' ' | '-' | '<' | '>' | '/'))
 }
 
-fn clauses(body: &str) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + '_ {
-    body.match_indices("If ").filter_map(|(at, prefix)| {
-        let before = body[..at].trim_end();
-        if !before.is_empty() && !before.ends_with('.') {
-            return None;
+fn clauses(body: &str) -> Vec<(Range<usize>, Range<usize>)> {
+    let bytes = body.as_bytes();
+    let needle = b"If ";
+    let mut out = Vec::new();
+    if bytes.len() < needle.len() {
+        return out;
+    }
+    let mut at = 0usize;
+    while at + needle.len() <= bytes.len() {
+        if &bytes[at..at + needle.len()] == needle {
+            let before = body[..at].trim_end();
+            let boundary_ok = before.is_empty() || before.as_bytes().last() == Some(&b'.');
+            if boundary_ok {
+                let start = at + needle.len();
+                if let Some(comma_rel) = bytes[start..].iter().position(|&b| b == b',') {
+                    let guard_end = start + comma_rel;
+                    let tail = &body[guard_end + 1..];
+                    let consequence = tail.trim_start();
+                    let then = tail.len() - consequence.len() + guard_end + 1;
+                    let cbytes = consequence.as_bytes();
+                    let mut stop = consequence.len();
+                    for (idx, &b) in cbytes.iter().enumerate() {
+                        if b == b'.' {
+                            let after = &consequence[idx + 1..];
+                            if after.is_empty() || after.chars().next().is_some_and(char::is_whitespace) {
+                                stop = idx + 1;
+                                break;
+                            }
+                        }
+                    }
+                    out.push((start..guard_end, then..then + stop));
+                }
+            }
+            at += needle.len();
+        } else {
+            at += 1;
         }
-        let start = at + prefix.len();
-        let guard_end = start + body[start..].find(',')?;
-        let tail = &body[guard_end + 1..];
-        let consequence = tail.trim_start();
-        let then = tail.len() - consequence.len() + guard_end + 1;
-        let stop = consequence
-            .match_indices('.')
-            .find_map(|(period, _)| {
-                let after = &consequence[period + 1..];
-                (after.is_empty() || after.starts_with(char::is_whitespace)).then_some(period + 1)
-            })
-            .unwrap_or(consequence.len());
-        Some((start..guard_end, then..then + stop))
-    })
+    }
+    out
 }
 
 fn text_digest(text: &str) -> Digest {

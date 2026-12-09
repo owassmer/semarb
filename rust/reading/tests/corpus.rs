@@ -1,11 +1,6 @@
 use std::sync::Arc;
 
-use codec::rows_description::LoadedCatalog;
-use codec::{project_grammar_node, tree::http_exchange_node};
 use exact::amount::ScalarExpr;
-use exact::description::{Citation, Code};
-use exact::evidence::{Arrived, Assertion, BootClock, Establishes, Flow, Projected, Stamp, Writer};
-use exact::history::{FixBasis, VenueEntry, Written};
 use exact::name::Source;
 use exact::num::{Mag, Q};
 use exact::opt::Opt;
@@ -13,74 +8,39 @@ use exact::payout::{
     BasisWritten, Fixes, FormWritten, Held, Owed, Paid, PayInput, Position, ProductWritten,
     QuantityRef, Release, Said, When,
 };
-use exact::schema::{ByteSpan, Digest, ParamValue, Passage, SourceVersion};
+use exact::schema::{ByteSpan, Citation, Code, Digest, FixBasis, ParamValue, Passage, SourceVersion};
 use exact::text::Text;
-use exact::view::{Applied, View};
 use reading::corpus::{Corpus, Document, DocumentError, Reference, ReferenceKind, Rulebook};
 use reading::prefill::{Binding, Context, Deployment, Fault, Order, PairQuestion, Reply, NAME};
 use reading::relation::{project, Projection, Relation, Support};
 use reading::settlement::{Fault as SettlementFault, JointSettlement, Program};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
+use view::{Event, Stamp, View};
 
-fn catalog() -> LoadedCatalog {
-    LoadedCatalog::from_json_bytes(include_bytes!("../../../rows/compiled/full.json"))
-        .expect("the desk catalog")
-}
-
-fn arrive(catalog: &LoadedCatalog, fixture: &Value, position: Mag) -> Arrived {
+fn decode_fixture(fixture: &Value, channel: &str) -> Vec<Event> {
     let origin = fixture["origin"].as_str().expect("capture origin");
-    let channel = fixture["channel"].as_str().expect("capture channel");
-    let exchange = &fixture["http_exchange"];
-    let desc = catalog
-        .received_channel(origin, channel)
-        .expect("the catalog describes the read");
     let bytes = serde_json::to_vec(&fixture["payload"]).expect("reply bytes");
-    let body = project_grammar_node(&desc.grammar, &bytes).expect("the reply's tree");
-    let target = exchange["target"]
-        .as_str()
-        .expect("the exchange's request target");
-    let root = http_exchange_node(0, "GET", target, None, 200, &[], Some(body))
-        .expect("the exchange tree");
-    let stamp = Stamp {
-        wall_ns: Mag::zero(),
-        monotonic_ns: Mag::zero(),
-    };
-    let writer = Writer {
-        run: Mag::zero(),
-        clock: BootClock {
-            host: Text::from_bytes(b"host"),
-            boot: Text::from_bytes(b"boot"),
-            clock: Text::from_bytes(b"clock"),
-        },
-    };
-    Arrived::from_delivered(
-        position,
-        Flow::Received {
-            origin: Text::from_bytes(origin.as_bytes()),
-            channel: Text::from_bytes(channel.as_bytes()),
-        },
-        Opt::Some { value: Mag::zero() },
-        stamp,
-        writer,
-        Opt::None,
-        Opt::None,
-        Projected::Tree { root },
-    )
+    codec::decode_frame(origin, channel, "", &bytes).expect("decode fixture")
 }
 
-fn read_capture(fixture: &Value) -> Vec<Assertion> {
-    let catalog = catalog();
-    let arrived = arrive(&catalog, fixture, Mag::one());
-    let Establishes::What { assertions } = catalog.establishes(&arrived) else {
-        panic!("the reply is as described");
+fn apply_fixture(view: &mut View, fixture: &Value, channel: &str, position: u64) {
+    let stamp = Stamp {
+        wall_ns: 0,
+        monotonic_ns: 0,
     };
-    assertions
+    let events = decode_fixture(fixture, channel);
+    if events.is_empty() {
+        view.advance(position, stamp);
+    } else {
+        for ev in &events {
+            view.apply(position, stamp, ev);
+        }
+    }
 }
 
 #[test]
 fn a_declared_market_has_a_rulebook_at_the_shared_view_cut_before_any_book() {
-    let catalog = catalog();
     let market: Value = serde_json::from_slice(include_bytes!(
         "../../../rows/evidence/fixtures/kalshi/catalog/rest_market_binary_strike.json"
     ))
@@ -89,16 +49,9 @@ fn a_declared_market_has_a_rulebook_at_the_shared_view_cut_before_any_book() {
         "../../../rows/evidence/fixtures/kalshi/catalog/rest_series_list.json"
     ))
     .expect("the retained Series reply");
-    let arrived = arrive(&catalog, &market, Mag::zero());
-    let next = arrive(&catalog, &series, Mag::one());
-    let (descriptions, writers, terms) = catalog.into_view_parts();
-    let view = View::under(descriptions, writers, terms);
-    let Applied::After { now: view, .. } = view.apply(arrived) else {
-        panic!("the market arrives at the view's cut");
-    };
-    let Applied::After { now: view, .. } = view.apply(next) else {
-        panic!("the series arrive at the next cut");
-    };
+    let mut view = View::new();
+    apply_fixture(&mut view, &market, "rest/markets", 0);
+    apply_fixture(&mut view, &series, "rest/series", 1);
     let books: Vec<_> = Rulebook::listings(&view).collect();
     assert_eq!(books.len(), 1, "series are agreements above the listing");
     let book = &books[0];
@@ -106,10 +59,10 @@ fn a_declared_market_has_a_rulebook_at_the_shared_view_cut_before_any_book() {
         book.listing.agreement.id().code(),
         b"KXBTC15M-26DEC071730-30"
     );
-    assert!(book.cut == *view.next() && book.cut == Mag::from_u64(2));
+    assert!(book.cut == view.cut() && book.cut == Mag::from_u64(2));
     assert!(book.listing.records.iter().any(Mag::is_zero));
     assert!(
-        !book.listing.wants.is_empty(),
+        !book.listing.owed.is_empty(),
         "the listing's parent terms are still owed"
     );
     let corpus = Corpus::default();
@@ -130,18 +83,12 @@ fn a_declared_market_has_a_rulebook_at_the_shared_view_cut_before_any_book() {
 
 #[test]
 fn a_shared_term_and_governing_passage_reach_the_exact_joint_cash_law() {
-    let catalog = catalog();
     let fixture: Value = serde_json::from_slice(include_bytes!(
         "../../../rows/evidence/fixtures/kalshi/catalog/rest_market_binary_strike.json"
     ))
     .unwrap();
-    let recorded = arrive(&catalog, &fixture, Mag::zero());
-    let (descriptions, writers, terms) = catalog.into_view_parts();
-    let Applied::After { now: view, .. } =
-        View::under(descriptions, writers, terms).apply(recorded)
-    else {
-        panic!("the retained listing was read at the current cut");
-    };
+    let mut view = View::new();
+    apply_fixture(&mut view, &fixture, "rest/markets", 0);
     let book = Rulebook::listings(&view).next().expect("the listing");
     let corpus = Corpus::default();
     let closure = book.close(&corpus);
@@ -164,7 +111,7 @@ fn a_shared_term_and_governing_passage_reach_the_exact_joint_cash_law() {
         .collect();
     let term = |name: &[u8]| {
         book.listing
-            .terms
+            .params
             .iter()
             .find_map(|parameter| {
                 if parameter.quantity.id().code() == name {
@@ -250,7 +197,7 @@ fn a_shared_term_and_governing_passage_reach_the_exact_joint_cash_law() {
     let Ok(joint) = read(&products) else {
         panic!("the current listing and exact citations support the nominal program");
     };
-    assert!(joint.cut == *view.next());
+    assert!(joint.cut == view.cut());
     assert_eq!(joint.listings.len(), 2);
     assert_eq!(joint.unread.len(), 2);
     assert!(joint
@@ -284,30 +231,24 @@ fn source_names() -> [Source; 4] {
         "../../../rows/evidence/fixtures/kalshi/catalog/rest_series_list.json"
     ))
     .expect("a retained Series reply");
-    let assertions = read_capture(&fixture);
-    let names: Vec<Source> = assertions
+    let events = decode_fixture(&fixture, "rest/series");
+    let names: Vec<Source> = events
         .iter()
-        .flat_map(|assertion| match &assertion.occurrence().written {
-            Written::Venue {
-                entry: VenueEntry::AgreementTerms { params },
-                ..
-            } => params
-                .iter()
-                .filter_map(|param| {
-                    if let ParamValue::Source { source } = &param.value {
-                        Some(source.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect(),
-            Written::Venue { .. }
-            | Written::Publisher { .. }
-            | Written::Power { .. }
-            | Written::Rail { .. }
-            | Written::Keeper { .. }
-            | Written::Issuer { .. }
-            | Written::Parties { .. } => Vec::new(),
+        .flat_map(|ev| {
+            if let Event::AgreementTerms { params, .. } = ev {
+                params
+                    .iter()
+                    .filter_map(|param| {
+                        if let ParamValue::Source { source } = &param.value {
+                            Some(source.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
         })
         .collect();
     let Ok(names) = names.try_into() else {
@@ -322,16 +263,12 @@ fn recorded_market_text_carries_the_conditional_question_and_its_versions() {
         "../../../rows/evidence/fixtures/kalshi/catalog/rest_market_binary_strike.json"
     ))
     .expect("the retained Market reply");
-    let assertions = read_capture(&fixture);
+    let events = decode_fixture(&fixture, "rest/markets");
     let fields = &fixture["payload"]["markets"][0];
-    let mut sources: Vec<Document> = assertions
+    let mut sources: Vec<Document> = events
         .iter()
-        .flat_map(|assertion| {
-            if let Written::Venue {
-                entry: VenueEntry::ListingTerms { params, .. },
-                ..
-            } = &assertion.occurrence().written
-            {
+        .flat_map(|ev| {
+            if let Event::ListingDeclared { params, .. } = ev {
                 params
                     .iter()
                     .filter_map(|param| Document::inline(&param.value))

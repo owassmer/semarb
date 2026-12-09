@@ -1,433 +1,149 @@
-//! The step: what one record gave, taken into the state.
-//!
-//! The kernel's view hands back what each record gave (`exact::view::Gave`), once, and the step
-//! takes it beside the view:
-//!
-//! - **A frame of the world** gave assertions, each a statement of one entry with its force. Each
-//!   moves the subject its log is about. A record's assertions are taken in rounds: a round holds
-//!   each subject once, and a subject's assertions go in successive rounds in the order the record
-//!   gave them, so they keep their order and the subjects of a round are stepped together.
-//! - **A frame not as described** owes a repair: nothing was read of it, so it is not "nothing
-//!   happened". Every subject an assertion on its flow has moved may have missed a change, and
-//!   each takes the owed record as an input of its own.
-//! - **The desk's own records**, as the fold judged each (the desk's instruction, the
-//!   custodian's tie, attempt and withhold of it, and what the custodian's run carries), each move
-//!   the desk, and an act moves too every subject it asks something of: the listing it would
-//!   trade and the account it would act for. What enters is the verdict and the act as the desk's
-//!   log keeps it at the record (`encode::desk`): what it asks, whether its effect outlives its
-//!   sending, where it stands, and its deadline's time left on the record's own clock. An attempt
-//!   always moves, since a write entered may have reached the venue whatever the verdict, and it
-//!   brings what its act asks with it. A record the kernel says changes nothing moves nothing: the
-//!   same instruction again, a tie of an act that awaited none, a withhold by a run that holds no
-//!   right to send.
-//!
-//! A read takes a listing's terms through the kernel's view at its cut. For a conditional read
-//! that moves a publisher's report, the step keeps the last report as the record that carried it.
-//!
-//! A step reads no clock: time is each record's stamp, so a replay gives what the live loop gave.
-//! The state's now is the stamp of the last statement of the world it took.
+//! Stepping the latent state on canonical [`view::Event`]s and owed frames.
 
 use std::collections::BTreeMap;
 
 use burn::prelude::*;
 use burn::tensor::{Int, TensorData};
-
-use exact::evidence::{BootClock, Flow, Reading, Stamp};
-use exact::history::{DeskEntry, Occurrence, Written};
-use exact::instant::UtcInstant;
-use exact::instruct::Instructed as Kept;
-use exact::name::Party;
 use exact::num::Mag;
-use exact::opt::Opt;
-use exact::view::{Force, Gave, Held, Judged, Used, Verdict, View};
+use view::{Event, Stamp, View};
 
-use crate::encode::{self, Around, DeskRecord, Encoded, Envelope, MEMBER, SETS, WIDTH};
+use crate::encode::{self, Encoded, MEMBER, SETS, WIDTH};
 use crate::model::{read_back, read_back_ints, Latent, LatentError, D, GRID, S, U};
 use crate::number::{index_of, since};
-use crate::state::{flow_key, LatentState, SubjectState};
+use crate::state::{LatentState, SubjectState};
 use crate::subject::Subject;
 
-/// One statement of the world, as the step takes it: the entry, the instant it is valid at where
-/// the message said one, the flow and stamp of the record that established it, the party who
-/// spoke it, and its force.
-#[derive(Clone, Copy)]
-pub struct Record<'a> {
-    pub occurrence: &'a Occurrence,
-    pub valid: &'a Opt<UtcInstant>,
-    pub flow: &'a Flow,
-    pub stamp: &'a Stamp,
-    pub party: &'a Party,
-    pub force: Force,
-}
-
-impl<'a> Record<'a> {
-    /// An assertion the view holds, with its force.
-    pub fn of(held: &'a Held) -> Record<'a> {
-        let stated = held.stated();
-        Record {
-            occurrence: stated.occurrence(),
-            valid: stated.valid(),
-            flow: stated.flow(),
-            stamp: stated.stamp(),
-            party: stated.party(),
-            force: held.force(),
-        }
-    }
-}
-
-/// The record that gave what a step takes, as the tape delivered it: the flow it came on, the
-/// clock of the run that wrote it, and its stamp on that run's clocks. A statement of the world
-/// carries its own; the desk's records are read by these.
-#[derive(Clone, Copy)]
-pub struct Arrival<'a> {
-    pub flow: &'a Flow,
-    pub clock: &'a BootClock,
-    pub stamp: &'a Stamp,
-}
-
-/// Which of the things a record can give it gave.
+/// What kind of step was applied.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum What {
-    World,
-    Instructed,
-    Tied,
-    Attempted,
-    Withheld,
-    Holding,
-    Opening,
-    Word,
+    Events,
     Owed,
+    Pass,
 }
 
-/// What a step did.
+/// Summary of one latent step.
 pub struct Stepped {
     pub what: What,
-    /// The subjects whose state moved, each once, in the order of their keys, which carries
-    /// nothing.
     pub moved: Vec<Subject>,
-    /// How many statements of the world the state took.
     pub taken: usize,
-    /// How many subjects an owed record reached.
     pub widened: usize,
 }
 
-fn nothing(what: What) -> Stepped {
-    Stepped {
-        what,
-        moved: Vec::new(),
-        taken: 0,
-        widened: 0,
-    }
-}
-
-/// One row of a round: the subject it moves, the record as encoded, and what the subject keeps
-/// of the record besides.
 struct Row {
     key: Vec<u8>,
     subject: Subject,
     encoded: Encoded,
     wall: Option<Mag>,
-    flow: Option<Vec<u8>>,
+    flow: Option<String>,
     owed: bool,
 }
 
-/// What the cell gives each row of a round: the next state of the row's subject, and its
-/// contribution to the universe in steps of the grid, row by row.
 pub(crate) struct Computed {
     pub(crate) next: Vec<f32>,
     pub(crate) contributions: Vec<i64>,
 }
 
-/// A publisher's report retained for a hypothetical branch of a read.
-fn note(state: &mut LatentState, record: &Record, key: &[u8]) {
-    if let Written::Publisher {
-        party: _,
-        quantity,
-        entry: _,
-    } = &record.occurrence.written
-    {
-        state.note_report(quantity, key, record);
-    }
-}
-
 impl Latent {
-    /// What one record gave, taken into the state. `view` is the view that took the record, and
-    /// the state records its cut; `arrival` is the record as the tape delivered it.
+    /// Step the state on the domain events emitted by one tape record, beside `view`.
     pub fn step(
         &self,
         state: &mut LatentState,
         view: &View,
-        gave: &Gave,
-        arrival: &Arrival,
+        stamp: Stamp,
+        flow: Option<&str>,
+        events: &[Event],
     ) -> Result<Stepped, LatentError> {
-        let stepped = match gave {
-            Gave::World { held } => {
-                let records: Vec<Record> = held.iter().map(Record::of).collect();
-                self.advance(state, &records)?
-            }
-            Gave::Instructed {
-                instruction,
-                judged,
-            } => match judged {
-                Judged::Again => nothing(What::Instructed),
-                Judged::Admitted | Judged::Refused { why: _ } | Judged::Unmeetable => {
-                    let act = view.act(instruction);
-                    let record = DeskRecord::Instructed { judged, act };
-                    self.desk_record(state, What::Instructed, &record, &asked(act), arrival)?
-                }
-            },
-            Gave::Tied { tie, verdict } => match verdict {
-                Verdict::NotAwaited => nothing(What::Tied),
-                Verdict::Eligible { deadline: _ } | Verdict::Late => {
-                    let act = view.act(&tie.instruction);
-                    let keyed = matches!(tie.key, Opt::Some { .. });
-                    let record = DeskRecord::Tied {
-                        verdict,
-                        keyed,
-                        act,
-                    };
-                    self.desk_record(state, What::Tied, &record, &asked(act), arrival)?
-                }
-            },
-            Gave::Attempted {
-                attempt,
-                used,
-                asks,
-            } => {
-                let act = view.act(&attempt.instruction);
-                let record = DeskRecord::Attempted {
-                    used,
-                    attempt,
-                    asks,
-                    act,
-                };
-                self.desk_record(state, What::Attempted, &record, asks, arrival)?
-            }
-            Gave::Withheld { withhold, used } => match used {
-                Used::NoRight => nothing(What::Withheld),
-                Used::Permitted | Used::NotPermitted => {
-                    let act = view.act(&withhold.instruction);
-                    let record = DeskRecord::Withheld {
-                        used,
-                        why: &withhold.why,
-                        act,
-                    };
-                    self.desk_record(state, What::Withheld, &record, &asked(act), arrival)?
-                }
-            },
-            Gave::Holding { holding } => {
-                let record = DeskRecord::Holding { holding };
-                self.desk_record(state, What::Holding, &record, &Opt::None, arrival)?
-            }
-            Gave::Opening { opening } => {
-                let keyed = view.holdings().iter().any(|holding| {
-                    holding.origin == opening.origin
-                        && matches!(holding.credential, Opt::Some { .. })
-                });
-                let record = DeskRecord::Opening { keyed };
-                self.desk_record(state, What::Opening, &record, &Opt::None, arrival)?
-            }
-            Gave::Word { word } => {
-                let record = DeskRecord::Word { word };
-                self.desk_record(state, What::Word, &record, &Opt::None, arrival)?
-            }
-            Gave::Owed { owed } => {
-                self.widen(state, owed.flow(), owed.reading(), owed.place().len())?
-            }
-        };
-        state.cut = Some(view.next().clone());
-        Ok(stepped)
-    }
-
-    /// One of the desk's own records: the desk takes it, and so does each subject the act asks
-    /// something of, all in one round. The desk is seen on the flow the record came on, so a frame
-    /// there that is not as described reaches it.
-    fn desk_record(
-        &self,
-        state: &mut LatentState,
-        what: What,
-        record: &DeskRecord,
-        asks: &Opt<DeskEntry>,
-        arrival: &Arrival,
-    ) -> Result<Stepped, LatentError> {
-        let mut subjects: BTreeMap<Vec<u8>, Subject> = BTreeMap::new();
-        subjects.insert(Subject::Desk.key(), Subject::Desk);
-        if let Opt::Some {
-            value: DeskEntry::Requested {
-                account, listing, ..
-            },
-        } = asks
-        {
-            for named in [account, listing] {
-                if let Opt::Some { value } = named {
-                    let subject = Subject::Agreement(value.clone());
-                    subjects.insert(subject.key(), subject);
-                }
-            }
-        }
-        let unsaid: Opt<UtcInstant> = Opt::None;
-        let mut batch: Vec<Row> = Vec::with_capacity(subjects.len());
-        for (key, subject) in subjects {
-            let previous = match state.subjects.get(&key) {
-                Some(kept) => kept.last_wall_ns.as_ref(),
-                None => None,
-            };
-            let encoded = {
-                let around = Around {
-                    subject: &subject,
-                    speaker: None,
-                };
-                let envelope = Envelope {
-                    force: None,
-                    flow: arrival.flow,
-                    stamp: Some(arrival.stamp),
-                    since: previous.map(|p| since(&arrival.stamp.wall_ns, p)),
-                    valid: &unsaid,
-                    key: None,
-                };
-                encode::desk(record, &around, &envelope, arrival.clock).map_err(|o| {
-                    LatentError::Encoding {
-                        kind: o.kind.index(),
-                    }
-                })?
-            };
-            let flow = match subject {
-                Subject::Desk => Some(flow_key(arrival.flow)),
-                Subject::Agreement(_)
-                | Subject::Source(_)
-                | Subject::Reported {
-                    party: _,
-                    quantity: _,
-                } => None,
-            };
-            batch.push(Row {
-                key,
-                subject,
-                encoded,
-                wall: Some(arrival.stamp.wall_ns.clone()),
-                flow,
-                owed: false,
+        if events.is_empty() {
+            state.cut = Some(view.cut());
+            return Ok(Stepped {
+                what: What::Pass,
+                moved: Vec::new(),
+                taken: 0,
+                widened: 0,
             });
         }
-        let mut moved: BTreeMap<Vec<u8>, Subject> = BTreeMap::new();
-        self.run(state, batch, &mut moved)?;
-        Ok(Stepped {
-            what,
-            moved: moved.into_values().collect(),
-            taken: 0,
-            widened: 0,
-        })
-    }
-
-    /// Statements of the world, each moving the subject its log is about.
-    pub fn advance(
-        &self,
-        state: &mut LatentState,
-        records: &[Record],
-    ) -> Result<Stepped, LatentError> {
+        let wall = Mag::from_u64(stamp.wall_ns);
+        let mut items: Vec<(usize, Subject, Vec<u8>)> = Vec::with_capacity(events.len());
         let mut rounds: Vec<Vec<usize>> = Vec::new();
         let mut last_round: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
-        let mut subjects: Vec<(Subject, Vec<u8>)> = Vec::with_capacity(records.len());
-        for (i, record) in records.iter().enumerate() {
-            let subject = Subject::of(&record.occurrence.written);
-            let key = subject.key();
-            note(state, record, &key);
-            let round = match last_round.get(&key) {
-                Some(previous) => previous + 1,
-                None => 0,
-            };
-            if round == rounds.len() {
-                rounds.push(Vec::new());
+
+        for (ev_idx, ev) in events.iter().enumerate() {
+            for subject in Subject::of_event(ev) {
+                let key = subject.key();
+                if let Event::Report { quantity, .. } = ev {
+                    state.note_report(quantity, &key, ev, stamp);
+                }
+                let round = match last_round.get(&key) {
+                    Some(prev) => prev + 1,
+                    None => 0,
+                };
+                if round == rounds.len() {
+                    rounds.push(Vec::new());
+                }
+                let item_idx = items.len();
+                items.push((ev_idx, subject, key.clone()));
+                rounds[round].push(item_idx);
+                last_round.insert(key, round);
             }
-            rounds[round].push(i);
-            last_round.insert(key.clone(), round);
-            subjects.push((subject, key));
         }
+
         let mut moved: BTreeMap<Vec<u8>, Subject> = BTreeMap::new();
         for round in &rounds {
             let mut batch: Vec<Row> = Vec::with_capacity(round.len());
-            for &i in round {
-                let record = &records[i];
-                let (subject, key) = &subjects[i];
-                let previous = match state.subjects.get(key) {
-                    Some(kept) => kept.last_wall_ns.as_ref(),
-                    None => None,
-                };
-                let around = Around {
-                    subject,
-                    speaker: Some(record.party),
-                };
-                let envelope = Envelope {
-                    force: Some(record.force),
-                    flow: record.flow,
-                    stamp: Some(record.stamp),
-                    since: previous.map(|p| since(&record.stamp.wall_ns, p)),
-                    valid: record.valid,
-                    key: Some(&record.occurrence.key),
-                };
-                let encoded =
-                    encode::entry(record.occurrence, &around, &envelope).map_err(|o| {
-                        LatentError::Encoding {
-                            kind: o.kind.index(),
-                        }
-                    })?;
+            for &idx in round {
+                let (ev_idx, subject, key) = &items[idx];
+                let ev = &events[*ev_idx];
+                let previous = state
+                    .subjects
+                    .get(key)
+                    .and_then(|kept| kept.last_wall_ns.as_ref());
+                let since_ns = previous.map(|p| since(&wall, p));
+                let encoded = encode::event(ev, subject, stamp, since_ns.as_ref()).map_err(|o| {
+                    LatentError::Encoding {
+                        kind: o.kind.index(),
+                    }
+                })?;
                 batch.push(Row {
                     key: key.clone(),
                     subject: subject.clone(),
                     encoded,
-                    wall: Some(record.stamp.wall_ns.clone()),
-                    flow: Some(flow_key(record.flow)),
+                    wall: Some(wall.clone()),
+                    flow: flow.map(str::to_owned),
                     owed: false,
                 });
             }
             self.run(state, batch, &mut moved)?;
         }
-        if let Some(last) = records.last() {
-            state.now = Some(last.stamp.wall_ns.clone());
-        }
+        state.now = Some(wall);
+        state.cut = Some(view.cut());
         Ok(Stepped {
-            what: What::World,
+            what: What::Events,
             moved: moved.into_values().collect(),
-            taken: records.len(),
+            taken: events.len(),
             widened: 0,
         })
     }
 
-    /// A frame not as described on a flow: every subject seen on that flow takes it.
-    pub fn widen(
+    /// Widen uncertainty across every subject previously observed on `flow` after an unparseable
+    /// or unexpected frame.
+    pub fn step_owed(
         &self,
         state: &mut LatentState,
-        flow: &Flow,
-        reading: &Reading,
-        depth: usize,
+        view: &View,
+        flow: &str,
     ) -> Result<Stepped, LatentError> {
-        let keys: Vec<Vec<u8>> = match state.flows.get(&flow_key(flow)) {
+        let keys: Vec<Vec<u8>> = match state.flows.get(flow) {
             Some(members) => members.iter().cloned().collect(),
             None => Vec::new(),
         };
-        let unsaid: Opt<UtcInstant> = Opt::None;
         let mut batch: Vec<Row> = Vec::with_capacity(keys.len());
         for key in &keys {
             let kept = state
                 .subjects
                 .get(key)
-                .ok_or(LatentError::Range("a flow's member that is no subject"))?;
-            let around = Around {
-                subject: &kept.subject,
-                speaker: None,
-            };
-            let envelope = Envelope {
-                force: None,
-                flow,
-                stamp: None,
-                since: None,
-                valid: &unsaid,
-                key: None,
-            };
-            let encoded = encode::owed(&around, &envelope, reading, depth).map_err(|o| {
-                LatentError::Encoding {
-                    kind: o.kind.index(),
-                }
+                .ok_or(LatentError::Range("a flow member that is no subject"))?;
+            let encoded = encode::owed(&kept.subject).map_err(|o| LatentError::Encoding {
+                kind: o.kind.index(),
             })?;
             batch.push(Row {
                 key: key.clone(),
@@ -442,6 +158,7 @@ impl Latent {
         if !batch.is_empty() {
             self.run(state, batch, &mut moved)?;
         }
+        state.cut = Some(view.cut());
         Ok(Stepped {
             what: What::Owed,
             moved: moved.into_values().collect(),
@@ -450,10 +167,8 @@ impl Latent {
         })
     }
 
-    /// Each row's record taken by the state the row gives, all together, and nothing kept: the
-    /// next state of each row and its contribution on the grid. A lone row is stepped beside a
-    /// padding row, whose result is not given, since a product of one row takes another path
-    /// than a product of two.
+    /// Evaluate a batch of `(encoded, prior_state)` pairs on Flex, padding lone rows to 2 rows so
+    /// incremental and batched replay agree to the bit.
     pub(crate) fn compute(&self, rows: &[(&Encoded, &[f32])]) -> Result<Computed, LatentError> {
         let n = rows.len();
         let padded = n.max(2);
@@ -514,8 +229,6 @@ impl Latent {
         })
     }
 
-    /// One round: each row's subject stepped together, and the universe moved by the difference
-    /// of each subject's contributions.
     fn run(
         &self,
         state: &mut LatentState,
@@ -563,16 +276,6 @@ impl Latent {
     }
 }
 
-/// What a kept act asks, where the desk's log keeps the act and its row read what it asks.
-fn asked(act: Option<&Kept>) -> Opt<DeskEntry> {
-    match act {
-        Some(kept) => kept.asks().clone(),
-        None => Opt::None,
-    }
-}
-
-/// Row `i`'s contribution to the universe, each coordinate a whole number of steps of the grid
-/// that an `i16` holds.
 pub(crate) fn on_grid_row(contributions: &[i64], i: usize) -> Result<Vec<i16>, LatentError> {
     contributions[i * U..(i + 1) * U]
         .iter()

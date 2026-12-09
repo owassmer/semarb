@@ -1,9 +1,6 @@
-# Origin-named session grammars: each origin's wire read into a tree, and the desk's acts written
-# as the bytes their transports carry.
-#
-# Depends solely on `exact` so every codec builds `exact::tree::Node` directly as a value
-# (one single tree representation across the desk — zero duplicate tree or translation layer).
-# Makes no claim about what a message establishes: meaning belongs strictly to `exact`'s evaluator.
+# Typed, zero-proxy venue and primary-source wire decoders emitting canonical `view::Event`s.
+# Replaces the 72.6 MB runtime JSON catalog and dynamic schema interpreter with direct, compiled
+# Rust deserializers anchored to archived venue specifications in `rows/evidence/sources/`.
 [package]
 name = "codec"
 version.workspace = true
@@ -12,12 +9,8 @@ publish.workspace = true
 
 [dependencies]
 exact = { path = "../exact" }
-# The one reader of an HTTP/1.1 head (`http1`), which the transport and `framing` both read with.
-httparse = "1"
-
-[dev-dependencies]
-base64 = { version = "0.23", default-features = false, features = ["std"] }
 serde_json = "1"
+view = { path = "../view" }
 
 [lints]
 workspace = true

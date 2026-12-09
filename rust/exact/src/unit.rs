@@ -65,7 +65,7 @@ pub struct UnitSpec {
 }
 
 impl UnitSpec {
-    pub(crate) fn of(numerator: Dimension, denominator: Denominator, scale: PosQ) -> UnitSpec {
+    pub fn of(numerator: Dimension, denominator: Denominator, scale: PosQ) -> UnitSpec {
         UnitSpec {
             numerator,
             denominator,
@@ -104,7 +104,7 @@ impl UnitSpec {
 /// binding at a place. A place is how many lists its group is from the root, along the chain of
 /// lists being read, and which of that group's keys it is. On one chain that is one binding.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) enum Called {
+pub enum Called {
     Code { id: Scoped },
     At { depth: usize, at: usize },
 }
@@ -114,7 +114,7 @@ pub(crate) enum Called {
 /// The first three are what an entry's unit is stated in. The rest are what a number of a
 /// description is in, where no frame has yet said which asset that is.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) enum Base {
+pub enum Base {
     Asset {
         asset: Asset,
     },
@@ -298,12 +298,12 @@ impl Shape {
     }
 
     /// The shape that is one base dimension.
-    pub(crate) fn atom(base: &Base) -> Shape {
+    pub fn atom(base: &Base) -> Shape {
         Shape::pure().by_base(base, true)
     }
 
     /// This shape times `base` where `on_top`, and over it otherwise.
-    pub(crate) fn by_base(&self, base: &Base, on_top: bool) -> Shape {
+    pub fn by_base(&self, base: &Base, on_top: bool) -> Shape {
         if on_top {
             multiplied(&self.over, &self.under, base)
         } else {

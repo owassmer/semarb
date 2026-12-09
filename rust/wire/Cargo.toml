@@ -1,7 +1,5 @@
-# The five transports of the desk's bytes: HTTP/1.1 (RFC 9112), WebSocket (RFC 6455), the TWS API
-# socket, FTP (RFC 959) and NTPv4 (RFC 5905). Every unit is handed to `tape::receipt::Stream` as it
-# arrives or as it is written, in the frame kinds `codec::transport` states, and an act's bytes
-# leave only under a `tape::gate::Gate`.
+# Real venue cryptography (`aws-lc-rs`), TLS (`rustls`), and stop-interruptible transports
+# (HTTP/1.1, WebSocket, IBKR TWS TCP, FTP, NTPv4). Zero workspace dependencies.
 [package]
 name = "wire"
 version.workspace = true
@@ -11,13 +9,11 @@ publish.workspace = true
 [dependencies]
 aws-lc-rs = "1"
 base64 = { version = "0.23", default-features = false, features = ["std"] }
-codec = { path = "../codec" }
 getrandom = "0.4"
+httparse = "1"
 rustix = { version = "1", features = ["event", "fs", "net", "pipe", "stdio"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1"
-sha2 = "0.11"
-tape = { path = "../tape" }
 webpki-roots = "1"
 
 [dev-dependencies]

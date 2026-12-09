@@ -75,7 +75,7 @@ fn at_or_before(left: &Int, right: &Int) -> bool {
 }
 
 impl UtcInstant {
-    pub(crate) fn on(clock: Clock, ticks_ns: Int, precision: Precision) -> UtcInstant {
+    pub fn on(clock: Clock, ticks_ns: Int, precision: Precision) -> UtcInstant {
         UtcInstant {
             clock,
             ticks_ns,

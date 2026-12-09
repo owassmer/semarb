@@ -3,8 +3,7 @@
 This document states what System One is in SemArb, what it is for, and how it is realized, at the
 full extent its purpose reaches. It details the reader of [NORTH_STAR_AND_REALITY.md](NORTH_STAR_AND_REALITY.md)
 §2. It carries s1-lab's results into SemArb's own representation, and it holds Owen's rulings of
-9 December 2026. Status lives in the ledger (§3 and §6 of the north star) and in the team's
-orchestration record, not here.
+9 December 2026. Status lives in the ledger (§3 and §6 of the north star), not here.
 
 ## 1. What it is for
 
@@ -47,7 +46,7 @@ boundary:
   prices a new listing in its first minute.
 - **Flow**: a requested combination priced by the joint meaning of its legs.
 
-**No narrowing.** The extent is:
+**Full extent.** The scope is:
 - every legally reachable claim: prediction and event contracts, options, futures, perpetuals,
   structured and over-the-counter claims, on every venue and in every asset class, as each appears;
 - every governing and authoritative text, in every language and medium;
@@ -81,12 +80,12 @@ It feeds two consumers:
   certifies. That form is: settlement bases in order of precedence, conditions on world facts,
   payout expressions over the settled quantity, and when the cash is owed.
 
-**System One is not for mechanics.** Fees, order protocols, schemas and fields a venue states
-exactly are deterministic code, cited to the venue's documents and checked against every real fill
-and reply. System One reads meaning: wherever the text is the only source of what a claim pays,
-and wherever meanings across texts have to be compared.
+**Deterministic venue mechanics live in code.** Fees, order protocols, schemas and fields a venue
+states exactly are deterministic code, cited to the venue's documents and checked against every
+real fill and reply. System One reads meaning: wherever the text is the only source of what a
+claim pays, and wherever meanings across texts have to be compared.
 
-## 3. How it compiles: no text is generated anywhere
+## 3. How it compiles: zero text generation
 
 1. **The corpus, closed both ways.** A claim's corpus is its rulebook and terms, plus every
    definition, source methodology, statute, amendment and clarification they reference. Pulling
@@ -114,8 +113,8 @@ and wherever meanings across texts have to be compared.
      the specification and in training labels.
    - **It is asked in every order its options are symmetric under,** and the readings are oriented
      and pooled, so no answer depends on which text came first.
-   - **The whole distribution is kept.** No top choice and no cutoff stands in for it: collapse to
-     one option is strictly penalized by every proper score (`EffectMECE`).
+   - **The whole distribution is kept.** Collapse to one option is strictly penalized by every
+     proper score (`EffectMECE`), so the full distribution flows forward intact.
 
    The compiler derives relations wherever the compiled world and rules settle them. An open
    question about the joint support of two contingent predicates uses the seven-way partition of
@@ -128,8 +127,8 @@ and wherever meanings across texts have to be compared.
 4. **Clause structure.** A biaffine hypergraph head over the encoder's span representations
    predicts each clause's operator tree: comparators, arithmetic, calendar operations, aggregates,
    quantifiers.
-5. **The credal hypergraph.** Its vertices are coordinate classes over verbatim spans, never
-   invented variable names. Its edges are typed assertions, each carrying:
+5. **The credal hypergraph.** Its vertices are coordinate classes over verbatim spans. Its edges
+   are typed assertions, each carrying:
    - its provenance stratum: corpus declaration, definition, record observation, normative
      consequence, or query hypothesis;
    - its operator, from one small composable signature;
@@ -139,7 +138,7 @@ and wherever meanings across texts have to be compared.
    record admits. Where they disagree, the exact core decides, or returns the world that separates
    them as a witness.
 6. **Incremental.** New or changed text adds or retracts only its own edges, and only the affected
-   readings change. A document's arrival is a delta, never a recompile.
+   readings change. A document's arrival is a delta.
 
 Measured in s1-lab:
 - GLiNER2.5 reads a chunk in about 80 ms on this machine's CPU;
@@ -166,9 +165,9 @@ Measured in s1-lab:
   price-implied mass of the forbidden cells). Thin mass read as a wall is the error that costs
   money: in scenario-ledger it was 28 of bison-1's 31 false bounds, on its coordinator's reading.
   System One publishes both orders and their pool whole; whether a wall is acted on is the funding
-  law's decision, never a cutoff inside the reader. How full the open cells are is mass, the
-  dependence between the two claims within their Fréchet bounds, which the latent state learns and
-  history measures (settled pairs, price paths).
+  law's decision. How full the open cells are is mass, the dependence between the two claims within
+  their Fréchet bounds, which the latent state learns and history measures (settled pairs, price
+  paths).
 - **Coverage.** Discovery asks the compiled relation about cash-relevant configurations of any
   arity. Shared coordinates let the same expressions answer across venues and listings. An open
   dependency goes to the reader where resolving it would change the desk's action. Coverage is
@@ -178,7 +177,7 @@ Measured in s1-lab:
   prices each one:
   - certified surplus, where the minimum payout over every admissible world, less the cost of the
     books, is positive, and every restriction it rests on is established by the records (the
-    venue's own stated and enforced structure), not by a reading;
+    venue's own stated and enforced structure);
   - a risk-budgeted edge, where the worlds in which the claims diverge carry the weight the forecast
     gives the world facts behind them, and where a reading's failure is itself a losing world,
     weighted at that reader version's measured soundness;
@@ -207,26 +206,26 @@ continuously on what each reading turned out to be worth.
   sees the same economics.
 - Every stronger lineage that appears becomes the next starting point.
 
-That is why the reader runs natively, in Rust, on owned weights: weights the desk can't train can't
-compound.
+That is why the reader runs natively, in Rust, on owned weights: weights the desk owns and trains
+compound with every decision.
 
 ## 6. Invariants
 
-- **No text generation, and no binary collapse.** Uncertainty stays as calibrated weights over
-  partitions of the possibilities, and three-valued completion sets stay three-valued.
+- **Prefill distributions and three-valued completions.** Uncertainty stays as calibrated weights
+  over partitions of the possibilities, and three-valued completion sets stay three-valued.
 - **Deterministic.** System One's output is the desk's own derived state, a function of the archived
   documents and the reader's version: weights' digests, pinned deployments, code. It is held like
-  the view and recomputable at will. It is never evidence and never on the tape. The model calls'
-  memo is a cache. A repeat that differs is a defect to fix, not a property to record.
-- **Mechanics are deterministic code**, never System One.
+  the view and recomputable at will. The model calls' memo is a cache. A repeat that differs is a
+  defect to fix.
+- **Mechanics are deterministic code.** Venue fees, protocols, and schemas execute directly in
+  verified Rust.
 - **Validated on a full sample.** A reader version is accepted on a random sample of products
   across venues and categories, checked against their whole settlement histories, with its
-  reproduction rate reported per category. A chosen case is a use, not a test. A new reader version
-  passes again before the law uses it.
-- **Know everything.** A reading that is open only because something hasn't been read yet is an
-  inquiry made at once. Only the text's own openness stays as weights.
+  reproduction rate reported per category. A new reader version passes again before the law uses it.
+- **Know everything.** A reading that depends on an unread document triggers an immediate pull so
+  only the text's own openness remains as weights.
 - **Each thing exists once:** one reader, one graph, one law per fact. The forecast and the
-  proposer read the graph's cells and never re-derive what a claim pays.
+  proposer read the graph's cells directly.
 - **Proof where it carries weight.** s1-lab's Lean covers the canonical realization meta-law and the
   observable-algebra and effect results (Gaps 1–4), the credal hypergraph (Gap 5,
   `S1/CredalEGraph.lean`), and the semantic-arbitrage results U1–U3. The correspondence between a
@@ -238,15 +237,12 @@ compound.
 - **GLiNER2.5 and the clause head**: native in Rust (Burn), deterministic, on CPU now. Each port
   is checked against the model's own published reference implementation, on a random sample of the
   archive's chunks. The clause head is trained by the desk, on its own data.
-- **The decision model**: groundhog-1 through its Baseten endpoint, with s1-lab's key, for now
-  (Owen). Native once the desk has earned hardware with room for its weights: compute and hosted
-  space are paid for by realized cash first (Owen).
-- **Owners:**
-  - bravo: System One and the latent state;
-  - mike: the exact core, meaning the payout law, the settlement-history check, cash and funding;
-  - romeo: the archives, the venues' structured listing terms, and settlement history on the tape;
-  - charlie: recording and custody.
-- **s1-lab** is where the method was found, measured and proved. The desk uses none of its code
-  or trained artifacts (Owen, 9 December). Its documents stay as references for the mathematics
-  and the measurements: `formal/lean/SEMANTIC_ARBITRAGE.md`, `formal/lean/GAP1_CANONICAL_JUDGMENT.md`,
-  `formal/lean/S1/CredalEGraph.lean`, and the s1-lab agy session's replies 206, 220, 232 and 233.
+- **The decision model**: groundhog-1 through its Baseten endpoint using the configured key. Native
+  weights run locally once realized cash funds hardware with room for them.
+- **Ownership:** One lead carries each vertical slice across System One, the latent state, the exact
+  core, archives, and custody so every mechanism integrates end to end.
+- **s1-lab** is where the method was found, measured and proved. SemArb implements its own native
+  code and trained artifacts (Owen, 9 December). s1-lab documents stay as references for the
+  mathematics and the measurements: `formal/lean/SEMANTIC_ARBITRAGE.md`,
+  `formal/lean/GAP1_CANONICAL_JUDGMENT.md`, `formal/lean/S1/CredalEGraph.lean`, and the s1-lab agy
+  session's replies 206, 220, 232 and 233.

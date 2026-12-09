@@ -1,11 +1,11 @@
-"""Keep a recording run alive and replace it with releases that pass the workspace gate.
+"""Keep a stateless capture recording run alive and replace it with releases that pass the gate.
 
 Use `recorder.py install CONFIG` to install the launchd recorder. CONFIG names the workspace,
-tape volume, dotenv file, read-only capture flags, TWS client IDs and initially active
-`revision`. Optional `next_flags` apply to the next release and become its active `flags`
-at promotion. A successful replacement persists its pin in CONFIG after the matching desk
-reads a marked assertion. The `build` subcommand publishes the gated binary pair of one
-detached commit.
+tape volume, dotenv file, read-only capture flags, TWS client IDs and initially active `revision`.
+Optional `next_flags` apply to the next release and become its active `flags` at promotion. A
+successful replacement persists its pin in CONFIG after `desk count` confirms the candidate
+capture is writing live decodable venue frames. The `build` subcommand publishes the gated binary
+pair of one detached commit.
 """
 
 from __future__ import annotations
@@ -38,7 +38,6 @@ def pin(revision: str) -> dict[str, str]:
     return {
         "capture": f"data/bin/capture-{revision}",
         "desk": f"data/bin/desk-{revision}",
-        "catalog": f"data/bin/catalog-{revision}.json",
     }
 
 
@@ -55,7 +54,7 @@ def share_lake_packages(root: Path, source: Path) -> None:
 
 
 def build(root: Path, revision: str) -> None:
-    """The worker operates on one commit and publishes the gate receipt last."""
+    """Run the workspace proof gate on one commit and publish capture & desk release binaries."""
     with tempfile.TemporaryDirectory(prefix="recorder-build-", dir=root / "data") as scratch:
         source = Path(scratch) / "source"
         git(root, "worktree", "add", "--detach", str(source), revision)
@@ -68,23 +67,18 @@ def build(root: Path, revision: str) -> None:
                 "CARGO_INCREMENTAL": "0",
                 "CARGO_TARGET_DIR": str(target),
             }
-            command = [cargo, "run", "--release", "--locked", "-p", "xtask", "--"]
+            command = [cargo, "run", "--release", "--locked", "--offline", "-p", "xtask", "--"]
             receipt = subprocess.check_output(
                 [*command, "gate"], cwd=source / "rust", env=environment,
             )
             if json.loads(receipt)["git_head"] != revision:
                 raise ValueError("the gate receipt names a different revision")
-            subprocess.run(
-                [cargo, "build", "--release", "--locked", "--bin", "capture", "--bin", "desk"],
-                cwd=source / "rust", env=environment, check=True,
-            )
             releases = root / "data" / "bin"
             releases.mkdir(exist_ok=True)
             paths = pin(revision)
             for name, original in (
                 ("capture", target / "release" / "capture"),
                 ("desk", target / "release" / "desk"),
-                ("catalog", source / "rows" / "compiled" / "full.json"),
             ):
                 staging = Path(scratch) / name
                 shutil.copy2(original, staging)
@@ -104,6 +98,7 @@ def active_config(path: Path, revision: str) -> dict:
     config = json.loads(path.read_text())
     if revision != config["revision"] and "next_flags" in config:
         config["flags"] = config.pop("next_flags")
+    config.pop("catalog", None)
     config.update(pin(revision))
     config["revision"] = revision
     return config
@@ -122,8 +117,23 @@ def publish(path: Path, config: dict) -> None:
             pending.unlink(missing_ok=True)
 
 
+def parse_desk_count(output: str) -> tuple[int, int] | None:
+    """Parse `records=<N> events=<E> ...` from the first line of `desk count`."""
+    first = output.splitlines()[0] if output.splitlines() else ""
+    values: dict[str, int] = {}
+    for token in first.split():
+        if "=" not in token:
+            continue
+        key, raw = token.split("=", 1)
+        if raw.isascii() and raw.isdecimal():
+            values[key] = int(raw)
+    if "records" in values and "events" in values:
+        return values["records"], values["events"]
+    return None
+
+
 class Run:
-    """The capture process, its matching desk, and the cut the desk has taken."""
+    """One stateless `capture` custodian process and its tape directory."""
 
     def __init__(self, config: dict, client: int, *, candidate: bool) -> None:
         self.config = config
@@ -133,17 +143,13 @@ class Run:
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         self.tape = Path(tempfile.mkdtemp(prefix=f"tape_{stamp}-", dir=config["tapes"]))
         self.stop_file = self.tape.with_name(f"{self.tape.name}.stop")
-        self.ready_file = self.tape / "desk.ready"
         self.began = time.monotonic()
         self.candidate = candidate
-        self.desk_began = self.began
-        self.desk_retry = self.began
-        self.desk_pause = RETRY_MIN
         self.logs = self.root / "data" / "recorder_logs"
         self.logs.mkdir(exist_ok=True)
         flags = [flag.replace("{client}", str(client)) for flag in config["flags"]]
         if "--word" in flags:
-            raise ValueError("the recording service carries information requests")
+            raise ValueError("the recording service carries information requests only")
         environment = os.environ | {
             key: value for key, value in dotenv_values(
                 self.root / config["env_file"], interpolate=False
@@ -151,17 +157,10 @@ class Run:
         }
         self.capture = self.spawn(
             "capture",
-            [self.root / config["capture"], self.tape, self.root / config["catalog"],
-             *flags, "--stop-file", self.stop_file],
+            [self.root / config["capture"], self.tape, *flags, "--stop-file", self.stop_file],
             env=environment,
         )
-        try:
-            self.desk = self.open_desk()
-        except BaseException:
-            self.stop_file.touch()
-            self.capture.wait()
-            raise
-        say(f"{self.tape}: {self.revision[:12]}, capture {self.capture.pid}, desk {self.desk.pid}")
+        say(f"{self.tape}: {self.revision[:12]}, capture {self.capture.pid}")
 
     def spawn(self, kind: str, command: list, **options) -> subprocess.Popen:
         name = self.logs / f"{self.tape.name}.{kind}"
@@ -170,47 +169,36 @@ class Run:
                 command, cwd=self.root, stdin=subprocess.DEVNULL, stdout=out, stderr=err, **options,
             )
 
-    def open_desk(self) -> subprocess.Popen:
-        args = ["--ready", self.ready_file] if self.candidate else []
-        return self.spawn("desk", [self.root / self.config["desk"], "record", self.tape, *args])
-
     def ready_cut(self) -> int | None:
-        if self.capture.poll() is not None or self.desk.poll() is not None:
+        if self.capture.poll() is not None:
             return None
+        desk_bin = self.root / self.config["desk"]
         try:
-            sequence = self.ready_file.read_text().strip()
-        except FileNotFoundError:
+            proc = subprocess.run(
+                [desk_bin, "count", self.tape],
+                cwd=self.root, capture_output=True, text=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
             return None
-        if sequence.isascii() and sequence.isdecimal():
-            return int(sequence) + 1
+        if proc.returncode != 0:
+            return None
+        parsed = parse_desk_count(proc.stdout)
+        if parsed is None:
+            return None
+        records, events = parsed
+        if records >= 5 and events >= 1:
+            return records
         return None
-
-    def tend_desk(self, now: float) -> None:
-        if self.desk.poll() is None or now < self.desk_retry:
-            return
-        self.desk_pause = next_pause(self.desk_pause, now - self.desk_began)
-        self.desk_retry = now + self.desk_pause
-        say(f"{self.tape}: desk exited {self.desk.returncode}; restarting the reader")
-        try:
-            self.desk = self.open_desk()
-            self.desk_began = now
-        except OSError as error:
-            say(f"{self.tape}: could not restart the reader: {error}")
 
     def stop(self) -> None:
         self.stop_file.touch()
-        if not wait(self.capture, 35.0):
+        if not wait(self.capture, 10.0):
             self.capture.terminate()
-            if not wait(self.capture, 10.0):
+            if not wait(self.capture, 5.0):
                 self.capture.kill()
                 self.capture.wait()
-        if not wait(self.desk, 10.0):
-            self.desk.terminate()
-            if not wait(self.desk, 10.0):
-                self.desk.kill()
-                self.desk.wait()
         self.stop_file.unlink(missing_ok=True)
-        say(f"{self.tape}: capture exited {self.capture.returncode}, desk {self.desk.returncode}")
+        say(f"{self.tape}: capture exited {self.capture.returncode}")
 
 
 def wait(process: subprocess.Popen, timeout: float) -> bool:
@@ -317,11 +305,9 @@ def supervise(config_path: Path) -> None:
                 other = candidate.client if candidate is not None else None
                 run = Run(active, next(client for client in clients if client != other),
                           candidate=False)
-            if run is not None:
-                run.tend_desk(now)
 
             if candidate is not None:
-                if candidate.capture.poll() is not None or candidate.desk.poll() is not None:
+                if candidate.capture.poll() is not None:
                     say(f"{candidate.tape}: candidate exited before promotion")
                     candidate_pause = next_pause(candidate_pause, now - candidate.began)
                     candidate.stop()
@@ -334,7 +320,7 @@ def supervise(config_path: Path) -> None:
                         say(f"{candidate.tape}: could not publish the pin: {error}")
                         candidate_retry = now + RETRY_MIN
                     else:
-                        say(f"{candidate.tape}: desk took cut {cut}; {candidate.revision[:12]} is active")
+                        say(f"{candidate.tape}: verified live cut {cut}; {candidate.revision[:12]} is active")
                         old, run = run, candidate
                         run.candidate = False
                         active, candidate = run.config, None

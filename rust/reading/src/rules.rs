@@ -6,15 +6,14 @@ use std::ops::Range;
 
 use exact::amount::ScalarExpr;
 use exact::decimal::{self, Exponents};
-use exact::description::{Citation, Code};
 use exact::name::Source;
 use exact::num::{Cmp, Mag, Q};
 use exact::payout::{
     self, Cell, FormWritten, Held, Paid, PayInput, Position, ProductWritten, Said,
 };
-use exact::schema::{ParamValue, Passage, SourceVersion};
+use exact::schema::{Citation, Code, ParamValue, Passage, SourceVersion};
 use exact::text::Text;
-use exact::view::View;
+use view::View;
 
 use crate::corpus::{Closure, Corpus, Rulebook, SourceEvidence};
 use crate::relation::{self, Support};
@@ -146,19 +145,49 @@ const COMPARISONS: &[(&str, Comparison)] = &[
     (" exceeds ", Comparison::Greater),
 ];
 
+fn strip_head<'a>(text: &'a str, head: &str) -> Option<&'a str> {
+    let bytes = text.as_bytes();
+    let hb = head.as_bytes();
+    if bytes.len() >= hb.len() && &bytes[..hb.len()] == hb {
+        text.get(hb.len()..)
+    } else {
+        None
+    }
+}
+
+fn strip_tail<'a>(text: &'a str, tail: &str) -> Option<&'a str> {
+    let bytes = text.as_bytes();
+    let tb = tail.as_bytes();
+    if bytes.len() >= tb.len() && &bytes[bytes.len() - tb.len()..] == tb {
+        text.get(..bytes.len() - tb.len())
+    } else {
+        None
+    }
+}
+
+fn locate_subslice(haystack: &str, needle: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return None;
+    }
+    hb.windows(nb.len()).position(|w| w == nb)
+}
+
 fn clause(text: &str) -> Option<Clause<'_>> {
     const IF: &str = "If ";
-    let condition = text
-        .strip_prefix(IF)?
-        .strip_suffix(", then the market resolves to Yes.")?;
+    let after_if = strip_head(text, IF)?;
+    let condition = strip_tail(after_if, ", then the market resolves to Yes.")?;
     let (at, words, comparison) = COMPARISONS
         .iter()
-        .filter_map(|(words, comparison)| Some((condition.find(words)?, *words, *comparison)))
+        .filter_map(|(words, comparison)| {
+            Some((locate_subslice(condition, words)?, *words, *comparison))
+        })
         .min_by_key(|(at, _, _)| *at)?;
     let subject = condition.get(..at)?.trim_end();
     let after_comparison = at + words.len();
     let body = condition.get(after_comparison..)?;
-    let (before_number, written) = match body.strip_prefix('$') {
+    let (before_number, written) = match strip_head(body, "$") {
         Some(number) => ("$", number),
         None => ("", body),
     };
@@ -168,14 +197,18 @@ fn clause(text: &str) -> Option<Clause<'_>> {
         .count();
     let written_number = written.get(..length)?;
     let after_number = written.get(length..)?;
-    let continuation = after_number.strip_prefix('%').unwrap_or(after_number);
+    let continuation = match strip_head(after_number, "%") {
+        Some(rest) => rest,
+        None => after_number,
+    };
+    let starts_delimiter = matches!(continuation.as_bytes().first(), Some(b' ' | b'('));
     if subject.is_empty()
-        || !continuation.starts_with([' ', '(']) && !continuation.is_empty()
+        || (!starts_delimiter && !continuation.is_empty())
         || COMPARISONS
             .iter()
-            .any(|(words, _)| after_number.contains(words))
-        || continuation.contains(", and ")
-        || continuation.contains(", or ")
+            .any(|(words, _)| locate_subslice(after_number, words).is_some())
+        || locate_subslice(continuation, ", and ").is_some()
+        || locate_subslice(continuation, ", or ").is_some()
     {
         return None;
     }
@@ -193,7 +226,7 @@ fn clause(text: &str) -> Option<Clause<'_>> {
 
 fn term<'a>(book: &'a Rulebook<'_>, field: &[u8]) -> Option<&'a ParamValue> {
     book.listing
-        .terms
+        .params
         .iter()
         .find(|param| {
             let id = param.quantity.id();
@@ -232,7 +265,10 @@ fn threshold(book: &Rulebook<'_>, scope: &Closure<'_>) -> Option<(Coordinate, Th
         .documents
         .iter()
         .find(|doc| &doc.version().source == source && doc.bytes() == text.bytes())?;
-    let parsed = clause(std::str::from_utf8(doc.bytes()).ok()?)?;
+    let Ok(doc_text) = std::str::from_utf8(doc.bytes()) else {
+        return None;
+    };
+    let parsed = clause(doc_text)?;
     if parsed.comparison != comparison
         || &parsed.strike != strike
         || whole.compare(&Q::zero()) != Cmp::Greater
@@ -244,9 +280,15 @@ fn threshold(book: &Rulebook<'_>, scope: &Closure<'_>) -> Option<(Coordinate, Th
         before_number: parsed.before_number.to_owned(),
         after_number: parsed.after_number.to_owned(),
     };
+    let Ok(predicate) = doc.passage(parsed.predicate) else {
+        return None;
+    };
+    let Ok(operand) = doc.passage(parsed.operand) else {
+        return None;
+    };
     let threshold = Threshold {
-        predicate: doc.passage(parsed.predicate).ok()?,
-        operand: doc.passage(parsed.operand).ok()?,
+        predicate,
+        operand,
         comparison,
         strike: strike.clone(),
         whole: whole.clone(),
@@ -412,7 +454,7 @@ impl Compiled {
                     listing: ListingEvidence {
                         listing: book.listing.agreement,
                         records: book.listing.records,
-                        owed: book.listing.wants,
+                        owed: book.listing.owed,
                     },
                     threshold,
                     sources_owed,
@@ -430,7 +472,7 @@ impl Compiled {
             })
             .collect();
         Compiled {
-            cut: view.next().clone(),
+            cut: view.cut(),
             declarations,
             shared_values,
             supplied_documents: documents.into_values().collect(),

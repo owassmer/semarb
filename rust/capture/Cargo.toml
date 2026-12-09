@@ -1,6 +1,6 @@
-# The custodian: the one process that holds the venue keys and the sockets, the tape's one
-# appender and its one sender. It folds its tape through `intake` with `exact` as its gate and
-# sends only what that fold releases, through `wire`'s transports.
+# The custodian: the one process that holds venue keys and sockets, writes directly to the tape,
+# and dispatches money-moving orders strictly under an explicit `--word` authorization and exact
+# funding/loss-room verification.
 [package]
 name = "capture"
 version.workspace = true
@@ -11,21 +11,13 @@ publish.workspace = true
 codec = { path = "../codec" }
 exact = { path = "../exact" }
 intake = { path = "../intake" }
-# The free space of the tape's volume, for the run's floor (statvfs).
 rustix = { version = "1", features = ["fs"] }
-# The word a run is started on is read from the JSON file the operator writes it in, and a test
-# edits the compiled catalog as the JSON it is.
 serde_json = "1"
 tape = { path = "../tape" }
+view = { path = "../view" }
 wire = { path = "../wire" }
 
-[build-dependencies]
-# The build script states the SHA-256 of the files the build takes in (`build_source.rs`).
-sha2 = "0.11"
-
 [dev-dependencies]
-# A test stands up a TLS peer on loopback under a certificate authority of its own, as wire's
-# tests do.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1"

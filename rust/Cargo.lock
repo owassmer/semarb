@@ -1188,8 +1188,8 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "serde_json",
- "sha2 0.11.3",
  "tape",
+ "view",
  "wire",
 ]
 
@@ -1341,11 +1341,9 @@ dependencies = [
 name = "codec"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
  "exact",
- "httparse",
  "serde_json",
- "sha2 0.10.9",
+ "view",
 ]
 
 [[package]]
@@ -2476,14 +2474,14 @@ dependencies = [
 name = "desk"
 version = "0.0.0"
 dependencies = [
- "codec",
  "exact",
  "intake",
  "latent",
+ "proposer",
  "reading",
  "serde_json",
- "sha2 0.11.3",
  "tape",
+ "view",
 ]
 
 [[package]]
@@ -3715,8 +3713,8 @@ dependencies = [
  "codec",
  "exact",
  "serde_json",
- "sha2 0.11.3",
  "tape",
+ "view",
 ]
 
 [[package]]
@@ -3885,6 +3883,7 @@ dependencies = [
  "burn",
  "exact",
  "sha2 0.10.9",
+ "view",
 ]
 
 [[package]]
@@ -5463,6 +5462,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokenizers",
+ "view",
 ]
 
 [[package]]
@@ -6156,7 +6156,6 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "rustix 1.1.6",
- "sha2 0.11.3",
  "zstd 0.14.5",
 ]
 
@@ -7056,6 +7055,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "view"
+version = "0.0.0"
+dependencies = [
+ "exact",
+]
+
+[[package]]
 name = "void"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7710,14 +7716,12 @@ version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
- "codec",
  "getrandom 0.4.4",
+ "httparse",
  "rcgen",
  "rustix 1.1.6",
  "rustls",
  "rustls-pki-types",
- "sha2 0.11.3",
- "tape",
  "webpki-roots 1.0.12",
 ]
 

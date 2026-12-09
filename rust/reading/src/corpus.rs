@@ -11,12 +11,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use exact::description::Citation;
 use exact::name::{Agreement, Source};
 use exact::num::{Cmp, Mag};
-use exact::schema::{ByteSpan, Digest, ParamValue, Passage, SourceVersion};
-use exact::view::{Listing, Served, View};
+use exact::schema::{ByteSpan, Citation, Digest, ParamValue, Passage, SourceVersion};
 use sha2::{Digest as _, Sha256};
+use view::{Listing, Served, View};
 
 use crate::source_text::{Fault, Section, SourceText};
 
@@ -254,7 +253,7 @@ impl<'view> Rulebook<'view> {
     fn of(view: &'view View, listing: Listing) -> Rulebook<'view> {
         let mut roots = Vec::new();
         let mut inline = BTreeMap::new();
-        for term in &listing.terms {
+        for term in &listing.params {
             match &term.value {
                 ParamValue::Source { source } => roots.push(source.clone()),
                 ParamValue::Inline { source, .. } => {
@@ -275,7 +274,7 @@ impl<'view> Rulebook<'view> {
         Rulebook {
             view,
             listing,
-            cut: view.next().clone(),
+            cut: view.cut(),
             roots,
             inline,
         }
@@ -496,7 +495,7 @@ impl Corpus {
             };
         };
         match view.served(&name.0) {
-            Served::Version { version, record } => {
+            Served::Known { version, record } => {
                 let matching = cached.filter(|document| document.version() == &version);
                 let served = Some(SourceEvidence { version, record });
                 match matching {
@@ -504,7 +503,7 @@ impl Corpus {
                     None => Available::Awaited { served },
                 }
             }
-            Served::Unstated => Available::Awaited { served: None },
+            Served::Owed => Available::Awaited { served: None },
             Served::Disputed => Available::Disputed,
         }
     }

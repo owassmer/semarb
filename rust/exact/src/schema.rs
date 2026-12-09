@@ -296,3 +296,47 @@ pub enum AccountEntitlement {
         max_requests: Mag,
     },
 }
+
+/// A code in a registry, as a provision or payout cites one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Code {
+    pub registry: Text,
+    pub code: Text,
+}
+
+/// A passage of a version of a source, as a provision or payout cites one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Citation {
+    pub source: Code,
+    pub version: Digest,
+    pub span: ByteSpan,
+}
+
+/// The side of an order or resting book level.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Buy,
+    Sell,
+}
+
+/// One level of a resting order book.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BookLevel {
+    pub price: Q,
+    pub qty: Q,
+}
+
+/// How far a venue's statement of a book reaches on each side.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BookExtent {
+    Full,
+    Top,
+}
+
+/// The contractual basis on which a claim's payout was fixed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FixBasis {
+    Nominal,
+    Fallback,
+    Review,
+}

@@ -6,8 +6,8 @@ use burn::optim::{AdamConfig, GradientsParams};
 use burn::prelude::*;
 use burn::tensor::activation::log_softmax;
 use burn::tensor::{Bool, TensorData};
-use exact::history::FixBasis;
 use exact::num::{Cmp, Mag, Q};
+use exact::schema::FixBasis;
 
 use crate::model::{read_back, Latent, LatentError, Weights};
 use crate::number::float_of_usize;

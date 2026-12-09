@@ -5,7 +5,7 @@ use exact::name::{Agreement, Source};
 use exact::num::Mag;
 use exact::payout::{self, Cell, Position, ProductWritten, World, Worlds};
 use exact::schema::{Passage, SourceVersion};
-use exact::view::{View, Wanted};
+use view::{View, Wanted};
 
 use crate::corpus::{Corpus, DocumentError, Rulebook, SourceEvidence};
 use crate::relation::{self, Projection, Support};
@@ -119,13 +119,13 @@ impl JointSettlement {
             .map(|document| document.version().clone())
             .collect();
         Ok(Self {
-            cut: view.next().clone(),
+            cut: view.cut(),
             listings: books
                 .into_iter()
                 .map(|book| ListingEvidence {
                     listing: book.listing.agreement,
                     records: book.listing.records,
-                    owed: book.listing.wants,
+                    owed: book.listing.owed,
                 })
                 .collect(),
             interpretations,

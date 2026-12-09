@@ -1,6 +1,0 @@
-{
-  "why": "Kalshi's fixed-point dollars: a decimal string of dollars. That is its form only: it stands for an amount (a balance, a cost, a fee) in some places and for a price per contract in others, so what it measures is stated by the component that holds it, and where none does, nothing is read.",
-  "fields": {
-    "": {"layer": true, "kind": "token", "read": {"kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}}}
-  }
-}

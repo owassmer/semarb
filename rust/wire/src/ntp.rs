@@ -1,204 +1,60 @@
-//! NTPv4 (RFC 5905), one datagram exchange over UDP.
-//!
-//! A stream is one UDP socket connected to one time server. Its frames are those of
-//! [`codec::transport::ntp`]. The client's datagram is an act: it enters the wire under a gate
-//! ([`crate::gate`]), stamped with the reading the gate permitted it at, and its end with the
-//! reading after the send returned. A datagram is whole by its transport, and the server's is
-//! received into a buffer as large as any datagram IP carries, so none is cut short.
-//!
-//! What the exchange says of the host's clock (the offset and its bound, RFC 5905 section 8) is
-//! read from the tape, from the datagrams and the stamps around them.
+//! RFC 5905 NTPv4 client over UDP.
 
-use std::fmt;
 use std::io;
-use std::net::{ToSocketAddrs, UdpSocket};
-use std::time::Duration;
+use std::net::UdpSocket;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use codec::encode::{self, Bound};
-use codec::transport::ntp::{
-    ADDRESSES, CLIENT_DATAGRAM, CLIENT_DATAGRAM_END, DATAGRAM_BYTES, SERVER_DATAGRAM, TRANSPORT,
-};
-use codec::transport::Endpoints;
-use tape::gate::Gate;
-use tape::receipt::{Receipt, Shut};
-use tape::record::{Seq, StreamId, Why};
+/// Seconds between NTP epoch (1900-01-01) and Unix epoch (1970-01-01).
+const NTP_UNIX_OFFSET_SECS: u64 = 2_208_988_800;
 
-use crate::gate::{self, Sent, Unit};
-use crate::recording::{Opening, Recording};
-
-#[derive(Debug)]
-pub enum Error {
-    /// The tape takes nothing more.
-    Tape(Shut),
-    /// The socket was not made, in the transport's words; its stream ended for it.
-    Connect(String),
-    /// The stream had ended before this call.
-    Ended,
-    /// No datagram arrived, or the receive failed, in the socket's words. The stream is open.
-    Io(io::Error),
+/// Raw 48-byte NTPv4 server reply plus decoded Unix nanosecond transmit timestamp.
+#[derive(Debug, Clone)]
+pub struct NtpReading {
+    pub raw_reply: [u8; 48],
+    pub server_transmit_unix_ns: u64,
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Tape(shut) => write!(f, "the tape takes nothing more: {shut}"),
-            Error::Connect(message) => write!(f, "the socket was not made: {message}"),
-            Error::Ended => write!(f, "the stream has ended"),
-            Error::Io(error) => write!(f, "receiving: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-impl From<Shut> for Error {
-    fn from(shut: Shut) -> Self {
-        Error::Tape(shut)
-    }
-}
-
-/// A UDP socket connected to the first address `peer_addr` resolves to, and its addresses.
-fn connected(peer_addr: &str, timeout: Duration) -> io::Result<(UdpSocket, Endpoints)> {
-    let peer = peer_addr.to_socket_addrs()?.next().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{peer_addr:?} resolves to no socket address"),
-        )
-    })?;
-    let any = if peer.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let sock = UdpSocket::bind(any)?;
-    sock.connect(peer)?;
+/// Perform one NTPv4 exchange against `addr` (e.g. `"time.cloudflare.com:123"`).
+pub fn query(addr: &str, timeout: Duration) -> io::Result<NtpReading> {
+    let sock = UdpSocket::bind("0.0.0.0:0")?;
     sock.set_read_timeout(Some(timeout))?;
     sock.set_write_timeout(Some(timeout))?;
-    let endpoints = Endpoints::from_addrs(sock.local_addr()?, peer);
-    Ok((sock, endpoints))
-}
+    sock.connect(addr)?;
 
-/// One exchange with a time server, and its stream on the tape.
-pub struct Exchange {
-    sock: UdpSocket,
-    recording: Recording,
-    /// The origin and the channel the exchange's stream was opened for: the only acts it carries.
-    origin: String,
-    channel: String,
-    /// Which of the run's connections this is: the endpoint it reaches, and its ordinal there.
-    endpoint: String,
-    ordinal: u64,
-}
+    let mut req = [0u8; 48];
+    req[0] = 0x23; // LI=0, VN=4, Mode=3 (client)
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after Unix epoch");
+    let ntp_secs = u32::try_from(now.as_secs() + NTP_UNIX_OFFSET_SECS)
+        .map_err(|_| io::Error::other("NTP seconds overflow"))?;
+    let ntp_frac = u32::try_from((u128::from(now.subsec_nanos()) << 32) / 1_000_000_000)
+        .expect("fraction fits u32");
+    req[40..44].copy_from_slice(&ntp_secs.to_be_bytes());
+    req[44..48].copy_from_slice(&ntp_frac.to_be_bytes());
 
-impl Exchange {
-    /// Open a stream and a UDP socket connected to the server: the first address the resolver
-    /// gives for `peer_addr` (RFC 6724), as a datagram socket's connect does not try an address.
-    /// `timeout` bounds a receive.
-    pub fn open(
-        receipt: &Receipt,
-        opening: &Opening<'_>,
-        peer_addr: &str,
-        timeout: Duration,
-    ) -> Result<Self, Error> {
-        let mut recording = Recording::open(receipt, opening, TRANSPORT)?;
-        let (sock, endpoints) = match connected(peer_addr, timeout) {
-            Ok(made) => made,
-            Err(error) => {
-                let reason = format!("the socket to {peer_addr}: {error}");
-                recording.end(Why::Failed(reason.clone()))?;
-                return Err(Error::Connect(reason));
-            }
-        };
-        recording.received_now(ADDRESSES, endpoints.encode())?;
-        Ok(Self {
-            sock,
-            recording,
-            origin: opening.origin.to_owned(),
-            channel: opening.channel.to_owned(),
-            endpoint: opening.endpoint.to_owned(),
-            ordinal: opening.ordinal,
-        })
+    sock.send(&req)?;
+    let mut reply = [0u8; 48];
+    let n = sock.recv(&mut reply)?;
+    if n < 48 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("short NTP reply ({n} bytes)"),
+        ));
     }
-
-    /// The exchange's stream on the tape, while it is open.
-    pub fn stream(&self) -> Option<StreamId> {
-        self.recording.name()
-    }
-
-    /// Send the client's datagram under its right: the act the right is bound to, written for this
-    /// stream by [`codec::encode`]. The right is withheld before any byte is written where the
-    /// stream has ended, where the act is not to this exchange's origin on its channel, where it
-    /// names a key, which a time server takes none of, and where it does not encode as a datagram.
-    pub fn send<R: Gate + Bound>(&mut self, right: R) -> Sent<R::Permit, R::Withheld> {
-        if !self.recording.is_open() {
-            return Err(gate::unready(right, "the exchange's stream has ended"));
-        }
-        if let Some(reason) = gate::not_of(
-            &right,
-            &self.origin,
-            &self.channel,
-            &self.endpoint,
-            self.ordinal,
-        ) {
-            return Err(gate::unready(right, reason));
-        }
-        if right.credential().is_some() {
-            return Err(gate::unready(right, "a time server takes no key"));
-        }
-        let datagram = match encode::unit(TRANSPORT, right.grammar(), right.act()) {
-            Ok(encode::Unit::Datagram(datagram)) => datagram,
-            Ok(
-                encode::Unit::Http { .. }
-                | encode::Unit::Text(_)
-                | encode::Unit::Command(_)
-                | encode::Unit::Session(_),
-            ) => return Err(gate::unready(right, "the act is no datagram")),
-            Err(refusal) => {
-                let reason = format!("the act does not encode as a datagram: {refusal}");
-                return Err(gate::unready(right, reason));
-            }
-        };
-        let datagram = datagram.as_slice();
-        let sock = &self.sock;
-        gate::attempt(
-            right,
-            &mut self.recording,
-            Unit {
-                part: CLIENT_DATAGRAM,
-                end: CLIENT_DATAGRAM_END,
-                end_bytes: Vec::new(),
-            },
-            datagram,
-            || {
-                let sent = sock.send(datagram)?;
-                if sent == datagram.len() {
-                    Ok(())
-                } else {
-                    Err(io::Error::other(format!(
-                        "{sent} of the datagram's {} bytes were sent",
-                        datagram.len()
-                    )))
-                }
-            },
-        )
-    }
-
-    /// Receive the next datagram from the server, whole: its record.
-    pub fn receive(&mut self) -> Result<Seq, Error> {
-        if !self.recording.is_open() {
-            return Err(Error::Ended);
-        }
-        let mut datagram = vec![0u8; DATAGRAM_BYTES];
-        let count = self.sock.recv(&mut datagram).map_err(Error::Io)?;
-        datagram.truncate(count);
-        Ok(self.recording.received_now(SERVER_DATAGRAM, datagram)?)
-    }
-
-    /// End the exchange by the desk's rule.
-    pub fn end(mut self) -> Result<(), Shut> {
-        if self.recording.is_open() {
-            self.recording.end(Why::Desk)?;
-        }
-        Ok(())
-    }
+    let tx_secs = u64::from(u32::from_be_bytes([
+        reply[40], reply[41], reply[42], reply[43],
+    ]));
+    let tx_frac = u64::from(u32::from_be_bytes([
+        reply[44], reply[45], reply[46], reply[47],
+    ]));
+    let unix_secs = tx_secs.checked_sub(NTP_UNIX_OFFSET_SECS).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "NTP timestamp precedes Unix epoch")
+    })?;
+    let nanos = (u128::from(tx_frac) * 1_000_000_000) >> 32;
+    let total_ns = unix_secs * 1_000_000_000 + u64::try_from(nanos).expect("nanos fit u64");
+    Ok(NtpReading {
+        raw_reply: reply,
+        server_transmit_unix_ns: total_ns,
+    })
 }

@@ -1,250 +1,376 @@
-//! The custodian: the one process that holds the venue keys and the sockets. It is the tape's one
-//! appender and its one sender. It appends every frame of every stream it holds and the
-//! statements the desk submits on its channel, folds its tape through `intake` with `exact` as its
-//! gate, and sends only the hand-offs that fold releases, each tied on its own channel before its
-//! bytes leave, through `wire`'s transports under the right the tie and the fold's verdict make
-//! (`intake::sink`).
+//! The custodian (`capture`): stateless, bounded-memory live market & custody recorder plus the
+//! isolated money-moving order boundary.
 //!
-//! In every run it carries out reads and cancels; an act that opens exposure or moves money (an
-//! order, an amend, a transfer) it carries out only in a run started on Owen's word, and in any
-//! other run it ties such a hand-off and withholds it.
-//!
-//! # A run
-//!
-//! A run of the custodian ([`Custodian`]) takes the tape for itself, so its beginning takes the
-//! tape's next place. Every record before that place, its predecessors', it reads through the
-//! tape's reader into its fold, and every record from its beginning on, its own, it takes from
-//! its own feed the moment it is handed over, before any mark covers it: what its fold releases
-//! is decided on the tape as it is written, not as the drive has it. Both are one fold of one
-//! tape, so the run stands, record by record, where a reader of its tape will stand.
-//!
-//! The desk's statements reach the run as submissions on the desk's channel, each written as the
-//! run's own record and so taken by its fold like any other.
-//!
-//! A fold that falls behind ends nothing. Every record it has not taken is on the tape, and it
-//! takes each in turn; a right it makes late is judged at its reading against its act's own
-//! deadline, so an act whose deadline passed while the fold was behind is withheld as late, never
-//! sent. What stands at a venue past a stall is bounded by the venue's own terms of the order (its
-//! expiry), which the decision sets and prices, and not by the run.
-//!
-//! # Its acts
-//!
-//! A run carries out its acts ([`Custodian::carry`], the loop in [`acts`]): it states every scope
-//! it carries and every connection it opens, ties each act its fold admits, makes the right to send it of the tie's witness and
-//! its own fold, spends the right on the connection the act goes on, and states the use. Its stop
-//! is a crash with a grace period, and begins at its request, from whichever thread asks: its
-//! writes end and every connection's socket is shut there; then every connection's owner states
-//! the use of each right it holds and is joined, every tie made durable as it stopped is given its
-//! use, and the run says it stopped. Where it cannot attest that every right it made has its use,
-//! it abandons the tape instead, as a crash leaves it.
+//! Architecture:
+//! - Writes raw exchange and primary-source frames directly to [`tape::store::TapeWriter`] on
+//!   dedicated per-feed threads (no `desk record` IPC round-trip).
+//! - Shares one [`StopSignal`] holding an `AtomicBool` and every live socket's
+//!   [`wire::tls::ShutdownHandle`]. When `--stop-file` appears or volume free space falls below
+//!   `--floor`, every active TCP/TLS/WS/TWS read is aborted immediately via `shutdown(SHUT_RDWR)`
+//!   so shutdown completes in well under two seconds even under active streaming traffic.
+//! - Without `--word`, zero order submission socket is opened and zero mutating venue requests can
+//!   be sent. With `--word PATH`, orders arriving over the mode-0600 Unix submission socket must
+//!   pass exact buying-power (`exact::funding::funded`), worst-case loss room (`check_loss_room`),
+//!   monotonic deadline, and `F_FULLFSYNC` `Record::OrderIntent` write-ahead logging before
+//!   touching the wire.
 
-#![forbid(unsafe_code)]
+pub mod feeds;
+pub mod orders;
 
-pub mod acts;
-pub mod endpoints;
-
-pub use acts::{Carrying, Endpoint, Stop, TwsStart};
-pub use endpoints::Served;
-
-use std::fmt;
-use std::io;
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use exact::evidence::Descriptions;
-use exact::terms::Terms;
-use exact::text::Text;
-use exact::view::{Desk, View, Writers};
-use intake::door::{DESK_SOURCE, INSTRUCTS_ON, SENDS_ON};
-use intake::fold::{Fold, NotACatalog, NotOwn, NotTaken, Own, Took};
-use tape::directory::Delivered;
-use tape::receipt::{self, Clock, Receipt, Settings, Shut, Tape};
-use tape::record::{Cut, Run};
-use tape::source::{Source, SOURCE};
-use tape::submission::Submissions;
+use rustix::fs::statvfs;
+use tape::store::{TapeConfig, TapeWriter};
+use wire::credentials::Credentials;
+use wire::tls::{ShutdownHandle, TrustStore};
 
-/// The view of the empty prefix of the desk the custodian serves, under the catalog's
-/// descriptions, the writers it states for each log, and its terms, whose channels are the
-/// door's.
-pub fn view(descriptions: Descriptions, writers: Writers, terms: Terms) -> View {
-    let desk = Desk {
-        instructs_on: Text::from_bytes(INSTRUCTS_ON.as_bytes()),
-        sends_on: Text::from_bytes(SENDS_ON.as_bytes()),
-    };
-    View::of_desk(descriptions, writers, terms, desk).expect("the desk's two channels are two")
+/// Shared cancellation signal and registry of active socket shutdown handles.
+#[derive(Clone)]
+pub struct StopSignal {
+    inner: Arc<StopInner>,
 }
 
-/// Why a run of the custodian could not begin, or took its tape no further.
-#[derive(Debug)]
-pub enum Stopped {
-    /// The tape could not be taken, or takes nothing more.
-    Tape(Shut),
-    /// The catalog's bytes are no catalog the door reads a tape by.
-    Catalog(NotACatalog),
-    /// The fold of the run's own tape could not be opened.
-    Own(NotOwn),
-    /// The fold took a record no further.
-    Fold(NotTaken),
-    /// The desk's submissions could not be taken.
-    Submissions(io::Error),
-    /// The run abandoned its tape: it could not attest that every right it made has its use on the
-    /// tape, so nothing says it stopped, and its acts stand as a crash leaves them.
-    Abandoned { why: String },
+struct StopInner {
+    stopped: AtomicBool,
+    reason: Mutex<Option<String>>,
+    next_id: AtomicU64,
+    handles: Mutex<BTreeMap<u64, ShutdownHandle>>,
 }
 
-impl fmt::Display for Stopped {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Stopped::Tape(shut) => write!(f, "the tape: {shut}"),
-            Stopped::Catalog(error) => write!(f, "{error}"),
-            Stopped::Own(not_own) => write!(f, "the fold of this run's tape: {not_own}"),
-            Stopped::Fold(not_taken) => write!(f, "the fold took a record no further: {not_taken}"),
-            Stopped::Submissions(error) => write!(f, "the desk's submissions: {error}"),
-            Stopped::Abandoned { why } => write!(
-                f,
-                "the run abandoned its tape, as a crash leaves it, since {why}"
-            ),
+/// RAII registration guard that unregisters a socket handle when its connection closes.
+pub struct HandleGuard {
+    signal: StopSignal,
+    id: u64,
+}
+
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        let mut guard = self.signal.inner.handles.lock().expect("handles lock");
+        guard.remove(&self.id);
+    }
+}
+
+impl StopSignal {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(StopInner {
+                stopped: AtomicBool::new(false),
+                reason: Mutex::new(None),
+                next_id: AtomicU64::new(1),
+                handles: Mutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    pub fn flag(&self) -> &AtomicBool {
+        &self.inner.stopped
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.inner.stopped.load(Ordering::Acquire)
+    }
+
+    pub fn reason(&self) -> Option<String> {
+        self.inner.reason.lock().expect("reason lock").clone()
+    }
+
+    /// Register an active socket so `trigger()` aborts any blocked read immediately.
+    pub fn register(&self, handle: ShutdownHandle) -> HandleGuard {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        if self.is_stopped() {
+            let _ = handle.shut();
+        } else {
+            let mut guard = self.inner.handles.lock().expect("handles lock");
+            guard.insert(id, handle);
+            if self.is_stopped() {
+                if let Some(h) = guard.remove(&id) {
+                    let _ = h.shut();
+                }
+            }
+        }
+        HandleGuard {
+            signal: self.clone(),
+            id,
+        }
+    }
+
+    /// Signal stop and immediately call `shut()` on every registered live socket handle.
+    pub fn trigger(&self, reason: &str) {
+        {
+            let mut r = self.inner.reason.lock().expect("reason lock");
+            if r.is_none() {
+                *r = Some(reason.to_owned());
+            }
+        }
+        self.inner.stopped.store(true, Ordering::Release);
+        let handles: Vec<ShutdownHandle> = {
+            let mut guard = self.inner.handles.lock().expect("handles lock");
+            std::mem::take(&mut *guard).into_values().collect()
+        };
+        for h in handles {
+            let _ = h.shut();
+        }
+    }
+
+    /// Sleep up to `duration`, waking within 50ms if `trigger()` is called.
+    pub fn sleep_interruptible(&self, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        while !self.is_stopped() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let step = (deadline - now).min(Duration::from_millis(50));
+            thread::sleep(step);
         }
     }
 }
 
-impl std::error::Error for Stopped {}
-
-/// One run of the custodian: its tape, taken for it, and its fold, at the record it has reached.
-pub struct Custodian {
-    tape: Tape,
-    /// The fold of the run's own tape, which holds the tape's way in with it.
-    own: Own,
-    submissions: Submissions,
-    /// How many records the fold has taken, which is the place of the next it takes.
-    taken: Arc<AtomicU64>,
-    /// The run has begun to stop ([`Stop`]).
-    stopping: Arc<AtomicBool>,
-    /// The stop's cause has been stated.
-    said: Arc<AtomicBool>,
-    /// The sockets of the run's connections, which its stop shuts.
-    sockets: Arc<acts::Sockets>,
+impl Default for StopSignal {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-impl Custodian {
-    /// Take the tape of a directory for a run: open it, so the run's beginning takes the next
-    /// place, and state the run's source right after it (`tape::source`: the program, the source
-    /// it was built from, and the catalog it reads by, as read); read every record before the
-    /// run's beginning through the reader into the fold, which reads the tape by the compiled
-    /// catalog; and take the desk's statements on its channels, its instructions and the source
-    /// each desk process states of itself. The fold then stands at the run's beginning, and takes
-    /// the run's own records from its feed.
-    pub fn open(
-        directory: &Path,
-        settings: &Settings,
-        run: Run,
-        clock: Clock,
-        catalog: &[u8],
-        source: &Source,
-    ) -> Result<Custodian, Stopped> {
-        let fold = Fold::of_catalog(catalog, view).map_err(Stopped::Catalog)?;
-        let fed = Settings {
-            feeds: 1,
-            ..settings.clone()
+/// IBKR TWS API session parameters.
+#[derive(Debug, Clone)]
+pub struct TwsConfig {
+    pub addr: String,
+    pub versions: String,
+    pub minimum: u32,
+    pub client_id: u32,
+}
+
+/// Complete runtime configuration for one custodian capture run.
+pub struct CaptureConfig {
+    pub directory: PathBuf,
+    pub public_origins: Vec<String>,
+    pub credentials: Arc<Credentials>,
+    pub kalshi_rest_host: String,
+    pub kalshi_ws_hosts: Vec<String>,
+    pub tws: Option<TwsConfig>,
+    pub stop_file: Option<PathBuf>,
+    pub disk_floor_bytes: u64,
+    pub retain_closed_segments: Option<usize>,
+    pub word_path: Option<PathBuf>,
+    pub trust: Arc<TrustStore>,
+}
+
+/// Query available unprivileged bytes on the filesystem containing `dir`.
+pub fn available_bytes(dir: &Path) -> Result<u64, String> {
+    let stat = statvfs(dir).map_err(|err| format!("statvfs({}): {err}", dir.display()))?;
+    let frsize = stat.f_frsize;
+    let avail = stat.f_bavail;
+    frsize
+        .checked_mul(avail)
+        .ok_or_else(|| "statvfs free-byte multiplication overflow".to_owned())
+}
+
+/// Run the custodian until `--stop-file`, `--floor`, or an external `StopSignal` triggers.
+pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
+    let tape_cfg = TapeConfig {
+        max_segment_bytes: 64 * 1024 * 1024,
+        retain_closed_segments: config.retain_closed_segments,
+    };
+    let writer = Arc::new(
+        TapeWriter::open(&config.directory, tape_cfg)
+            .map_err(|err| format!("open tape {}: {err}", config.directory.display()))?,
+    );
+
+    let mut handles = Vec::new();
+    let mut next_stream_id: u64 = 1;
+    let mut alloc_stream = || {
+        let id = next_stream_id;
+        next_stream_id += 1;
+        id
+    };
+
+    // Optional money-moving `--word` order boundary (strictly disabled when word_path is None).
+    if let Some(word_path) = &config.word_path {
+        let word = orders::load_word(word_path)?;
+        orders::record_word(&writer, &word)?;
+        let submissions = tape::submission::Submissions::bind(&config.directory)
+            .map_err(|err| format!("bind submissions socket: {err}"))?;
+        let w = Arc::clone(&writer);
+        let c = Arc::clone(&config.credentials);
+        let t = Arc::clone(&config.trust);
+        let s = stop.clone();
+        let rest_host = config.kalshi_rest_host.clone();
+        handles.push(
+            thread::Builder::new()
+                .name("order-boundary".to_owned())
+                .spawn(move || {
+                    orders::serve_order_boundary(submissions, w, c, t, rest_host, word, s);
+                })
+                .map_err(|err| format!("spawn order-boundary: {err}"))?,
+        );
+    }
+
+    let enabled = |origin: &str| {
+        config.credentials.get(origin).is_some()
+            || config.public_origins.iter().any(|o| o == origin)
+    };
+
+    // Kalshi REST + dual WebSocket feeds
+    if enabled("kalshi") {
+        let tickers: Arc<RwLock<Vec<String>>> = Arc::new(RwLock::new(Vec::new()));
+        let rest_stream = alloc_stream();
+        let w = Arc::clone(&writer);
+        let c = Arc::clone(&config.credentials);
+        let t = Arc::clone(&config.trust);
+        let s = stop.clone();
+        let host = config.kalshi_rest_host.clone();
+        let tk = Arc::clone(&tickers);
+        handles.push(
+            thread::Builder::new()
+                .name("kalshi-rest".to_owned())
+                .spawn(move || feeds::run_kalshi_rest(rest_stream, host, w, c, t, tk, s))
+                .map_err(|err| format!("spawn kalshi-rest: {err}"))?,
+        );
+
+        let ws_hosts = if config.kalshi_ws_hosts.is_empty() {
+            vec![
+                "external-api-ws.kalshi.com".to_owned(),
+                "api.elections.kalshi.com".to_owned(),
+            ]
+        } else {
+            config.kalshi_ws_hosts.clone()
         };
-        let (tape, mut feeds) =
-            receipt::open(directory, &fed, run, clock).map_err(Stopped::Tape)?;
-        let receipt = tape.receipt();
-        receipt
-            .state(SOURCE, source.bytes(), (receipt.clock())())
-            .map_err(Stopped::Tape)?;
-        let feed = feeds.pop().expect("a tape opened with one feed gives one");
-        let own = Own::open(&tape, feed, fold).map_err(Stopped::Own)?;
-        let beginning = own.receipt().run().0 .0;
-        let submissions = tape
-            .take_submissions(vec![
-                INSTRUCTS_ON.to_owned(),
-                DESK_SOURCE.to_owned(),
-                intake::forecast::CHANNEL.to_owned(),
-            ])
-            .map_err(Stopped::Submissions)?;
-        Ok(Custodian {
-            tape,
-            own,
-            submissions,
-            taken: Arc::new(AtomicU64::new(beginning)),
-            stopping: Arc::new(AtomicBool::new(false)),
-            said: Arc::new(AtomicBool::new(false)),
-            sockets: Arc::new(acts::Sockets::default()),
-        })
+        for (idx, ws_host) in ws_hosts.into_iter().enumerate() {
+            let ws_stream = alloc_stream();
+            let w = Arc::clone(&writer);
+            let c = Arc::clone(&config.credentials);
+            let t = Arc::clone(&config.trust);
+            let s = stop.clone();
+            let tk = Arc::clone(&tickers);
+            handles.push(
+                thread::Builder::new()
+                    .name(format!("kalshi-ws-{idx}"))
+                    .spawn(move || feeds::run_kalshi_ws(ws_stream, ws_host, w, c, t, tk, s))
+                    .map_err(|err| format!("spawn kalshi-ws-{idx}: {err}"))?,
+            );
+        }
     }
 
-    /// A way for another thread to stop the run, which begins at its request ([`Stop::request`]).
-    pub fn stop(&self) -> Stop {
-        Stop::new(
-            self.stopping.clone(),
-            self.tape.stopper(),
-            self.receipt(),
-            self.said.clone(),
-            self.sockets.clone(),
-            self.own.waker(),
-        )
+    // Polymarket US REST + WebSocket feeds
+    if enabled("polymarket-us") {
+        let slugs: Arc<RwLock<Vec<String>>> = Arc::new(RwLock::new(Vec::new()));
+        let rest_stream = alloc_stream();
+        let w = Arc::clone(&writer);
+        let c = Arc::clone(&config.credentials);
+        let t = Arc::clone(&config.trust);
+        let s = stop.clone();
+        let sl = Arc::clone(&slugs);
+        handles.push(
+            thread::Builder::new()
+                .name("pmus-rest".to_owned())
+                .spawn(move || feeds::run_pmus_rest(rest_stream, w, c, t, sl, s))
+                .map_err(|err| format!("spawn pmus-rest: {err}"))?,
+        );
+
+        let ws_stream = alloc_stream();
+        let w = Arc::clone(&writer);
+        let c = Arc::clone(&config.credentials);
+        let t = Arc::clone(&config.trust);
+        let s = stop.clone();
+        let sl = Arc::clone(&slugs);
+        handles.push(
+            thread::Builder::new()
+                .name("pmus-ws".to_owned())
+                .spawn(move || feeds::run_pmus_ws(ws_stream, w, c, t, sl, s))
+                .map_err(|err| format!("spawn pmus-ws: {err}"))?,
+        );
     }
 
-    /// Carry out the acts the run's fold admits, until the run is asked to stop ([`Custodian::stop`])
-    /// or its tape is closed; then stop the run in order ([`acts`]). The cut the tape stops at.
-    pub fn carry(self, carrying: Carrying) -> Result<Cut, Stopped> {
-        acts::carry(self, carrying)
+    // IBKR TWS v228 feed
+    if let Some(tws) = config.tws.clone() {
+        let tws_stream = alloc_stream();
+        let w = Arc::clone(&writer);
+        let s = stop.clone();
+        handles.push(
+            thread::Builder::new()
+                .name("ibkr-tws".to_owned())
+                .spawn(move || feeds::run_ibkr_tws(tws_stream, tws, w, s))
+                .map_err(|err| format!("spawn ibkr-tws: {err}"))?,
+        );
     }
 
-    /// The way in to the run's tape, to be cloned to each thread that hands records over.
-    pub fn receipt(&self) -> Receipt {
-        self.own.receipt().clone()
+    // Coinbase REST + WebSocket feeds
+    if enabled("coinbase") {
+        let rest_stream = alloc_stream();
+        let w = Arc::clone(&writer);
+        let c = Arc::clone(&config.credentials);
+        let t = Arc::clone(&config.trust);
+        let s = stop.clone();
+        handles.push(
+            thread::Builder::new()
+                .name("coinbase-rest".to_owned())
+                .spawn(move || feeds::run_coinbase_rest(rest_stream, w, c, t, s))
+                .map_err(|err| format!("spawn coinbase-rest: {err}"))?,
+        );
+
+        let ws_stream = alloc_stream();
+        let w = Arc::clone(&writer);
+        let c = Arc::clone(&config.credentials);
+        let t = Arc::clone(&config.trust);
+        let s = stop.clone();
+        handles.push(
+            thread::Builder::new()
+                .name("coinbase-ws".to_owned())
+                .spawn(move || feeds::run_coinbase_ws(ws_stream, w, c, t, s))
+                .map_err(|err| format!("spawn coinbase-ws: {err}"))?,
+        );
     }
 
-    /// The fold of the run's own tape: what a right to send is made of, with a tie's witness.
-    pub fn own(&self) -> &Own {
-        &self.own
+    // Cloudflare NTPv4 clock grounding
+    if enabled("cloudflare_ntp") {
+        let ntp_stream = alloc_stream();
+        let w = Arc::clone(&writer);
+        let s = stop.clone();
+        handles.push(
+            thread::Builder::new()
+                .name("cloudflare-ntp".to_owned())
+                .spawn(move || feeds::run_cloudflare_ntp(ntp_stream, w, s))
+                .map_err(|err| format!("spawn cloudflare-ntp: {err}"))?,
+        );
     }
 
-    /// The view after every record the fold has taken.
-    pub fn view(&self) -> &View {
-        self.own.view()
+    // Watchdog loop on main thread: checks stop file every 100ms, disk floor every 2s.
+    let mut last_disk_check = Instant::now() - Duration::from_secs(10);
+    while !stop.is_stopped() {
+        if let Some(path) = &config.stop_file {
+            if path.exists() {
+                stop.trigger("stop_file");
+                break;
+            }
+        }
+        if last_disk_check.elapsed() >= Duration::from_secs(2) {
+            last_disk_check = Instant::now();
+            if let Ok(free) = available_bytes(&config.directory) {
+                if free < config.disk_floor_bytes {
+                    stop.trigger("disk_floor");
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
     }
 
-    /// The next record the run hands over, waiting for it, and what it came to in the fold. None
-    /// once the tape is closed and every record taken.
-    pub fn take_next(&mut self) -> Option<Result<(Delivered, Took), Stopped>> {
-        let taken = self.own.take_next()?;
-        Some(self.counted(taken))
+    for h in handles {
+        let _ = h.join();
     }
 
-    /// The next record the run has handed over, if one waits, and what it came to in the fold.
-    pub fn take_waiting(&mut self) -> Option<Result<(Delivered, Took), Stopped>> {
-        let taken = self.own.take_waiting()?;
-        Some(self.counted(taken))
-    }
-
-    /// A record the fold took, counted, so the run's stop knows how far its fold stands.
-    fn counted(
-        &self,
-        taken: Result<(Delivered, Took), NotTaken>,
-    ) -> Result<(Delivered, Took), Stopped> {
-        let (delivered, took) = taken.map_err(Stopped::Fold)?;
-        self.taken
-            .store(delivered.record.seq.0 + 1, Ordering::SeqCst);
-        Ok((delivered, took))
-    }
-
-    /// End the run: take no more submissions, and close the tape, the writer saying it stopped.
-    /// The cut the tape stops at.
-    pub fn close(self) -> Result<Cut, Stopped> {
-        self.submissions.close().map_err(Stopped::Submissions)?;
-        self.tape.close().map_err(Stopped::Tape)
-    }
-
-    /// End the run without saying it stopped ([`Tape::abandon`]): take no more submissions, and
-    /// keep everything handed over, as a crash leaves the tape. The cut the tape stands at.
-    pub fn abandon(self) -> Result<Cut, Stopped> {
-        let submissions = self.submissions.close();
-        let abandoned = self.tape.abandon().map_err(Stopped::Tape);
-        submissions.map_err(Stopped::Submissions)?;
-        abandoned
-    }
+    let reason = match stop.reason() {
+        Some(r) => r,
+        None => "stopped".to_owned(),
+    };
+    writer
+        .close(&reason)
+        .map_err(|err| format!("close tape: {err}"))?;
+    Ok(reason)
 }

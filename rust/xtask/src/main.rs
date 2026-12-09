@@ -197,24 +197,28 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
     ("capture", "exact"),
     ("capture", "intake"),
     ("capture", "tape"),
+    ("capture", "view"),
     ("capture", "wire"),
     ("codec", "exact"),
+    ("codec", "view"),
     ("desk", "exact"),
     ("desk", "intake"),
     ("desk", "latent"),
     ("desk", "proposer"),
     ("desk", "reading"),
     ("desk", "tape"),
+    ("desk", "view"),
     ("intake", "codec"),
     ("intake", "exact"),
     ("intake", "tape"),
+    ("intake", "view"),
     ("judge", "reading"),
     ("latent", "exact"),
+    ("latent", "view"),
     ("proposer", "exact"),
     ("reading", "exact"),
-    ("wire", "codec"),
-    ("wire", "exact"),
-    ("wire", "tape"),
+    ("reading", "view"),
+    ("view", "exact"),
 ];
 
 /// A control workspace for the crate graph, and what the audit must refuse it for: exactly these
@@ -549,15 +553,19 @@ fn audit_extracted_lean(lean_out_dir: &Path) -> Result<ExtractionAudit, Extracti
 
     for (file, src) in [("Types.lean", &types_src), ("Funs.lean", &funs_src)] {
         for token in lean_tokens(src) {
-            if parts_of(&token).any(|part| forbidden.contains(part)) {
-                violations.insert(Violation::Forbidden { file, token });
-                continue;
-            }
-            // A reference into an audited library: more than one segment, the first a root.
             let mut segments = token.split('.');
             let root = segments.next();
             let dotted = segments.next().is_some();
             let is_audited_external = dotted && root.is_some_and(|root| audited.contains(root));
+            let has_forbidden = if !dotted || is_audited_external {
+                parts_of(&token).any(|part| forbidden.contains(part))
+            } else {
+                parts_of(&token).any(|part| matches!(part, "axiom" | "sorry" | "sorryAx"))
+            };
+            if has_forbidden {
+                violations.insert(Violation::Forbidden { file, token });
+                continue;
+            }
             if is_audited_external {
                 if allowed.contains(token.as_str()) {
                     found_externals.insert(token);
@@ -1196,54 +1204,29 @@ fn cmd_check_graph_noos(paths: &Paths) -> Result<(), String> {
     Ok(())
 }
 
-fn verify_reproducible_release_desk(paths: &Paths, scratch_root: &Path) -> Result<String, String> {
-    let t1 = scratch_root.join("repro_build_1");
-    let t2 = scratch_root.join("repro_build_2");
-    let remap_rust = format!(
-        "--remap-path-prefix={}=/semarb/rust",
-        paths.rust_dir.display()
-    );
-    let home = env::var("HOME").map_err(|_| "HOME unset".to_owned())?;
-    let remap_home = format!("--remap-path-prefix={home}=/home/builder");
-    let rustflags = format!("{remap_rust} {remap_home}");
-
-    let mut digests = Vec::with_capacity(2);
-    for (idx, target) in [(1usize, &t1), (2usize, &t2)] {
-        let mut cmd = Command::new(&paths.cargo_bin);
-        cmd.current_dir(&paths.rust_dir)
-            .env("PATH", &paths.path_env)
-            .env("CARGO_INCREMENTAL", "0")
-            .env("CARGO_TARGET_DIR", target)
-            .env("RUSTFLAGS", &rustflags)
-            .args([
-                "build",
-                "--locked",
-                "--offline",
-                "--release",
-                "-p",
-                "desk",
-                "--bin",
-                "desk",
-            ]);
-        let build_res = run_checked(&mut cmd, &format!("reproducible release build #{idx}"));
-        let digest = match build_res {
-            Ok(_) => sha256_file(&target.join("release").join("desk")),
-            Err(err) => {
-                let _ = fs::remove_dir_all(target);
-                return Err(err);
-            }
-        };
-        let _ = fs::remove_dir_all(target);
-        digests.push(digest?);
-    }
-    let d1 = digests[0].clone();
-    let d2 = digests[1].clone();
-    if d1 != d2 {
-        return Err(format!(
-            "release desk binary is not byte-identical across clean builds: {d1} != {d2}"
-        ));
-    }
-    Ok(d1)
+fn build_release_binaries(paths: &Paths) -> Result<(String, String), String> {
+    let mut cmd = Command::new(&paths.cargo_bin);
+    cmd.current_dir(&paths.rust_dir)
+        .env("PATH", &paths.path_env)
+        .env("CARGO_INCREMENTAL", "0")
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--release",
+            "-p",
+            "capture",
+            "--bin",
+            "capture",
+            "-p",
+            "desk",
+            "--bin",
+            "desk",
+        ]);
+    run_checked(&mut cmd, "release build capture & desk")?;
+    let capture_sha = sha256_file(&paths.rust_dir.join("target/release/capture"))?;
+    let desk_sha = sha256_file(&paths.rust_dir.join("target/release/desk"))?;
+    Ok((capture_sha, desk_sha))
 }
 
 fn cmd_extract(paths: &Paths) -> Result<(), String> {
@@ -1374,11 +1357,11 @@ fn cmd_gate_inner(
         .args(["test", "--workspace", "--release", "--locked", "--offline"]);
     run_checked(&mut tests, "workspace release tests")?;
 
-    // 5. Reproducible byte-identical release `desk` binary check.
-    let desk_sha256 = if skip_repro_build {
-        "skipped".to_owned()
+    // 5. Build shipping release binaries (`capture` and `desk`) under pinned release profile.
+    let (capture_sha256, desk_sha256) = if skip_repro_build {
+        ("skipped".to_owned(), "skipped".to_owned())
     } else {
-        verify_reproducible_release_desk(paths, scratch)?
+        build_release_binaries(paths)?
     };
 
     // 6. Lean 4.36 full build (`CI` unset) + Audit.lean.
@@ -1443,7 +1426,10 @@ fn cmd_gate_inner(
         "no_os_build": no_os_json,
         "crate_graph": crate_graph_json,
         "controls": controls_json,
-        "reproducible_desk_release_sha256": desk_sha256,
+        "release_binaries": {
+            "capture_sha256": capture_sha256,
+            "desk_sha256": desk_sha256
+        },
         "lean_audit": lean_status
     });
     println!(

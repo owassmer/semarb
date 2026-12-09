@@ -1,34 +1,21 @@
-//! The five transports of the desk's bytes, each named by its defining document.
+//! Real venue authentication and stop-interruptible transports.
 //!
-//! A transport opens its stream on [`tape::receipt::Receipt`] and hands the tape every unit as it
-//! arrives or as it is written, in the frame kinds [`codec::transport`] states: what it read, in
-//! parts no larger than its read buffer, with each unit's end a frame of its own. So every byte
-//! that arrived is on the tape, no unit is too large for it, and [`codec::framing`] reads each
-//! unit whole at its end. A unit the desk sends as an act leaves only under a gate
-//! ([`tape::gate::Gate`]), on the path [`gate`] states. A credential crosses only to the socket;
-//! the tape holds its marker ([`auth`]), and the keys a run holds are found by the digest each
-//! marker names ([`ring`]).
-//!
-//! - [`http1`]: HTTP/1.1 (RFC 9112), over TLS.
-//! - [`ws`]: The WebSocket Protocol (RFC 6455), over TLS, with no extension offered.
-//! - [`tws`]: the IBKR TWS API socket: length-prefixed units over TCP.
-//! - [`ftp`]: FTP (RFC 959), with extended passive mode (RFC 2428).
-//! - [`ntp`]: NTPv4 (RFC 5905), one datagram exchange over UDP.
+//! - [`sign`]: RSA-PSS, Ed25519, and ES256/EdDSA JWT request signers (`aws-lc-rs`).
+//! - [`credentials`]: Per-origin credential store keyed directly by `(origin, account_id)`.
+//! - [`tls`]: `rustls` TLS over TCP with [`tls::ShutdownHandle`] for immediate stop interruption.
+//! - [`poll`]: `WakeablePoll` pipe-backed `poll(2)` wrapper.
+//! - [`http1`]: Stop-interruptible HTTPS/1.1 client (chunked, content-length, and close framing).
+//! - [`ws`]: Stop-interruptible RFC 6455 WebSocket over TLS.
+//! - [`tws`]: IBKR TWS length-prefixed TCP client (`v228..228 +PACEAPI`).
+//! - [`ntp`]: RFC 5905 NTPv4 UDP client.
+//! - [`ftp`]: RFC 959/2428 passive FTP client.
 
-pub mod auth;
-mod backlog;
-mod buffer;
+pub mod credentials;
 pub mod ftp;
-pub mod gate;
-mod head;
 pub mod http1;
 pub mod ntp;
 pub mod poll;
-mod recording;
-pub mod ring;
 pub mod sign;
 pub mod tls;
 pub mod tws;
 pub mod ws;
-
-pub use recording::Opening;

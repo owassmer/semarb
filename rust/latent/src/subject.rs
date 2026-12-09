@@ -1,105 +1,128 @@
-//! What a state is of: the thing a mechanism's log is about.
+//! Subject identity for the latent state.
 //!
-//! Every log the world writes is about one thing, named in the kernel's own names (`Mechanism`
-//! in `exact::history`): the agreement a venue lists, a keeper keeps, a rail moves on, a power is
-//! exercised on, or its parties constitute; the source an issuer issues; the quantity a
-//! publisher reports. That thing is a subject, and a record moves the state of the subject its
-//! log is about and of no other. So a listing's book, its trades, its terms and the fix of its
-//! payout are records of one subject, and the fix is read against the state that saw the book.
+//! Every domain event moves only the subject(s) it concerns (`move_changes_exactly_own_part`):
+//! - Listings and parent agreements (`Subject::Agreement`)
+//! - Venue custody accounts (`Subject::Account`)
+//! - Governing text sources (`Subject::Source`)
+//! - External reported quantities (`Subject::Reported`)
+//! - The desk itself (`Subject::Desk`), plus any account & listing named by a desk order act.
 //!
-//! The desk's own log is about the desk, and each of its acts moves the desk. An act is also a
-//! statement about what it asks something of, the listing it would trade and the account it would
-//! act for, so it moves those as well: a listing's state is the state of a listing the desk has an
-//! order in, from the moment the write may have reached the venue.
-//!
-//! A subject is kept under the bytes its names read back, for storage alone: no value the state
-//! computes depends on the order those bytes give.
+//! Storage keys carry canonical length-prefixed bytes for `BTreeMap` indexing alone; no value the
+//! model computes depends on key order or name bytes.
 
-use exact::history::Written;
 use exact::name::{Agreement, Party, Quantity, Scoped, Source};
+use view::Event;
 
-/// The bytes a quantity is kept under, where the state relates an agreement's terms to the
-/// reports of what they name. Storage alone: no value the state computes depends on their order.
 pub(crate) fn quantity_key(quantity: &Quantity) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
+    let mut out = Vec::new();
     put_scoped(&mut out, quantity.id());
     out
 }
 
-/// The thing a mechanism's log is about.
+/// One subject whose filter the latent state maintains.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Subject {
-    /// A listing, an account, a rail, an agreement a power is exercised on, or one its parties
-    /// constitute.
     Agreement(Agreement),
-    /// A source, which an issuer issues and withdraws versions of.
+    Account { origin: String, account: String },
     Source(Source),
-    /// A quantity, as one publisher reports it.
     Reported { party: Party, quantity: Quantity },
-    /// The desk itself: the log of its own acts, which it writes.
     Desk,
 }
 
 impl Subject {
-    /// The subject of the log an entry is written in.
-    pub fn of(written: &Written) -> Subject {
-        match written {
-            Written::Publisher {
-                party,
-                quantity,
-                entry: _,
-            } => Subject::Reported {
+    /// Every subject that one canonical `view::Event` moves.
+    pub fn of_event(event: &Event) -> Vec<Subject> {
+        match event {
+            Event::ListingDeclared { listing, .. }
+            | Event::BookSnapshot { listing, .. }
+            | Event::BookDelta { listing, .. }
+            | Event::TradePrint { listing, .. }
+            | Event::Determination { listing, .. } => vec![Subject::Agreement(listing.clone())],
+            Event::AgreementTerms { agreement, .. } => vec![Subject::Agreement(agreement.clone())],
+            Event::Report {
+                party, quantity, ..
+            } => vec![Subject::Reported {
                 party: party.clone(),
                 quantity: quantity.clone(),
-            },
-            Written::Power {
-                agreement,
-                provision: _,
-                entry: _,
-            } => Subject::Agreement(agreement.clone()),
-            Written::Venue { listing, entry: _ } => Subject::Agreement(listing.clone()),
-            Written::Rail {
-                rail_agreement,
-                entry: _,
-            } => Subject::Agreement(rail_agreement.clone()),
-            Written::Keeper { account, entry: _ } => Subject::Agreement(account.clone()),
-            Written::Issuer { source, entry: _ } => Subject::Source(source.clone()),
-            Written::Parties {
-                agreement,
-                entry: _,
-            } => Subject::Agreement(agreement.clone()),
+            }],
+            Event::BalanceAttested {
+                origin, account, ..
+            }
+            | Event::CashPosting {
+                origin, account, ..
+            } => vec![Subject::Account {
+                origin: origin.clone(),
+                account: account.clone(),
+            }],
+            Event::Fill {
+                origin,
+                account,
+                listing,
+                ..
+            }
+            | Event::OrderState {
+                origin,
+                account,
+                listing,
+                ..
+            } => vec![
+                Subject::Account {
+                    origin: origin.clone(),
+                    account: account.clone(),
+                },
+                Subject::Agreement(listing.clone()),
+            ],
+            Event::SourceServed { source, .. } => vec![Subject::Source(source.clone())],
+            Event::Maintenance { .. } | Event::WordStated { .. } | Event::OrderDispatched { .. } => {
+                vec![Subject::Desk]
+            }
+            Event::OrderSubmitted {
+                origin, account, ..
+            } => vec![
+                Subject::Desk,
+                Subject::Account {
+                    origin: origin.clone(),
+                    account: account.clone(),
+                },
+            ],
+            Event::ForecastIssued { listing, .. } => {
+                vec![Subject::Desk, Subject::Agreement(listing.clone())]
+            }
         }
     }
 
-    /// The bytes the subject is kept under: a tag for its kind, then each of its names as its
-    /// registry and its code, each with its length before it, so that no two subjects share
-    /// them.
+    /// Storage key (length-prefixed tag + components). Never passed to model weights.
     pub(crate) fn key(&self) -> Vec<u8> {
-        let mut out: Vec<u8> = Vec::new();
+        let mut out = Vec::new();
         match self {
             Subject::Agreement(agreement) => {
                 out.push(0);
                 put_scoped(&mut out, agreement.id());
             }
-            Subject::Source(source) => {
+            Subject::Account { origin, account } => {
                 out.push(1);
+                put_bytes(&mut out, origin.as_bytes());
+                put_bytes(&mut out, account.as_bytes());
+            }
+            Subject::Source(source) => {
+                out.push(2);
                 put_scoped(&mut out, source.id());
             }
             Subject::Reported { party, quantity } => {
-                out.push(2);
+                out.push(3);
                 put_scoped(&mut out, party.id());
                 put_scoped(&mut out, quantity.id());
             }
-            Subject::Desk => out.push(3),
+            Subject::Desk => out.push(4),
         }
         out
     }
 
-    /// How many bytes its names hold.
     pub(crate) fn name_bytes(&self) -> usize {
         let of = |s: &Scoped| s.registry().len() + s.code().len();
         match self {
             Subject::Agreement(agreement) => of(agreement.id()),
+            Subject::Account { origin, account } => origin.len() + account.len(),
             Subject::Source(source) => of(source.id()),
             Subject::Reported { party, quantity } => of(party.id()) + of(quantity.id()),
             Subject::Desk => 0,

@@ -1,7 +1,0 @@
-{
-  "request": {
-    "fields": {
-      "path.4": {"kind": "token", "read": {"label": "product", "kind": "key", "registry": "coinbase product", "written": "text"}}
-    }
-  }
-}

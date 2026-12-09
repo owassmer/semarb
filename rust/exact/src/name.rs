@@ -28,7 +28,7 @@ pub struct Scoped {
 }
 
 impl Scoped {
-    pub(crate) fn of(registry: &[u8], code: &[u8]) -> Scoped {
+    pub fn of(registry: &[u8], code: &[u8]) -> Scoped {
         Scoped {
             registry: Text::from_bytes(registry),
             code: Text::from_bytes(code),
@@ -71,7 +71,7 @@ macro_rules! constructors {
     ($( $name:ident ),+ $(,)?) => {
         $(
             impl $name {
-                pub(crate) fn of(id: Scoped) -> $name {
+                pub fn of(id: Scoped) -> $name {
                     $name { id }
                 }
             }

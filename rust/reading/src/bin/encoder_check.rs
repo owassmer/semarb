@@ -129,7 +129,9 @@ fn compare_spans(
             return Err(format!("chunk {k} gives inconsistent reference shapes"));
         }
         let positions = keys
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|range| {
                 let start = usize::try_from(range[0]).map_err(|e| e.to_string())?;
                 let end = usize::try_from(range[1]).map_err(|e| e.to_string())?;

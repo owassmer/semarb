@@ -1,342 +1,213 @@
-//! A run of the custodian: the tape before it read through the reader, its own records taken from
-//! its feed the moment they are handed over, the desk's statements taken as submissions, and a fold
-//! that falls behind ending nothing.
+//! Integration tests for `capture`:
+//! 1. Immediate `<1s` clean stop while actively blocked reading a slow streaming TLS HTTP peer (A1).
+//! 2. Stop-file clean shutdown, durable `Record::Word`/`Record::Stopped`, and `--word` funding refusals.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use capture::Custodian;
-use exact::evidence::BootClock;
-use exact::instruct::{
-    instruction_from, instruction_to, Claim, Connection, Deadline, Instruction, Intent, Standing,
-};
-use exact::num::Mag;
-use exact::opt::Opt;
-use exact::text::Text;
-use exact::tree::{Member, Node};
-use exact::view::{Gave, Judged, View};
-use intake::door::INSTRUCTS_ON;
-use intake::fold::{Fold, Took};
-use intake::statement;
-use tape::directory::{Delivery, Reader};
-use tape::receipt::{self, Clock, Held, Settings, HELD};
-use tape::record::{Digest, Run, Stamp};
-use tape::source::Source;
-use tape::submission::Submitter;
+use capture::{run, CaptureConfig, StopSignal};
+use rcgen::{generate_simple_self_signed, CertifiedKey};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use serde_json::json;
+use tape::record::Record;
+use tape::store::TapeReader;
+use tape::submission::{Submitter, SOCKET_NAME};
+use wire::credentials::Credentials;
+use wire::http1::HttpConnection;
+use wire::tls::TrustStore;
 
-/// A directory of this test's own, empty.
-fn scratch(name: &str) -> PathBuf {
-    let directory =
-        std::env::temp_dir().join(format!("semarb-capture-{}-{name}", std::process::id()));
-    if directory.try_exists().unwrap() {
-        fs::remove_dir_all(&directory).unwrap();
-    }
-    directory
-}
-
-/// A clock that moves on by a microsecond each time it is read, on both of its readings.
-fn clock() -> Clock {
-    let ticks = Arc::new(AtomicU64::new(0));
-    Arc::new(move || {
-        let tick = ticks.fetch_add(1, Ordering::SeqCst);
-        Stamp {
-            wall_ns: 1_800_000_000_000_000_000 + tick * 1_000,
-            monotonic_ns: 5_000_000 + tick * 1_000,
-        }
-    })
-}
-
-/// A run of this test, on the clock it names.
-fn run() -> Run {
-    Run {
-        process: u64::from(std::process::id()),
-        monotonic_clock: "a test's clock".to_owned(),
-        host: "host".to_owned(),
-        boot: "boot".to_owned(),
-        binary: Digest::of(b"a test"),
-    }
-}
-
-/// What a run of this test states of itself.
-fn source() -> Source {
-    Source {
-        program: "a test".to_owned(),
-        process: u64::from(std::process::id()),
-        commit: "0".repeat(40),
-        clean: true,
-        sources: Digest::of(b"a test's sources"),
-        binary: Digest::of(b"a test"),
-        inputs: Vec::new(),
-    }
-}
-
-fn settings() -> Settings {
-    Settings {
-        level: 3,
-        segment_bytes: 256 << 10,
-        mark_every: Duration::from_millis(20),
-        hold_bytes: 64 << 20,
-        feeds: 0,
-    }
-}
-
-const PMUS: &str = "polymarket-us";
-const BALANCES: &str = "api.polymarket.us/v1/account/balances";
-
-/// The public identifier of the key the test's reads go under.
-const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
-/// The catalog the desk and the custodian read, as committed: what each read asks of its origin,
-/// PMUS's balances among them, under the origin's terms.
-fn catalog() -> Vec<u8> {
-    fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../rows/compiled/full.json"
+fn scratch(label: &str) -> PathBuf {
+    PathBuf::from("/tmp").join(format!(
+        "sa-cap-{label}-{}-{}",
+        std::process::id(),
+        tape::clock::now().monotonic_ns % 1_000_000
     ))
-    .unwrap()
 }
 
-/// The desk's instruction to read PMUS's balances under the test's key, resting on the law that a
-/// step which only informs, and which the origin's terms charge nothing for, may be taken; to be
-/// committed by reading `last` of this test's clock, as the bytes the desk states. The kernel
-/// reads it back as it was.
-fn a_fetch(last: u64) -> Vec<u8> {
-    let text = |written: &str| Text::from_bytes(written.as_bytes());
-    let token = |written: &str| Node::Text {
-        bytes: text(written),
-    };
-    let member = |key: &str, value: Node| Member {
-        key: text(key),
-        value,
-    };
-    let frame = Node::Object {
-        members: vec![
-            member("method", token("GET")),
-            member(
-                "path",
-                Node::Array {
-                    items: vec![token("v1"), token("account"), token("balances")],
-                },
-            ),
-            member(
-                "query",
-                Node::Object {
-                    members: Vec::new(),
-                },
-            ),
-        ],
-    };
-    let instruction = Instruction {
-        follows: Opt::None,
-        act: Intent {
-            origin: text(PMUS),
-            channel: text(BALANCES),
-            credential: Opt::Some { value: text(KEY) },
-            connection: Connection {
-                server: text("api.polymarket.us:443"),
-                ordinal: Mag::zero(),
-            },
-            frame,
-        },
-        claim: Claim::Informs,
-        deadline: Deadline {
-            clock: BootClock {
-                host: text("host"),
-                boot: text("boot"),
-                clock: text("a test's clock"),
-            },
-            last: Mag::from_u64(last),
-        },
-    };
-    let tree = instruction_to(&instruction);
-    assert!(instruction_from(&tree).is_some_and(|read| read == instruction));
-    statement::bytes_of(&tree)
-}
-
-/// A hold of the tape's own, between two readings of a clock.
-fn a_hold(clock: &Clock) -> Vec<u8> {
-    Held {
-        from: clock(),
-        to: clock(),
-    }
-    .bytes()
-}
-
-/// Whether a view holds an act of the desk's, by its instruction's bytes, as admitted.
-fn admitted(view: &View, instruction: &[u8]) -> bool {
-    matches!(
-        view.act(&statement::identity(instruction))
-            .map(|act| act.standing()),
-        Some(Standing::Admitted)
-    )
-}
-
-/// Whether a record came to an instruction of the desk's, admitted.
-fn an_admission(took: &Took) -> bool {
-    matches!(
-        took,
-        Took::Gave {
-            gave: Gave::Instructed {
-                judged: Judged::Admitted,
-                ..
-            },
-            ..
-        }
-    )
-}
-
-/// Every record a reader of the tape is given now, folded from the first.
-fn read_whole(directory: &Path, catalog: &[u8]) -> Fold {
-    let mut fold = Fold::of_catalog(catalog, capture::view).unwrap();
-    let mut reader = Reader::open(directory);
-    loop {
-        match reader.next_delivered().unwrap() {
-            Delivery::Record(delivered) => {
-                fold.take(&delivered).unwrap();
-            }
-            Delivery::Marked { .. } => {}
-            Delivery::End(_) => return fold,
-        }
-    }
-}
-
-/// A run of the custodian takes up a tape a run before it wrote: it reads that run's records
-/// through the reader, so it stands at its own beginning with the earlier run's instruction
-/// admitted; it takes its own records from its feed as they are handed over; and a reader of the
-/// whole tape, once the run has stopped, stands where the run stood with the same acts admitted.
 #[test]
-fn a_run_reads_the_tape_before_it_through_the_reader_and_its_own_records_from_its_feed() {
-    let directory = scratch("prefix");
-    let catalog = catalog();
-    let clock = clock();
-    // A run before the custodian's: an instruction of the desk's and a hold.
-    let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
-    let first = a_fetch(1_000_000_000);
-    tape.receipt()
-        .state(INSTRUCTS_ON, first.clone(), clock())
-        .unwrap();
-    tape.receipt().state(HELD, a_hold(&clock), clock()).unwrap();
-    tape.close().unwrap();
+fn streaming_tls_http_aborts_under_one_second_on_stop() {
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_owned()]).expect("cert");
+    let cert_der = CertificateDer::from(cert.der().to_vec());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+    let server_cfg = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .expect("server tls"),
+    );
+    let trust = TrustStore::from_der_roots(&[cert.der().to_vec()]).expect("trust");
 
-    let mut custodian = Custodian::open(
-        &directory,
-        &settings(),
-        run(),
-        clock.clone(),
-        &catalog,
-        &source(),
-    )
-    .unwrap();
-    let beginning = custodian.receipt().run().0 .0;
-    assert!(*custodian.view().next() == Mag::from_u64(beginning));
-    assert!(admitted(custodian.view(), &first));
-    // Its own records, from its feed: its beginning, its statement of its source, and the desk's
-    // next instruction, admitted.
-    let second = a_fetch(2_000_000_000);
-    custodian
-        .receipt()
-        .state(INSTRUCTS_ON, second.clone(), clock())
-        .unwrap();
-    let mut taken = Vec::new();
-    while let Some(next) = custodian.take_waiting() {
-        taken.push(next.unwrap());
-    }
-    assert_eq!(taken.len(), 3);
-    assert!(an_admission(&taken[2].1));
-    assert!(*custodian.view().next() == Mag::from_u64(beginning + 3));
-    let closed = custodian.close().unwrap();
-
-    // A reader of the whole tape: one record on, the run's stop, with the same acts admitted.
-    let whole = read_whole(&directory, &catalog);
-    assert_eq!(closed.next.0, beginning + 4);
-    assert!(*whole.view().next() == Mag::from_u64(closed.next.0));
-    assert!(admitted(whole.view(), &first));
-    assert!(admitted(whole.view(), &second));
-    fs::remove_dir_all(&directory).unwrap();
-}
-
-/// A statement the desk submits on its channel is the run's own record, and the run's fold takes
-/// it from the feed the moment it is handed over: the instruction is admitted while no mark
-/// covers it, so no reader of the tape has been given anything yet.
-#[test]
-fn a_statement_the_desk_submits_reaches_the_run_s_fold_before_any_mark_covers_it() {
-    let directory = scratch("submitted");
-    let slow = Settings {
-        mark_every: Duration::from_secs(3_600),
-        ..settings()
-    };
-    let mut custodian =
-        Custodian::open(&directory, &slow, run(), clock(), &catalog(), &source()).unwrap();
-    let instruction = a_fetch(1_000_000_000);
-    let mut desk = Submitter::connect(&directory).unwrap();
-    let place = desk.submit(INSTRUCTS_ON, &instruction).unwrap();
-    let took = loop {
-        let (delivered, took) = custodian.take_next().unwrap().unwrap();
-        if delivered.record.seq == place {
-            break took;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let server = thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let conn = ServerConnection::new(server_cfg).expect("server conn");
+            let mut tls = StreamOwned::new(conn, stream);
+            let mut req = [0u8; 512];
+            let _ = tls.read(&mut req);
+            let _ = tls.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+            );
+            let _ = tls.flush();
+            thread::sleep(Duration::from_secs(20));
         }
-    };
-    assert!(an_admission(&took));
-    assert!(admitted(custodian.view(), &instruction));
-    assert!(matches!(
-        Reader::open(&directory).next_delivered().unwrap(),
-        Delivery::End(_)
-    ));
-    custodian.close().unwrap();
-    fs::remove_dir_all(&directory).unwrap();
+    });
+
+    let stop = StopSignal::new();
+    let stop_trigger = stop.clone();
+    let client = thread::spawn(move || {
+        let mut conn = HttpConnection::connect(
+            "localhost",
+            port,
+            &trust,
+            Duration::from_secs(5),
+            Some(Duration::from_secs(30)),
+        )
+        .expect("connect");
+        let _guard = stop.register(conn.shutdown_handle().expect("handle"));
+        let res = conn.request("GET", "/stream", &[], None, stop.flag());
+        assert!(res.is_err(), "active streaming read must abort on stop");
+    });
+
+    thread::sleep(Duration::from_millis(150));
+    let t0 = Instant::now();
+    stop_trigger.trigger("stop_file");
+    client.join().expect("client join");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "clean stop took {elapsed:?}, expected <1s"
+    );
+    drop(server);
 }
 
-/// A fold that falls behind ends nothing. For a second, records are handed over while the fold takes
-/// none, many times the wait a watch once ended a run at, and then the fold takes every one of them,
-/// in the order they were handed over; the run stops in order after them, its last record its own
-/// statement that it stopped.
 #[test]
-fn a_fold_that_falls_behind_ends_nothing_and_takes_every_record_it_was_handed() {
-    let directory = scratch("behind");
-    let clock = clock();
-    let mut custodian = Custodian::open(
-        &directory,
-        &settings(),
-        run(),
-        clock.clone(),
-        &catalog(),
-        &source(),
+fn custodian_stop_file_closes_tape_cleanly_and_word_boundary_enforces_funding() {
+    let dir = scratch("word-stop");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let stop_file = dir.join("stop");
+    let word_file = dir.join("word.json");
+    fs::write(
+        &word_file,
+        serde_json::to_vec(&json!({
+            "said": "Test bound",
+            "at": "2026-12-09T22:00:00Z",
+            "given_in": "test",
+            "bound": { "asset": { "registry": "asset", "code": "USD" }, "loss": "25.00" },
+            "acting": ["kalshi"]
+        }))
+        .expect("json"),
     )
-    .unwrap();
-    while let Some(next) = custodian.take_waiting() {
-        next.unwrap();
+    .expect("write word");
+
+    let cfg = CaptureConfig {
+        directory: dir.clone(),
+        public_origins: Vec::new(),
+        credentials: Arc::new(Credentials::new()),
+        kalshi_rest_host: "external-api.kalshi.com".to_owned(),
+        kalshi_ws_hosts: Vec::new(),
+        tws: None,
+        stop_file: Some(stop_file.clone()),
+        disk_floor_bytes: 1_024,
+        retain_closed_segments: Some(4),
+        word_path: Some(word_file),
+        trust: Arc::new(TrustStore::webpki_mozilla()),
+    };
+    let stop = StopSignal::new();
+    let runner = thread::spawn(move || run(cfg, stop));
+
+    let sock = dir.join(SOCKET_NAME);
+    for _ in 0..40 {
+        if sock.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
     }
-    let receipt = custodian.receipt();
-    let from = receipt.next_seq().0;
-    for _ in 0..20 {
-        receipt.state(HELD, a_hold(&clock), clock()).unwrap();
-        thread::sleep(Duration::from_millis(50));
+    assert!(sock.exists(), "order submission socket did not bind");
+
+    let submitter = Submitter::new(&dir);
+    let now_mono = tape::clock::now().monotonic_ns;
+
+    // 1. Order exceeding --word loss bound must be refused
+    submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": "ord-1",
+                "origin": "kalshi",
+                "asset": "USD",
+                "method": "POST",
+                "target": "/trade-api/v2/portfolio/orders",
+                "worst_debit": "30.00",
+                "worst_loss": "30.00",
+                "deadline_monotonic_ns": now_mono + 60_000_000_000u64
+            }))
+            .expect("json"),
+        )
+        .expect("send ord-1");
+
+    // 2. Order within --word bound but with unproven balance must be refused
+    submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": "ord-2",
+                "origin": "kalshi",
+                "asset": "USD",
+                "method": "POST",
+                "target": "/trade-api/v2/portfolio/orders",
+                "worst_debit": "5.00",
+                "worst_loss": "5.00",
+                "deadline_monotonic_ns": now_mono + 60_000_000_000u64
+            }))
+            .expect("json"),
+        )
+        .expect("send ord-2");
+
+    thread::sleep(Duration::from_millis(120));
+
+    let t0 = Instant::now();
+    fs::write(&stop_file, b"stop").expect("write stop");
+    let reason = runner.join().expect("join").expect("clean run");
+    assert_eq!(reason, "stop_file");
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // Verify durable Record::Word, both exact refusals, and Record::Stopped on tape
+    let mut reader = TapeReader::open(&dir).expect("open reader");
+    let mut saw_word = false;
+    let mut saw_stopped = false;
+    let mut ord1_refusal = None;
+    let mut ord2_refusal = None;
+    while let Some(env) = reader.read_next().expect("read") {
+        match env.record {
+            Record::Word { .. } => saw_word = true,
+            Record::Stopped { reason } if reason == "stop_file" => saw_stopped = true,
+            Record::OrderOutcome {
+                client_order_id,
+                sent: false,
+                detail,
+            } if client_order_id == "ord-1" => ord1_refusal = Some(detail),
+            Record::OrderOutcome {
+                client_order_id,
+                sent: false,
+                detail,
+            } if client_order_id == "ord-2" => ord2_refusal = Some(detail),
+            Record::Began { .. }
+            | Record::Frame { .. }
+            | Record::OrderIntent { .. }
+            | Record::OrderOutcome { .. }
+            | Record::Forecast { .. }
+            | Record::Stopped { .. } => {}
+        }
     }
-    let until = receipt.next_seq().0;
-    assert_eq!(
-        until - from,
-        20,
-        "every statement was handed over while the fold took none"
-    );
-    let mut taken = Vec::new();
-    while let Some(next) = custodian.take_waiting() {
-        let (delivered, _) = next.unwrap();
-        taken.push(delivered.record.seq.0);
-    }
-    assert_eq!(
-        taken,
-        (from..until).collect::<Vec<u64>>(),
-        "the fold took every record handed over while it was behind, in order"
-    );
-    let cut = custodian.close().unwrap();
-    assert_eq!(
-        cut.next.0,
-        until + 1,
-        "the run stopped in order, right after them"
-    );
-    fs::remove_dir_all(&directory).unwrap();
+    assert!(saw_word);
+    assert!(saw_stopped);
+    assert_eq!(ord1_refusal.as_deref(), Some("word_loss_room_exceeded"));
+    assert_eq!(ord2_refusal.as_deref(), Some("balance_unproven"));
+    let _ = fs::remove_dir_all(&dir);
 }

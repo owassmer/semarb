@@ -1,4 +1,4 @@
-"""Supervise a rollout through gate approval, receipt, publication and process retirement."""
+"""Supervise a rollout through gate approval, live frame check, publication and retirement."""
 
 import importlib.util
 import json
@@ -25,7 +25,7 @@ def test_old_run_stays_until_a_gated_replacement_has_taken_a_cut(tmp_path, monke
     old, new = "a" * 40, "b" * 40
     config = tmp_path / "recording.json"
     old_flags = ["--server", "kalshi/old-book=wss.example"]
-    new_flags = ["--host", "kalshi=wss://wss.example"]
+    new_flags = ["--host", "kalshi=external-api.kalshi.com", "--retain-segments", "32"]
     config.write_text(json.dumps({
         "root": str(tmp_path), "revision": old, "clients": [11, 12],
         "flags": old_flags, "next_flags": new_flags,
@@ -59,22 +59,19 @@ def test_old_run_stays_until_a_gated_replacement_has_taken_a_cut(tmp_path, monke
                 candidates += 1
                 assert settings["flags"] == new_flags
                 assert "next_flags" not in settings
+                assert "catalog" not in settings
                 if candidates == 1 and outcome == "startup failed":
                     events.append(("startup failed", self.revision, client))
                     raise OSError("temporary launch failure")
             else:
                 assert settings["flags"] == old_flags
             events.append(("start", self.revision, client))
-            self.capture = Process(lambda: None)
-            self.desk = Process(self.desk_status)
+            self.capture = Process(self.capture_status)
 
-        def desk_status(self):
+        def capture_status(self):
             if self.candidate and outcome == "candidate exited" and candidates == 1 and clock > self.began:
                 return 1
             return None
-
-        def tend_desk(self, now):
-            pass
 
         def ready_cut(self):
             if self.candidate and outcome != "awaiting mark" and clock > self.began:
@@ -142,18 +139,32 @@ def test_old_run_stays_until_a_gated_replacement_has_taken_a_cut(tmp_path, monke
     assert ("next_flags" in written) is not promoted
 
 
-def test_ready_requires_a_marked_cut_from_a_living_pair(tmp_path):
+def test_ready_requires_live_capture_and_decoded_events(tmp_path, monkeypatch):
     recorder = load_recorder()
     run = object.__new__(recorder.Run)
-    run.ready_file = tmp_path / "desk.ready"
+    run.root = tmp_path
+    run.tape = tmp_path / "tape"
+    run.config = {"desk": "desk"}
     run.capture = SimpleNamespace(poll=lambda: None)
-    run.desk = SimpleNamespace(poll=lambda: None)
+
+    monkeypatch.setattr(
+        recorder.subprocess,
+        "run",
+        lambda *_a, **_k: SimpleNamespace(returncode=0, stdout="records=2 events=0\n"),
+    )
     assert run.ready_cut() is None
-    run.ready_file.write_text("starting")
-    assert run.ready_cut() is None
-    run.ready_file.write_text("41\n")
-    assert run.ready_cut() == 42
-    run.desk = SimpleNamespace(poll=lambda: 1)
+
+    monkeypatch.setattr(
+        recorder.subprocess,
+        "run",
+        lambda *_a, **_k: SimpleNamespace(
+            returncode=0,
+            stdout="records=12 events=8 stepped=8 decode_errors=0 listings=1 books=1 accounts=1 subjects=3\n",
+        ),
+    )
+    assert run.ready_cut() == 12
+
+    run.capture = SimpleNamespace(poll=lambda: 1)
     assert run.ready_cut() is None
 
 

@@ -1,6 +1,0 @@
-{
-  "why": "The order a request is about, by the order id Kalshi gave it.",
-  "fields": {
-    "": {"kind": "token", "read": {"label": "asked_order", "kind": "key", "registry": "kalshi order", "written": "text"}}
-  }
-}

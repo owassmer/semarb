@@ -41,16 +41,15 @@ use burn::prelude::*;
 use burn::tensor::activation::softmax;
 use burn::tensor::TensorData;
 
-use exact::evidence::Stamp;
-use exact::history::{FixBasis, Reported, Written};
 use exact::name::{Agreement, Quantity};
 use exact::num::{Cmp, Mag, PosMag, PosQ, Sign, Q};
-use exact::view::View;
+use exact::schema::FixBasis;
+use view::{Event, Stamp, View};
 
-use crate::encode::{self, Around, Encoded, Envelope, MEMBER};
+use crate::encode::{self, Encoded, MEMBER};
 use crate::model::{read_back, Latent, LatentError, PayoutInput, Weights, D, GRID_STEPS, S, U};
 use crate::number::{count, count_of, integer, rational, since, NUMBER};
-use crate::state::{LatentState, Report};
+use crate::state::{LatentState, ReportSnapshot};
 use crate::step::on_grid_row;
 use crate::subject::Subject;
 
@@ -270,12 +269,12 @@ impl From<LatentError> for Refused {
 
 /// The view's cut, where the state stands at it.
 fn at_view(state: &LatentState, view: &View) -> Result<Mag, Refused> {
-    let next = view.next();
+    let next = view.cut();
     match state.cut() {
-        Some(cut) if cut == next => Ok(next.clone()),
+        Some(cut) if cut == &next => Ok(next),
         stood => Err(Refused::Behind {
             state: stood.cloned(),
-            view: next.clone(),
+            view: next,
         }),
     }
 }
@@ -350,55 +349,43 @@ fn reports(subject: &Subject, quantity: &Quantity) -> bool {
             party: _,
             quantity: reported,
         } => reported == quantity,
-        Subject::Agreement(_) | Subject::Source(_) | Subject::Desk => false,
+        Subject::Agreement(_) | Subject::Account { .. } | Subject::Source(_) | Subject::Desk => {
+            false
+        }
     }
 }
 
-/// A publisher's last report again, at its value times the branch's ratio, arriving at `now`,
-/// with its instants where they stood against its own stamp; none where the report is not of a
-/// number.
+/// A publisher's last report again, scaled by `branch.ratio`, arriving at `now`.
 fn moved_report(
-    report: &Report,
+    report: &ReportSnapshot,
     subject: &Subject,
     branch: &Branch,
     now: &Mag,
 ) -> Result<Option<Encoded>, LatentError> {
-    let mut occurrence = report.occurrence.clone();
-    let moved = match &mut occurrence.written {
-        Written::Publisher {
-            party: _,
-            quantity: _,
-            entry,
-        } => match &mut entry.reported {
-            Reported::Number { value, unit: _ } => {
-                *value = value.mul(&branch.ratio.to_q());
-                true
-            }
-            Reported::Code { .. } | Reported::Instant { .. } => false,
-        },
-        Written::Power { .. }
-        | Written::Venue { .. }
-        | Written::Rail { .. }
-        | Written::Keeper { .. }
-        | Written::Issuer { .. }
-        | Written::Parties { .. } => false,
-    };
-    if !moved {
-        return Ok(None);
+    let mut moved_ev = report.event.clone();
+    match &mut moved_ev {
+        Event::Report { value, .. } => {
+            *value = value.mul(&branch.ratio.to_q());
+        }
+        Event::ListingDeclared { .. }
+        | Event::AgreementTerms { .. }
+        | Event::BookSnapshot { .. }
+        | Event::BookDelta { .. }
+        | Event::TradePrint { .. }
+        | Event::Determination { .. }
+        | Event::BalanceAttested { .. }
+        | Event::CashPosting { .. }
+        | Event::Fill { .. }
+        | Event::OrderState { .. }
+        | Event::SourceServed { .. }
+        | Event::Maintenance { .. }
+        | Event::WordStated { .. }
+        | Event::OrderSubmitted { .. }
+        | Event::OrderDispatched { .. }
+        | Event::ForecastIssued { .. } => return Ok(None),
     }
-    let around = Around {
-        subject,
-        speaker: Some(&report.party),
-    };
-    let envelope = Envelope {
-        force: Some(report.force),
-        flow: &report.flow,
-        stamp: Some(&report.stamp),
-        since: Some(since(now, &report.stamp.wall_ns)),
-        valid: &report.valid,
-        key: Some(&occurrence.key),
-    };
-    encode::entry(&occurrence, &around, &envelope)
+    let dt = since(now, &Mag::from_u64(report.stamp.wall_ns));
+    encode::event(&moved_ev, subject, report.stamp, Some(&dt))
         .map(Some)
         .map_err(|o| LatentError::Encoding {
             kind: o.kind.index(),
@@ -621,7 +608,7 @@ impl Latent {
 
         // The reports of what the terms name, each forked and moved where the branch moves it.
         let (parameters, term_records) = match view.listing(&question.listing) {
-            Some(stated) => (stated.terms, stated.records),
+            Some(stated) => (stated.params, stated.records),
             None => (Vec::new(), Vec::new()),
         };
         let related_keys = state.related(&parameters);
@@ -674,19 +661,20 @@ impl Latent {
         }
 
         // The terms, whole, each instant from the read's now.
-        let at_now = now.as_ref().map(|wall| Stamp {
-            wall_ns: wall.clone(),
-            monotonic_ns: wall.clone(),
+        let at_now = now.as_ref().and_then(|wall| match wall {
+            Mag::Small { value } => Some(Stamp {
+                wall_ns: *value,
+                monotonic_ns: *value,
+            }),
+            Mag::Wide { .. } => None,
         });
         let mut terms: Vec<[f32; MEMBER]> = Vec::new();
         for param in parameters {
-            terms.push(
-                encode::term(&param, &subject, at_now.as_ref()).map_err(|o| {
-                    LatentError::Encoding {
-                        kind: o.kind.index(),
-                    }
-                })?,
-            );
+            terms.push(encode::term(&param, &subject, at_now).map_err(|o| {
+                LatentError::Encoding {
+                    kind: o.kind.index(),
+                }
+            })?);
         }
 
         let mut row = Row::new();

@@ -1,643 +1,401 @@
-//! What the tape holds: records, in one order.
-//!
-//! A world of the desk is a prefix of the tape, and the world changes by one record being
-//! appended. A record states one thing that happened at the boundary between the desk and
-//! everything else, with when it happened on its writer's two clocks. It is one of seven
-//! things:
-//!
-//! - a writer began: a process that puts records on the tape, and what is known of it;
-//! - a writer stopped, and with it every stream it held;
-//! - a stream opened: a writer began to read what one origin sends in one grammar;
-//! - bytes arrived on a stream;
-//! - the writer put bytes on a stream;
-//! - reading of a stream ended, after which nothing arrives on it;
-//! - a writer stated something of its own (an instruction, a permission, a clock reading, a
-//!   keep rule), in the grammar of one of its own channels.
-//!
-//! The tape keeps bytes exactly and reads none of them. A channel names a grammar, and the
-//! codec of that channel says what its bytes establish.
-//!
-//! # A stream is what its writer states
-//!
-//! A writer appends its records to the tape itself, as they happen. It opens a stream for each
-//! transport connection it holds, names the transport once, at the opening, and hands over each
-//! frame with the kind that transport gives it. On a stream bytes arrive in the order the origin
-//! sent them, and what was asked for on it is the bytes the writer sent on it. The tape asserts
-//! of a writer what the writer established, and nothing it did not.
-//!
-//! A transport and a clock are each named by the name the code or the document that defines it
-//! gives it, and the name is what is compared. What a frame's kind means is the transport's to
-//! say.
-//!
-//! # What is live
-//!
-//! A writer is live from the record at which it began to the record that says it stopped. A
-//! stream is open from its opening to its end, or to its writer's stop. So what is live at a
-//! place of the tape is a fold of the records before it ([`Live`]), and a tape is lawful when
-//! every record names a writer that is live and a stream that is open where the record stands.
-//! A writer that stops without saying so is said to have stopped by the writer that takes the
-//! tape after it.
-//!
-//! # A cut and its name
-//!
-//! A cut is a prefix of the tape: every record before a number. Its digest is a fold of those
-//! records and of nothing else ([`Cut::after`]), so it names the same prefix however the tape
-//! is stored: in whatever segments, with marks wherever, compressed however, on any machine.
+//! Tape record types and exact little-endian binary framing.
 
-use std::collections::BTreeMap;
-use std::fmt;
+use std::io;
 
-use sha2::{Digest as _, Sha256};
+use crate::clock::Stamp;
 
-use crate::encoding::{put_string, put_varint, Fault, In, Out};
-
-/// A record's place in the tape's one order: the number of records before it.
+/// Monotonic zero-based sequence number of a record on a tape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Seq(pub u64);
 
-/// One moment on a writing host, on its two clocks.
+impl Seq {
+    pub fn next(self) -> Seq {
+        Seq(self.0.checked_add(1).expect("tape sequence overflow"))
+    }
+}
+
+/// Direction of a transport frame relative to the custodian.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Stamp {
-    /// Unix nanoseconds on the host's wall clock.
-    pub wall_ns: u64,
-    /// Nanoseconds on the monotonic clock the record's writer names. Two stamps are comparable
-    /// on it when their writers ran in one boot of one host and name the same clock.
-    pub monotonic_ns: u64,
+pub enum Direction {
+    In,
+    Out,
 }
 
-/// A SHA-256.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Digest(pub [u8; 32]);
-
-impl Digest {
-    /// The SHA-256 of some bytes.
-    pub fn of(bytes: &[u8]) -> Digest {
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&Sha256::digest(bytes));
-        Digest(digest)
-    }
-}
-
-impl fmt::Display for Digest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
-    }
-}
-
-impl fmt::Debug for Digest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self}")
-    }
-}
-
-/// A prefix of the tape: every record before `next`, and the digest that names them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Cut {
-    pub next: Seq,
-    pub digest: Digest,
-}
-
-impl Cut {
-    /// The cut before any record. Its digest is 32 zero bytes.
-    pub fn empty() -> Cut {
-        Cut {
-            next: Seq(0),
-            digest: Digest([0; 32]),
-        }
-    }
-
-    /// The cut after one more record: `SHA-256(digest ‖ tag ‖ wall ‖ monotonic ‖ fields)`, the
-    /// record's tag one byte, its instants 8 bytes each, little-endian, and its fields as a
-    /// segment writes them. None where the tape already holds 2^64 - 1 records.
-    pub fn after(&self, at: Stamp, what: &What) -> Option<Cut> {
-        let mut fields = Vec::new();
-        what.put_fields(&mut fields);
-        self.then(what.tag(), at, &fields)
-    }
-
-    /// [`Cut::after`], of a record whose fields are already bytes.
-    pub(crate) fn then(&self, tag: u8, at: Stamp, fields: &[u8]) -> Option<Cut> {
-        let next = self.next.0.checked_add(1)?;
-        let mut sha256 = Sha256::new();
-        sha256.update(self.digest.0);
-        sha256.update([tag]);
-        sha256.update(at.wall_ns.to_le_bytes());
-        sha256.update(at.monotonic_ns.to_le_bytes());
-        sha256.update(fields);
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&sha256.finalize());
-        Some(Cut {
-            next: Seq(next),
-            digest: Digest(digest),
-        })
-    }
-}
-
-/// The name of a writer on a tape: the place of the record at which it began.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RunId(pub Seq);
-
-/// The name of a stream on a tape: the place of the record that opened it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct StreamId(pub Seq);
-
-/// A writer of records: one process, from its start to its end, which appends its records to
-/// the tape as they happen. One writer holds the tape at a time.
+/// One typed record stored on the tape.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Run {
-    /// The process, as its host numbers it.
-    pub process: u64,
-    /// The clock its monotonic instants are on, in the writer's own words.
-    pub monotonic_clock: String,
-    /// The machine it runs on, by the identifier its platform gives the hardware.
-    pub host: String,
-    /// The boot of that machine it runs in, by the identifier the kernel gives the boot.
-    pub boot: String,
-    /// The SHA-256 of its executable.
-    pub binary: Digest,
-}
-
-/// A stream: one connection of a transport, held by one writer, to one origin, in one grammar.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Opened {
-    /// The writer that holds the stream.
-    pub run: RunId,
-    /// Who is at the other end.
-    pub origin: String,
-    /// The grammar its bytes are in.
-    pub channel: String,
-    /// The transport, by the name the document that defines it gives it. A frame's kind is this
-    /// transport's own.
-    pub transport: String,
-    /// What the connection was opened to, as the transport names it.
-    pub endpoint: String,
-}
-
-/// One unit of a stream, as its transport delivered it or took it. Its record has a place in a
-/// segment (`segment::has_place`): a transport hands over what it read or wrote at once, in
-/// parts the format holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Frame {
-    /// The transport's own kind for it, in the transport's own numbering: a message of text, a
-    /// ping, the exchange that opens a connection. The tape holds no list of kinds.
-    pub kind: u8,
-    pub bytes: Vec<u8>,
-}
-
-/// Why reading of a stream ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Why {
-    /// The writer stopped reading, by its own rule.
-    Desk,
-    /// The origin closed the stream.
-    Origin,
-    /// The transport failed, in the transport's words.
-    Failed(String),
-}
-
-/// What a record states.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum What {
-    Began(Run),
-    /// A writer puts no more records on the tape, and each of its streams has ended. `by` is
-    /// the writer that says so, on whose clocks the record is stamped: the writer itself, as
-    /// its last record, or the writer that took the tape after it and found it had not said
-    /// so. Then it stopped at an instant no later than the record's.
-    Stopped {
-        run: RunId,
-        by: RunId,
+pub enum Record {
+    /// Start of a custodian process run on this tape.
+    Began {
+        run_id: u64,
+        monotonic_clock: String,
+        binary_sha256: [u8; 32],
     },
-    Opened(Opened),
-    Received {
-        stream: StreamId,
-        frame: Frame,
-    },
-    Sent {
-        stream: StreamId,
-        frame: Frame,
-    },
-    /// Nothing is received on the stream after this record.
-    Ended {
-        stream: StreamId,
-        why: Why,
-    },
-    /// A writer's own statement, on one of its own channels.
-    Stated {
-        run: RunId,
+    /// A single raw transport frame received from or sent to a venue or source.
+    Frame {
+        stream_id: u64,
+        origin: String,
         channel: String,
-        bytes: Vec<u8>,
+        account: String,
+        direction: Direction,
+        kind: u16,
+        payload: Vec<u8>,
     },
+    /// Durable write-ahead intent committed (`F_FULLFSYNC`) before a money-moving order leaves
+    /// the wire.
+    OrderIntent {
+        client_order_id: String,
+        origin: String,
+        account: String,
+        deadline_monotonic_ns: u64,
+        payload: Vec<u8>,
+    },
+    /// Outcome recorded after attempting or withholding an `OrderIntent`.
+    OrderOutcome {
+        client_order_id: String,
+        sent: bool,
+        detail: String,
+    },
+    /// Durable prospective forecast recorded before the outcome's cut.
+    Forecast {
+        cut: Seq,
+        listing_registry: String,
+        listing_code: String,
+        payload: Vec<u8>,
+    },
+    /// Operator authorization word binding the worst-case loss cap for a live run.
+    Word {
+        said: String,
+        at: String,
+        given_in: String,
+        bound_asset: String,
+        bound_loss: String,
+        acting: Vec<String>,
+    },
+    /// Orderly end of a custodian process run.
+    Stopped { reason: String },
 }
 
-/// One record of the tape.
+/// One stamped, sequenced record on the tape.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Record {
+pub struct Envelope {
     pub seq: Seq,
-    /// When it happened, on the clocks of the writer it belongs to: a frame's receipt, the hand
-    /// of bytes to the transport, a statement's making.
-    pub at: Stamp,
-    pub what: What,
+    pub stamp: Stamp,
+    pub record: Record,
 }
 
-/// The writers live and the streams open at a place of the tape: a fold of the records before
-/// it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Live {
-    pub runs: BTreeMap<RunId, Run>,
-    pub streams: BTreeMap<StreamId, Opened>,
+const TAG_BEGAN: u8 = 1;
+const TAG_FRAME: u8 = 2;
+const TAG_ORDER_INTENT: u8 = 3;
+const TAG_ORDER_OUTCOME: u8 = 4;
+const TAG_FORECAST: u8 = 5;
+const TAG_WORD: u8 = 6;
+const TAG_STOPPED: u8 = 7;
+
+fn put_u16(out: &mut Vec<u8>, val: u16) {
+    out.extend_from_slice(&val.to_le_bytes());
 }
 
-impl Live {
-    /// Whether a record may stand next: the writer it names is live, and the stream it names
-    /// is open.
-    pub fn admits(&self, what: &What) -> bool {
-        match what {
-            What::Began(_) => true,
-            What::Stopped { run, by } => self.runs.contains_key(run) && self.runs.contains_key(by),
-            What::Opened(opened) => self.runs.contains_key(&opened.run),
-            What::Received { stream, .. }
-            | What::Sent { stream, .. }
-            | What::Ended { stream, .. } => self.streams.contains_key(stream),
-            What::Stated { run, .. } => self.runs.contains_key(run),
-        }
+fn put_u32(out: &mut Vec<u8>, val: u32) {
+    out.extend_from_slice(&val.to_le_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, val: u64) {
+    out.extend_from_slice(&val.to_le_bytes());
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "record field exceeds u32"))?;
+    put_u32(out, len);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn put_str(out: &mut Vec<u8>, text: &str) -> io::Result<()> {
+    put_bytes(out, text.as_bytes())
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "length overflow"))?;
+        let slice = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated record"))?;
+        self.pos = end;
+        Ok(slice)
     }
 
-    /// Take in the record at a place. False, with nothing changed, where it may not stand
-    /// there.
-    pub fn take(&mut self, seq: Seq, what: &What) -> bool {
-        if !self.admits(what) {
-            return false;
-        }
-        match what {
-            What::Began(run) => {
-                self.runs.insert(RunId(seq), run.clone());
-            }
-            What::Stopped { run, .. } => {
-                self.runs.remove(run);
-                self.streams.retain(|_, opened| opened.run != *run);
-            }
-            What::Opened(opened) => {
-                self.streams.insert(StreamId(seq), opened.clone());
-            }
-            What::Ended { stream, .. } => {
-                self.streams.remove(stream);
-            }
-            What::Received { .. } | What::Sent { .. } | What::Stated { .. } => {}
-        }
-        true
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> io::Result<u16> {
+        let mut buf = [0u8; 2];
+        buf.copy_from_slice(self.take(2)?);
+        Ok(u16::from_le_bytes(buf))
+    }
+
+    fn u32(&mut self) -> io::Result<u32> {
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(self.take(4)?);
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn u64(&mut self) -> io::Result<u64> {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(self.take(8)?);
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn bytes(&mut self) -> io::Result<Vec<u8>> {
+        let len = usize::try_from(self.u32()?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "length exceeds usize"))?;
+        Ok(self.take(len)?.to_vec())
+    }
+
+    fn string(&mut self) -> io::Result<String> {
+        let raw = self.bytes()?;
+        String::from_utf8(raw)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("utf8: {err}")))
     }
 }
 
-// --- a record's fields as bytes -------------------------------------------------------------------
-//
-// The forms are stated at the head of `segment`. They are here because a cut's digest is over
-// them: they are part of what a record is, whatever file holds it.
-
-const BEGAN: u8 = 1;
-const STOPPED: u8 = 2;
-const OPENED: u8 = 3;
-const RECEIVED: u8 = 4;
-const SENT: u8 = 5;
-const ENDED: u8 = 6;
-const STATED: u8 = 7;
-
-pub(crate) fn put_run<O: Out>(out: &mut O, run: &Run) {
-    put_varint(out, run.process);
-    put_string(out, &run.monotonic_clock);
-    put_string(out, &run.host);
-    put_string(out, &run.boot);
-    out.put_bytes(&run.binary.0);
-}
-
-pub(crate) fn put_opened<O: Out>(out: &mut O, opened: &Opened) {
-    put_varint(out, opened.run.0 .0);
-    put_string(out, &opened.origin);
-    put_string(out, &opened.channel);
-    put_string(out, &opened.transport);
-    put_string(out, &opened.endpoint);
-}
-
-/// A run's fields, read in the order they are written.
-pub(crate) fn run_of(input: &mut In<'_>) -> Result<Run, Fault> {
-    let process = input.varint()?;
-    let monotonic_clock = input.string()?;
-    let host = input.string()?;
-    let boot = input.string()?;
-    let binary = input.digest()?;
-    Ok(Run {
-        process,
-        monotonic_clock,
-        host,
-        boot,
-        binary,
-    })
-}
-
-/// A stream's fields, read in the order they are written.
-pub(crate) fn opened_of(input: &mut In<'_>) -> Result<Opened, Fault> {
-    let run = RunId(Seq(input.varint()?));
-    let origin = input.string()?;
-    let channel = input.string()?;
-    let transport = input.string()?;
-    let endpoint = input.string()?;
-    Ok(Opened {
-        run,
-        origin,
-        channel,
-        transport,
-        endpoint,
-    })
-}
-
-fn put_frame<O: Out>(out: &mut O, frame: &Frame) {
-    out.put_byte(frame.kind);
-    out.put_bytes(&frame.bytes);
-}
-
-fn frame_of(input: &mut In<'_>) -> Result<Frame, Fault> {
-    Ok(Frame {
-        kind: input.byte()?,
-        bytes: input.rest().to_vec(),
-    })
-}
-
-impl What {
-    /// The tag of the record's kind.
-    pub(crate) fn tag(&self) -> u8 {
-        match self {
-            What::Began(_) => BEGAN,
-            What::Stopped { .. } => STOPPED,
-            What::Opened(_) => OPENED,
-            What::Received { .. } => RECEIVED,
-            What::Sent { .. } => SENT,
-            What::Ended { .. } => ENDED,
-            What::Stated { .. } => STATED,
+/// Encode an envelope into a self-delimited frame (`[u32 payload_len][body...]`).
+pub fn encode_envelope(env: &Envelope) -> io::Result<Vec<u8>> {
+    let mut body = Vec::with_capacity(64);
+    put_u64(&mut body, env.seq.0);
+    put_u64(&mut body, env.stamp.wall_ns);
+    put_u64(&mut body, env.stamp.monotonic_ns);
+    match &env.record {
+        Record::Began {
+            run_id,
+            monotonic_clock,
+            binary_sha256,
+        } => {
+            body.push(TAG_BEGAN);
+            put_u64(&mut body, *run_id);
+            put_str(&mut body, monotonic_clock)?;
+            body.extend_from_slice(binary_sha256);
+        }
+        Record::Frame {
+            stream_id,
+            origin,
+            channel,
+            account,
+            direction,
+            kind,
+            payload,
+        } => {
+            body.push(TAG_FRAME);
+            put_u64(&mut body, *stream_id);
+            put_str(&mut body, origin)?;
+            put_str(&mut body, channel)?;
+            put_str(&mut body, account)?;
+            body.push(match direction {
+                Direction::In => 0,
+                Direction::Out => 1,
+            });
+            put_u16(&mut body, *kind);
+            put_bytes(&mut body, payload)?;
+        }
+        Record::OrderIntent {
+            client_order_id,
+            origin,
+            account,
+            deadline_monotonic_ns,
+            payload,
+        } => {
+            body.push(TAG_ORDER_INTENT);
+            put_str(&mut body, client_order_id)?;
+            put_str(&mut body, origin)?;
+            put_str(&mut body, account)?;
+            put_u64(&mut body, *deadline_monotonic_ns);
+            put_bytes(&mut body, payload)?;
+        }
+        Record::OrderOutcome {
+            client_order_id,
+            sent,
+            detail,
+        } => {
+            body.push(TAG_ORDER_OUTCOME);
+            put_str(&mut body, client_order_id)?;
+            body.push(if *sent { 1 } else { 0 });
+            put_str(&mut body, detail)?;
+        }
+        Record::Forecast {
+            cut,
+            listing_registry,
+            listing_code,
+            payload,
+        } => {
+            body.push(TAG_FORECAST);
+            put_u64(&mut body, cut.0);
+            put_str(&mut body, listing_registry)?;
+            put_str(&mut body, listing_code)?;
+            put_bytes(&mut body, payload)?;
+        }
+        Record::Word {
+            said,
+            at,
+            given_in,
+            bound_asset,
+            bound_loss,
+            acting,
+        } => {
+            body.push(TAG_WORD);
+            put_str(&mut body, said)?;
+            put_str(&mut body, at)?;
+            put_str(&mut body, given_in)?;
+            put_str(&mut body, bound_asset)?;
+            put_str(&mut body, bound_loss)?;
+            let count = u32::try_from(acting.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "acting list overflow"))?;
+            put_u32(&mut body, count);
+            for item in acting {
+                put_str(&mut body, item)?;
+            }
+        }
+        Record::Stopped { reason } => {
+            body.push(TAG_STOPPED);
+            put_str(&mut body, reason)?;
         }
     }
+    let len = u32::try_from(body.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "envelope exceeds u32"))?;
+    let mut framed = Vec::with_capacity(4 + body.len());
+    put_u32(&mut framed, len);
+    framed.extend_from_slice(&body);
+    Ok(framed)
+}
 
-    /// The record's fields, after its tag and its instants.
-    pub(crate) fn put_fields<O: Out>(&self, out: &mut O) {
-        match self {
-            What::Began(run) => put_run(out, run),
-            What::Stopped { run, by } => {
-                put_varint(out, run.0 .0);
-                put_varint(out, by.0 .0);
+/// Decode one envelope body (after reading its `u32` byte length prefix).
+pub fn decode_body(body: &[u8]) -> io::Result<Envelope> {
+    let mut cur = Cursor {
+        bytes: body,
+        pos: 0,
+    };
+    let seq = Seq(cur.u64()?);
+    let stamp = Stamp {
+        wall_ns: cur.u64()?,
+        monotonic_ns: cur.u64()?,
+    };
+    let tag = cur.u8()?;
+    let record = match tag {
+        TAG_BEGAN => {
+            let run_id = cur.u64()?;
+            let monotonic_clock = cur.string()?;
+            let mut binary_sha256 = [0u8; 32];
+            binary_sha256.copy_from_slice(cur.take(32)?);
+            Record::Began {
+                run_id,
+                monotonic_clock,
+                binary_sha256,
             }
-            What::Opened(opened) => put_opened(out, opened),
-            What::Received { stream, frame } | What::Sent { stream, frame } => {
-                put_varint(out, stream.0 .0);
-                put_frame(out, frame);
-            }
-            What::Ended { stream, why } => {
-                put_varint(out, stream.0 .0);
-                match why {
-                    Why::Desk => out.put_byte(0),
-                    Why::Origin => out.put_byte(1),
-                    Why::Failed(words) => {
-                        out.put_byte(2);
-                        put_string(out, words);
-                    }
+        }
+        TAG_FRAME => {
+            let stream_id = cur.u64()?;
+            let origin = cur.string()?;
+            let channel = cur.string()?;
+            let account = cur.string()?;
+            let direction = match cur.u8()? {
+                0 => Direction::In,
+                1 => Direction::Out,
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid direction tag {other}"),
+                    ))
                 }
-            }
-            What::Stated {
-                run,
+            };
+            let kind = cur.u16()?;
+            let payload = cur.bytes()?;
+            Record::Frame {
+                stream_id,
+                origin,
                 channel,
-                bytes,
-            } => {
-                put_varint(out, run.0 .0);
-                put_string(out, channel);
-                out.put_bytes(bytes);
+                account,
+                direction,
+                kind,
+                payload,
             }
         }
-    }
-
-    /// What the fields of a record of a tag state. The fields end where the bytes do.
-    pub(crate) fn of_fields(tag: u8, fields: &[u8]) -> Result<What, Fault> {
-        let mut input = In { bytes: fields };
-        let what = match tag {
-            BEGAN => What::Began(run_of(&mut input)?),
-            STOPPED => What::Stopped {
-                run: RunId(Seq(input.varint()?)),
-                by: RunId(Seq(input.varint()?)),
-            },
-            OPENED => What::Opened(opened_of(&mut input)?),
-            RECEIVED => What::Received {
-                stream: StreamId(Seq(input.varint()?)),
-                frame: frame_of(&mut input)?,
-            },
-            SENT => What::Sent {
-                stream: StreamId(Seq(input.varint()?)),
-                frame: frame_of(&mut input)?,
-            },
-            ENDED => What::Ended {
-                stream: StreamId(Seq(input.varint()?)),
-                why: match input.byte()? {
-                    0 => Why::Desk,
-                    1 => Why::Origin,
-                    2 => Why::Failed(input.string()?),
-                    other => return Err(Fault::Tag(other)),
-                },
-            },
-            STATED => What::Stated {
-                run: RunId(Seq(input.varint()?)),
-                channel: input.string()?,
-                bytes: input.rest().to_vec(),
-            },
-            other => return Err(Fault::Tag(other)),
-        };
-        input.end()?;
-        Ok(what)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn run() -> Run {
-        Run {
-            process: 7,
-            monotonic_clock: "a clock".to_owned(),
-            host: "host".to_owned(),
-            boot: "boot".to_owned(),
-            binary: Digest::of(b"binary"),
-        }
-    }
-
-    fn opened(run: RunId) -> What {
-        What::Opened(Opened {
-            run,
-            origin: "origin".to_owned(),
-            channel: "channel".to_owned(),
-            transport: "transport".to_owned(),
-            endpoint: "endpoint".to_owned(),
-        })
-    }
-
-    fn received(stream: StreamId) -> What {
-        What::Received {
-            stream,
-            frame: Frame {
-                kind: 1,
-                bytes: b"bytes".to_vec(),
-            },
-        }
-    }
-
-    #[test]
-    fn what_is_live_is_a_fold_of_the_records() {
-        let mut live = Live::default();
-        let first = RunId(Seq(0));
-        let stream = StreamId(Seq(1));
-        // Nothing is live, so nothing but a beginning may stand.
-        assert!(!live.take(Seq(0), &opened(first)));
-        assert!(!live.take(Seq(0), &received(stream)));
-        assert!(live.take(Seq(0), &What::Began(run())));
-        assert!(live.take(Seq(1), &opened(first)));
-        assert!(live.take(Seq(2), &received(stream)));
-        assert_eq!(live.runs.keys().collect::<Vec<_>>(), [&first]);
-        // A second writer takes the tape and says the first stopped: its stream goes with it.
-        let second = RunId(Seq(3));
-        assert!(live.take(Seq(3), &What::Began(run())));
-        assert!(!live.take(
-            Seq(4),
-            &What::Stopped {
-                run: first,
-                by: RunId(Seq(9))
+        TAG_ORDER_INTENT => Record::OrderIntent {
+            client_order_id: cur.string()?,
+            origin: cur.string()?,
+            account: cur.string()?,
+            deadline_monotonic_ns: cur.u64()?,
+            payload: cur.bytes()?,
+        },
+        TAG_ORDER_OUTCOME => {
+            let client_order_id = cur.string()?;
+            let sent = match cur.u8()? {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid bool tag {other}"),
+                    ))
+                }
+            };
+            let detail = cur.string()?;
+            Record::OrderOutcome {
+                client_order_id,
+                sent,
+                detail,
             }
+        }
+        TAG_FORECAST => Record::Forecast {
+            cut: Seq(cur.u64()?),
+            listing_registry: cur.string()?,
+            listing_code: cur.string()?,
+            payload: cur.bytes()?,
+        },
+        TAG_WORD => {
+            let said = cur.string()?;
+            let at = cur.string()?;
+            let given_in = cur.string()?;
+            let bound_asset = cur.string()?;
+            let bound_loss = cur.string()?;
+            let count = usize::try_from(cur.u32()?)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "acting count overflow"))?;
+            let mut acting = Vec::with_capacity(count);
+            for _ in 0..count {
+                acting.push(cur.string()?);
+            }
+            Record::Word {
+                said,
+                at,
+                given_in,
+                bound_asset,
+                bound_loss,
+                acting,
+            }
+        }
+        TAG_STOPPED => Record::Stopped {
+            reason: cur.string()?,
+        },
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown record tag {other}"),
+            ))
+        }
+    };
+    if cur.pos != body.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing bytes in record body",
         ));
-        assert!(live.take(
-            Seq(4),
-            &What::Stopped {
-                run: first,
-                by: second
-            }
-        ));
-        assert!(!live.take(Seq(5), &received(stream)));
-        assert!(!live.take(
-            Seq(5),
-            &What::Stated {
-                run: first,
-                channel: "clock".to_owned(),
-                bytes: Vec::new()
-            }
-        ));
-        assert!(live.streams.is_empty());
-        assert_eq!(live.runs.keys().collect::<Vec<_>>(), [&second]);
     }
-
-    /// A run and a stream are written in the order the segment's layout states: a run's
-    /// process, monotonic clock, host, boot and binary; a stream's writer, origin, channel,
-    /// transport and endpoint. A string is its length, then its bytes.
-    #[test]
-    fn a_run_and_a_stream_are_written_as_the_layout_states() {
-        let string = |out: &mut Vec<u8>, text: &str| {
-            out.push(u8::try_from(text.len()).unwrap());
-            out.extend_from_slice(text.as_bytes());
-        };
-        let mut fields = Vec::new();
-        What::Began(run()).put_fields(&mut fields);
-        let mut expected = vec![7];
-        for text in ["a clock", "host", "boot"] {
-            string(&mut expected, text);
-        }
-        expected.extend_from_slice(&Digest::of(b"binary").0);
-        assert_eq!(fields, expected);
-        let mut fields = Vec::new();
-        opened(RunId(Seq(5))).put_fields(&mut fields);
-        let mut expected = vec![5];
-        for text in ["origin", "channel", "transport", "endpoint"] {
-            string(&mut expected, text);
-        }
-        assert_eq!(fields, expected);
-    }
-
-    #[test]
-    fn a_cut_s_digest_is_the_chain_of_its_records() {
-        let at = Stamp {
-            wall_ns: 0x0102_0304_0506_0708,
-            monotonic_ns: 9,
-        };
-        let what = What::Stated {
-            run: RunId(Seq(0)),
-            channel: "c".to_owned(),
-            bytes: b"xy".to_vec(),
-        };
-        let cut = Cut::empty().after(at, &what).unwrap();
-        // The digest of no records, the tag, the two instants, then the run's name, the
-        // channel as its length and its bytes, and the statement's bytes.
-        let mut bytes = vec![0u8; 32];
-        bytes.push(7);
-        bytes.extend_from_slice(&[8, 7, 6, 5, 4, 3, 2, 1]);
-        bytes.extend_from_slice(&[9, 0, 0, 0, 0, 0, 0, 0]);
-        bytes.extend_from_slice(&[0, 1, b'c', b'x', b'y']);
-        assert_eq!(cut.next, Seq(1));
-        assert_eq!(cut.digest, Digest::of(&bytes));
-        // Another instant, another record or another prefix is another digest.
-        let later = Stamp {
-            wall_ns: at.wall_ns,
-            monotonic_ns: 10,
-        };
-        assert_ne!(Cut::empty().after(later, &what).unwrap().digest, cut.digest);
-        assert_ne!(cut.after(at, &what).unwrap().digest, cut.digest);
-        let full = Cut {
-            next: Seq(u64::MAX),
-            digest: cut.digest,
-        };
-        assert_eq!(full.after(at, &what), None);
-    }
-
-    #[test]
-    fn a_record_s_fields_are_read_back_and_end_where_they_end() {
-        let all = [
-            What::Began(run()),
-            What::Stopped {
-                run: RunId(Seq(3)),
-                by: RunId(Seq(300)),
-            },
-            opened(RunId(Seq(5))),
-            received(StreamId(Seq(6))),
-            What::Sent {
-                stream: StreamId(Seq(6)),
-                frame: Frame {
-                    kind: 9,
-                    bytes: Vec::new(),
-                },
-            },
-            What::Ended {
-                stream: StreamId(Seq(6)),
-                why: Why::Failed("reset".to_owned()),
-            },
-            What::Ended {
-                stream: StreamId(Seq(6)),
-                why: Why::Origin,
-            },
-            What::Stated {
-                run: RunId(Seq(0)),
-                channel: "clock".to_owned(),
-                bytes: Vec::new(),
-            },
-        ];
-        for what in all {
-            let mut fields = Vec::new();
-            what.put_fields(&mut fields);
-            assert_eq!(What::of_fields(what.tag(), &fields), Ok(what.clone()));
-            // A kind whose fields have a fixed end refuses a byte after them.
-            let fixed = !matches!(
-                what,
-                What::Received { .. } | What::Sent { .. } | What::Stated { .. }
-            );
-            if fixed {
-                fields.push(0);
-                assert_eq!(What::of_fields(what.tag(), &fields), Err(Fault::Long));
-            }
-        }
-        assert_eq!(What::of_fields(0, &[]), Err(Fault::Tag(0)));
-        assert_eq!(What::of_fields(8, &[]), Err(Fault::Tag(8)));
-        assert_eq!(What::of_fields(RECEIVED, &[6]), Err(Fault::Short));
-        assert_eq!(What::of_fields(ENDED, &[6, 3]), Err(Fault::Tag(3)));
-    }
+    Ok(Envelope { seq, stamp, record })
 }

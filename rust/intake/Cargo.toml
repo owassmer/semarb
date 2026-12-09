@@ -1,9 +1,5 @@
-# The one door into the kernel. Every record the tape's reader delivers passes through here once
-# and comes out as what it is: a frame of a flow the kernel reads, a part of a unit, one of a
-# transport's own frames, a fault a transport recorded, or the tape's own custody.
-#
-# The crate graph: it reads the tape and the codec's trees and makes the kernel's inputs, so it
-# may depend on `tape`, `codec` and `exact`. It holds no socket and decides nothing.
+# The single door from `tape` records through typed `codec` decoders into canonical `view::View`.
+# Guarantees bit-exact equivalence between live streaming and offline tape replay.
 [package]
 name = "intake"
 version.workspace = true
@@ -13,12 +9,10 @@ publish.workspace = true
 [dependencies]
 codec = { path = "../codec" }
 exact = { path = "../exact" }
-sha2 = "0.11"
 tape = { path = "../tape" }
+view = { path = "../view" }
 
 [dev-dependencies]
-# A test's catalog is the compiled one with a description added, edited as the JSON it is, and
-# an archived reply is read out of its fixture's wrapper.
 serde_json = "1"
 
 [lints]
