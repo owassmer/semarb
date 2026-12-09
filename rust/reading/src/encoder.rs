@@ -1,0 +1,668 @@
+//! GLiNER2.5's encoder: DeBERTa-v3-base, as Hugging Face's `DebertaV2Model` computes it
+//! (transformers 5.26.0, `models/deberta_v2/modeling_deberta_v2.py`), under the configuration
+//! GLiNER2.5's checkpoint states (`fastino/gliner2.5-base-v1`, `config.json`), in Burn.
+//!
+//! This is the one encoder System One has: the span heads, the clause head and the learned state
+//! read its token states, and it trains under Burn's autodiff on the same definition it runs on.
+//!
+//! The architecture is stated positively. The checkpoint's configuration is read and every field
+//! this computation depends on is held to the value it is written for; a checkpoint of another
+//! configuration is refused, never run as though it were this one.
+//!
+//! What it computes, for a sequence of n token ids (n at most [`MAX_LEN`]):
+//! - each id's embedding, layer-normalized, times the attention mask (the configuration has no
+//!   absolute positions and no token types);
+//! - twelve layers, each disentangled self-attention (content to content, content to position,
+//!   position to content, with relative positions in 256 log buckets and the position keys and
+//!   queries projected by the content's own key and query maps), a residual and layer norm, then a
+//!   feed-forward of width 3072 with GELU, and a residual and layer norm;
+//! - the last layer's states, `[n, 768]`.
+
+use std::f32::consts::FRAC_1_SQRT_2;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use burn::module::{Module, Param};
+use burn::prelude::*;
+use burn::tensor::activation::softmax;
+use burn::tensor::{Int, TensorData};
+use serde_json::Value;
+
+use crate::safetensors::{file_digest, TensorFileError, Tensors};
+
+/// The width of a token's state.
+pub const HIDDEN: usize = 768;
+/// Attention heads per layer.
+const HEADS: usize = 12;
+/// The width of one head.
+const HEAD: usize = 64;
+/// Layers.
+const LAYERS: usize = 12;
+/// The feed-forward's width.
+const INTERMEDIATE: usize = 3072;
+/// Relative positions are put in this many log buckets (`position_buckets`).
+const BUCKETS: i32 = 256;
+/// Half the buckets: positions within this of zero are their own bucket.
+const MID: i16 = 128;
+/// The largest relative position the log is scaled to, less one: `max_relative_positions − 1`.
+const TOP: i16 = 511;
+/// The span of relative positions attended to (`pos_ebd_size`, which is `position_buckets` when
+/// there are buckets).
+const SPAN: i32 = 256;
+/// Rows of the relative position embeddings: `2 · position_buckets`.
+const RELATIVE_ROWS: usize = 512;
+/// The largest relative position the log buckets are scaled to (`max_relative_positions`, which
+/// is `max_position_embeddings` where the configuration states -1).
+const MAX_RELATIVE: i32 = 512;
+/// The longest sequence the checkpoint states (`max_len`).
+pub const MAX_LEN: usize = 4096;
+/// Layer norm's epsilon (`layer_norm_eps`).
+const EPS: f32 = 1e-7;
+/// The scale of every attention score: √(64 · 3), the head's width times one term for content
+/// and one for each kind of position attention, computed in `f32` as the reference does.
+fn scale() -> f32 {
+    (64.0f32 * 3.0).sqrt()
+}
+
+/// Why an encoder is not loaded or a sequence is not encoded.
+#[derive(Debug)]
+pub enum EncoderError {
+    /// The checkpoint's files could not be read.
+    File(TensorFileError),
+    /// The configuration could not be read.
+    Config { path: PathBuf, why: String },
+    /// The checkpoint's configuration differs from the architecture computed here, at this
+    /// field.
+    Architecture {
+        field: &'static str,
+        stated: String,
+        computed: String,
+    },
+    /// A sequence is longer than the checkpoint states, or empty.
+    Length { length: usize },
+    /// A relative distance past every sequence the encoder reads.
+    Distance { distance: u32 },
+    /// A token id is outside the vocabulary.
+    Token { id: u32, vocabulary: usize },
+    /// A tensor could not be read back from its device.
+    ReadBack(String),
+}
+
+impl fmt::Display for EncoderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EncoderError::File(why) => write!(f, "{why}"),
+            EncoderError::Config { path, why } => write!(f, "{}: {why}", path.display()),
+            EncoderError::Architecture {
+                field,
+                stated,
+                computed,
+            } => write!(
+                f,
+                "the checkpoint states {field} = {stated}, and this encoder computes {computed}"
+            ),
+            EncoderError::Length { length } => write!(
+                f,
+                "a sequence of {length} tokens: the encoder reads 1 to {MAX_LEN}"
+            ),
+            EncoderError::Distance { distance } => {
+                write!(
+                    f,
+                    "a relative distance of {distance}, past every sequence read"
+                )
+            }
+            EncoderError::Token { id, vocabulary } => {
+                write!(f, "token id {id} is outside the vocabulary of {vocabulary}")
+            }
+            EncoderError::ReadBack(why) => write!(f, "a tensor was not read back: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for EncoderError {}
+
+impl From<TensorFileError> for EncoderError {
+    fn from(why: TensorFileError) -> EncoderError {
+        EncoderError::File(why)
+    }
+}
+
+/// The log bucket of a relative position, as `make_log_bucket_position(relative, 256, 512)`
+/// computes it: positions within 128 of zero are their own bucket, and beyond that the bucket is
+/// `sign · (⌈127 · ln(|r| / 128) / ln(511 / 128)⌉ + 128)`, each operation in `f32` as the
+/// reference's tensors are. `|relative|` is below [`MAX_LEN`].
+pub fn bucket(relative: i32) -> Result<i32, EncoderError> {
+    let magnitude = relative.unsigned_abs();
+    let Ok(small) = u16::try_from(magnitude) else {
+        return Err(EncoderError::Distance {
+            distance: magnitude,
+        });
+    };
+    if i32::from(small) <= i32::from(MID) {
+        return Ok(relative);
+    }
+    let mid = f32::from(MID);
+    let x = (f32::from(small) / mid).ln() / (f32::from(TOP) / mid).ln() * f32::from(MID - 1);
+    // ⌈x⌉: the least whole number not below x, which for every distance below 2^16 is below 2^15.
+    let mut ceiling: i16 = 0;
+    while f32::from(ceiling) < x {
+        ceiling += 1;
+    }
+    Ok(relative.signum() * (i32::from(ceiling) + i32::from(MID)))
+}
+
+/// The two index tables the disentangled attention gathers by, for a sequence of `n`: at
+/// `(i, j)`, `clamp(bucket(i − j) + 256)` for content to position, and `clamp(256 − bucket(i −
+/// j))` for position to content, each clamped to the 512 rows.
+fn relative_indices(n: usize) -> Result<(Vec<i64>, Vec<i64>), EncoderError> {
+    let length = i32::try_from(n).map_err(|_| EncoderError::Length { length: n })?;
+    let mut by_distance = Vec::with_capacity(n * 2);
+    // bucket(d) for d = −(n−1) ..= n−1, at d + n − 1.
+    for d in (1 - length)..length {
+        by_distance.push(bucket(d)?);
+    }
+    let rows = i64::try_from(RELATIVE_ROWS).map_err(|_| EncoderError::Length { length: n })?;
+    let clamp = |v: i32| -> i64 { i64::from(v).clamp(0, rows - 1) };
+    let mut c2p = Vec::with_capacity(n * n);
+    let mut p2c = Vec::with_capacity(n * n);
+    for i in 0..n {
+        for j in 0..n {
+            // i − j + n − 1, which is in 0 ..= 2n − 2.
+            let at = i + n - 1 - j;
+            let b = by_distance[at];
+            c2p.push(clamp(b + SPAN));
+            p2c.push(clamp(SPAN - b));
+        }
+    }
+    Ok((c2p, p2c))
+}
+
+/// A linear map as `torch.nn.Linear` computes it, `x · Wᵀ + b`, with `Wᵀ` held as `[in, out]`.
+#[derive(Module, Debug)]
+struct Linear {
+    weight: Param<Tensor<2>>,
+    bias: Param<Tensor<1>>,
+}
+
+impl Linear {
+    fn forward2(&self, x: Tensor<2>) -> Tensor<2> {
+        x.matmul(self.weight.val())
+            .add(self.bias.val().unsqueeze::<2>())
+    }
+
+    fn forward3(&self, x: Tensor<3>) -> Tensor<3> {
+        let [b, n, width] = x.dims();
+        let out = self.weight.val().dims()[1];
+        self.forward2(x.reshape([b * n, width]))
+            .reshape([b, n, out])
+    }
+}
+
+/// Layer norm over the last dimension, as `torch.nn.LayerNorm` computes it on the CPU:
+/// `(x · r − m · r) · γ + β`, with `m` the mean, `r = 1 / √(v + ε)` and `v` the biased variance.
+#[derive(Module, Debug)]
+struct Norm {
+    gamma: Param<Tensor<1>>,
+    beta: Param<Tensor<1>>,
+}
+
+impl Norm {
+    fn forward<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
+        let last = D - 1;
+        let mean = x.clone().mean_dim(last);
+        let centered = x.clone().sub(mean.clone());
+        let variance = centered.clone().mul(centered).mean_dim(last);
+        let rstd = variance.add_scalar(EPS).sqrt().recip();
+        let shift = rstd.clone().mul(mean).neg();
+        x.mul(rstd)
+            .add(shift)
+            .mul(self.gamma.val().unsqueeze::<D>())
+            .add(self.beta.val().unsqueeze::<D>())
+    }
+}
+
+/// One layer of the encoder.
+#[derive(Module, Debug)]
+struct Layer {
+    query: Linear,
+    key: Linear,
+    value: Linear,
+    attention_output: Linear,
+    attention_norm: Norm,
+    intermediate: Linear,
+    output: Linear,
+    output_norm: Norm,
+}
+
+/// `[b, n, 768]` as `[b, 12, n, 64]`.
+fn heads(x: Tensor<3>) -> Tensor<4> {
+    let [b, n, _] = x.dims();
+    x.reshape([b, n, HEADS, HEAD]).swap_dims(1, 2)
+}
+
+/// GELU as `torch.nn.functional.gelu` computes it, with the error function:
+/// `x · 0.5 · (1 + erf(x / √2))`.
+fn gelu<const D: usize>(x: Tensor<D>) -> Tensor<D> {
+    let erf = x.clone().mul_scalar(FRAC_1_SQRT_2).erf().add_scalar(1.0);
+    x.mul_scalar(0.5).mul(erf)
+}
+
+/// What every layer reads besides its input: the normalized relative position embeddings and
+/// the two gather tables, `[1, 1, n, n]`, which every head reads. A sequence is encoded alone,
+/// every token attending to every token, so the reference's attention mask holds everywhere and
+/// masks nothing.
+struct Context {
+    relative: Tensor<2>,
+    c2p: Tensor<4, Int>,
+    p2c: Tensor<4, Int>,
+}
+
+impl Layer {
+    /// One layer. The heads are attended one at a time: each head's scores are its own (the
+    /// reference computes the twelve as one batch of independent products), so a head at a time
+    /// computes the same values while holding one head's `n × n` scores and gather tables at
+    /// once, not twelve: at 4,096 tokens that is 0.2 GB where the batch held 2.4 GB.
+    fn forward(&self, h: Tensor<3>, context: &Context) -> Tensor<3> {
+        let [b, n, _] = h.dims();
+        let scale = scale();
+        let q = heads(self.query.forward3(h.clone()));
+        let k = heads(self.key.forward3(h.clone()));
+        let v = heads(self.value.forward3(h.clone()));
+        // The position queries and keys, through the content's own maps (`share_att_key`).
+        let positions = context.relative.clone().reshape([1, RELATIVE_ROWS, HIDDEN]);
+        let position_q = heads(self.query.forward3(positions.clone())).repeat_dim(0, b);
+        let position_k = heads(self.key.forward3(positions)).repeat_dim(0, b);
+        let mut attended = Vec::with_capacity(HEADS);
+        for head in 0..HEADS {
+            let q = q.clone().narrow(1, head, 1);
+            let k = k.clone().narrow(1, head, 1);
+            // Content to content: q · (kᵀ / s).
+            let scores = q
+                .clone()
+                .matmul(k.clone().swap_dims(2, 3).div_scalar(scale));
+            // Content to position, gathered at each pair's bucket.
+            let c2p = q
+                .matmul(position_k.clone().narrow(1, head, 1).swap_dims(2, 3))
+                .gather(3, context.c2p.clone());
+            // Position to content, gathered by the key's row and then turned to the query's.
+            let p2c = k
+                .matmul(position_q.clone().narrow(1, head, 1).swap_dims(2, 3))
+                .gather(3, context.p2c.clone())
+                .swap_dims(2, 3);
+            let relative = c2p.div_scalar(scale).add(p2c.div_scalar(scale));
+            let probabilities = softmax(scores.add(relative), 3);
+            attended.push(probabilities.matmul(v.clone().narrow(1, head, 1)));
+        }
+        let attended = Tensor::cat(attended, 1)
+            .swap_dims(1, 2)
+            .reshape([b, n, HIDDEN]);
+        let attention = self
+            .attention_norm
+            .forward(self.attention_output.forward3(attended).add(h));
+        let inner = gelu(self.intermediate.forward3(attention.clone()));
+        self.output_norm
+            .forward(self.output.forward3(inner).add(attention))
+    }
+}
+
+/// The encoder's weights, as one module.
+#[derive(Module, Debug)]
+struct Deberta {
+    word_embeddings: Param<Tensor<2>>,
+    embedding_norm: Norm,
+    relative_embeddings: Param<Tensor<2>>,
+    relative_norm: Norm,
+    layers: Vec<Layer>,
+}
+
+/// GLiNER2.5's encoder on a device, with the identity of the weights it was loaded from.
+pub struct Encoder {
+    model: Deberta,
+    device: Device,
+    vocabulary: usize,
+    digest: [u8; 32],
+}
+
+fn config_error(path: &Path, why: &str) -> EncoderError {
+    EncoderError::Config {
+        path: path.to_path_buf(),
+        why: why.to_owned(),
+    }
+}
+
+/// The field of the configuration, which must be present.
+fn field<'a>(config: &'a Value, name: &str, path: &Path) -> Result<&'a Value, EncoderError> {
+    config
+        .get(name)
+        .ok_or_else(|| config_error(path, &format!("no field {name}")))
+}
+
+/// The field holds exactly this value.
+fn held(
+    config: &Value,
+    name: &'static str,
+    computed: &Value,
+    path: &Path,
+) -> Result<(), EncoderError> {
+    let stated = field(config, name, path)?;
+    if stated == computed {
+        Ok(())
+    } else {
+        Err(EncoderError::Architecture {
+            field: name,
+            stated: stated.to_string(),
+            computed: computed.to_string(),
+        })
+    }
+}
+
+/// The field is absent, or holds this value.
+fn absent_or(config: &Value, name: &'static str, computed: &Value) -> Result<(), EncoderError> {
+    match config.get(name) {
+        None => Ok(()),
+        Some(stated) if stated == computed => Ok(()),
+        Some(stated) => Err(EncoderError::Architecture {
+            field: name,
+            stated: stated.to_string(),
+            computed: computed.to_string(),
+        }),
+    }
+}
+
+/// The checkpoint's configuration, held to the architecture computed here; the vocabulary's size.
+fn checked_config(path: &Path) -> Result<usize, EncoderError> {
+    let text = std::fs::read(path).map_err(|e| config_error(path, &e.to_string()))?;
+    let config: Value =
+        serde_json::from_slice(&text).map_err(|e| config_error(path, &e.to_string()))?;
+    held(&config, "max_len", &Value::from(MAX_LEN), path)?;
+    held(&config, "token_pooling", &Value::from("first"), path)?;
+    let encoder = field(&config, "encoder_config", path)?;
+    held(encoder, "model_type", &Value::from("deberta-v2"), path)?;
+    held(encoder, "hidden_size", &Value::from(HIDDEN), path)?;
+    held(encoder, "num_attention_heads", &Value::from(HEADS), path)?;
+    held(encoder, "num_hidden_layers", &Value::from(LAYERS), path)?;
+    held(
+        encoder,
+        "intermediate_size",
+        &Value::from(INTERMEDIATE),
+        path,
+    )?;
+    held(encoder, "hidden_act", &Value::from("gelu"), path)?;
+    held(encoder, "relative_attention", &Value::from(true), path)?;
+    held(encoder, "position_buckets", &Value::from(BUCKETS), path)?;
+    held(encoder, "max_relative_positions", &Value::from(-1), path)?;
+    held(
+        encoder,
+        "max_position_embeddings",
+        &Value::from(MAX_RELATIVE),
+        path,
+    )?;
+    held(encoder, "share_att_key", &Value::from(true), path)?;
+    held(encoder, "position_biased_input", &Value::from(false), path)?;
+    held(encoder, "norm_rel_ebd", &Value::from("layer_norm"), path)?;
+    held(encoder, "type_vocab_size", &Value::from(0), path)?;
+    absent_or(encoder, "conv_kernel_size", &Value::from(0))?;
+    absent_or(encoder, "embedding_size", &Value::from(HIDDEN))?;
+    absent_or(encoder, "attention_head_size", &Value::from(HEAD))?;
+    // Both kinds of position attention, whatever order the list names them in.
+    let kinds = field(encoder, "pos_att_type", path)?;
+    let mut named: Vec<&str> = match kinds.as_array() {
+        Some(list) => list.iter().filter_map(Value::as_str).collect(),
+        None => Vec::new(),
+    };
+    named.sort_unstable();
+    if named != ["c2p", "p2c"] {
+        return Err(EncoderError::Architecture {
+            field: "pos_att_type",
+            stated: kinds.to_string(),
+            computed: "[\"c2p\", \"p2c\"]".to_owned(),
+        });
+    }
+    let eps = field(encoder, "layer_norm_eps", path)?;
+    if eps.as_f64() != Some(1e-7) {
+        return Err(EncoderError::Architecture {
+            field: "layer_norm_eps",
+            stated: eps.to_string(),
+            computed: "1e-07".to_owned(),
+        });
+    }
+    let vocabulary = field(encoder, "vocab_size", path)?;
+    let Some(vocabulary) = vocabulary.as_u64() else {
+        return Err(config_error(
+            path,
+            "a vocabulary size that is not a whole number",
+        ));
+    };
+    usize::try_from(vocabulary).map_err(|_| config_error(path, "a vocabulary past this machine"))
+}
+
+/// `[out, in]` as the checkpoint holds a linear map's weight, turned to `[in, out]`.
+fn transposed(values: &[f32], out: usize, inner: usize) -> Vec<f32> {
+    let mut turned = vec![0.0f32; values.len()];
+    for o in 0..out {
+        for i in 0..inner {
+            turned[i * out + o] = values[o * inner + i];
+        }
+    }
+    turned
+}
+
+struct Loader<'a> {
+    file: &'a Tensors,
+    device: &'a Device,
+}
+
+impl Loader<'_> {
+    fn tensor1(&self, name: &str, width: usize) -> Result<Param<Tensor<1>>, EncoderError> {
+        let values = self.file.f32(name, &[width])?;
+        Ok(Param::from_tensor(Tensor::from_data(
+            TensorData::new(values, [width]),
+            self.device,
+        )))
+    }
+
+    fn tensor2(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Param<Tensor<2>>, EncoderError> {
+        let values = self.file.f32(name, &[rows, cols])?;
+        Ok(Param::from_tensor(Tensor::from_data(
+            TensorData::new(values, [rows, cols]),
+            self.device,
+        )))
+    }
+
+    fn linear(&self, prefix: &str, inner: usize, out: usize) -> Result<Linear, EncoderError> {
+        let weight = self.file.f32(&format!("{prefix}.weight"), &[out, inner])?;
+        Ok(Linear {
+            weight: Param::from_tensor(Tensor::from_data(
+                TensorData::new(transposed(&weight, out, inner), [inner, out]),
+                self.device,
+            )),
+            bias: self.tensor1(&format!("{prefix}.bias"), out)?,
+        })
+    }
+
+    fn norm(&self, prefix: &str) -> Result<Norm, EncoderError> {
+        Ok(Norm {
+            gamma: self.tensor1(&format!("{prefix}.weight"), HIDDEN)?,
+            beta: self.tensor1(&format!("{prefix}.bias"), HIDDEN)?,
+        })
+    }
+
+    fn layer(&self, index: usize) -> Result<Layer, EncoderError> {
+        let at = format!("encoder.encoder.layer.{index}");
+        Ok(Layer {
+            query: self.linear(&format!("{at}.attention.self.query_proj"), HIDDEN, HIDDEN)?,
+            key: self.linear(&format!("{at}.attention.self.key_proj"), HIDDEN, HIDDEN)?,
+            value: self.linear(&format!("{at}.attention.self.value_proj"), HIDDEN, HIDDEN)?,
+            attention_output: self.linear(
+                &format!("{at}.attention.output.dense"),
+                HIDDEN,
+                HIDDEN,
+            )?,
+            attention_norm: self.norm(&format!("{at}.attention.output.LayerNorm"))?,
+            intermediate: self.linear(&format!("{at}.intermediate.dense"), HIDDEN, INTERMEDIATE)?,
+            output: self.linear(&format!("{at}.output.dense"), INTERMEDIATE, HIDDEN)?,
+            output_norm: self.norm(&format!("{at}.output.LayerNorm"))?,
+        })
+    }
+}
+
+impl Encoder {
+    /// The encoder of the checkpoint in `directory` (its `config.json` and `model.safetensors`),
+    /// on `device`: the configuration held to this architecture, every tensor of the encoder
+    /// read at its stated shape, and the weights named by the SHA-256 of their file.
+    pub fn load(directory: &Path, device: Device) -> Result<Encoder, EncoderError> {
+        let vocabulary = checked_config(&directory.join("config.json"))?;
+        let weights = directory.join("model.safetensors");
+        let digest = file_digest(&weights)?;
+        let file = Tensors::open(&weights)?;
+        let loader = Loader {
+            file: &file,
+            device: &device,
+        };
+        let mut layers = Vec::with_capacity(LAYERS);
+        for index in 0..LAYERS {
+            layers.push(loader.layer(index)?);
+        }
+        let model = Deberta {
+            word_embeddings: loader.tensor2(
+                "encoder.embeddings.word_embeddings.weight",
+                vocabulary,
+                HIDDEN,
+            )?,
+            embedding_norm: loader.norm("encoder.embeddings.LayerNorm")?,
+            relative_embeddings: loader.tensor2(
+                "encoder.encoder.rel_embeddings.weight",
+                RELATIVE_ROWS,
+                HIDDEN,
+            )?,
+            relative_norm: loader.norm("encoder.encoder.LayerNorm")?,
+            layers,
+        };
+        Ok(Encoder {
+            model,
+            device,
+            vocabulary,
+            digest,
+        })
+    }
+
+    /// The SHA-256 of the weights' file: the weights' identity, which every reading names.
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+
+    /// The vocabulary's size.
+    pub fn vocabulary(&self) -> usize {
+        self.vocabulary
+    }
+
+    /// The last layer's states of each sequence, `[n, 768]` row by row, each sequence encoded
+    /// alone with every token attended to.
+    pub fn encode(&self, sequence: &[u32]) -> Result<Vec<f32>, EncoderError> {
+        let n = sequence.len();
+        if n == 0 || n > MAX_LEN {
+            return Err(EncoderError::Length { length: n });
+        }
+        let mut ids = Vec::with_capacity(n);
+        for id in sequence {
+            let known = match usize::try_from(*id) {
+                Ok(at) => at < self.vocabulary,
+                Err(_) => false,
+            };
+            if !known {
+                return Err(EncoderError::Token {
+                    id: *id,
+                    vocabulary: self.vocabulary,
+                });
+            }
+            ids.push(i64::from(*id));
+        }
+        let ids: Tensor<1, Int> = Tensor::from_data(TensorData::new(ids, [n]), &self.device);
+        let embedded = self
+            .model
+            .word_embeddings
+            .val()
+            .select(0, ids)
+            .reshape([1, n, HIDDEN]);
+        // Every token is real, so the mask multiplies by one: it is applied, as the reference
+        // applies it, and changes nothing.
+        let mut h = self.model.embedding_norm.forward(embedded);
+        let (c2p, p2c) = relative_indices(n)?;
+        let gather = |table: Vec<i64>| -> Tensor<4, Int> {
+            Tensor::<2, Int>::from_data(TensorData::new(table, [n, n]), &self.device)
+                .reshape([1, 1, n, n])
+        };
+        let context = Context {
+            relative: self
+                .model
+                .relative_norm
+                .forward(self.model.relative_embeddings.val()),
+            c2p: gather(c2p),
+            p2c: gather(p2c),
+        };
+        for layer in &self.model.layers {
+            h = layer.forward(h, &context);
+        }
+        h.reshape([n * HIDDEN])
+            .try_into_vec_as::<f32>()
+            .map_err(|e| EncoderError::ReadBack(format!("{e:?}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The relative position buckets, against the reference's formula worked by hand at the
+    //! points where it changes, and the gather tables' layout.
+
+    use super::{bucket, relative_indices, BUCKETS, MAX_RELATIVE, MID, SPAN, TOP};
+
+    /// The two constants the log is worked from are the configuration's: half the buckets, and
+    /// the largest relative position less one.
+    #[test]
+    fn the_log_s_constants_are_the_configuration_s() {
+        assert_eq!(2 * i32::from(MID), BUCKETS);
+        assert_eq!(i32::from(TOP), MAX_RELATIVE - 1);
+    }
+
+    /// Within 128 of zero a position is its own bucket; past it the bucket grows by the log
+    /// formula and is odd in the position. The values beyond 128 are the reference's
+    /// `make_log_bucket_position(r, 256, 512)` worked in `f32`: ⌈127 · ln(r/128) / ln(511/128)⌉
+    /// + 128.
+    #[test]
+    fn buckets_are_the_positions_near_zero_and_logarithmic_beyond() {
+        for r in -128..=128 {
+            assert_eq!(bucket(r).expect("a bucket"), r);
+        }
+        // r = 129: ln(129/128) / ln(511/128) · 127 = 0.7176…, so ⌈⌉ = 1 and the bucket is 129.
+        assert_eq!(bucket(129).expect("a bucket"), 129);
+        assert_eq!(bucket(-129).expect("a bucket"), -129);
+        // r = 511: the log term is exactly 127, so the bucket is 255.
+        assert_eq!(bucket(511).expect("a bucket"), 255);
+        // r = 256: ln 2 / ln(3.9921875) · 127 = 63.6…, so the bucket is 64 + 128.
+        assert_eq!(bucket(256).expect("a bucket"), 192);
+        for r in 1..4096 {
+            assert_eq!(bucket(-r).expect("a bucket"), -bucket(r).expect("a bucket"));
+            assert!(bucket(r + 1).expect("a bucket") >= bucket(r).expect("a bucket"));
+        }
+    }
+
+    /// At (i, j) the content-to-position table holds bucket(i − j) + 256 and the
+    /// position-to-content table 256 − bucket(i − j), each within the 512 rows.
+    #[test]
+    fn the_gather_tables_hold_each_pair_s_bucket() {
+        let n = 700;
+        let (c2p, p2c) = relative_indices(n).expect("tables");
+        for (i, j) in [(0, 0), (5, 2), (2, 5), (699, 0), (0, 699), (400, 13)] {
+            let d = i32::try_from(i).expect("i") - i32::try_from(j).expect("j");
+            let b = i64::from(bucket(d).expect("a bucket"));
+            let span = i64::from(SPAN);
+            assert_eq!(c2p[i * n + j], (b + span).clamp(0, 511));
+            assert_eq!(p2c[i * n + j], (span - b).clamp(0, 511));
+        }
+    }
+}
