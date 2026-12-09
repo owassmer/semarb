@@ -1086,14 +1086,17 @@ fn kalshi_s_events_state_their_terms_and_their_markets_terms() {
 
 /// PMUS's events reply states, for each market nested in an event, the market's own terms and its
 /// event's, each under its own key at the venue's own update time. The live capture of 9 December
-/// 2026 is PMUS's year-end Bitcoin price range ladder: 28 buckets, each of type RANGE, which PMUS
-/// defines as a "Ladder of mutually exclusive buckets that tile the price line. Exactly one leg
-/// pays." So every bucket states its event mutually exclusive and collectively exhaustive, with its
-/// 28 markets, and all 28 say it alike. An interior bucket states its event, its bounds, its tick,
-/// its least order, its fee coefficient, its index and its settlement instant, and no strike and
-/// no window start, which a ladder does not have. The control turns one bucket's type to
-/// ABOVE_BELOW, a ladder of independent instruments: that bucket then states no joint rule for its
-/// event, and the event's terms, stated at one key by every bucket, are no longer alike.
+/// 2026 is PMUS's year-end Bitcoin price range ladder: 28 crypto buckets, each of type RANGE, which
+/// PMUS defines as a "Ladder of mutually exclusive buckets that tile the price line. Exactly one
+/// leg pays." So every bucket states its event mutually exclusive and collectively exhaustive, and
+/// nothing else of it, and all 28 say it alike. An interior bucket states its event, its type and
+/// asset class, its bounds, its tick, its least order, its fee coefficient, its index and its
+/// settlement instant, and no strike and no window start, which a ladder does not have. The
+/// controls turn one bucket's type to ABOVE_BELOW, which PMUS defines as a ladder of independent
+/// instruments: that bucket states its event not mutually exclusive and says nothing of
+/// exhaustiveness, and the event's terms at its one key are no longer alike; and another bucket's
+/// asset class to COMMODITY, outside the crypto families PMUS's definitions are of: it states
+/// nothing of its event.
 #[test]
 fn pmus_s_events_state_their_markets_terms_and_whether_exactly_one_pays() {
     let catalog = full_catalog();
@@ -1165,13 +1168,7 @@ fn pmus_s_events_state_their_markets_terms_and_whether_exactly_one_pays() {
         assert_eq!(listing, "btc-pricerange-yr-12-31-2026");
         assert!(term(params, "mutually exclusive") == Some(&ParamValue::Flag { value: true }));
         assert!(term(params, "collectively exhaustive") == Some(&ParamValue::Flag { value: true }));
-        assert!(
-            term(params, "market count")
-                == Some(&ParamValue::Scalar {
-                    value: q(Sign::Pos, 28, 1)
-                })
-        );
-        assert_eq!(params.len(), 3, "the event's terms, each once");
+        assert_eq!(params.len(), 2, "the event's terms, each once");
     }
     assert!(
         events.windows(2).all(|pair| pair[0] == pair[1]),
@@ -1192,6 +1189,11 @@ fn pmus_s_events_state_their_markets_terms_and_whether_exactly_one_pays() {
         term(params, "market type"),
         "polymarket-us asset price market type",
         "ASSET_PRICE_MARKET_TYPE_RANGE"
+    ));
+    assert!(names(
+        term(params, "asset class"),
+        "polymarket-us asset class",
+        "ASSET_CLASS_CRYPTO"
     ));
     assert!(names(
         term(params, "range kind"),
@@ -1234,21 +1236,48 @@ fn pmus_s_events_state_their_markets_terms_and_whether_exactly_one_pays() {
         "a ladder has no window start"
     );
     assert!(term(params, "strike").is_none(), "a range has no strike");
-    assert_eq!(params.len(), 11, "the market's terms, each once");
+    assert_eq!(params.len(), 12, "the market's terms, each once");
 
     let mut control = fixture["payload"].clone();
     control["events"][0]["markets"][0]["assetPriceTerms"]["marketType"] =
         serde_json::json!("ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW");
     let events = of(&stated_of(&control), "polymarket-us event terms");
-    assert_eq!(events.len(), 28);
-    assert!(
-        term(&events[0].2, "mutually exclusive") == Some(&ParamValue::Flag { value: false }),
-        "a bucket of independent instruments states no joint rule for its event"
+    assert_eq!(
+        events.len(),
+        28,
+        "each bucket states its event's terms once"
     );
+    let independent: Vec<&Stated> = events
+        .iter()
+        .filter(|(_, _, params)| {
+            term(params, "mutually exclusive") == Some(&ParamValue::Flag { value: false })
+        })
+        .collect();
+    assert_eq!(
+        independent.len(),
+        1,
+        "a bucket of independent instruments states its event not mutually exclusive"
+    );
+    assert!(
+        term(&independent[0].2, "collectively exhaustive").is_none(),
+        "and says nothing of exhaustiveness"
+    );
+    assert_eq!(independent[0].2.len(), 1);
     assert!(
         !events.windows(2).all(|pair| pair[0] == pair[1]),
         "the event's terms at its one key are no longer alike"
     );
+
+    let mut control = fixture["payload"].clone();
+    control["events"][0]["markets"][1]["assetPriceTerms"]["asset"]["assetClass"] =
+        serde_json::json!("ASSET_CLASS_COMMODITY");
+    let stated = stated_of(&control);
+    assert_eq!(
+        of(&stated, "polymarket-us event terms").len(),
+        27,
+        "a bucket outside the crypto families states nothing of its event"
+    );
+    assert_eq!(of(&stated, "polymarket-us market terms").len(), 28);
 }
 
 /// The exchange tree `codec::tree::http_exchange_node` builds is the message its endpoint's

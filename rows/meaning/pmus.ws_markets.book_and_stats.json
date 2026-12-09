@@ -1,0 +1,107 @@
+{
+  "fields": {
+    "marketData.marketSlug": {
+      "kind": "token",
+      "read": {"label": "market", "kind": "key", "registry": "polymarket-us market", "written": "text"}
+    },
+    "marketData.bids.*.px.value": {
+      "kind": "token",
+      "read": {
+        "label": "bid_price",
+        "kind": "number",
+        "written": "text",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "subjectPrice"}
+      }
+    },
+    "marketData.bids.*.qty": {
+      "kind": "token",
+      "read": {
+        "label": "bid_qty",
+        "kind": "number",
+        "written": "text",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "subjectQuantity"}
+      }
+    },
+    "marketData.offers.*.px.value": {
+      "kind": "token",
+      "read": {
+        "label": "ask_price",
+        "kind": "number",
+        "written": "text",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "subjectPrice"}
+      }
+    },
+    "marketData.offers.*.qty": {
+      "kind": "token",
+      "read": {
+        "label": "ask_qty",
+        "kind": "number",
+        "written": "text",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "subjectQuantity"}
+      }
+    }
+  },
+  "instants": {
+    "": [
+      {
+        "label": "transacted",
+        "clock": {"registry": "clock", "code": "polymarket-us"},
+        "precision": {"stepNs": 1},
+        "made": {"kind": "slicedDateTime", "path": "marketData.transactTime"}
+      }
+    ]
+  },
+  "outputs": [
+    {
+      "by": [
+        {
+          "doc_key": "pmus_ws_markets",
+          "from": "### Market Data Response",
+          "through": "\"transactTime\": \"2024-01-15T10:30:00Z\""
+        },
+        {
+          "doc_key": "pmus_ws_markets",
+          "from": "## Order Book Depth",
+          "through": "(highest bid first, lowest ask first)."
+        }
+      ],
+      "scope": [],
+      "condition": {"kind": "always"},
+      "key": {"registry": "polymarket-us book", "first": "market", "more": [], "at": "transacted", "seq": null},
+      "valid": "transacted",
+      "written": {
+        "kind": "venue",
+        "listing": {"kind": "at", "key": "market"},
+        "entry": {
+          "kind": "bookSnapshot",
+          "protocol": {"kind": "stated", "code": {"registry": "protocol", "code": "polymarket-us order"}},
+          "bids": {
+            "list": 0,
+            "when": {"kind": "always"},
+            "each": {
+              "price": {"kind": "input", "binding": "bid_price"},
+              "qty": {"kind": "input", "binding": "bid_qty"}
+            }
+          },
+          "asks": {
+            "list": 1,
+            "when": {"kind": "always"},
+            "each": {
+              "price": {"kind": "input", "binding": "ask_price"},
+              "qty": {"kind": "input", "binding": "ask_qty"}
+            }
+          },
+          "extent": {"kind": "stated", "extent": "top"}
+        }
+      }
+    }
+  ]
+}

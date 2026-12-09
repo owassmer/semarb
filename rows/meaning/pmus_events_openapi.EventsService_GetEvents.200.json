@@ -1,42 +1,24 @@
 {
   "fields": {
     "body.events.*.slug": {"kind": "token", "read": {"label": "event", "kind": "key", "registry": "polymarket-us event", "written": "text"}},
-    "body.events.*.marketCounts.numMarkets": {"kind": "token", "read": {"label": "market_count", "kind": "number", "written": "number", "exponents": {"kind": "upTo", "greatest": 308}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "market count"}}}}},
     "body.events.*.markets.*.slug": {"kind": "token", "read": {"label": "market", "kind": "key", "registry": "polymarket-us market", "written": "text"}},
     "body.events.*.markets.*.orderPriceMinTickSize": {"kind": "token", "read": {"label": "tick", "kind": "number", "written": "number", "exponents": {"kind": "upTo", "greatest": 308}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "tick"}}}}},
     "body.events.*.markets.*.minimumTradeQty": {"kind": "token", "read": {"label": "minimum_order_quantity", "kind": "number", "written": "number", "exponents": {"kind": "upTo", "greatest": 308}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "minimum order quantity"}}}}},
     "body.events.*.markets.*.feeCoefficient": {"kind": "token", "read": {"label": "fee_coefficient", "kind": "number", "written": "number", "exponents": {"kind": "upTo", "greatest": 308}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "fee coefficient"}}}}},
-    "body.events.*.markets.*.assetPriceTerms.marketType": {"kind": "token",
-      "read": {"label": "market_type", "kind": "keyOf", "registry": "polymarket-us asset price market type", "table": [
-        {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_UNSPECIFIED"}, "symbol": "ASSET_PRICE_MARKET_TYPE_UNSPECIFIED"},
-        {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_UP_DOWN"}, "symbol": "ASSET_PRICE_MARKET_TYPE_UP_DOWN"},
-        {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW"}, "symbol": "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW"},
-        {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_RANGE"}, "symbol": "ASSET_PRICE_MARKET_TYPE_RANGE"},
-        {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH"}, "symbol": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH"},
-        {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_DATE"}, "symbol": "ASSET_PRICE_MARKET_TYPE_DATE"},
-        {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_FIRST_TO_HIT"}, "symbol": "ASSET_PRICE_MARKET_TYPE_FIRST_TO_HIT"}
-      ]},
-      "also": [
-        {"label": "mutually_exclusive", "kind": "flagOf", "table": [
-          {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_UNSPECIFIED"}, "symbol": false},
-          {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_UP_DOWN"}, "symbol": false},
-          {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW"}, "symbol": false},
-          {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_RANGE"}, "symbol": true},
-          {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH"}, "symbol": false},
-          {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_DATE"}, "symbol": false},
-          {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_FIRST_TO_HIT"}, "symbol": false}
-        ]},
-        {"label": "collectively_exhaustive", "kind": "flagOf", "table": [
-          {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_UNSPECIFIED"}, "symbol": false},
-          {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_UP_DOWN"}, "symbol": false},
-          {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW"}, "symbol": false},
-          {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_RANGE"}, "symbol": true},
-          {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH"}, "symbol": false},
-          {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_DATE"}, "symbol": false},
-          {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_FIRST_TO_HIT"}, "symbol": false}
-        ]}
-      ]
-    },
+    "body.events.*.markets.*.assetPriceTerms.marketType": {"kind": "token", "read": {"label": "market_type", "kind": "keyOf", "registry": "polymarket-us asset price market type", "table": [
+      {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_UNSPECIFIED"}, "symbol": "ASSET_PRICE_MARKET_TYPE_UNSPECIFIED"},
+      {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_UP_DOWN"}, "symbol": "ASSET_PRICE_MARKET_TYPE_UP_DOWN"},
+      {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW"}, "symbol": "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW"},
+      {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_RANGE"}, "symbol": "ASSET_PRICE_MARKET_TYPE_RANGE"},
+      {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH"}, "symbol": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH"},
+      {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_DATE"}, "symbol": "ASSET_PRICE_MARKET_TYPE_DATE"},
+      {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_FIRST_TO_HIT"}, "symbol": "ASSET_PRICE_MARKET_TYPE_FIRST_TO_HIT"}
+    ]}},
+    "body.events.*.markets.*.assetPriceTerms.asset.assetClass": {"kind": "token", "read": {"label": "asset_class", "kind": "keyOf", "registry": "polymarket-us asset class", "table": [
+      {"token": {"kind": "text", "value": "ASSET_CLASS_CRYPTO"}, "symbol": "ASSET_CLASS_CRYPTO"},
+      {"token": {"kind": "text", "value": "ASSET_CLASS_COMMODITY"}, "symbol": "ASSET_CLASS_COMMODITY"},
+      {"token": {"kind": "text", "value": "ASSET_CLASS_EQUITY"}, "symbol": "ASSET_CLASS_EQUITY"}
+    ]}},
     "body.events.*.markets.*.assetPriceTerms.indexSymbol": {"kind": "token", "read": {"label": "settlement_index", "kind": "key", "registry": "polymarket-us index symbol", "written": "text"}},
     "body.events.*.markets.*.assetPriceTerms.rangeKind": {"kind": "token", "read": {"label": "range_kind", "kind": "keyOf", "registry": "polymarket-us asset price range kind", "table": [
       {"token": {"kind": "text", "value": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED"}, "symbol": "ASSET_PRICE_RANGE_KIND_UNSPECIFIED"},
@@ -66,18 +48,40 @@
   "outputs": [
     {
       "by": [
-        {"doc_key": "pmus_crypto_schema", "from": "| `updown` | `ASSET_PRICE_MARKET_TYPE_UP_DOWN` |", "through": "Long side pays if the target is touched at any point in the window. |"},
+        {"doc_key": "pmus_crypto_schema", "from": "| `range` | `ASSET_PRICE_MARKET_TYPE_RANGE` |", "through": "Exactly one leg pays. |"},
+        {"doc_key": "pmus_crypto_schema", "from": "Every family resolves each instrument independently", "through": "so that exactly one bucket settles Yes."},
         {"doc_key": "pmus_crypto_schema", "from": "Buckets are inclusive on both bounds and tile the price line", "through": "Exactly one bucket settles Yes."},
         {"doc_key": "pmus_events_openapi", "from": "\"description\": \"Event slug for URL\"", "through": "\"description\": \"Event information and configuration\""}
       ],
       "scope": [12, 0],
-      "condition": {"kind": "always"},
+      "condition": {"kind": "both",
+        "left": {"kind": "isCode", "key": "asset_class", "is": "ASSET_CLASS_CRYPTO"},
+        "right": {"kind": "isCode", "key": "market_type", "is": "ASSET_PRICE_MARKET_TYPE_RANGE"}},
       "key": {"registry": "polymarket-us event terms", "first": "event", "more": [], "at": "event_updated", "seq": null},
       "valid": null,
       "written": {"kind": "venue", "listing": {"kind": "at", "key": "event"}, "entry": {"kind": "listingTerms", "params": [
-        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "mutually exclusive"}}, "value": {"kind": "flag", "flag": {"kind": "at", "flag": "mutually_exclusive"}}},
-        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "collectively exhaustive"}}, "value": {"kind": "flag", "flag": {"kind": "at", "flag": "collectively_exhaustive"}}},
-        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "market count"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "market_count"}}}
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "mutually exclusive"}}, "value": {"kind": "flag", "flag": {"kind": "stated", "flag": true}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "collectively exhaustive"}}, "value": {"kind": "flag", "flag": {"kind": "stated", "flag": true}}}
+      ], "legs": null, "tradingState": null}}
+    },
+    {
+      "by": [
+        {"doc_key": "pmus_crypto_schema", "from": "| `updown` | `ASSET_PRICE_MARKET_TYPE_UP_DOWN` |", "through": "Long side pays if the target is touched at any point in the window. |"},
+        {"doc_key": "pmus_crypto_schema", "from": "Every family resolves each instrument independently", "through": "so that exactly one bucket settles Yes."},
+        {"doc_key": "pmus_events_openapi", "from": "\"description\": \"Event slug for URL\"", "through": "\"description\": \"Event information and configuration\""}
+      ],
+      "scope": [12, 0],
+      "condition": {"kind": "both",
+        "left": {"kind": "isCode", "key": "asset_class", "is": "ASSET_CLASS_CRYPTO"},
+        "right": {"kind": "either",
+          "left": {"kind": "isCode", "key": "market_type", "is": "ASSET_PRICE_MARKET_TYPE_UP_DOWN"},
+          "right": {"kind": "either",
+            "left": {"kind": "isCode", "key": "market_type", "is": "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW"},
+            "right": {"kind": "isCode", "key": "market_type", "is": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH"}}}},
+      "key": {"registry": "polymarket-us event terms", "first": "event", "more": [], "at": "event_updated", "seq": null},
+      "valid": null,
+      "written": {"kind": "venue", "listing": {"kind": "at", "key": "event"}, "entry": {"kind": "listingTerms", "params": [
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "mutually exclusive"}}, "value": {"kind": "flag", "flag": {"kind": "stated", "flag": false}}}
       ], "legs": null, "tradingState": null}}
     },
     {
@@ -92,6 +96,7 @@
       "written": {"kind": "venue", "listing": {"kind": "at", "key": "market"}, "entry": {"kind": "listingTerms", "params": [
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "event"}}, "value": {"kind": "agreement", "agreement": {"kind": "at", "key": "event"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "market type"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "market_type"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "asset class"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "asset_class"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "tick"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "tick"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "minimum order quantity"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "minimum_order_quantity"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "fee coefficient"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "fee_coefficient"}}},

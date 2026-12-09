@@ -47215,10 +47215,15 @@
                     "key": "marketSlug",
                     "presence": "mayBeLeftOut",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "text"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "market",
+                        "kind": "key",
+                        "registry": "polymarket-us market",
+                        "written": "text"
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -47243,10 +47248,24 @@
                                     "key": "value",
                                     "presence": "always",
                                     "shape": {
-                                      "kind": "notHeld",
-                                      "form": {
-                                        "kind": "text"
-                                      }
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "bid_price",
+                                        "kind": "number",
+                                        "written": "text",
+                                        "exponents": {
+                                          "kind": "none"
+                                        },
+                                        "scale": {
+                                          "num": 1,
+                                          "den": 1
+                                        },
+                                        "measure": {
+                                          "kind": "subjectPrice"
+                                        }
+                                      },
+                                      "also": [],
+                                      "unsaid": null
                                     }
                                   },
                                   {
@@ -47271,10 +47290,24 @@
                               "key": "qty",
                               "presence": "mayBeLeftOut",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "bid_qty",
+                                  "kind": "number",
+                                  "written": "text",
+                                  "exponents": {
+                                    "kind": "none"
+                                  },
+                                  "scale": {
+                                    "num": 1,
+                                    "den": 1
+                                  },
+                                  "measure": {
+                                    "kind": "subjectQuantity"
+                                  }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             }
                           ],
@@ -47308,10 +47341,24 @@
                                     "key": "value",
                                     "presence": "always",
                                     "shape": {
-                                      "kind": "notHeld",
-                                      "form": {
-                                        "kind": "text"
-                                      }
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "ask_price",
+                                        "kind": "number",
+                                        "written": "text",
+                                        "exponents": {
+                                          "kind": "none"
+                                        },
+                                        "scale": {
+                                          "num": 1,
+                                          "den": 1
+                                        },
+                                        "measure": {
+                                          "kind": "subjectPrice"
+                                        }
+                                      },
+                                      "also": [],
+                                      "unsaid": null
                                     }
                                   },
                                   {
@@ -47336,10 +47383,24 @@
                               "key": "qty",
                               "presence": "mayBeLeftOut",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "ask_qty",
+                                  "kind": "number",
+                                  "written": "text",
+                                  "exponents": {
+                                    "kind": "none"
+                                  },
+                                  "scale": {
+                                    "num": 1,
+                                    "den": 1
+                                  },
+                                  "measure": {
+                                    "kind": "subjectQuantity"
+                                  }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             }
                           ],
@@ -48366,9 +48427,127 @@
             "kind": "absent"
           }
         },
-        "instants": []
+        "instants": [
+          {
+            "label": "transacted",
+            "clock": {
+              "registry": "clock",
+              "code": "polymarket-us"
+            },
+            "precision": {
+              "stepNs": 1
+            },
+            "made": {
+              "kind": "dateTime",
+              "year": "transactTime_year",
+              "month": "transactTime_month",
+              "day": "transactTime_day",
+              "hour": "transactTime_hour",
+              "minute": "transactTime_minute",
+              "second": "transactTime_second",
+              "offset": {
+                "kind": "message",
+                "direction": "transactTime_offset_dir",
+                "hours": "transactTime_offset_hours",
+                "minutes": "transactTime_offset_minutes"
+              }
+            }
+          }
+        ]
       },
-      "outputs": []
+      "outputs": [
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_ws_markets"
+              },
+              "version": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0",
+              "span": {
+                "start": 1211,
+                "stop": 2077
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_ws_markets"
+              },
+              "version": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0",
+              "span": {
+                "start": 5008,
+                "stop": 5357
+              }
+            }
+          ],
+          "scope": [],
+          "condition": {
+            "kind": "always"
+          },
+          "key": {
+            "registry": "polymarket-us book",
+            "first": "market",
+            "more": [],
+            "at": "transacted",
+            "seq": null
+          },
+          "valid": "transacted",
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "market"
+            },
+            "entry": {
+              "kind": "bookSnapshot",
+              "protocol": {
+                "kind": "stated",
+                "code": {
+                  "registry": "protocol",
+                  "code": "polymarket-us order"
+                }
+              },
+              "bids": {
+                "list": 0,
+                "when": {
+                  "kind": "always"
+                },
+                "each": {
+                  "price": {
+                    "kind": "input",
+                    "binding": "bid_price"
+                  },
+                  "qty": {
+                    "kind": "input",
+                    "binding": "bid_qty"
+                  }
+                }
+              },
+              "asks": {
+                "list": 1,
+                "when": {
+                  "kind": "always"
+                },
+                "each": {
+                  "price": {
+                    "kind": "input",
+                    "binding": "ask_price"
+                  },
+                  "qty": {
+                    "kind": "input",
+                    "binding": "ask_qty"
+                  }
+                }
+              },
+              "extent": {
+                "kind": "stated",
+                "extent": "top"
+              }
+            }
+          }
+        }
+      ]
     },
     {
       "rowId": {
@@ -227195,118 +227374,7 @@
                                                     }
                                                   ]
                                                 },
-                                                "also": [
-                                                  {
-                                                    "label": "mutually_exclusive",
-                                                    "kind": "flagOf",
-                                                    "table": [
-                                                      {
-                                                        "token": {
-                                                          "kind": "text",
-                                                          "value": "ASSET_PRICE_MARKET_TYPE_UNSPECIFIED"
-                                                        },
-                                                        "symbol": false
-                                                      },
-                                                      {
-                                                        "token": {
-                                                          "kind": "text",
-                                                          "value": "ASSET_PRICE_MARKET_TYPE_UP_DOWN"
-                                                        },
-                                                        "symbol": false
-                                                      },
-                                                      {
-                                                        "token": {
-                                                          "kind": "text",
-                                                          "value": "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW"
-                                                        },
-                                                        "symbol": false
-                                                      },
-                                                      {
-                                                        "token": {
-                                                          "kind": "text",
-                                                          "value": "ASSET_PRICE_MARKET_TYPE_RANGE"
-                                                        },
-                                                        "symbol": true
-                                                      },
-                                                      {
-                                                        "token": {
-                                                          "kind": "text",
-                                                          "value": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH"
-                                                        },
-                                                        "symbol": false
-                                                      },
-                                                      {
-                                                        "token": {
-                                                          "kind": "text",
-                                                          "value": "ASSET_PRICE_MARKET_TYPE_DATE"
-                                                        },
-                                                        "symbol": false
-                                                      },
-                                                      {
-                                                        "token": {
-                                                          "kind": "text",
-                                                          "value": "ASSET_PRICE_MARKET_TYPE_FIRST_TO_HIT"
-                                                        },
-                                                        "symbol": false
-                                                      }
-                                                    ]
-                                                  },
-                                                  {
-                                                    "label": "collectively_exhaustive",
-                                                    "kind": "flagOf",
-                                                    "table": [
-                                                      {
-                                                        "token": {
-                                                          "kind": "text",
-                                                          "value": "ASSET_PRICE_MARKET_TYPE_UNSPECIFIED"
-                                                        },
-                                                        "symbol": false
-                                                      },
-                                                      {
-                                                        "token": {
-                                                          "kind": "text",
-                                                          "value": "ASSET_PRICE_MARKET_TYPE_UP_DOWN"
-                                                        },
-                                                        "symbol": false
-                                                      },
-                                                      {
-                                                        "token": {
-                                                          "kind": "text",
-                                                          "value": "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW"
-                                                        },
-                                                        "symbol": false
-                                                      },
-                                                      {
-                                                        "token": {
-                                                          "kind": "text",
-                                                          "value": "ASSET_PRICE_MARKET_TYPE_RANGE"
-                                                        },
-                                                        "symbol": true
-                                                      },
-                                                      {
-                                                        "token": {
-                                                          "kind": "text",
-                                                          "value": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH"
-                                                        },
-                                                        "symbol": false
-                                                      },
-                                                      {
-                                                        "token": {
-                                                          "kind": "text",
-                                                          "value": "ASSET_PRICE_MARKET_TYPE_DATE"
-                                                        },
-                                                        "symbol": false
-                                                      },
-                                                      {
-                                                        "token": {
-                                                          "kind": "text",
-                                                          "value": "ASSET_PRICE_MARKET_TYPE_FIRST_TO_HIT"
-                                                        },
-                                                        "symbol": false
-                                                      }
-                                                    ]
-                                                  }
-                                                ],
+                                                "also": [],
                                                 "unsaid": null
                                               }
                                             },
@@ -227324,9 +227392,9 @@
                                                     "shape": {
                                                       "kind": "token",
                                                       "read": {
-                                                        "label": "assetClass",
+                                                        "label": "asset_class",
                                                         "kind": "keyOf",
-                                                        "registry": "polymarket-us.assetClass",
+                                                        "registry": "polymarket-us asset class",
                                                         "table": [
                                                           {
                                                             "token": {
@@ -235135,32 +235203,14 @@
                                     "key": "numMarkets",
                                     "presence": "mayBeLeftOutOrNull",
                                     "shape": {
-                                      "kind": "token",
-                                      "read": {
-                                        "label": "market_count",
-                                        "kind": "number",
+                                      "kind": "notHeld",
+                                      "form": {
+                                        "kind": "numeral",
                                         "written": "number",
                                         "exponents": {
-                                          "kind": "upTo",
-                                          "greatest": 308
-                                        },
-                                        "scale": {
-                                          "num": "1",
-                                          "den": "1"
-                                        },
-                                        "measure": {
-                                          "kind": "subjectNamed",
-                                          "quantity": {
-                                            "kind": "stated",
-                                            "code": {
-                                              "registry": "term",
-                                              "code": "market count"
-                                            }
-                                          }
+                                          "kind": "none"
                                         }
-                                      },
-                                      "also": [],
-                                      "unsaid": null
+                                      }
                                     }
                                   },
                                   {
@@ -235275,8 +235325,19 @@
               },
               "version": "5e968e66b55b4a394551c9cbbeff3370cc9664b644c071b60cf54f67378f7fe5",
               "span": {
-                "start": 4931,
-                "stop": 5560
+                "start": 5252,
+                "stop": 5384
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_crypto_schema"
+              },
+              "version": "5e968e66b55b4a394551c9cbbeff3370cc9664b644c071b60cf54f67378f7fe5",
+              "span": {
+                "start": 7095,
+                "stop": 7307
               }
             },
             {
@@ -235307,7 +235368,17 @@
             0
           ],
           "condition": {
-            "kind": "always"
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "asset_class",
+              "is": "ASSET_CLASS_CRYPTO"
+            },
+            "right": {
+              "kind": "isCode",
+              "key": "market_type",
+              "is": "ASSET_PRICE_MARKET_TYPE_RANGE"
+            }
           },
           "key": {
             "registry": "polymarket-us event terms",
@@ -235337,8 +235408,8 @@
                   "value": {
                     "kind": "flag",
                     "flag": {
-                      "kind": "at",
-                      "flag": "mutually_exclusive"
+                      "kind": "stated",
+                      "flag": true
                     }
                   }
                 },
@@ -235353,24 +235424,116 @@
                   "value": {
                     "kind": "flag",
                     "flag": {
-                      "kind": "at",
-                      "flag": "collectively_exhaustive"
+                      "kind": "stated",
+                      "flag": true
                     }
                   }
+                }
+              ],
+              "legs": null,
+              "tradingState": null
+            }
+          }
+        },
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_crypto_schema"
+              },
+              "version": "5e968e66b55b4a394551c9cbbeff3370cc9664b644c071b60cf54f67378f7fe5",
+              "span": {
+                "start": 4931,
+                "stop": 5560
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_crypto_schema"
+              },
+              "version": "5e968e66b55b4a394551c9cbbeff3370cc9664b644c071b60cf54f67378f7fe5",
+              "span": {
+                "start": 7095,
+                "stop": 7307
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_events_openapi"
+              },
+              "version": "b7e3aa1277b9bd7454392a57e1399847000a2143100dc598cf15d81ea616588b",
+              "span": {
+                "start": 36543,
+                "stop": 45581
+              }
+            }
+          ],
+          "scope": [
+            12,
+            0
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "asset_class",
+              "is": "ASSET_CLASS_CRYPTO"
+            },
+            "right": {
+              "kind": "either",
+              "left": {
+                "kind": "isCode",
+                "key": "market_type",
+                "is": "ASSET_PRICE_MARKET_TYPE_UP_DOWN"
+              },
+              "right": {
+                "kind": "either",
+                "left": {
+                  "kind": "isCode",
+                  "key": "market_type",
+                  "is": "ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW"
                 },
+                "right": {
+                  "kind": "isCode",
+                  "key": "market_type",
+                  "is": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH"
+                }
+              }
+            }
+          },
+          "key": {
+            "registry": "polymarket-us event terms",
+            "first": "event",
+            "more": [],
+            "at": "event_updated",
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "event"
+            },
+            "entry": {
+              "kind": "listingTerms",
+              "params": [
                 {
                   "quantity": {
                     "kind": "stated",
                     "code": {
                       "registry": "term",
-                      "code": "market count"
+                      "code": "mutually exclusive"
                     }
                   },
                   "value": {
-                    "kind": "number",
-                    "value": {
-                      "kind": "input",
-                      "binding": "market_count"
+                    "kind": "flag",
+                    "flag": {
+                      "kind": "stated",
+                      "flag": false
                     }
                   }
                 }
@@ -235458,6 +235621,22 @@
                     "quantity": {
                       "kind": "at",
                       "key": "market_type"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "asset class"
+                    }
+                  },
+                  "value": {
+                    "kind": "quantity",
+                    "quantity": {
+                      "kind": "at",
+                      "key": "asset_class"
                     }
                   }
                 },

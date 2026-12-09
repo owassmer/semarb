@@ -890,6 +890,84 @@ fn a_kalshi_ticker_is_its_market_s_top_of_book() {
     );
 }
 
+/// PMUS's markets socket states a market's book in each `marketData` frame: both sides from the
+/// best price through "the top levels of the order book", "sorted best-to-worst", each level a
+/// price and the "Total quantity at this price", under PMUS's order protocol, at the instant PMUS
+/// says it transacted (`transactTime`, to the nanosecond on PMUS's clock); it numbers no
+/// deliveries. A frame of 7 December 2026 states 31 bids from 11,741.78 at 0.76 down to 4,057.25 at
+/// 0.01, and 14 offers from 2,829.58 at 0.77. The control changes the best bid's price, and the
+/// book read changes with it.
+#[test]
+fn a_pmus_market_data_frame_is_its_market_s_top_levels() {
+    let catalog = full_catalog();
+    let captured = fixture("polymarket-us/book_open_no_settlement");
+    let result = establishes(&catalog, &captured, &captured["payload"]);
+    let found = occurrences(&result);
+    assert_eq!(found.len(), 1, "a market data frame establishes one entry");
+    let Written::Venue {
+        listing,
+        entry:
+            VenueEntry::BookSnapshot {
+                protocol,
+                bids,
+                asks,
+                extent,
+            },
+    } = &found[0].written
+    else {
+        panic!("the entry is not a venue's book");
+    };
+    let market = "aadc-lmx-gua-cmf-2026-12-06-to-advance";
+    assert_eq!(listing.id().registry(), b"polymarket-us market");
+    assert_eq!(listing.id().code(), market.as_bytes());
+    assert_eq!(protocol.id().code(), b"polymarket-us order");
+    assert!(
+        *extent == BookExtent::Top,
+        "PMUS states the top levels of a market's book"
+    );
+    assert_eq!((bids.len(), asks.len()), (31, 14));
+    assert!(
+        bids[0].price == ratio(76, 100) && bids[0].qty == ratio(1_174_178, 100),
+        "the best bid is 11,741.78 contracts at 0.76"
+    );
+    assert!(
+        bids[30].price == ratio(1, 100) && bids[30].qty == ratio(405_725, 100),
+        "the last bid stated is 4,057.25 contracts at 0.01"
+    );
+    assert!(
+        asks[0].price == ratio(77, 100) && asks[0].qty == ratio(282_958, 100),
+        "the best offer is 2,829.58 contracts at 0.77"
+    );
+    let key = &found[0].key;
+    assert_eq!(key.id.registry(), b"polymarket-us book");
+    assert_eq!(
+        key.id.code(),
+        format!("{}:{market}", market.len()).as_bytes(),
+        "a book is filed under its market alone"
+    );
+    assert!(matches!(key.seq, Opt::None), "PMUS numbers no deliveries");
+    assert!(
+        matches!(&key.at_utc, Opt::Some { value } if *value.ticks_ns() == Int::of(Sign::Pos, Mag::from_u64(1_796_608_975_188_484_941))),
+        "the book was not filed at the instant PMUS says it transacted"
+    );
+
+    let mut repriced = captured["payload"].clone();
+    repriced["marketData"]["bids"][0]["px"]["value"] = Value::from("0.7550");
+    let changed = establishes(&catalog, &captured, &repriced);
+    let found = occurrences(&changed);
+    let Written::Venue {
+        entry: VenueEntry::BookSnapshot { bids, .. },
+        ..
+    } = &found[0].written
+    else {
+        panic!("the entry is not a venue's book");
+    };
+    assert!(
+        bids[0].price == ratio(755, 1_000),
+        "the bid's price was not read from the frame"
+    );
+}
+
 /// A side with no contracts at its best price has no level, since then no order rests on it at
 /// any price. Kalshi writes such a bid as 0.0000 and such an ask as 1.0000, each at 0.00
 /// contracts: on the run above, a size of 0.00 came with exactly those prices, about 2 million
