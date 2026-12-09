@@ -25,7 +25,13 @@
 //! which of the venue's limits, is the venue's to say and not the desk's to choose. A member whose
 //! value the catalog does not state (a market's ticker, a cursor, a date) leaves the row out too:
 //! that read waits for a value a record of the tape will give. Every row left out is named, with
-//! why.
+//! the channel it is left out on and why, since one row can be taken on one channel and left out on
+//! another.
+//!
+//! A row is taken once, however many ways its channel's telling leads to it: by a token at a path
+//! (a command's name, or the first channel a subscribe names), by a key, or by several such steps
+//! one inside another. A member that is the channel's telling is given the tokens those ways put
+//! at its path, and a frame the channel would tell as another row is that row's act, not this one's.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -59,11 +65,29 @@ pub struct Act {
     pub opens: Opens,
 }
 
-/// The recording set of one scope: the acts, and each row left out with why.
+/// A row left out on a channel, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftOut {
+    pub row: String,
+    pub channel: String,
+    pub why: String,
+}
+
+/// The recording set of one scope: the acts, and each row left out on a channel, with why.
 #[derive(Default)]
 pub struct Recording {
     pub acts: Vec<Act>,
-    pub left_out: Vec<(String, String)>,
+    pub left_out: Vec<LeftOut>,
+}
+
+impl Recording {
+    fn leave(&mut self, row: &str, channel: &str, why: String) {
+        self.left_out.push(LeftOut {
+            row: row.to_owned(),
+            channel: channel.to_owned(),
+            why,
+        });
+    }
 }
 
 /// What the catalog leaves unsaid that a row's frame needs.
@@ -150,21 +174,143 @@ fn flag(node: &Node, key: &str) -> Option<bool> {
     }
 }
 
-/// A token as a catalog states it, `{kind, value}`, as the node a frame holds.
+/// A token as a catalog states it, `{kind, value}`, as the node a frame holds: a number's value as
+/// the catalog writes it, as a string or as a number.
 fn token(stated: &Node) -> Option<Node> {
-    let written = || Some(Text::from_bytes(text(stated, "value")?.as_bytes()));
     match text(stated, "kind")? {
-        "text" => Some(Node::Text { bytes: written()? }),
-        "number" => Some(Node::Number { bytes: written()? }),
-        "flag" => {
-            if let Node::Flag { value } = member(stated, "value")? {
-                Some(Node::Flag { value: *value })
-            } else {
-                None
-            }
-        }
+        "text" => Some(Node::Text {
+            bytes: Text::from_bytes(text(stated, "value")?.as_bytes()),
+        }),
+        "number" => match member(stated, "value")? {
+            Node::Text { bytes } | Node::Number { bytes } => Some(Node::Number {
+                bytes: Text::from_bytes(bytes.bytes()),
+            }),
+            Node::Object { .. } | Node::Array { .. } | Node::Flag { .. } | Node::Null => None,
+        },
+        "flag" => match member(stated, "value")? {
+            Node::Flag { value } => Some(Node::Flag { value: *value }),
+            Node::Object { .. }
+            | Node::Array { .. }
+            | Node::Text { .. }
+            | Node::Number { .. }
+            | Node::Null => None,
+        },
+        "null" => Some(Node::Null),
         _ => None,
     }
+}
+
+/// One step of a path into a frame, as a catalog writes it: a member's key, or a place in a list.
+#[derive(Clone, PartialEq, Eq)]
+enum Segment {
+    Key(String),
+    Position(usize),
+}
+
+/// What a frame holds at a place its channel tells its rows by: a token there, or a member of a key
+/// there.
+#[derive(Clone, PartialEq, Eq)]
+enum Mark {
+    Token { at: Vec<Segment>, token: Node },
+    Key { at: Vec<Segment>, key: String },
+}
+
+/// One step of a catalog's path: `{key}` or `{position}`.
+fn segment(step: &Node) -> Option<Segment> {
+    if let Some(key) = text(step, "key") {
+        return Some(Segment::Key(key.to_owned()));
+    }
+    match member(step, "position")? {
+        Node::Number { bytes } => {
+            let written = std::str::from_utf8(bytes.bytes()).expect("a JSON number is ASCII");
+            match written.parse::<usize>() {
+                Ok(position) => Some(Segment::Position(position)),
+                Err(_) => None,
+            }
+        }
+        Node::Object { .. }
+        | Node::Array { .. }
+        | Node::Text { .. }
+        | Node::Flag { .. }
+        | Node::Null => None,
+    }
+}
+
+/// A path one step further in.
+fn within(at: &[Segment], step: Segment) -> Vec<Segment> {
+    let mut deeper = at.to_vec();
+    deeper.push(step);
+    deeper
+}
+
+/// Every row a channel's telling leads to, each with the marks a frame holds on the way there,
+/// outermost first: a row the telling leads to several ways is named once for each way.
+fn routes(telling: &Node) -> Vec<(&str, Vec<Mark>)> {
+    let mut found = Vec::new();
+    let Some(kind) = text(telling, "kind") else {
+        return found;
+    };
+    match kind {
+        "row" => found.extend(text(telling, "row").map(|row| (row, Vec::new()))),
+        "byToken" | "byKey" => {
+            let Some(at) = items(telling, "path")
+                .iter()
+                .map(segment)
+                .collect::<Option<Vec<_>>>()
+            else {
+                return found;
+            };
+            for told in items(telling, "kinds") {
+                let mark = if kind == "byToken" {
+                    member(told, "token")
+                        .and_then(token)
+                        .map(|token| Mark::Token {
+                            at: at.clone(),
+                            token,
+                        })
+                } else {
+                    text(told, "key").map(|key| Mark::Key {
+                        at: at.clone(),
+                        key: key.to_owned(),
+                    })
+                };
+                let (Some(mark), Some(inner)) = (mark, member(told, "telling")) else {
+                    continue;
+                };
+                for (row, marks) in routes(inner) {
+                    let mut way = vec![mark.clone()];
+                    way.extend(marks);
+                    found.push((row, way));
+                }
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
+/// What a frame holds at a path, where it holds anything there.
+fn found<'a>(frame: &'a Node, at: &[Segment]) -> Option<&'a Node> {
+    at.iter().try_fold(frame, |node, step| match step {
+        Segment::Key(key) => member(node, key),
+        Segment::Position(position) => match node {
+            Node::Array { items } => items.get(*position),
+            Node::Object { .. }
+            | Node::Text { .. }
+            | Node::Number { .. }
+            | Node::Flag { .. }
+            | Node::Null => None,
+        },
+    })
+}
+
+/// Whether a frame holds every mark of one way its channel's telling leads to a row, so that the
+/// channel tells the frame as that row.
+fn holds(frame: &Node, marks: &[Mark]) -> bool {
+    marks.iter().all(|mark| match mark {
+        Mark::Token { at, token } => found(frame, at) == Some(token),
+        Mark::Key { at, key } => found(frame, at).is_some_and(|node| member(node, key).is_some()),
+    })
 }
 
 /// Every combination of one value from each list, in order: refused where one list is empty, and
@@ -213,12 +359,15 @@ fn under(place: &str, key: &str) -> String {
 }
 
 /// The values a shape at a place of the frame is given, each one act's: refused where the catalog
-/// does not state one. `telling` is the member that tells the row apart on its channel, and the
-/// token that tells it; `asked` says how each list of table values is asked.
+/// does not state one. `place` names the place as a row's `asked` does, and `at` reaches it as a
+/// channel's telling does, by keys and positions; a shape there that is the channel's telling is
+/// given the tokens that `ways`, the ways the telling leads to the row, put at that path. `asked`
+/// says how each list of table values is asked.
 fn values(
     shape: &Node,
     place: &str,
-    telling: Option<(&str, &Node)>,
+    at: &[Segment],
+    ways: &[Vec<Mark>],
     asked: &BTreeMap<&str, &str>,
 ) -> Result<Vec<Node>, Unstated> {
     match text(shape, "kind") {
@@ -239,14 +388,9 @@ fn values(
                 }
                 let key = text(stated, "key").ok_or(Unstated::Value)?;
                 let inner = member(stated, "shape").ok_or(Unstated::Value)?;
-                let list = match (text(inner, "kind"), telling) {
-                    (Some("telling"), Some((told, value))) if told == key => {
-                        vec![token(value).ok_or(Unstated::Value)?]
-                    }
-                    _ => values(inner, &under(place, key), None, asked)?,
-                };
+                let deeper = within(at, Segment::Key(key.to_owned()));
+                lists.push(values(inner, &under(place, key), &deeper, ways, asked)?);
                 keys.push(key);
-                lists.push(list);
             }
             Ok(combinations(lists)?
                 .into_iter()
@@ -277,7 +421,15 @@ fn values(
             let parts = items(shape, "parts")
                 .iter()
                 .enumerate()
-                .map(|(at, part)| values(part, &under(place, &at.to_string()), None, asked))
+                .map(|(position, part)| {
+                    values(
+                        part,
+                        &under(place, &position.to_string()),
+                        &within(at, Segment::Position(position)),
+                        ways,
+                        asked,
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(combinations(parts)?
                 .into_iter()
@@ -288,7 +440,15 @@ fn values(
             let element = member(shape, "element")
                 .and_then(|element| member(element, "shape"))
                 .ok_or(Unstated::Value)?;
-            let each = values(element, place, None, asked)?;
+            // A list asked apart holds one element, at its first place, which is where a channel
+            // that tells its rows by an element of the list looks.
+            let each = values(
+                element,
+                place,
+                &within(at, Segment::Position(0)),
+                ways,
+                asked,
+            )?;
             if each.is_empty() {
                 return Err(Unstated::Value);
             }
@@ -299,6 +459,23 @@ fn values(
                     .collect()),
                 Some(&"together") => Ok(vec![Node::Array { items: each }]),
                 Some(_) | None => Err(Unstated::Asking(place.to_owned())),
+            }
+        }
+        Some("telling") => {
+            let mut tokens: Vec<Node> = Vec::new();
+            let marked = ways.iter().flatten().filter_map(|mark| match mark {
+                Mark::Token { at: path, token } if path.as_slice() == at => Some(token),
+                Mark::Token { .. } | Mark::Key { .. } => None,
+            });
+            for token in marked {
+                if !tokens.contains(token) {
+                    tokens.push(token.clone());
+                }
+            }
+            if tokens.is_empty() {
+                Err(Unstated::Value)
+            } else {
+                Ok(tokens)
             }
         }
         Some("notHeld") => match member(shape, "form").and_then(|form| text(form, "kind")) {
@@ -398,27 +575,15 @@ pub fn of(catalog: &[u8], origin: &str, keyed: bool) -> Result<Recording, NotACa
             continue;
         };
         let served = !items(channel, "servers").is_empty();
-        // Each row the channel's telling leads to, with the member and token that tell it.
-        let told: Vec<(&str, Option<(&str, &Node)>)> = match text(telling, "kind") {
-            Some("row") => text(telling, "row")
-                .map(|row| (row, None))
-                .into_iter()
-                .collect(),
-            Some("byToken") => {
-                let key = items(telling, "path")
-                    .first()
-                    .and_then(|step| text(step, "key"));
-                items(telling, "kinds")
-                    .iter()
-                    .filter_map(|kind| {
-                        let row = text(member(kind, "telling")?, "row")?;
-                        Some((row, Some((key?, member(kind, "token")?))))
-                    })
-                    .collect()
+        // Each row the channel's telling leads to, once, with every way it leads there.
+        let mut told: Vec<(&str, Vec<Vec<Mark>>)> = Vec::new();
+        for (code, marks) in routes(telling) {
+            match told.iter_mut().find(|(row, _)| *row == code) {
+                Some((_, ways)) => ways.push(marks),
+                None => told.push((code, vec![marks])),
             }
-            Some(_) | None => Vec::new(),
-        };
-        for (code, telling) in told {
+        }
+        for (code, ways) in told {
             let Some(row) = rows.get(code) else {
                 continue;
             };
@@ -432,35 +597,47 @@ pub fn of(catalog: &[u8], origin: &str, keyed: bool) -> Result<Recording, NotACa
             };
             let protocol = member(request, "protocol").and_then(|named| text(named, "code"));
             if !protocol.is_some_and(|protocol| closed.contains(protocol)) {
-                recording.left_out.push((
-                    code.to_owned(),
+                recording.leave(
+                    code,
+                    name,
                     "its origin's terms close no charge for it".to_owned(),
-                ));
+                );
                 continue;
             }
             if flag(request, "authenticated") != Some(keyed) {
                 continue;
             }
             if !served {
-                recording
-                    .left_out
-                    .push((code.to_owned(), "its channel states no server".to_owned()));
+                recording.leave(code, name, "its channel states no server".to_owned());
                 continue;
             }
             let asked = asked_of(row);
             let shape = member(row, "group")
                 .and_then(|group| member(group, "shape"))
                 .ok_or(Unstated::Value);
-            match shape.and_then(|shape| values(shape, "", telling, &asked)) {
-                Ok(frames) => recording.acts.extend(frames.into_iter().map(|frame| Act {
-                    row: code.to_owned(),
-                    channel: name.to_owned(),
-                    frame,
-                    opens,
-                })),
-                Err(unstated) => recording
-                    .left_out
-                    .push((code.to_owned(), unstated.to_string())),
+            match shape.and_then(|shape| values(shape, "", &[], &ways, &asked)) {
+                Ok(frames) => {
+                    // A frame the channel would tell as another row is that row's, not this one's.
+                    let own: Vec<Node> = frames
+                        .into_iter()
+                        .filter(|frame| ways.iter().any(|marks| holds(frame, marks)))
+                        .collect();
+                    if own.is_empty() {
+                        recording.leave(
+                            code,
+                            name,
+                            "every frame its values make is told as another row on its channel"
+                                .to_owned(),
+                        );
+                    }
+                    recording.acts.extend(own.into_iter().map(|frame| Act {
+                        row: code.to_owned(),
+                        channel: name.to_owned(),
+                        frame,
+                        opens,
+                    }));
+                }
+                Err(unstated) => recording.leave(code, name, unstated.to_string()),
             }
         }
     }

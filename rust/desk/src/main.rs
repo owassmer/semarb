@@ -323,8 +323,8 @@ impl Following {
                     derived.acts.len(),
                     derived.left_out.len()
                 );
-                for (row, why) in &derived.left_out {
-                    println!("  left out {row}: {why}");
+                for left in &derived.left_out {
+                    println!("  left out {} on {}: {}", left.row, left.channel, left.why);
                 }
                 live.carried.want(
                     derived
