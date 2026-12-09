@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 130,
-  "total_bytes": 15189940,
+  "document_count": 132,
+  "total_bytes": 15356613,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -1564,6 +1564,30 @@
       "http_or_ftp_status": 200,
       "content_type": "application/json",
       "bytes": 57210
+    },
+    {
+      "doc_key": "kalshi_yoycpi_terms_pdf",
+      "sha256": "f16b89ea360ce49142ada62c06e9a9c7f7b1451ea88baab6b223656cb73f6660",
+      "file": "f16b89ea360ce49142ada62c06e9a9c7f7b1451ea88baab6b223656cb73f6660.pdf",
+      "origin": "kalshi",
+      "issuer": "KalshiEX LLC",
+      "url": "https://assets.kalshi.com/contract_terms/YOYCPI.pdf",
+      "fetched_utc": "2026-12-09T02:18:36.370155+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/pdf",
+      "bytes": 40103
+    },
+    {
+      "doc_key": "forecastex_cpiy_terms_pdf",
+      "sha256": "386567f93d8390d10e1ed4a2e062b69a1145d8aea1a2ae1fe4e27db8c9f9a6b6",
+      "file": "386567f93d8390d10e1ed4a2e062b69a1145d8aea1a2ae1fe4e27db8c9f9a6b6.pdf",
+      "origin": "forecastex",
+      "issuer": "ForecastEx LLC",
+      "url": "https://data.forecastex.com/regulatory/CPIYTermsandConditions.pdf",
+      "fetched_utc": "2026-12-09T02:18:39.948527+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/pdf",
+      "bytes": 126570
     }
   ]
 }

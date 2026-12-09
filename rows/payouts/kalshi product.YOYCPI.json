@@ -1,0 +1,111 @@
+{
+  "params": {
+    "form": {"is": "the Payout Criterion the listing states: above, below or between its percent"},
+    "percent": {"is": "the threshold, in percent, for above and below"},
+    "floor": {"is": "the lesser of a between pair, in percent"},
+    "cap": {"is": "the greater of a between pair, in percent"},
+    "month": {"is": "the statistical period whose twelve months the Underlying ends in"},
+    "expiration": {"is": "the Expiration Date at the Expiration time, 8:31 AM ET"}
+  },
+  "constants": {
+    "settlementValue": {
+      "value": "1.00",
+      "unit": {"asset": {"registry": "asset", "code": "USD"}, "per": "contract"},
+      "by": [{"doc_key": "kalshi_yoycpi_terms_pdf"}]
+    }
+  },
+  "unit": {"asset": {"registry": "asset", "code": "USD"}, "per": "contract"},
+  "settles": [
+    {
+      "basis": "nominal",
+      "quantity": {
+        "party": {"registry": "party", "code": "bls"},
+        "quantity": {"registry": "bls quantity", "code": "CPI-U all items before seasonal adjustment, percent increase over twelve months, one decimal"},
+        "period": {"kind": "input", "of": "param", "param": "month"}
+      },
+      "fixedAt": {"kind": "input", "of": "param", "param": "expiration"},
+      "reading": "as documented by the Source Agency at the fixing instant; a revision made after it is not read",
+      "by": [{"doc_key": "kalshi_yoycpi_terms_pdf"}]
+    },
+    {
+      "basis": "fallback",
+      "when": {"kind": "noValueAt", "instant": {"kind": "input", "of": "param", "param": "expiration"}},
+      "value": {"kind": "open", "why": "computed as (last CPI level / the level twelve months before it)^(13/12) - 1: no expression states a rational power, and the terms do not say whether the value is taken at one decimal before it is compared"},
+      "by": [{"doc_key": "kalshi_yoycpi_terms_pdf"}]
+    },
+    {
+      "basis": "review",
+      "when": {"kind": "undetermined"},
+      "value": {"kind": "open", "why": "Kalshi determines payouts under Rule 6.3(b) of its Rulebook where an Expiration Value cannot be determined, and may review the outcome under Rule 6.3(d) before settlement"},
+      "by": [{"doc_key": "kalshi_yoycpi_terms_pdf"}, {"doc_key": "kalshi_rulebook_v1_32_pdf"}]
+    }
+  ],
+  "forms": {
+    "above": {
+      "yes": {
+        "kind": "ifLe",
+        "a": {"kind": "input", "of": "settled"},
+        "b": {"kind": "input", "of": "param", "param": "percent"},
+        "whenLe": {"kind": "const", "value": "0"},
+        "otherwise": {"kind": "input", "of": "constant", "constant": "settlementValue"}
+      },
+      "no": {
+        "kind": "ifLe",
+        "a": {"kind": "input", "of": "settled"},
+        "b": {"kind": "input", "of": "param", "param": "percent"},
+        "whenLe": {"kind": "input", "of": "constant", "constant": "settlementValue"},
+        "otherwise": {"kind": "const", "value": "0"}
+      }
+    },
+    "below": {
+      "yes": {
+        "kind": "ifLe",
+        "a": {"kind": "input", "of": "param", "param": "percent"},
+        "b": {"kind": "input", "of": "settled"},
+        "whenLe": {"kind": "const", "value": "0"},
+        "otherwise": {"kind": "input", "of": "constant", "constant": "settlementValue"}
+      },
+      "no": {
+        "kind": "ifLe",
+        "a": {"kind": "input", "of": "param", "param": "percent"},
+        "b": {"kind": "input", "of": "settled"},
+        "whenLe": {"kind": "input", "of": "constant", "constant": "settlementValue"},
+        "otherwise": {"kind": "const", "value": "0"}
+      }
+    },
+    "between": {
+      "yes": {
+        "kind": "ifLe",
+        "a": {"kind": "input", "of": "param", "param": "floor"},
+        "b": {"kind": "input", "of": "settled"},
+        "whenLe": {
+          "kind": "ifLe",
+          "a": {"kind": "input", "of": "settled"},
+          "b": {"kind": "input", "of": "param", "param": "cap"},
+          "whenLe": {"kind": "input", "of": "constant", "constant": "settlementValue"},
+          "otherwise": {"kind": "const", "value": "0"}
+        },
+        "otherwise": {"kind": "const", "value": "0"}
+      },
+      "no": {
+        "kind": "ifLe",
+        "a": {"kind": "input", "of": "param", "param": "floor"},
+        "b": {"kind": "input", "of": "settled"},
+        "whenLe": {
+          "kind": "ifLe",
+          "a": {"kind": "input", "of": "settled"},
+          "b": {"kind": "input", "of": "param", "param": "cap"},
+          "whenLe": {"kind": "const", "value": "0"},
+          "otherwise": {"kind": "input", "of": "constant", "constant": "settlementValue"}
+        },
+        "otherwise": {"kind": "input", "of": "constant", "constant": "settlementValue"}
+      }
+    }
+  },
+  "owed": {
+    "latest": {"kind": "dayAfter", "instant": {"kind": "input", "of": "param", "param": "expiration"}},
+    "unless": "the Market Outcome is under review under Rule 7.1",
+    "by": [{"doc_key": "kalshi_yoycpi_terms_pdf"}]
+  },
+  "by": [{"doc_key": "kalshi_yoycpi_terms_pdf"}]
+}

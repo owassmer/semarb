@@ -275291,5 +275291,597 @@
       }
     ]
   },
-  "payouts": []
+  "payouts": [
+    {
+      "product": {
+        "registry": "forecastex product",
+        "code": "CPIY"
+      },
+      "params": {
+        "threshold": {
+          "is": "the percent the question asks whether the change exceeds"
+        },
+        "month": {
+          "is": "the statistical period"
+        },
+        "resolution": {
+          "is": "07:30 AM CT on the day BLS publishes the period's CPI"
+        }
+      },
+      "constants": {
+        "settlementValue": {
+          "value": "1.00",
+          "unit": {
+            "asset": {
+              "registry": "asset",
+              "code": "USD"
+            },
+            "per": "contract"
+          },
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "forecastex_cpiy_terms_pdf"
+              },
+              "version": "386567f93d8390d10e1ed4a2e062b69a1145d8aea1a2ae1fe4e27db8c9f9a6b6",
+              "span": {
+                "start": 0,
+                "stop": 126570
+              }
+            }
+          ]
+        }
+      },
+      "unit": {
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "per": "contract"
+      },
+      "settles": [
+        {
+          "basis": "nominal",
+          "quantity": {
+            "party": {
+              "registry": "party",
+              "code": "bls"
+            },
+            "quantity": {
+              "registry": "bls quantity",
+              "code": "CPI-U all items before seasonal adjustment, percent increase over twelve months, one decimal"
+            },
+            "period": {
+              "kind": "input",
+              "of": "param",
+              "param": "month"
+            }
+          },
+          "fixedAt": {
+            "kind": "input",
+            "of": "param",
+            "param": "resolution"
+          },
+          "reading": "the initial release only; a later revision is not read",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "forecastex_cpiy_terms_pdf"
+              },
+              "version": "386567f93d8390d10e1ed4a2e062b69a1145d8aea1a2ae1fe4e27db8c9f9a6b6",
+              "span": {
+                "start": 0,
+                "stop": 126570
+              }
+            }
+          ]
+        },
+        {
+          "basis": "fallback",
+          "when": {
+            "kind": "releaseDelayed"
+          },
+          "value": {
+            "kind": "nominalLater",
+            "why": "resolution waits until the Source Agency releases the data, with no stated end"
+          },
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "forecastex_cpiy_terms_pdf"
+              },
+              "version": "386567f93d8390d10e1ed4a2e062b69a1145d8aea1a2ae1fe4e27db8c9f9a6b6",
+              "span": {
+                "start": 0,
+                "stop": 126570
+              }
+            }
+          ]
+        },
+        {
+          "basis": "review",
+          "when": {
+            "kind": "underReview"
+          },
+          "value": {
+            "kind": "open",
+            "why": "ForecastEx's event review under its Rule 415"
+          },
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "forecastex_cpiy_terms_pdf"
+              },
+              "version": "386567f93d8390d10e1ed4a2e062b69a1145d8aea1a2ae1fe4e27db8c9f9a6b6",
+              "span": {
+                "start": 0,
+                "stop": 126570
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "forecastex_rulebook_pdf"
+              },
+              "version": "0e75e196d592706afed916e99ec78846c6660d53836c25de38c94c89866f0a0a",
+              "span": {
+                "start": 0,
+                "stop": 458655
+              }
+            }
+          ]
+        }
+      ],
+      "forms": {
+        "above": {
+          "yes": {
+            "kind": "ifLe",
+            "a": {
+              "kind": "input",
+              "of": "settled"
+            },
+            "b": {
+              "kind": "input",
+              "of": "param",
+              "param": "threshold"
+            },
+            "whenLe": {
+              "kind": "const",
+              "value": "0"
+            },
+            "otherwise": {
+              "kind": "input",
+              "of": "constant",
+              "constant": "settlementValue"
+            }
+          },
+          "no": {
+            "kind": "ifLe",
+            "a": {
+              "kind": "input",
+              "of": "settled"
+            },
+            "b": {
+              "kind": "input",
+              "of": "param",
+              "param": "threshold"
+            },
+            "whenLe": {
+              "kind": "input",
+              "of": "constant",
+              "constant": "settlementValue"
+            },
+            "otherwise": {
+              "kind": "const",
+              "value": "0"
+            }
+          }
+        }
+      },
+      "owed": {
+        "latest": {
+          "kind": "dayAfter",
+          "instant": {
+            "kind": "input",
+            "of": "param",
+            "param": "resolution"
+          }
+        },
+        "unless": "the outcome is under review under Rule 415",
+        "by": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "forecastex_cpiy_terms_pdf"
+            },
+            "version": "386567f93d8390d10e1ed4a2e062b69a1145d8aea1a2ae1fe4e27db8c9f9a6b6",
+            "span": {
+              "start": 0,
+              "stop": 126570
+            }
+          }
+        ]
+      },
+      "by": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "forecastex_cpiy_terms_pdf"
+          },
+          "version": "386567f93d8390d10e1ed4a2e062b69a1145d8aea1a2ae1fe4e27db8c9f9a6b6",
+          "span": {
+            "start": 0,
+            "stop": 126570
+          }
+        }
+      ]
+    },
+    {
+      "product": {
+        "registry": "kalshi product",
+        "code": "YOYCPI"
+      },
+      "params": {
+        "form": {
+          "is": "the Payout Criterion the listing states: above, below or between its percent"
+        },
+        "percent": {
+          "is": "the threshold, in percent, for above and below"
+        },
+        "floor": {
+          "is": "the lesser of a between pair, in percent"
+        },
+        "cap": {
+          "is": "the greater of a between pair, in percent"
+        },
+        "month": {
+          "is": "the statistical period whose twelve months the Underlying ends in"
+        },
+        "expiration": {
+          "is": "the Expiration Date at the Expiration time, 8:31 AM ET"
+        }
+      },
+      "constants": {
+        "settlementValue": {
+          "value": "1.00",
+          "unit": {
+            "asset": {
+              "registry": "asset",
+              "code": "USD"
+            },
+            "per": "contract"
+          },
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_yoycpi_terms_pdf"
+              },
+              "version": "f16b89ea360ce49142ada62c06e9a9c7f7b1451ea88baab6b223656cb73f6660",
+              "span": {
+                "start": 0,
+                "stop": 40103
+              }
+            }
+          ]
+        }
+      },
+      "unit": {
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "per": "contract"
+      },
+      "settles": [
+        {
+          "basis": "nominal",
+          "quantity": {
+            "party": {
+              "registry": "party",
+              "code": "bls"
+            },
+            "quantity": {
+              "registry": "bls quantity",
+              "code": "CPI-U all items before seasonal adjustment, percent increase over twelve months, one decimal"
+            },
+            "period": {
+              "kind": "input",
+              "of": "param",
+              "param": "month"
+            }
+          },
+          "fixedAt": {
+            "kind": "input",
+            "of": "param",
+            "param": "expiration"
+          },
+          "reading": "as documented by the Source Agency at the fixing instant; a revision made after it is not read",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_yoycpi_terms_pdf"
+              },
+              "version": "f16b89ea360ce49142ada62c06e9a9c7f7b1451ea88baab6b223656cb73f6660",
+              "span": {
+                "start": 0,
+                "stop": 40103
+              }
+            }
+          ]
+        },
+        {
+          "basis": "fallback",
+          "when": {
+            "kind": "noValueAt",
+            "instant": {
+              "kind": "input",
+              "of": "param",
+              "param": "expiration"
+            }
+          },
+          "value": {
+            "kind": "open",
+            "why": "computed as (last CPI level / the level twelve months before it)^(13/12) - 1: no expression states a rational power, and the terms do not say whether the value is taken at one decimal before it is compared"
+          },
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_yoycpi_terms_pdf"
+              },
+              "version": "f16b89ea360ce49142ada62c06e9a9c7f7b1451ea88baab6b223656cb73f6660",
+              "span": {
+                "start": 0,
+                "stop": 40103
+              }
+            }
+          ]
+        },
+        {
+          "basis": "review",
+          "when": {
+            "kind": "undetermined"
+          },
+          "value": {
+            "kind": "open",
+            "why": "Kalshi determines payouts under Rule 6.3(b) of its Rulebook where an Expiration Value cannot be determined, and may review the outcome under Rule 6.3(d) before settlement"
+          },
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_yoycpi_terms_pdf"
+              },
+              "version": "f16b89ea360ce49142ada62c06e9a9c7f7b1451ea88baab6b223656cb73f6660",
+              "span": {
+                "start": 0,
+                "stop": 40103
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rulebook_v1_32_pdf"
+              },
+              "version": "707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259",
+              "span": {
+                "start": 0,
+                "stop": 1890515
+              }
+            }
+          ]
+        }
+      ],
+      "forms": {
+        "above": {
+          "yes": {
+            "kind": "ifLe",
+            "a": {
+              "kind": "input",
+              "of": "settled"
+            },
+            "b": {
+              "kind": "input",
+              "of": "param",
+              "param": "percent"
+            },
+            "whenLe": {
+              "kind": "const",
+              "value": "0"
+            },
+            "otherwise": {
+              "kind": "input",
+              "of": "constant",
+              "constant": "settlementValue"
+            }
+          },
+          "no": {
+            "kind": "ifLe",
+            "a": {
+              "kind": "input",
+              "of": "settled"
+            },
+            "b": {
+              "kind": "input",
+              "of": "param",
+              "param": "percent"
+            },
+            "whenLe": {
+              "kind": "input",
+              "of": "constant",
+              "constant": "settlementValue"
+            },
+            "otherwise": {
+              "kind": "const",
+              "value": "0"
+            }
+          }
+        },
+        "below": {
+          "yes": {
+            "kind": "ifLe",
+            "a": {
+              "kind": "input",
+              "of": "param",
+              "param": "percent"
+            },
+            "b": {
+              "kind": "input",
+              "of": "settled"
+            },
+            "whenLe": {
+              "kind": "const",
+              "value": "0"
+            },
+            "otherwise": {
+              "kind": "input",
+              "of": "constant",
+              "constant": "settlementValue"
+            }
+          },
+          "no": {
+            "kind": "ifLe",
+            "a": {
+              "kind": "input",
+              "of": "param",
+              "param": "percent"
+            },
+            "b": {
+              "kind": "input",
+              "of": "settled"
+            },
+            "whenLe": {
+              "kind": "input",
+              "of": "constant",
+              "constant": "settlementValue"
+            },
+            "otherwise": {
+              "kind": "const",
+              "value": "0"
+            }
+          }
+        },
+        "between": {
+          "yes": {
+            "kind": "ifLe",
+            "a": {
+              "kind": "input",
+              "of": "param",
+              "param": "floor"
+            },
+            "b": {
+              "kind": "input",
+              "of": "settled"
+            },
+            "whenLe": {
+              "kind": "ifLe",
+              "a": {
+                "kind": "input",
+                "of": "settled"
+              },
+              "b": {
+                "kind": "input",
+                "of": "param",
+                "param": "cap"
+              },
+              "whenLe": {
+                "kind": "input",
+                "of": "constant",
+                "constant": "settlementValue"
+              },
+              "otherwise": {
+                "kind": "const",
+                "value": "0"
+              }
+            },
+            "otherwise": {
+              "kind": "const",
+              "value": "0"
+            }
+          },
+          "no": {
+            "kind": "ifLe",
+            "a": {
+              "kind": "input",
+              "of": "param",
+              "param": "floor"
+            },
+            "b": {
+              "kind": "input",
+              "of": "settled"
+            },
+            "whenLe": {
+              "kind": "ifLe",
+              "a": {
+                "kind": "input",
+                "of": "settled"
+              },
+              "b": {
+                "kind": "input",
+                "of": "param",
+                "param": "cap"
+              },
+              "whenLe": {
+                "kind": "const",
+                "value": "0"
+              },
+              "otherwise": {
+                "kind": "input",
+                "of": "constant",
+                "constant": "settlementValue"
+              }
+            },
+            "otherwise": {
+              "kind": "input",
+              "of": "constant",
+              "constant": "settlementValue"
+            }
+          }
+        }
+      },
+      "owed": {
+        "latest": {
+          "kind": "dayAfter",
+          "instant": {
+            "kind": "input",
+            "of": "param",
+            "param": "expiration"
+          }
+        },
+        "unless": "the Market Outcome is under review under Rule 7.1",
+        "by": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_yoycpi_terms_pdf"
+            },
+            "version": "f16b89ea360ce49142ada62c06e9a9c7f7b1451ea88baab6b223656cb73f6660",
+            "span": {
+              "start": 0,
+              "stop": 40103
+            }
+          }
+        ]
+      },
+      "by": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_yoycpi_terms_pdf"
+          },
+          "version": "f16b89ea360ce49142ada62c06e9a9c7f7b1451ea88baab6b223656cb73f6660",
+          "span": {
+            "start": 0,
+            "stop": 40103
+          }
+        }
+      ]
+    }
+  ]
 }
