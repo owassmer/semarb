@@ -32,8 +32,11 @@
 //! A run carries out its acts ([`Custodian::carry`], the loop in [`acts`]): it states every scope
 //! it carries, ties each act its fold admits, makes the right to send it of the tie's witness and
 //! its own fold, spends the right on the connection the act goes on, and states the use. Its stop
-//! is a crash with a grace period: its writes end, every connection's owner states the use of
-//! each right it holds and is joined, and the run says it stopped.
+//! is a crash with a grace period, and begins at its request, from whichever thread asks: its
+//! writes end and every connection's socket is shut there; then every connection's owner states
+//! the use of each right it holds and is joined, every tie made durable as it stopped is given its
+//! use, and the run says it stopped. Where it cannot attest that every right it made has its use,
+//! it abandons the tape instead, as a crash leaves it.
 
 #![forbid(unsafe_code)]
 
@@ -86,6 +89,9 @@ pub enum Stopped {
     Fold(NotTaken),
     /// The desk's submissions could not be taken.
     Submissions(io::Error),
+    /// The run abandoned its tape: it could not attest that every right it made has its use on the
+    /// tape, so nothing says it stopped, and its acts stand as a crash leaves them.
+    Abandoned { why: String },
 }
 
 impl fmt::Display for Stopped {
@@ -96,6 +102,10 @@ impl fmt::Display for Stopped {
             Stopped::Own(not_own) => write!(f, "the fold of this run's tape: {not_own}"),
             Stopped::Fold(not_taken) => write!(f, "the fold took a record no further: {not_taken}"),
             Stopped::Submissions(error) => write!(f, "the desk's submissions: {error}"),
+            Stopped::Abandoned { why } => write!(
+                f,
+                "the run abandoned its tape, as a crash leaves it, since {why}"
+            ),
         }
     }
 }
@@ -110,8 +120,10 @@ pub struct Custodian {
     submissions: Submissions,
     /// How many records the fold has taken, which is the place of the next it takes.
     taken: Arc<AtomicU64>,
-    /// Another thread has asked the run to stop ([`Stop`]).
-    requested: Arc<AtomicBool>,
+    /// The run has begun to stop ([`Stop`]).
+    stopping: Arc<AtomicBool>,
+    /// The sockets of the run's connections, which its stop shuts.
+    sockets: Arc<acts::Sockets>,
 }
 
 impl Custodian {
@@ -144,13 +156,19 @@ impl Custodian {
             own,
             submissions,
             taken: Arc::new(AtomicU64::new(beginning)),
-            requested: Arc::new(AtomicBool::new(false)),
+            stopping: Arc::new(AtomicBool::new(false)),
+            sockets: Arc::new(acts::Sockets::default()),
         })
     }
 
-    /// A way for another thread to stop the run while it carries out its acts.
+    /// A way for another thread to stop the run, which begins at its request ([`Stop::request`]).
     pub fn stop(&self) -> Stop {
-        Stop::new(self.requested.clone(), self.own.waker())
+        Stop::new(
+            self.stopping.clone(),
+            self.tape.stopper(),
+            self.sockets.clone(),
+            self.own.waker(),
+        )
     }
 
     /// Carry out the acts the run's fold admits, until the run is asked to stop ([`Custodian::stop`])
@@ -209,6 +227,15 @@ impl Custodian {
     pub fn close(self) -> Result<Cut, Stopped> {
         self.submissions.close().map_err(Stopped::Submissions)?;
         self.tape.close().map_err(Stopped::Tape)
+    }
+
+    /// End the run without saying it stopped ([`Tape::abandon`]): take no more submissions, and
+    /// keep everything handed over, as a crash leaves the tape. The cut the tape stands at.
+    pub fn abandon(self) -> Result<Cut, Stopped> {
+        let submissions = self.submissions.close();
+        let abandoned = self.tape.abandon().map_err(Stopped::Tape);
+        submissions.map_err(Stopped::Submissions)?;
+        abandoned
     }
 }
 

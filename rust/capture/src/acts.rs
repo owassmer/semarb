@@ -5,37 +5,44 @@
 //!
 //! - **The fold's.** The run's own thread ([`crate::Custodian::carry`]) takes every record the run
 //!   hands over, and it alone makes rights, since a right is made of the fold ([`Right::of`]). It
-//!   never waits on a sync, a socket or the hold, and it states nothing itself: it waits in one
-//!   place, its feed, for a record, a witness handed back, or the stop.
+//!   never waits on a sync, a socket or the hold, and it states nothing itself until the run stops:
+//!   it waits in one place, its feed, for a record, a witness handed back, or the stop.
 //! - **The custody thread** states what the run carries, every scope before any tie. Then it ties
 //!   each act the fold admits, the ties handed in together sharing one trip to the drive, hands
 //!   each witness back to the fold, and wakes it. It also states what the fold gives it to state:
 //!   a right withheld because its act is outside the run's scope, or goes where the run opens no
 //!   connection.
-//! - **One owner per connection.** It opens its transport when its first right comes, spends each
-//!   right on it, and states the use the moment the transport returns, before it awaits any reply;
-//!   the use is whole by then (the permit and its reading, how the write went, the stream it went
-//!   on). Then it reads what the connection receives, which the transport puts on the tape.
+//! - **One owner per connection.** It opens its transport when its first right comes, gives the
+//!   connection's socket to the stop, spends each right on it, and states the use the moment the
+//!   transport returns, before it awaits any reply; the use is whole by then (the permit and its
+//!   reading, how the write went, the stream it went on). Then it reads what the connection
+//!   receives, which the transport puts on the tape.
 //!
-//! **The stop** is a crash with a grace period, never less safe than one. In order:
+//! **The stop** is a crash with a grace period, never less safe than one. It begins at its request,
+//! from whichever thread asks ([`Stop::request`]), whatever the fold's thread is doing: the run's
+//! writes end there, so no write is entered on its streams after the request returns, and the hold
+//! counts the appender alone; every connection's socket is shut, so a read or a write in progress
+//! returns at once, however a peer behaves; and no act is tied from there. Then, on the fold's
+//! thread:
 //!
-//! 1. the run's writes end: no write is entered on its streams from here, and the hold counts the
-//!    appender alone, so nothing the other threads still hand over waits on the fold's thread,
-//!    which runs the stop and takes no record while it does;
-//! 2. every owner withholds each right it still holds, unsent, ends its connection, and is joined,
-//!    having stated the use of every right it was given; each of its waits is bounded by its
-//!    transport's timeouts;
-//! 3. the custody thread states what it was given and is joined;
-//! 4. the run says it stopped.
+//! 1. every owner withholds each right it still holds, unsent, ends its connection, and is joined,
+//!    having stated the use of every right it was given;
+//! 2. the custody thread states what it was given and is joined;
+//! 3. every tie made durable while the run stopped, or whose record the fold had not taken when it
+//!    stopped, has its right made and withheld: the fold takes every record handed over before
+//!    then, and each witness still held becomes a withhold;
+//! 4. the run says it stopped, which attests that every right it made has its use on the tape.
 //!
-//! A run killed before its stop is done leaves what a crash leaves: a tie with no use, which the
-//! outcome relation settles from the origin's own records.
+//! Where it cannot attest that (an owner or the custody thread failed, or a witness could not be
+//! given its use), the run abandons its tape instead: everything handed over is kept and nothing
+//! says it stopped, exactly as a crash leaves it, a tie with no use, which the outcome relation
+//! settles from the origin's own records. A run killed before its stop is done leaves the same.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -47,12 +54,12 @@ use intake::door::SENDS_ON;
 use intake::fold::{Awaited, Own, Took};
 use intake::sink::{self, NoRight, Permitted, Right, Unmade, Withheld};
 use tape::gate::Gate;
-use tape::receipt::{Receipt, Synced, Waker};
+use tape::receipt::{Receipt, Stopper, Synced, Waker};
 use tape::record::{Cut, StreamId};
 use wire::gate::{NotEntered, Sent, Write};
 use wire::poll::{WakeHandle, WakeablePoll};
 use wire::ring::Ring;
-use wire::tls::{Peer, TrustStore};
+use wire::tls::{Peer, ShutdownHandle, TrustStore};
 use wire::ws::{self, Upgrade};
 use wire::{http1, ntp, tws, Opening};
 
@@ -159,22 +166,120 @@ pub struct Carrying {
     pub tws: Option<TwsStart>,
 }
 
-/// A way for another thread (a signal's handler, the watch, a test) to stop a run that carries its
-/// acts: its fold's thread sees it at once where it waits, or after the record it is taking.
+/// The slot an owner holds its connection's socket in, for the stop to shut.
+#[derive(Clone)]
+struct Slot {
+    socket: Arc<Mutex<Option<ShutdownHandle>>>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl Slot {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<ShutdownHandle>> {
+        self.socket
+            .lock()
+            .expect("no thread panics holding a connection's socket")
+    }
+
+    /// Give a connection's socket to the stop: false, with the socket shut, where the run has begun
+    /// to stop, so a connection made as the run stops carries nothing. The run's stopping is read
+    /// while the slot is held, and the stop marks it before it shuts any slot, so whichever comes
+    /// second sees the other: no socket is given to a stop that has passed it by.
+    fn hold(&self, socket: ShutdownHandle) -> bool {
+        let mut held = self.held();
+        if self.stopping.load(Ordering::SeqCst) {
+            // A socket shut twice, or whose peer has gone, is shut: no fault.
+            match socket.shut() {
+                Ok(()) | Err(_) => {}
+            }
+            *held = None;
+            return false;
+        }
+        *held = Some(socket);
+        true
+    }
+
+    /// The connection is given up: its socket is the stop's no longer, and its handle closes.
+    fn clear(&self) {
+        *self.held() = None;
+    }
+
+    /// Shut the socket the slot holds, where it holds one.
+    fn shut(&self) {
+        if let Some(socket) = self.held().as_ref() {
+            match socket.shut() {
+                Ok(()) | Err(_) => {}
+            }
+        }
+    }
+}
+
+/// The sockets of a run's connections, one slot for each connection's owner, which the stop shuts
+/// from whichever thread asks for it.
+#[derive(Default)]
+pub(crate) struct Sockets {
+    slots: Mutex<Vec<Slot>>,
+}
+
+impl Sockets {
+    fn slots(&self) -> std::sync::MutexGuard<'_, Vec<Slot>> {
+        self.slots
+            .lock()
+            .expect("no thread panics holding the run's sockets")
+    }
+
+    /// A slot for a new connection's owner.
+    fn slot(&self, stopping: &Arc<AtomicBool>) -> Slot {
+        let slot = Slot {
+            socket: Arc::new(Mutex::new(None)),
+            stopping: stopping.clone(),
+        };
+        self.slots().push(slot.clone());
+        slot
+    }
+
+    /// Shut every connection's socket.
+    fn shut_all(&self) {
+        for slot in self.slots().iter() {
+            slot.shut();
+        }
+    }
+}
+
+/// A way for another thread (a signal's handler, the watch, the floor, a test) to stop a run. The
+/// stop begins at the request, whatever the run's own thread is doing: no write is entered on the
+/// run's streams once the request returns, every connection's socket is shut, and the fold's thread
+/// is woken to carry the stop through.
 #[derive(Clone)]
 pub struct Stop {
-    requested: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
+    tape: Stopper,
+    sockets: Arc<Sockets>,
     waker: Waker,
 }
 
 impl Stop {
-    pub(crate) fn new(requested: Arc<AtomicBool>, waker: Waker) -> Stop {
-        Stop { requested, waker }
+    pub(crate) fn new(
+        stopping: Arc<AtomicBool>,
+        tape: Stopper,
+        sockets: Arc<Sockets>,
+        waker: Waker,
+    ) -> Stop {
+        Stop {
+            stopping,
+            tape,
+            sockets,
+            waker,
+        }
     }
 
-    /// Ask the run to stop.
+    /// Stop the run: mark it stopping, so every owner withholds what it is handed and no act is
+    /// tied; begin the tape's stop, so no write is entered from here; shut every connection's
+    /// socket, so nothing in progress waits on a peer; and wake the fold's thread. Asking again
+    /// changes nothing.
     pub fn request(&self) {
-        self.requested.store(true, Ordering::SeqCst);
+        self.stopping.store(true, Ordering::SeqCst);
+        self.tape.begin();
+        self.sockets.shut_all();
         self.waker.wake();
     }
 }
@@ -198,19 +303,24 @@ fn stated(receipt: &Receipt, bytes: Vec<u8>) -> bool {
 }
 
 /// Tie every act gathered, in one trip to the drive, hand their witnesses back to the fold and
-/// wake it. Whether the tape still takes statements.
+/// wake it; where the run has begun to stop, tie none of them, since an act tied now would only be
+/// withheld. Whether the tape still takes statements.
 fn tied(
     receipt: &Receipt,
     ties: &mut Vec<Vec<u8>>,
+    stopping: &AtomicBool,
     witnessed: &Sender<Vec<Synced>>,
     waker: &Waker,
 ) -> bool {
+    if stopping.load(Ordering::SeqCst) {
+        ties.clear();
+    }
     if ties.is_empty() {
         return true;
     }
     match receipt.state_synced_each(SENDS_ON, std::mem::take(ties)) {
         Ok(witnesses) => {
-            // A fold that has stopped makes no right of them.
+            // A fold that has stopped taking them finds them when it carries the stop through.
             if witnessed.send(witnesses).is_ok() {
                 waker.wake();
             }
@@ -222,10 +332,12 @@ fn tied(
 
 /// The custody thread: every scope the run carries stated, then each act the fold admits tied, the
 /// ties handed in while one trip to the drive is under way sharing the next, and each statement
-/// the fold gives it stated, until the fold gives it nothing more.
+/// the fold gives it stated, until the fold gives it nothing more. Once the run has begun to stop
+/// it ties nothing, and still states what it is given.
 fn custody(
     receipt: &Receipt,
     scopes: Vec<Vec<u8>>,
+    stopping: &AtomicBool,
     asks: &Receiver<Custodial>,
     witnessed: &Sender<Vec<Synced>>,
     waker: &Waker,
@@ -243,7 +355,9 @@ fn custody(
             match given {
                 Custodial::Tie(instruction) => ties.push(sink::tie(instruction, Opt::None)),
                 Custodial::State(bytes) => {
-                    if !tied(receipt, &mut ties, witnessed, waker) || !stated(receipt, bytes) {
+                    if !tied(receipt, &mut ties, stopping, witnessed, waker)
+                        || !stated(receipt, bytes)
+                    {
                         return;
                     }
                 }
@@ -254,7 +368,7 @@ fn custody(
                 Err(TryRecvError::Disconnected) => ended = true,
             }
         }
-        if !tied(receipt, &mut ties, witnessed, waker) || ended {
+        if !tied(receipt, &mut ties, stopping, witnessed, waker) || ended {
             return;
         }
     }
@@ -287,6 +401,8 @@ struct Owners {
     io_timeout: Duration,
     /// The run has begun to stop: every right an owner still holds is withheld, unsent.
     stopping: Arc<AtomicBool>,
+    /// The sockets the stop shuts.
+    sockets: Arc<Sockets>,
     tws: Option<TwsStart>,
 }
 
@@ -299,6 +415,28 @@ impl Owners {
     /// Whether the run has begun to stop.
     fn stopping(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Give a connection's socket to the stop before the connection carries a right: true where it
+    /// may carry it. Where the run has begun to stop, or the socket cannot be given (a connection
+    /// the stop could not shut is never used), the right is withheld, with why.
+    fn held(&self, slot: &Slot, socket: io::Result<ShutdownHandle>, right: Right) -> Option<Right> {
+        match socket {
+            Ok(socket) => {
+                if slot.hold(socket) {
+                    Some(right)
+                } else {
+                    self.withhold(right, STOPPING.to_owned());
+                    None
+                }
+            }
+            Err(error) => {
+                let reason =
+                    format!("the connection's socket could not be given to the stop: {error}");
+                self.withhold(right, reason);
+                None
+            }
+        }
     }
 }
 
@@ -323,7 +461,7 @@ impl Owner {
 }
 
 /// Start the owner of one connection, to the origin on the channel under a key or none, at its
-/// endpoint.
+/// endpoint, with a slot for its socket among those the stop shuts.
 fn owner(
     owners: &Owners,
     origin: String,
@@ -339,6 +477,7 @@ fn owner(
         }
         Endpoint::Http { .. } | Endpoint::Ntp { .. } => (None, None),
     };
+    let slot = owners.sockets.slot(&owners.stopping);
     let owners = owners.clone();
     let thread = thread::Builder::new()
         .name(format!("custodian: {origin} {channel}"))
@@ -356,7 +495,7 @@ fn owner(
                         host,
                     },
                     _,
-                ) => http(&owners, &opening, connect, server_name, host, &given),
+                ) => http(&owners, &slot, &opening, connect, server_name, host, &given),
                 (Endpoint::Ntp { connect }, _) => exchanges(&owners, &opening, connect, &given),
                 (
                     Endpoint::Ws {
@@ -384,11 +523,17 @@ fn owner(
                         peer: &peer,
                         upgrade: &upgrade,
                         credential: credential.as_deref(),
+                        slot: &slot,
                     };
                     socket.own(&owners, &given, &poll);
                 }
                 (Endpoint::Tws { connect }, Some(poll)) => {
-                    session(&owners, &opening, connect, &given, &poll);
+                    let session = Session {
+                        opening: &opening,
+                        connect,
+                        slot: &slot,
+                    };
+                    session.own(&owners, &given, &poll);
                 }
                 (Endpoint::Ws { .. } | Endpoint::Tws { .. }, None) => {
                     unreachable!("an owner that waits on its socket is given its poll")
@@ -402,13 +547,14 @@ fn owner(
     })
 }
 
-/// A WebSocket connection's place: its stream's opening, its peer, its upgrade, and the key it
-/// goes under, the upgrade signed with it.
+/// A WebSocket connection's place: its stream's opening, its peer, its upgrade, the key it goes
+/// under (the upgrade signed with it), and the slot its socket is held in for the stop.
 struct Socket<'a> {
     opening: &'a Opening<'a>,
     peer: &'a Peer<'a>,
     upgrade: &'a Upgrade<'a>,
     credential: Option<&'a str>,
+    slot: &'a Slot,
 }
 
 impl Socket<'_> {
@@ -444,6 +590,7 @@ impl Socket<'_> {
                 Err(_) => true,
             };
             if lost {
+                self.slot.clear();
                 if let Some(made) = connection.take() {
                     match made.end() {
                         Ok(()) | Err(_) => {}
@@ -451,6 +598,7 @@ impl Socket<'_> {
                 }
             }
         }
+        self.slot.clear();
         if let Some(mut made) = connection {
             match made.close(1000, "the run stopped") {
                 Ok(_) | Err(_) => {}
@@ -467,7 +615,7 @@ impl Socket<'_> {
             owners.withhold(right, STOPPING.to_owned());
             return;
         }
-        if connection.is_none() {
+        let right = if connection.is_none() {
             let signer = match self.credential {
                 Some(key) => match owners.ring.signer(self.opening.origin, key) {
                     Some(held) => Some(held),
@@ -479,7 +627,7 @@ impl Socket<'_> {
                 },
                 None => None,
             };
-            match ws::Connection::connect(
+            let made = match ws::Connection::connect(
                 &owners.receipt,
                 self.opening,
                 self.peer,
@@ -487,13 +635,23 @@ impl Socket<'_> {
                 signer,
                 Some(owners.io_timeout),
             ) {
-                Ok(made) => *connection = Some(made),
+                Ok(made) => made,
                 Err(error) => {
                     owners.withhold(right, format!("the connection was not made: {error:?}"));
                     return;
                 }
-            }
-        }
+            };
+            let Some(right) = owners.held(self.slot, made.shutdown_handle(), right) else {
+                match made.end() {
+                    Ok(()) | Err(_) => {}
+                }
+                return;
+            };
+            *connection = Some(made);
+            right
+        } else {
+            right
+        };
         let Some(made) = connection.as_mut() else {
             unreachable!("a connection was opened above");
         };
@@ -503,103 +661,115 @@ impl Socket<'_> {
     }
 }
 
-/// The owner of a TWS API session with IBKR's gateway: it opens the session when a right comes and
-/// none is open, sends each request and states its use, and between rights reads every unit the
-/// session receives, waiting on its socket and on the fold's wake at once. A session lost is
-/// opened again for the next right; at the stop its stream ends.
-fn session(
-    owners: &Owners,
-    opening: &Opening<'_>,
-    connect: &str,
-    given: &Receiver<Right>,
-    poll: &WakeablePoll,
-) {
-    let mut connection: Option<tws::Connection> = None;
-    'run: loop {
-        loop {
-            match given.try_recv() {
-                Ok(right) => spend_on_session(owners, opening, connect, right, &mut connection),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break 'run,
+/// A TWS API session's place: its stream's opening, the gateway's socket, and the slot the socket
+/// is held in for the stop.
+struct Session<'a> {
+    opening: &'a Opening<'a>,
+    connect: &'a str,
+    slot: &'a Slot,
+}
+
+impl Session<'_> {
+    /// Own the session with IBKR's gateway: open it when a right comes and none is open, send each
+    /// request and state its use, and between rights read every unit the session receives, waiting
+    /// on its socket and on the fold's wake at once. A session lost is opened again for the next
+    /// right; at the stop its stream ends.
+    fn own(&self, owners: &Owners, given: &Receiver<Right>, poll: &WakeablePoll) {
+        let mut connection: Option<tws::Connection> = None;
+        'run: loop {
+            loop {
+                match given.try_recv() {
+                    Ok(right) => self.spend(owners, right, &mut connection),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => break 'run,
+                }
             }
-        }
-        let Some(made) = connection.as_mut() else {
-            match given.recv() {
-                Ok(right) => spend_on_session(owners, opening, connect, right, &mut connection),
-                Err(_) => break 'run,
-            }
-            continue;
-        };
-        let lost = match made.wait(poll, None) {
-            // The transport puts what arrives on the tape; a fault has ended the stream.
-            Ok(ready) if ready.socket_readable || ready.socket_hangup_or_err => {
-                made.recv().is_err()
-            }
-            Ok(_) => false,
-            Err(_) => true,
-        };
-        if lost {
-            if let Some(made) = connection.take() {
-                match made.end() {
-                    Ok(()) | Err(_) => {}
+            let Some(made) = connection.as_mut() else {
+                match given.recv() {
+                    Ok(right) => self.spend(owners, right, &mut connection),
+                    Err(_) => break 'run,
+                }
+                continue;
+            };
+            let lost = match made.wait(poll, None) {
+                // The transport puts what arrives on the tape; a fault has ended the stream.
+                Ok(ready) if ready.socket_readable || ready.socket_hangup_or_err => {
+                    made.recv().is_err()
+                }
+                Ok(_) => false,
+                Err(_) => true,
+            };
+            if lost {
+                self.slot.clear();
+                if let Some(made) = connection.take() {
+                    match made.end() {
+                        Ok(()) | Err(_) => {}
+                    }
                 }
             }
         }
-    }
-    if let Some(made) = connection {
-        match made.end() {
-            Ok(()) | Err(_) => {}
-        }
-    }
-}
-
-/// Spend a right on the session, opening it first where none is open, and state its use.
-fn spend_on_session(
-    owners: &Owners,
-    opening: &Opening<'_>,
-    connect: &str,
-    right: Right,
-    connection: &mut Option<tws::Connection>,
-) {
-    if owners.stopping() {
-        owners.withhold(right, STOPPING.to_owned());
-        return;
-    }
-    if connection.is_none() {
-        let Some(start) = &owners.tws else {
-            owners.withhold(right, "the run states no TWS start".to_owned());
-            return;
-        };
-        let begun = tws::Connection::connect(
-            &owners.receipt,
-            opening,
-            connect,
-            owners.connect_timeout,
-            tws::Start {
-                versions: &start.versions,
-                start_api: |reply: &[u8]| start.start_api(reply),
-            },
-        );
-        match begun {
-            Ok(made) => *connection = Some(made),
-            Err(error) => {
-                owners.withhold(right, format!("the session did not open: {error}"));
-                return;
+        self.slot.clear();
+        if let Some(made) = connection {
+            match made.end() {
+                Ok(()) | Err(_) => {}
             }
         }
     }
-    let Some(made) = connection.as_mut() else {
-        unreachable!("a session was opened above");
-    };
-    let stream = made.stream();
-    let sent = made.send(right);
-    stated(&owners.receipt, use_of(sent, stream));
+
+    /// Spend a right on the session, opening it first where none is open, and state its use.
+    fn spend(&self, owners: &Owners, right: Right, connection: &mut Option<tws::Connection>) {
+        if owners.stopping() {
+            owners.withhold(right, STOPPING.to_owned());
+            return;
+        }
+        let right = if connection.is_none() {
+            let Some(start) = &owners.tws else {
+                owners.withhold(right, "the run states no TWS start".to_owned());
+                return;
+            };
+            let begun = tws::Connection::connect(
+                &owners.receipt,
+                self.opening,
+                self.connect,
+                owners.connect_timeout,
+                tws::Start {
+                    versions: &start.versions,
+                    start_api: |reply: &[u8]| start.start_api(reply),
+                },
+            );
+            let made = match begun {
+                Ok(made) => made,
+                Err(error) => {
+                    owners.withhold(right, format!("the session did not open: {error}"));
+                    return;
+                }
+            };
+            let Some(right) = owners.held(self.slot, made.shutdown_handle(), right) else {
+                match made.end() {
+                    Ok(()) | Err(_) => {}
+                }
+                return;
+            };
+            *connection = Some(made);
+            right
+        } else {
+            right
+        };
+        let Some(made) = connection.as_mut() else {
+            unreachable!("a session was opened above");
+        };
+        let stream = made.stream();
+        let sent = made.send(right);
+        stated(&owners.receipt, use_of(sent, stream));
+    }
 }
 
 /// The owner of an HTTP/1.1 connection: it connects when a right comes and none is open that can
-/// carry another exchange, sends each act, states its use, then reads the answer.
+/// carry another exchange, gives the connection's socket to the stop, sends each act, states its
+/// use, then reads the answer.
 fn http(
     owners: &Owners,
+    slot: &Slot,
     opening: &Opening<'_>,
     connect: &str,
     server_name: &str,
@@ -612,9 +782,10 @@ fn http(
             owners.withhold(right, STOPPING.to_owned());
             continue;
         }
-        let mut made = match connection.take() {
-            Some(made) if made.is_reusable() => made,
+        let (mut made, right) = match connection.take() {
+            Some(made) if made.is_reusable() => (made, right),
             given_up => {
+                slot.clear();
                 if let Some(made) = given_up {
                     match made.close() {
                         Ok(()) | Err(_) => {}
@@ -626,7 +797,7 @@ fn http(
                     trust: &owners.trust,
                     connect_timeout: owners.connect_timeout,
                 };
-                match http1::Connection::connect(
+                let made = match http1::Connection::connect(
                     &owners.receipt,
                     opening,
                     &peer,
@@ -638,7 +809,14 @@ fn http(
                         owners.withhold(right, format!("the connection was not made: {error:?}"));
                         continue;
                     }
-                }
+                };
+                let Some(right) = owners.held(slot, made.shutdown_handle(), right) else {
+                    match made.close() {
+                        Ok(()) | Err(_) => {}
+                    }
+                    continue;
+                };
+                (made, right)
             }
         };
         let stream = made.stream();
@@ -646,12 +824,15 @@ fn http(
         let attempted = sent.is_ok();
         stated(&owners.receipt, use_of(sent, stream));
         // The answer is read once the use is stated, and the transport puts it on the stream. A
-        // read that fails has ended the stream, and the connection is given up.
+        // read that fails, the stop's shut among the ways, has ended the stream, and the
+        // connection is given up.
         if attempted && made.receive().is_err() {
+            slot.clear();
             continue;
         }
         connection = Some(made);
     }
+    slot.clear();
     if let Some(made) = connection {
         match made.close() {
             Ok(()) | Err(_) => {}
@@ -660,7 +841,8 @@ fn http(
 }
 
 /// The owner of a time server's exchanges: one exchange, on a stream of its own, for each act. It
-/// sends the act, states its use, then reads the server's datagram within the timeout.
+/// sends the act, states its use, then reads the server's datagram within the timeout, which bounds
+/// how long the stop waits on it: a datagram socket has no peer to shut.
 fn exchanges(owners: &Owners, opening: &Opening<'_>, connect: &str, given: &Receiver<Right>) {
     for right in given {
         if owners.stopping() {
@@ -779,7 +961,8 @@ impl Carrier {
 }
 
 /// Carry out the acts a run's fold admits until the run is asked to stop or its tape is closed,
-/// then stop the run in order. The cut the tape stops at.
+/// then stop the run in order. The cut the tape stops at; where the run cannot attest that every
+/// right it made has its use on the tape, it abandons the tape and says why.
 pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut, Stopped> {
     let receipt = custodian.receipt();
     let Carrying {
@@ -809,21 +992,23 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
     let custody_thread = {
         let receipt = receipt.clone();
         let waker = waker.clone();
+        let stopping = custodian.stopping.clone();
         thread::Builder::new()
             .name("custodian: custody".to_owned())
-            .spawn(move || custody(&receipt, scopes, &asks, &to_fold, &waker))
+            .spawn(move || custody(&receipt, scopes, &stopping, &asks, &to_fold, &waker))
             .expect("a thread for the run's custody")
     };
     let mut carrier = Carrier {
         held,
         endpoint,
         owners: Owners {
-            receipt,
+            receipt: receipt.clone(),
             ring: Arc::new(ring),
             trust: Arc::new(trust),
             connect_timeout,
             io_timeout,
-            stopping: Arc::new(AtomicBool::new(false)),
+            stopping: custodian.stopping.clone(),
+            sockets: custodian.sockets.clone(),
             tws,
         },
         open: BTreeMap::new(),
@@ -831,7 +1016,7 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
         to_custody,
     };
     let carried = loop {
-        if custodian.requested.load(Ordering::SeqCst) {
+        if custodian.stopping.load(Ordering::SeqCst) {
             break Ok(());
         }
         match custodian.own.take_next_or_woken() {
@@ -868,16 +1053,16 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
             }
         }
     };
-    // The stop. 1: no write is entered from here, and the hold counts the appender alone, so
-    // nothing the other threads still hand over waits on this thread, which takes no record now.
-    custodian.tape.begin_stop();
-    // 2: every owner withholds what it still holds, unsent, ends its connection, and is joined,
+    // The stop began at its request; a loop that ended because the tape closed or the fold failed
+    // begins it here, as a request would.
+    custodian.stop().request();
+    let mut unattested: Vec<String> = Vec::new();
+    // 1: every owner withholds what it still holds, unsent, ends its connection, and is joined,
     // having stated the use of every right it was given.
-    carrier.owners.stopping.store(true, Ordering::SeqCst);
     let open = std::mem::take(&mut carrier.open);
-    let threads: Vec<JoinHandle<()>> = open
-        .into_values()
-        .map(|owner| {
+    let threads: Vec<(String, JoinHandle<()>)> = open
+        .into_iter()
+        .map(|((origin, channel, _), owner)| {
             let Owner {
                 rights,
                 wake,
@@ -890,21 +1075,71 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
                     Ok(()) | Err(_) => {}
                 }
             }
-            thread
+            (format!("{origin} {channel}"), thread)
         })
         .collect();
-    for thread in threads {
-        match thread.join() {
-            Ok(()) | Err(_) => {}
+    for (connection, thread) in threads {
+        if thread.join().is_err() {
+            unattested.push(format!(
+                "the owner of the connection to {connection} failed"
+            ));
         }
     }
-    // 3: the custody thread states what it was given, and is joined.
+    // 2: the custody thread states what it was given, ties nothing more, and is joined.
+    let waiting = std::mem::take(&mut carrier.waiting);
     drop(carrier);
-    match custody_thread.join() {
-        Ok(()) | Err(_) => {}
+    if custody_thread.join().is_err() {
+        unattested.push("the custody thread failed".to_owned());
     }
-    // 4: the run says it stopped.
-    let closed = custodian.close();
-    carried?;
-    closed
+    // 3: the fold takes every record handed over before now, and every witness still held (a tie
+    // made durable as the run stopped, or one whose record the fold had not taken) has its right
+    // made and withheld. Nothing hands over a tie from here, so what the fold must take is bounded.
+    let until = custodian.receipt().next_seq().0;
+    let mut fold_stands = carried.is_ok();
+    while fold_stands && custodian.taken.load(Ordering::SeqCst) < until {
+        match custodian.own.take_waiting() {
+            Some(Ok((delivered, _))) => custodian
+                .taken
+                .store(delivered.record.seq.0 + 1, Ordering::SeqCst),
+            Some(Err(_)) | None => fold_stands = false,
+        }
+    }
+    let mut witnesses: Vec<Synced> = waiting.into_values().collect();
+    while let Ok(batch) = witnessed.try_recv() {
+        witnesses.extend(batch);
+    }
+    for witness in witnesses {
+        match Right::of(witness, &custodian.own) {
+            Ok(right) => {
+                if !stated(&receipt, right.withhold(STOPPING.to_owned()).statement()) {
+                    unattested
+                        .push("the tape did not take a withhold as the run stopped".to_owned());
+                }
+            }
+            Err(Unmade {
+                why: NoRight::NotYetTaken,
+                witness,
+            }) => unattested.push(format!(
+                "the fold did not take the tie at record {}",
+                witness.record().0
+            )),
+            // A tie that came late, or tied nothing awaited, owes no use: the fold settled it.
+            Err(Unmade { .. }) => {}
+        }
+    }
+    // 4: the run says it stopped only where it attests that every right it made has its use on
+    // the tape; otherwise it ends as a crash ends it.
+    if unattested.is_empty() {
+        let closed = custodian.close();
+        carried?;
+        closed
+    } else {
+        let why = unattested.join("; ");
+        match custodian.abandon() {
+            Ok(_) => Err(Stopped::Abandoned { why }),
+            Err(stopped) => Err(Stopped::Abandoned {
+                why: format!("{why}; and the abandon: {stopped}"),
+            }),
+        }
+    }
 }

@@ -843,3 +843,53 @@ fn a_hand_over_that_waits_says_for_how_long_and_goes_on_when_room_is_made() {
         fs::remove_dir_all(directory).unwrap();
     }
 }
+
+/// A run that cannot attest its stop abandons the tape: everything it handed over is kept, nothing
+/// is taken after, and nothing says it stopped, so a reader finds the run live at the tape's end,
+/// as after a crash, and the writer that takes the tape next says it stopped. Control: closing
+/// writes the run's word that it stopped, which an abandoned tape never holds.
+#[test]
+fn a_run_abandoned_keeps_what_it_handed_over_and_says_nothing_of_its_stop() {
+    let directory = scratch("abandoned");
+    let clock = clock();
+    let (tape, _) = receipt::open(&directory, &settings(0), run(), clock.clone()).unwrap();
+    let receipt = tape.receipt();
+    let first = receipt.run();
+    receipt
+        .state("kept", b"a statement".to_vec(), clock())
+        .unwrap();
+    let stream = receipt
+        .open(
+            "origin",
+            "channel",
+            "a test's transport",
+            "endpoint",
+            clock(),
+        )
+        .unwrap();
+    let cut = tape.abandon().unwrap();
+    // Nothing is taken after the abandon, as nothing is after a crash.
+    assert!(receipt.state("late", Vec::new(), clock()).is_err());
+    assert!(stream.enter().is_err());
+    drop(stream);
+    let (records, end) = read(&directory);
+    assert!(matches!(end, End::Open(Some(at)) if at == cut), "{end:?}");
+    assert!(records.iter().any(|record| matches!(
+        &record.what,
+        What::Stated { channel, bytes, .. } if channel == "kept" && bytes == b"a statement"
+    )));
+    assert!(!records
+        .iter()
+        .any(|record| matches!(record.what, What::Stopped { .. })));
+    // The writer that takes the tape next says the abandoned run stopped.
+    let (next, _) = receipt::open(&directory, &settings(0), run(), clock.clone()).unwrap();
+    let second = next.receipt().run();
+    next.close().unwrap();
+    let (records, _) = read(&directory);
+    assert!(records.iter().any(|record| record.what
+        == What::Stopped {
+            run: first,
+            by: second
+        }));
+    fs::remove_dir_all(&directory).unwrap();
+}

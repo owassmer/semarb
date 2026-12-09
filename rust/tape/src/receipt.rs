@@ -977,15 +977,42 @@ impl Tape {
         Submissions::open(&self.directory, self.receipt.clone(), channels)
     }
 
-    /// Begin the run's stop: no write is entered on its streams from here, and the hold counts the
-    /// appender alone, so whatever the run still hands over while it drains (an entered write's
-    /// remainder, the statement of a use) never waits on a consumer, which may be the very thread
-    /// that is stopping the run. Statements are still taken until [`Tape::close`].
+    /// Begin the run's stop ([`Stopper::begin`]).
     pub fn begin_stop(&self) {
+        self.stopper().begin();
+    }
+
+    /// A way for any thread to begin the run's stop, whatever the thread that will close the tape
+    /// is doing.
+    pub fn stopper(&self) -> Stopper {
+        Stopper {
+            shared: self.receipt.shared.clone(),
+        }
+    }
+
+    /// End the run without saying it stopped, as a crash ends it, but with everything handed over
+    /// kept: no write is entered from here, nothing more is taken, and the writer thread appends
+    /// what was handed over, marks, and closes its segment. The run's stop is then said by the
+    /// writer that takes the tape next, as for any writer that stopped without saying so. A run
+    /// abandons where it cannot attest what saying it stopped attests, that every right it made has
+    /// its use on the tape: so the tape leaves those acts as a crash leaves them, possibly sent.
+    /// What a write still entered hands over after this is refused, as a crash refuses it. The cut
+    /// the tape stands at.
+    pub fn abandon(self) -> Result<Cut, Shut> {
         let shared = &self.receipt.shared;
-        shared.order().stopping = true;
-        // A hand-over that waits for room counts the appender alone from now.
+        {
+            let mut order = shared.order();
+            order.stopping = true;
+            order.writer = None;
+            order.feeds.clear();
+        }
+        // A hand-over that waits for room is told the tape takes nothing more.
         shared.room.notify_all();
+        match self.writer.join() {
+            Ok(Ok(cut)) => Ok(cut),
+            Ok(Err(error)) => Err(Shut::Failed(error)),
+            Err(_) => Err(Shut::Panicked),
+        }
     }
 
     /// Close the tape: the writer says it stopped, which ends every stream it still held, and
@@ -1023,6 +1050,26 @@ impl Tape {
             Ok(Err(error)) => Err(Shut::Failed(error)),
             Err(_) => Err(Shut::Panicked),
         }
+    }
+}
+
+/// A way to begin a run's stop from any thread ([`Tape::stopper`]).
+#[derive(Clone)]
+pub struct Stopper {
+    shared: Arc<Shared>,
+}
+
+impl Stopper {
+    /// Begin the run's stop: no write is entered on its streams from here, and the hold counts the
+    /// appender alone, so whatever the run still hands over while it drains (an entered write's
+    /// remainder, the statement of a use) never waits on a consumer, which may be the very thread
+    /// that is stopping the run. A write entered before goes on, and the run does not stop while
+    /// it is held. Statements are still taken until the tape is closed. Beginning it again changes
+    /// nothing.
+    pub fn begin(&self) {
+        self.shared.order().stopping = true;
+        // A hand-over that waits for room counts the appender alone from now.
+        self.shared.room.notify_all();
     }
 }
 
