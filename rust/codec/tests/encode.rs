@@ -501,12 +501,12 @@ fn every_act_the_catalog_describes_is_written_and_read_back_as_itself() {
         failures.len(),
         failures.join("\n")
     );
-    // 134 flows of what the desk sends, and the rows their tellings lead to (Coinbase's subscribe
+    // 138 flows of what the desk sends, and the rows their tellings lead to (Coinbase's subscribe
     // and unsubscribe each its own row on both of its sockets; Kalshi's fourteen operations each
     // one channel served at both of its production hosts, its demo being another exchange
     // instance, its deposits and withdrawals among them; TWS's four account reads, as IBKR's
-    // protobuf frames, the summary's tags a list): 155 acts.
-    assert_eq!(written, 155, "acts written and read back");
+    // protobuf frames, the summary's tags a list; PMUS's four events reads): 159 acts.
+    assert_eq!(written, 159, "acts written and read back");
 }
 
 /// The tape's place is the tape's: an act that holds `record` is not written.

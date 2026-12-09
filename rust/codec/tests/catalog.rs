@@ -388,10 +388,11 @@ fn a_channel_in_another_representation_names_the_channel_it_represents() {
 fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     let catalog = catalog();
     // The counts are of the tree as committed, so that a catalog that lost a channel or a row
-    // is seen: what 137 channels' origins send; what the desk sends on 134 of them (each
+    // is seen: what 141 channels' origins send; what the desk sends on 138 of them (each
     // request as its operation states it, every operation of the archived API documents at
-    // every exchange instance they state, and every stream's commands and subscriptions,
-    // Coinbase's subscribe and unsubscribe each its own row); and 456 rows.
+    // every exchange instance they state, PMUS's four events reads among them, and every
+    // stream's commands and subscriptions, Coinbase's subscribe and unsubscribe each its own
+    // row); and 477 rows.
     let flows = |kind: &str| {
         catalog
             .channels
@@ -403,12 +404,12 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     // Kalshi's, and its two production hosts are one instance, so each of its fourteen
     // operations is one channel served at both.
     // TWS's requests are a sent flow of its own: the account read's four.
-    assert_eq!((flows("received"), flows("sent")), (137, 134));
-    assert_eq!(catalog.channels.len(), 271);
+    assert_eq!((flows("received"), flows("sent")), (141, 138));
+    assert_eq!(catalog.channels.len(), 279);
     // Kalshi's socket commands are rows of their own on its yes-scale channels, whose subscribe
     // states use_yes_price true where the default-scale one states false: four more rows; and the
     // default-scale socket's book frames, read on the yes scale: two more.
-    assert_eq!(catalog.rows.len(), 462);
+    assert_eq!(catalog.rows.len(), 477);
     // The channels whose sent side is not yet described, by name: no stream on them can be
     // read, and that is stated here so that it is seen when it changes.
     let mut unsent: Vec<&str> = catalog
@@ -1083,6 +1084,173 @@ fn kalshi_s_events_state_their_terms_and_their_markets_terms() {
     assert_eq!(params.len(), 13, "the market's terms, each once");
 }
 
+/// PMUS's events reply states, for each market nested in an event, the market's own terms and its
+/// event's, each under its own key at the venue's own update time. The live capture of 9 December
+/// 2026 is PMUS's year-end Bitcoin price range ladder: 28 buckets, each of type RANGE, which PMUS
+/// defines as a "Ladder of mutually exclusive buckets that tile the price line. Exactly one leg
+/// pays." So every bucket states its event mutually exclusive and collectively exhaustive, with its
+/// 28 markets, and all 28 say it alike. An interior bucket states its event, its bounds, its tick,
+/// its least order, its fee coefficient, its index and its settlement instant, and no strike and
+/// no window start, which a ladder does not have. The control turns one bucket's type to
+/// ABOVE_BELOW, a ladder of independent instruments: that bucket then states no joint rule for its
+/// event, and the event's terms, stated at one key by every bucket, are no longer alike.
+#[test]
+fn pmus_s_events_state_their_markets_terms_and_whether_exactly_one_pays() {
+    let catalog = full_catalog();
+    let channel = "gateway.polymarket.us/v1/events";
+    let path =
+        root().join("rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json");
+    let fixture: serde_json::Value =
+        serde_json::from_slice(&fs::read(path).expect("a fixture")).expect("JSON");
+    type Stated = (String, String, Vec<Param>);
+    let stated_of = |payload: &serde_json::Value| -> Vec<Stated> {
+        let bytes = serde_json::to_vec(payload).expect("a payload");
+        let body = body_of(&catalog, "polymarket-us", channel, &bytes);
+        let got = received(
+            &catalog,
+            "polymarket-us",
+            channel,
+            exchange(
+                "/v1/events?limit=1&active=true&closed=false&tagSlug=bitcoin-neg-risk",
+                &[],
+                body,
+            ),
+            Opt::None,
+        );
+        let Establishes::What { assertions } = got else {
+            panic!("{}", said(&got));
+        };
+        let mut stated = Vec::new();
+        for assertion in &assertions {
+            let occurrence = assertion.occurrence();
+            let Written::Venue {
+                listing,
+                entry:
+                    VenueEntry::ListingTerms {
+                        params,
+                        legs: _,
+                        trading_state,
+                    },
+            } = &occurrence.written
+            else {
+                continue;
+            };
+            assert!(
+                matches!(occurrence.key.at_utc, Opt::Some { .. }),
+                "terms are filed at the venue's own update time"
+            );
+            assert!(matches!(trading_state, Opt::None), "no state of trading");
+            stated.push((
+                utf8(occurrence.key.id.registry()),
+                utf8(listing.id().code()),
+                params.clone(),
+            ));
+        }
+        stated
+    };
+    let of = |stated: &[Stated], registry: &str| -> Vec<Stated> {
+        stated
+            .iter()
+            .filter(|(r, _, _)| r == registry)
+            .cloned()
+            .collect()
+    };
+
+    let stated = stated_of(&fixture["payload"]);
+    let events = of(&stated, "polymarket-us event terms");
+    let markets = of(&stated, "polymarket-us market terms");
+    assert_eq!(markets.len(), 28, "each bucket's terms, once");
+    assert_eq!(events.len(), 28, "each bucket states its event's terms");
+    for (_, listing, params) in &events {
+        assert_eq!(listing, "btc-pricerange-yr-12-31-2026");
+        assert!(term(params, "mutually exclusive") == Some(&ParamValue::Flag { value: true }));
+        assert!(term(params, "collectively exhaustive") == Some(&ParamValue::Flag { value: true }));
+        assert!(
+            term(params, "market count")
+                == Some(&ParamValue::Scalar {
+                    value: q(Sign::Pos, 28, 1)
+                })
+        );
+        assert_eq!(params.len(), 3, "the event's terms, each once");
+    }
+    assert!(
+        events.windows(2).all(|pair| pair[0] == pair[1]),
+        "every bucket states its event's terms alike"
+    );
+
+    let Some((_, _, params)) = markets
+        .iter()
+        .find(|(_, listing, _)| listing == "cpc-btc-pricerange-yr-12-31-2026-47500")
+    else {
+        panic!("the interior bucket's terms are stated");
+    };
+    assert!(
+        under(term(params, "event"), "btc-pricerange-yr-12-31-2026"),
+        "a market names the event it is listed in"
+    );
+    assert!(names(
+        term(params, "market type"),
+        "polymarket-us asset price market type",
+        "ASSET_PRICE_MARKET_TYPE_RANGE"
+    ));
+    assert!(names(
+        term(params, "range kind"),
+        "polymarket-us asset price range kind",
+        "ASSET_PRICE_RANGE_KIND_INTERIOR"
+    ));
+    assert!(
+        term(params, "range lower")
+            == Some(&ParamValue::Scalar {
+                value: q(Sign::Pos, 45_000, 1)
+            })
+    );
+    assert!(
+        term(params, "range upper")
+            == Some(&ParamValue::Scalar {
+                value: q(Sign::Pos, 4_999_999, 100)
+            })
+    );
+    for (name, value) in [
+        ("tick", q(Sign::Pos, 1, 100)),
+        ("minimum order quantity", q(Sign::Pos, 1, 100)),
+        ("fee coefficient", q(Sign::Pos, 11, 100)),
+    ] {
+        assert!(
+            term(params, name) == Some(&ParamValue::Scalar { value }),
+            "{name}"
+        );
+    }
+    assert!(names(
+        term(params, "settlement index"),
+        "polymarket-us index symbol",
+        "BRTI"
+    ));
+    assert!(matches!(
+        term(params, "window end"),
+        Some(ParamValue::Instant { .. })
+    ));
+    assert!(
+        term(params, "window start").is_none(),
+        "a ladder has no window start"
+    );
+    assert!(term(params, "strike").is_none(), "a range has no strike");
+    assert_eq!(params.len(), 11, "the market's terms, each once");
+
+    let mut control = fixture["payload"].clone();
+    control["events"][0]["markets"][0]["assetPriceTerms"]["marketType"] =
+        serde_json::json!("ASSET_PRICE_MARKET_TYPE_ABOVE_BELOW");
+    let events = of(&stated_of(&control), "polymarket-us event terms");
+    assert_eq!(events.len(), 28);
+    assert!(
+        term(&events[0].2, "mutually exclusive") == Some(&ParamValue::Flag { value: false }),
+        "a bucket of independent instruments states no joint rule for its event"
+    );
+    assert!(
+        !events.windows(2).all(|pair| pair[0] == pair[1]),
+        "the event's terms at its one key are no longer alike"
+    );
+}
+
 /// The exchange tree `codec::tree::http_exchange_node` builds is the message its endpoint's
 /// compiled row describes: a real Kalshi `/markets` reply, beside its request, fits. The
 /// control takes `record` out of `request`, and the frame is then not as its row describes:
@@ -1222,7 +1390,8 @@ fn pmus_s_account_capture_is_as_its_documents_describe_it() {
 
 /// Every request the desk may send states whether its frames must be authenticated, by the
 /// operation's own terms: Kalshi's balance read must be (its document requires its three headers),
-/// its markets read and PMUS's gateway markets read need not, and NWS's reads need not, since the
+/// its markets read and PMUS's gateway markets and events reads need not, and NWS's reads need
+/// not, since the
 /// scheme NWS names besides an optional key is a User-Agent its document says identifies the
 /// application, and BLS's series read need not, since its page states what unregistered users
 /// may query. The writers name PMUS's channels as the keeper of the accounts their keys act for.
@@ -1248,7 +1417,7 @@ fn every_request_states_whether_it_is_authenticated() {
         };
         stated.insert(code, authenticated);
     }
-    assert_eq!(stated.len(), 116, "requests");
+    assert_eq!(stated.len(), 120, "requests");
     assert_eq!(
         stated
             .values()
@@ -1272,6 +1441,7 @@ fn every_request_states_whether_it_is_authenticated() {
             "pmus_markets_openapi.MarketService_GetMarkets.request",
             false,
         ),
+        ("pmus_events_openapi.EventsService_GetEvents.request", false),
         ("nws_api_openapi.point.request", false),
         ("bls.request.bls_api_v2_timeseries_data", false),
         (

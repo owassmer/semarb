@@ -65,6 +65,13 @@
         "evidence": "polymarket-us/account/activities_20261205: observed, not documented, on all 6 balance changes: their transactions, each with the amount PMUS credited before the funds arrived (advancedAmount), null where it advanced nothing (3 of 6)"
       }
     ],
+    "pmus_events_openapi.EventsService_GetEvents.200": [
+      {
+        "op": "make_nullable",
+        "path": ["body", "events", "*", "tags", "*", "hub"],
+        "evidence": "polymarket-us/catalog/rest_events_price_range: null on the event's tag, where the schema states a Hub object, not nullable"
+      }
+    ],
     "pmus_orders_openapi.OrdersService_GetOrder.200": [
       {
         "op": "make_nullable",
@@ -79,6 +86,7 @@
     ]
   },
   "evidence": {
+    "polymarket-us/catalog/rest_events_price_range": "GET https://gateway.polymarket.us/v1/events?limit=1&active=true&closed=false&tagSlug=bitcoin-neg-risk, a live read-only capture of 2026-12-09T09:10Z (rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json): PMUS's year-end Bitcoin price range event with its 28 markets nested. PMUS's events document (pmus_events_openapi, sha256 b7e3aa12..., archived 2026-12-09) states a tag's hub as a Hub object, not nullable; the reply's tag has it null. Members the document does not state (a tag's featuredEventIds and templateImage, among others) are no departure: its objects state no additionalProperties, so under OpenAPI 3.0 they admit other members.",
     "polymarket-us/orders/order_reads_20261205": "GET https://api.polymarket.us/v1/order/{orderId}, 62 read-backs captured read-only by india at 2026-12-05 07:00 UTC, in rows/evidence/captures/20261205T0700Z (58 of status 200, 4 of 404). PMUS's orders schema (pmus_orders_openapi) states goodTillTime as a date-time string, not nullable; every one of the 58 has it null, and none of their orders has a good-till time: 14 are IMMEDIATE_OR_CANCEL and 44 GOOD_TILL_CANCEL. The 11 v2 read-backs of the same capture leave goodTillTime out.",
     "polymarket-us/account/rest_account_balances": "GET https://api.polymarket.us/v1/account/balances, a live read-only capture of 2026-12-07T17:10:00Z. PMUS's portfolio schema (pmus_portfolio_openapi, sha256 b4589054..., archived 2026-12-07T16:58:39Z and served unchanged on 2026-12-08) states lastUpdated as a date-time string, not nullable. The reply's eight members the schema does not state (availableToWithdraw, bonusHold, bonusPositions, bonusReservation, depositReservation, displayedAvailableSoon, displayedBonus, displayedCash) are no departure: UserBalance states no additionalProperties, so under OpenAPI 3.0 it admits other members.",
     "polymarket-us/account/balances_20261205": "GET https://api.polymarket.us/v1/account/balances in PMUS's account capture of 5 December 2026 (rows/evidence/captures/20261205T073848Z/pmus/account_balances.json). availableToWithdraw is observed, not documented; it is stated so its meaning can be read, beside the documented currentBalance and buyingPower.",

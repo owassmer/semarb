@@ -553,10 +553,27 @@
         {
           "path": "markets.*.createdAt",
           "grammar": "rfc3339"
+        },
+        {
+          "path": "events.*.updatedAt",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "events.*.markets.*.updatedAt",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "events.*.markets.*.assetPriceTerms.windowStart",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "events.*.markets.*.assetPriceTerms.windowEnd",
+          "grammar": "rfc3339"
         }
       ],
       "documents": [
         "pmus_markets_openapi",
+        "pmus_events_openapi",
         "pmus_portfolio_openapi",
         "pmus_orders_openapi",
         "pmus_orders_v2_openapi",
@@ -908,6 +925,44 @@
         },
         {
           "doc_key": "pmus_participant_agreement_2026_08_06_pdf"
+        }
+      ]
+    },
+    {
+      "kind": "venue",
+      "registry": "polymarket-us market",
+      "party": {
+        "registry": "party",
+        "code": "polymarket-us"
+      },
+      "why": "PMUS's rulebook makes Polymarket US the exchange its contracts are listed and traded on, and its events API states every event with each market listed in it and that market's terms as the exchange lists them: so what PMUS's channels state of a market's terms and its book is the venue's own record of it.",
+      "by": [
+        {
+          "doc_key": "pmus_events_openapi",
+          "from": "\"summary\": \"Get Events\",",
+          "through": "\"summary\": \"Get Events\","
+        },
+        {
+          "doc_key": "pmus_rulebook_2026_09_30_pdf"
+        }
+      ]
+    },
+    {
+      "kind": "venue",
+      "registry": "polymarket-us event",
+      "party": {
+        "registry": "party",
+        "code": "polymarket-us"
+      },
+      "why": "PMUS lists its contracts in events, and its events API states each event with the markets listed in it: so what PMUS's channels state of an event's terms is the venue's own record of it.",
+      "by": [
+        {
+          "doc_key": "pmus_events_openapi",
+          "from": "\"description\": \"Event slug for URL\"",
+          "through": "\"description\": \"Event information and configuration\""
+        },
+        {
+          "doc_key": "pmus_rulebook_2026_09_30_pdf"
         }
       ]
     }

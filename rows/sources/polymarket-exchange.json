@@ -27,6 +27,22 @@
         {
           "path": "markets.*.createdAt",
           "grammar": "rfc3339"
+        },
+        {
+          "path": "events.*.updatedAt",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "events.*.markets.*.updatedAt",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "events.*.markets.*.assetPriceTerms.windowStart",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "events.*.markets.*.assetPriceTerms.windowEnd",
+          "grammar": "rfc3339"
         }
       ],
       "documents": [

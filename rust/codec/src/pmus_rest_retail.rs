@@ -198,6 +198,46 @@ pub const DATE_TIME_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
         ],
         DateTimeGrammar::Rfc3339,
     ),
+    (
+        &[
+            SliceStep::Key(b"events"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"updatedAt"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
+            SliceStep::Key(b"events"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"markets"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"updatedAt"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
+            SliceStep::Key(b"events"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"markets"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"assetPriceTerms"),
+            SliceStep::Key(b"windowStart"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
+            SliceStep::Key(b"events"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"markets"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"assetPriceTerms"),
+            SliceStep::Key(b"windowEnd"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
 ];
 
 /// Project one PMUS Retail REST JSON body directly into [`Node`], with [`DATE_TIME_PATHS`]
