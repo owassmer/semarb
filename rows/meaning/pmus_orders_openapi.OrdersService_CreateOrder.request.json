@@ -1,0 +1,13 @@
+{
+  "fields": {
+    "body.marketSlug": {"kind": "token", "read": {"label": "market", "kind": "key", "registry": "polymarket-us market", "written": "text"}},
+    "body.intent": {"kind": "token", "read": {"label": "order_side", "kind": "sideOf", "table": [
+      {"token": {"kind": "text", "value": "ORDER_INTENT_BUY_LONG"}, "symbol": "buy"},
+      {"token": {"kind": "text", "value": "ORDER_INTENT_SELL_LONG"}, "symbol": "sell"},
+      {"token": {"kind": "text", "value": "ORDER_INTENT_BUY_SHORT"}, "symbol": "sell"},
+      {"token": {"kind": "text", "value": "ORDER_INTENT_SELL_SHORT"}, "symbol": "buy"}
+    ]}},
+    "body.price.value": {"kind": "token", "read": {"label": "price", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "price"}}}}},
+    "body.quantity": {"kind": "token", "read": {"label": "count", "kind": "number", "written": "number", "exponents": {"kind": "upTo", "greatest": 308}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "count"}}}}}
+  }
+}

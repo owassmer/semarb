@@ -670,7 +670,193 @@
       }
     }
   ],
+  "protocols": [
+    {
+      "origin": "polymarket-us",
+      "kind": "order",
+      "why": "An order's lifecycle at Polymarket US, in its own eleven states: received and pending, pending risk approval, resting, partly filled, filled, canceled, replaced, rejected, expired, and pending a replace or a cancel. A replaced order is live under its own id, since PMUS modifies an order by its id and states that a replaced order was modified via cancel-replace. The desk asks a create, a modify or a cancel; PMUS accepts, fills, rejects, expires and cancels on its own, each cited.",
+      "states": [
+        {"code": "ORDER_STATE_PENDING_NEW", "terminal": false},
+        {"code": "ORDER_STATE_PENDING_RISK", "terminal": false},
+        {"code": "ORDER_STATE_NEW", "terminal": false},
+        {"code": "ORDER_STATE_PARTIALLY_FILLED", "terminal": false},
+        {"code": "ORDER_STATE_PENDING_REPLACE", "terminal": false},
+        {"code": "ORDER_STATE_PENDING_CANCEL", "terminal": false},
+        {"code": "ORDER_STATE_REPLACED", "terminal": false},
+        {"code": "ORDER_STATE_FILLED", "terminal": true},
+        {"code": "ORDER_STATE_CANCELED", "terminal": true},
+        {"code": "ORDER_STATE_REJECTED", "terminal": true},
+        {"code": "ORDER_STATE_EXPIRED", "terminal": true}
+      ],
+      "by": [
+        {"doc_key": "pmus_orders_openapi", "from": "Current state of the order.", "through": "Order was modified via cancel-replace."}
+      ],
+      "steps": [
+        {
+          "step": "create",
+          "from": [],
+          "to": ["ORDER_STATE_PENDING_NEW", "ORDER_STATE_PENDING_RISK", "ORDER_STATE_NEW", "ORDER_STATE_PARTIALLY_FILLED", "ORDER_STATE_FILLED", "ORDER_STATE_CANCELED", "ORDER_STATE_REJECTED"],
+          "effect": "acts",
+          "why": "An accepted create is pending, pending risk approval, rests, or fills in part or whole at once; an immediate-or-cancel or fill-or-kill order's unfilled rest is canceled; a post-only order that would match at once is rejected, as is one that would take buying power below zero.",
+          "operations": [
+            {
+              "row": "pmus_orders_openapi.OrdersService_CreateOrder.request",
+              "request": {
+                "account": {"kind": "credential", "registry": "polymarket-us credential"},
+                "listing": {"kind": "at", "key": "market"},
+                "side": {"kind": "at", "side": "order_side"},
+                "fields": [
+                  {"quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "count"}}, "value": {"kind": "input", "binding": "count"}},
+                  {"quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "price"}}, "value": {"kind": "input", "binding": "price"}}
+                ]
+              }
+            }
+          ],
+          "by": [
+            {"doc_key": "pmus_orders_openapi", "from": "\"summary\": \"Create Order\",", "through": "\"operationId\": \"OrdersService_CreateOrder\","},
+            {"doc_key": "pmus_orders_openapi", "from": "Time in force policy. `TIME_IN_FORCE_DAY` expires at end of trading day.", "through": "`TIME_IN_FORCE_FILL_OR_KILL` (FOK) must fill entirely or cancel."},
+            {"doc_key": "pmus_orders_openapi", "from": "If true, order must rest on the book prior to matching (maker only).", "through": "Order will be rejected if it would immediately match."},
+            {"doc_key": "pmus_collateral_and_margin", "from": "If you attempt a trade that would cause your buying power to fall below zero, the trade will fail automatically.", "through": "If you attempt a trade that would cause your buying power to fall below zero, the trade will fail automatically."}
+          ]
+        },
+        {
+          "step": "modify",
+          "from": ["ORDER_STATE_NEW", "ORDER_STATE_PARTIALLY_FILLED", "ORDER_STATE_REPLACED"],
+          "to": ["ORDER_STATE_PENDING_REPLACE", "ORDER_STATE_REPLACED"],
+          "effect": "acts",
+          "by": [
+            {"doc_key": "pmus_orders_openapi", "from": "\"summary\": \"Modify Order\",", "through": "\"operationId\": \"OrdersService_ModifyOrder\","}
+          ]
+        },
+        {
+          "step": "cancel",
+          "from": ["ORDER_STATE_PENDING_NEW", "ORDER_STATE_PENDING_RISK", "ORDER_STATE_NEW", "ORDER_STATE_PARTIALLY_FILLED", "ORDER_STATE_PENDING_REPLACE", "ORDER_STATE_REPLACED"],
+          "to": ["ORDER_STATE_PENDING_CANCEL", "ORDER_STATE_CANCELED"],
+          "effect": "acts",
+          "operations": [
+            {
+              "row": "pmus_orders_openapi.OrdersService_CancelOrder.request",
+              "request": {
+                "account": {"kind": "credential", "registry": "polymarket-us credential"},
+                "listing": {"kind": "at", "key": "cancel_market"},
+                "interest": {"kind": "at", "key": "venue_order"}
+              }
+            }
+          ],
+          "by": [
+            {"doc_key": "pmus_orders_openapi", "from": "\"summary\": \"Cancel Order\",", "through": "\"operationId\": \"OrdersService_CancelOrder\","}
+          ]
+        },
+        {
+          "step": "accept",
+          "from": ["ORDER_STATE_PENDING_NEW", "ORDER_STATE_PENDING_RISK"],
+          "to": ["ORDER_STATE_NEW"],
+          "effect": "moves",
+          "why": "The matching engine accepts a received order, and risk approves one pending it, and it rests on the book.",
+          "by": [
+            {"doc_key": "pmus_orders_openapi", "from": "Current state of the order.", "through": "Order is pending risk approval."}
+          ]
+        },
+        {
+          "step": "fill",
+          "from": ["ORDER_STATE_PENDING_NEW", "ORDER_STATE_PENDING_RISK", "ORDER_STATE_NEW", "ORDER_STATE_PARTIALLY_FILLED", "ORDER_STATE_PENDING_REPLACE", "ORDER_STATE_PENDING_CANCEL", "ORDER_STATE_REPLACED"],
+          "to": ["ORDER_STATE_PARTIALLY_FILLED", "ORDER_STATE_FILLED"],
+          "effect": "moves",
+          "why": "A trade that matches a live order fills it in part, and it rests on, or whole; a fill can land while a replace or a cancel is pending.",
+          "by": [
+            {"doc_key": "pmus_orders_openapi", "from": "\"ExecutionType\": {", "through": "\"description\": \"Type of execution event.\""}
+          ]
+        },
+        {
+          "step": "replace",
+          "from": ["ORDER_STATE_PENDING_REPLACE"],
+          "to": ["ORDER_STATE_REPLACED"],
+          "effect": "moves",
+          "by": [
+            {"doc_key": "pmus_orders_openapi", "from": "Current state of the order.", "through": "Order was modified via cancel-replace."}
+          ]
+        },
+        {
+          "step": "reject",
+          "from": ["ORDER_STATE_PENDING_NEW", "ORDER_STATE_PENDING_RISK"],
+          "to": ["ORDER_STATE_REJECTED"],
+          "effect": "moves",
+          "by": [
+            {"doc_key": "pmus_orders_openapi", "from": "\"OrdRejectReason\": {", "through": "Reason code for order rejection."}
+          ]
+        },
+        {
+          "step": "cancel done",
+          "from": ["ORDER_STATE_PENDING_CANCEL"],
+          "to": ["ORDER_STATE_CANCELED"],
+          "effect": "moves",
+          "by": [
+            {"doc_key": "pmus_orders_openapi", "from": "Current state of the order.", "through": "Cancel request received but not yet processed."}
+          ]
+        },
+        {
+          "step": "venue cancel",
+          "from": ["ORDER_STATE_PENDING_NEW", "ORDER_STATE_PENDING_RISK", "ORDER_STATE_NEW", "ORDER_STATE_PARTIALLY_FILLED", "ORDER_STATE_PENDING_REPLACE", "ORDER_STATE_REPLACED"],
+          "to": ["ORDER_STATE_CANCELED"],
+          "effect": "moves",
+          "why": "PMUS cancels a live order unasked: on a lost connection, a logout, an exchange option or another cause it states as an unsolicited cancel, and when a fill elsewhere leaves a resting order no longer funded. A read-back states only canceled, so these are one move, each cause cited.",
+          "by": [
+            {"doc_key": "pmus_orders_openapi", "from": "\"UnsolicitedCxlReason\": {", "through": "Reason code for an unsolicited (system-initiated) order cancellation"},
+            {"doc_key": "pmus_collateral_and_margin", "from": "### Automatic cancellation of unfunded orders", "through": "handle them in your order-state tracking."}
+          ]
+        },
+        {
+          "step": "expire",
+          "from": ["ORDER_STATE_NEW", "ORDER_STATE_PARTIALLY_FILLED", "ORDER_STATE_REPLACED"],
+          "to": ["ORDER_STATE_EXPIRED"],
+          "effect": "moves",
+          "why": "A day order expires at the end of the trading day, and a good-till-date order at its time.",
+          "by": [
+            {"doc_key": "pmus_orders_openapi", "from": "Time in force policy. `TIME_IN_FORCE_DAY` expires at end of trading day.", "through": "expires at specified time."}
+          ]
+        }
+      ]
+    }
+  ],
+  "fillPay": [
+    {
+      "origin": "polymarket-us",
+      "kind": "order",
+      "role": "taker",
+      "asset": "USD",
+      "amount": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "mul", "a": {"kind": "const", "value": "0.0695"}, "b": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}}},
+      "why": "An API taker fill is charged Θ × C × p × (1 − p) at Θ = 0.0695, rounded to the cent half to even. PMUS caps an order's total at the rounding of its cumulative exact fee, an adjustment that can only lower a fill's charge: so for a fill of an order with fills before it this is the charge before that adjustment, its greatest, until the fee is stated as a fold over the order's fills. The 70% API taker rebate is paid daily, as a posting of its own, not at the fill.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "**API traders:** A flat taker fee coefficient of 0.0695 applies to all API taker trades, with no minimum volume requirement.", "through": "**API traders:** A flat taker fee coefficient of 0.0695 applies to all API taker trades, with no minimum volume requirement."},
+        {"doc_key": "pmus_fees", "from": "Standard taker fees and maker rebates are computed using a symmetric formula that scales with price uncertainty:", "through": "is the fee coefficient"},
+        {"doc_key": "pmus_fees", "from": "* Standard taker fees and maker rebates are symmetric around p = 0.50", "through": "Maker rebates are computed per fill, independently."}
+      ]
+    },
+    {
+      "origin": "polymarket-us",
+      "kind": "order",
+      "role": "maker",
+      "asset": "USD",
+      "amount": {"kind": "const", "value": "0"},
+      "why": "A maker fill on a straight is charged no fee, and earns a rebate only from maker Tier 2, at $10,000,000 of qualifying maker volume; below it, Tier 1, there is no maker rebate. The account's maker volume is far below that.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "Maker rebates apply to standard trades and are credited at the fill.", "through": "No maker rebate"}
+      ]
+    }
+  ],
   "schedules": [
+    {
+      "origin": "polymarket-us",
+      "protocols": [
+        "order"
+      ],
+      "why": "PMUS's own terms make its fees the ones it posts or communicates (Rule 3.8(a)-(b); the Participant Agreement, section IV). Its posted schedule at this revision charges an order's fills, by liquidity role, and nothing for a create, a modify or a cancel: 'Fees are only charged when a trade executes. If your order is canceled, expires, or is rejected, no fee is charged.' The premise, confirmed by the account holder (Owen, 9 December 2026): no charge beyond the posted schedule has been agreed or communicated for the account.",
+      "passages": [
+        {"doc_key": "pmus_fees", "from": "### Do I pay fees when my order is canceled or expires?", "through": "no fee is charged."},
+        {"doc_key": "pmus_rulebook_2026_09_30_pdf"},
+        {"doc_key": "pmus_participant_agreement_2026_08_06_pdf"}
+      ]
+    },
     {
       "origin": "polymarket-us",
       "protocols": [

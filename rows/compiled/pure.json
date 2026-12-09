@@ -279197,10 +279197,697 @@
             }
           }
         ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "states": [
+          {
+            "code": "ORDER_STATE_PENDING_NEW",
+            "terminal": false
+          },
+          {
+            "code": "ORDER_STATE_PENDING_RISK",
+            "terminal": false
+          },
+          {
+            "code": "ORDER_STATE_NEW",
+            "terminal": false
+          },
+          {
+            "code": "ORDER_STATE_PARTIALLY_FILLED",
+            "terminal": false
+          },
+          {
+            "code": "ORDER_STATE_PENDING_REPLACE",
+            "terminal": false
+          },
+          {
+            "code": "ORDER_STATE_PENDING_CANCEL",
+            "terminal": false
+          },
+          {
+            "code": "ORDER_STATE_REPLACED",
+            "terminal": false
+          },
+          {
+            "code": "ORDER_STATE_FILLED",
+            "terminal": true
+          },
+          {
+            "code": "ORDER_STATE_CANCELED",
+            "terminal": true
+          },
+          {
+            "code": "ORDER_STATE_REJECTED",
+            "terminal": true
+          },
+          {
+            "code": "ORDER_STATE_EXPIRED",
+            "terminal": true
+          }
+        ],
+        "steps": [
+          {
+            "step": {
+              "registry": "polymarket-us order",
+              "code": "create"
+            },
+            "from": [],
+            "to": [
+              "ORDER_STATE_PENDING_NEW",
+              "ORDER_STATE_PENDING_RISK",
+              "ORDER_STATE_NEW",
+              "ORDER_STATE_PARTIALLY_FILLED",
+              "ORDER_STATE_FILLED",
+              "ORDER_STATE_CANCELED",
+              "ORDER_STATE_REJECTED"
+            ],
+            "effect": {
+              "kind": "acts"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+                "span": {
+                  "start": 557,
+                  "stop": 703
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+                "span": {
+                  "start": 18467,
+                  "stop": 18830
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+                "span": {
+                  "start": 33883,
+                  "stop": 34005
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_collateral_and_margin"
+                },
+                "version": "a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a",
+                "span": {
+                  "start": 4465,
+                  "stop": 4577
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "polymarket-us order",
+              "code": "modify"
+            },
+            "from": [
+              "ORDER_STATE_NEW",
+              "ORDER_STATE_PARTIALLY_FILLED",
+              "ORDER_STATE_REPLACED"
+            ],
+            "to": [
+              "ORDER_STATE_PENDING_REPLACE",
+              "ORDER_STATE_REPLACED"
+            ],
+            "effect": {
+              "kind": "acts"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+                "span": {
+                  "start": 12118,
+                  "stop": 12337
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "polymarket-us order",
+              "code": "cancel"
+            },
+            "from": [
+              "ORDER_STATE_PENDING_NEW",
+              "ORDER_STATE_PENDING_RISK",
+              "ORDER_STATE_NEW",
+              "ORDER_STATE_PARTIALLY_FILLED",
+              "ORDER_STATE_PENDING_REPLACE",
+              "ORDER_STATE_REPLACED"
+            ],
+            "to": [
+              "ORDER_STATE_PENDING_CANCEL",
+              "ORDER_STATE_CANCELED"
+            ],
+            "effect": {
+              "kind": "acts"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+                "span": {
+                  "start": 10600,
+                  "stop": 10756
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "polymarket-us order",
+              "code": "accept"
+            },
+            "from": [
+              "ORDER_STATE_PENDING_NEW",
+              "ORDER_STATE_PENDING_RISK"
+            ],
+            "to": [
+              "ORDER_STATE_NEW"
+            ],
+            "effect": {
+              "kind": "moves"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+                "span": {
+                  "start": 19335,
+                  "stop": 19748
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "polymarket-us order",
+              "code": "fill"
+            },
+            "from": [
+              "ORDER_STATE_PENDING_NEW",
+              "ORDER_STATE_PENDING_RISK",
+              "ORDER_STATE_NEW",
+              "ORDER_STATE_PARTIALLY_FILLED",
+              "ORDER_STATE_PENDING_REPLACE",
+              "ORDER_STATE_PENDING_CANCEL",
+              "ORDER_STATE_REPLACED"
+            ],
+            "to": [
+              "ORDER_STATE_PARTIALLY_FILLED",
+              "ORDER_STATE_FILLED"
+            ],
+            "effect": {
+              "kind": "moves"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+                "span": {
+                  "start": 19829,
+                  "stop": 20244
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "polymarket-us order",
+              "code": "replace"
+            },
+            "from": [
+              "ORDER_STATE_PENDING_REPLACE"
+            ],
+            "to": [
+              "ORDER_STATE_REPLACED"
+            ],
+            "effect": {
+              "kind": "moves"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+                "span": {
+                  "start": 19335,
+                  "stop": 19812
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "polymarket-us order",
+              "code": "reject"
+            },
+            "from": [
+              "ORDER_STATE_PENDING_NEW",
+              "ORDER_STATE_PENDING_RISK"
+            ],
+            "to": [
+              "ORDER_STATE_REJECTED"
+            ],
+            "effect": {
+              "kind": "moves"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+                "span": {
+                  "start": 20260,
+                  "stop": 20783
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "polymarket-us order",
+              "code": "cancel done"
+            },
+            "from": [
+              "ORDER_STATE_PENDING_CANCEL"
+            ],
+            "to": [
+              "ORDER_STATE_CANCELED"
+            ],
+            "effect": {
+              "kind": "moves"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+                "span": {
+                  "start": 19335,
+                  "stop": 19687
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "polymarket-us order",
+              "code": "venue cancel"
+            },
+            "from": [
+              "ORDER_STATE_PENDING_NEW",
+              "ORDER_STATE_PENDING_RISK",
+              "ORDER_STATE_NEW",
+              "ORDER_STATE_PARTIALLY_FILLED",
+              "ORDER_STATE_PENDING_REPLACE",
+              "ORDER_STATE_REPLACED"
+            ],
+            "to": [
+              "ORDER_STATE_CANCELED"
+            ],
+            "effect": {
+              "kind": "moves"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+                "span": {
+                  "start": 21104,
+                  "stop": 21465
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_collateral_and_margin"
+                },
+                "version": "a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a",
+                "span": {
+                  "start": 5874,
+                  "stop": 6389
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "polymarket-us order",
+              "code": "expire"
+            },
+            "from": [
+              "ORDER_STATE_NEW",
+              "ORDER_STATE_PARTIALLY_FILLED",
+              "ORDER_STATE_REPLACED"
+            ],
+            "to": [
+              "ORDER_STATE_EXPIRED"
+            ],
+            "effect": {
+              "kind": "moves"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+                "span": {
+                  "start": 18467,
+                  "stop": 18683
+                }
+              }
+            ]
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_orders_openapi"
+            },
+            "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+            "span": {
+              "start": 19335,
+              "stop": 19812
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_orders_openapi"
+            },
+            "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+            "span": {
+              "start": 557,
+              "stop": 703
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_orders_openapi"
+            },
+            "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+            "span": {
+              "start": 18467,
+              "stop": 18830
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_orders_openapi"
+            },
+            "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+            "span": {
+              "start": 33883,
+              "stop": 34005
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_collateral_and_margin"
+            },
+            "version": "a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a",
+            "span": {
+              "start": 4465,
+              "stop": 4577
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_orders_openapi"
+            },
+            "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+            "span": {
+              "start": 12118,
+              "stop": 12337
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_orders_openapi"
+            },
+            "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+            "span": {
+              "start": 10600,
+              "stop": 10756
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_orders_openapi"
+            },
+            "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+            "span": {
+              "start": 19335,
+              "stop": 19748
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_orders_openapi"
+            },
+            "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+            "span": {
+              "start": 19829,
+              "stop": 20244
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_orders_openapi"
+            },
+            "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+            "span": {
+              "start": 20260,
+              "stop": 20783
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_orders_openapi"
+            },
+            "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+            "span": {
+              "start": 19335,
+              "stop": 19687
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_orders_openapi"
+            },
+            "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+            "span": {
+              "start": 21104,
+              "stop": 21465
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_collateral_and_margin"
+            },
+            "version": "a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a",
+            "span": {
+              "start": 5874,
+              "stop": 6389
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_orders_openapi"
+            },
+            "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+            "span": {
+              "start": 18467,
+              "stop": 18683
+            }
+          }
+        ]
       }
     ],
     "pay": [],
-    "fillPay": [],
+    "fillPay": [
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "taker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "amount": {
+          "kind": "round",
+          "mode": "halfEven",
+          "quantum": {
+            "num": "1",
+            "den": "100"
+          },
+          "a": {
+            "kind": "mul",
+            "a": {
+              "kind": "const",
+              "value": "0.0695"
+            },
+            "b": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 0
+              },
+              "b": {
+                "kind": "mul",
+                "a": {
+                  "kind": "input",
+                  "input": 1
+                },
+                "b": {
+                  "kind": "add",
+                  "a": {
+                    "kind": "const",
+                    "value": "1"
+                  },
+                  "b": {
+                    "kind": "neg",
+                    "a": {
+                      "kind": "input",
+                      "input": 1
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 1445,
+              "stop": 1569
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 3582,
+              "stop": 3863
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 12113,
+              "stop": 12695
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "maker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "amount": {
+          "kind": "const",
+          "value": "0"
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 4382,
+              "stop": 4794
+            }
+          }
+        ]
+      }
+    ],
     "draws": [],
     "schedules": [
       {
@@ -279352,6 +280039,49 @@
             "span": {
               "start": 122593,
               "stop": 122692
+            }
+          }
+        ]
+      },
+      {
+        "protocols": [
+          {
+            "registry": "protocol",
+            "code": "polymarket-us order"
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 21457,
+              "stop": 21633
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_rulebook_2026_09_30_pdf"
+            },
+            "version": "1635f93f6ee65f0daea036f816ec52ff2d85381692e4415c81efa3695c3d43bc",
+            "span": {
+              "start": 0,
+              "stop": 827274
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_participant_agreement_2026_08_06_pdf"
+            },
+            "version": "06944488d6334af3539f0b99718984feebac6835363dac1c8e8989b4c9cc4993",
+            "span": {
+              "start": 0,
+              "stop": 250065
             }
           }
         ]

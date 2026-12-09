@@ -1,0 +1,6 @@
+{
+  "fields": {
+    "path.2": {"kind": "token", "read": {"label": "venue_order", "kind": "key", "registry": "polymarket-us order", "written": "text"}},
+    "body.marketSlug": {"kind": "token", "read": {"label": "cancel_market", "kind": "key", "registry": "polymarket-us market", "written": "text"}}
+  }
+}

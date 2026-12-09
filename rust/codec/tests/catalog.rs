@@ -916,13 +916,13 @@ fn every_request_states_whether_it_is_authenticated() {
         };
         stated.insert(code, authenticated);
     }
-    assert_eq!(stated.len(), 114, "requests");
+    assert_eq!(stated.len(), 116, "requests");
     assert_eq!(
         stated
             .values()
             .filter(|authenticated| **authenticated)
             .count(),
-        56,
+        58,
         "authenticated requests"
     );
     for (row, expected) in [
@@ -942,6 +942,14 @@ fn every_request_states_whether_it_is_authenticated() {
         ),
         ("nws_api_openapi.point.request", false),
         ("bls.request.bls_api_v2_timeseries_data", false),
+        (
+            "pmus_orders_openapi.OrdersService_CreateOrder.request",
+            true,
+        ),
+        (
+            "pmus_orders_openapi.OrdersService_CancelOrder.request",
+            true,
+        ),
     ] {
         assert_eq!(stated.get(row), Some(&expected), "{row}");
     }
