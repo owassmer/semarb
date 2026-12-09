@@ -10,25 +10,28 @@
 //!   once written. The session is then ready.
 //! - A unit's bytes are handed over as they arrive, in parts no larger than the read buffer, then
 //!   its end. Nothing caps a unit: its length is its own, up to the 32 bits that state it.
-//! - A unit the desk sends would be an act, which enters the wire only under its right, written by
-//!   [`codec::encode`]; no row describes a TWS session's sent units yet, so codec writes none, and
-//!   a session sends nothing but its own opening and start until one does.
+//! - A unit the desk sends is an act: a request, which enters the wire only under its right, written
+//!   by [`codec::encode`] as IBKR's protobuf frame and recorded as that frame's bytes, the session's
+//!   4-byte length before it on the wire alone. A session takes no key: the gateway holds the login.
 
 use std::fmt;
 use std::io::{self, Write as _};
 use std::net::TcpStream;
 use std::time::Duration;
 
+use codec::encode::{self, Bound};
 use codec::transport::tws::{
     ADDRESSES, BACKLOG, CLIENT_OPENING, PARTIAL_OR_MALFORMED, SESSION_UNIT, TRANSPORT, UNIT_END,
     UNIT_PART,
 };
 use codec::transport::Endpoints;
+use tape::gate::Gate;
 use tape::receipt::{Receipt, Shut};
 use tape::record::{StreamId, Why};
 
 use crate::backlog::{socket_pending_bytes, Backlog};
 use crate::buffer::Buffer;
+use crate::gate::{self, Sent, Unit};
 use crate::poll::{Ready, WakeablePoll};
 use crate::recording::{Opening, Recording};
 use crate::tls::connect_tcp_with_timeout;
@@ -112,6 +115,9 @@ pub struct Connection {
     /// How many bytes of the unit being read are still to come.
     unit: Option<u64>,
     endpoints: Endpoints,
+    /// The origin and the channel the session's stream was opened for: the only acts it carries.
+    origin: String,
+    channel: String,
 }
 
 impl Connection {
@@ -158,6 +164,8 @@ impl Connection {
             buffer: Buffer::default(),
             unit: None,
             endpoints,
+            origin: opening.origin.to_owned(),
+            channel: opening.channel.to_owned(),
         };
 
         let Ok(length) = u32::try_from(start.versions.len()) else {
@@ -193,6 +201,59 @@ impl Connection {
 
     pub fn endpoints(&self) -> &Endpoints {
         &self.endpoints
+    }
+
+    /// Send a request under its right: the act the right is bound to, written for this session by
+    /// [`codec::encode`] as IBKR's protobuf frame, with its 4-byte length before it on the wire.
+    /// The right is withheld before any byte is written where the session has ended, where the act
+    /// is not to this session's origin on its channel, where it names a key, which a session takes
+    /// none of, and where it does not encode as a request.
+    pub fn send<R: Gate + Bound>(&mut self, right: R) -> Sent<R::Permit, R::Withheld> {
+        if !self.recording.is_open() {
+            return Err(gate::unready(right, "the session's stream has ended"));
+        }
+        if let Some(reason) = gate::not_of(&right, &self.origin, &self.channel) {
+            return Err(gate::unready(right, reason));
+        }
+        if right.credential().is_some() {
+            return Err(gate::unready(
+                right,
+                "a TWS session takes no key: the gateway holds the login",
+            ));
+        }
+        let payload = match encode::unit(TRANSPORT, right.grammar(), right.act()) {
+            Ok(encode::Unit::Session(payload)) => payload,
+            Ok(
+                encode::Unit::Http { .. }
+                | encode::Unit::Text(_)
+                | encode::Unit::Datagram(_)
+                | encode::Unit::Command(_),
+            ) => return Err(gate::unready(right, "the act is no TWS request")),
+            Err(refusal) => {
+                let reason = format!("the act does not encode as a TWS request: {refusal}");
+                return Err(gate::unready(right, reason));
+            }
+        };
+        let Ok(length) = u32::try_from(payload.len()) else {
+            return Err(gate::unready(
+                right,
+                "the request is longer than 32 bits state",
+            ));
+        };
+        let mut framed = length.to_be_bytes().to_vec();
+        framed.extend_from_slice(&payload);
+        let sock = &mut self.sock;
+        gate::attempt(
+            right,
+            &mut self.recording,
+            Unit {
+                part: UNIT_PART,
+                end: UNIT_END,
+                end_bytes: Vec::new(),
+            },
+            &payload,
+            || sock.write_all(&framed).and_then(|()| sock.flush()),
+        )
     }
 
     /// The session's stream on the tape, while it is open.

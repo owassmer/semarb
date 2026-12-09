@@ -1322,6 +1322,8 @@ fn read_tws_unit(sock: &mut TcpStream) -> Vec<u8> {
 fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
     const REPLY: &[u8] = b"187\x0020261206 22:03:11 EST\x00";
     const START_API: &[u8] = b"71\x002\x0097\x00\x00";
+    // reqPositions as IBKR's protobuf frame: its kind, 61, plus 200, and no fields.
+    const REQ_POSITIONS: &[u8] = &[0, 0, 1, 5];
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let big: Vec<u8> = (0..100_000u32)
@@ -1344,6 +1346,7 @@ fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
         assert_eq!(versions, b"v100..187 +PACEAPI");
         sock.write_all(&tws_unit(REPLY)).unwrap();
         assert_eq!(read_tws_unit(&mut sock), START_API);
+        assert_eq!(read_tws_unit(&mut sock), REQ_POSITIONS);
         sock.write_all(&tws_unit(b"15\x001\x00DUR416015\x00"))
             .unwrap();
         sock.write_all(&tws_unit(&big_server)).unwrap();
@@ -1368,6 +1371,10 @@ fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
         },
     )
     .unwrap();
+    let positions = || codec::tree::parse_json_node(br#"{"canonicalMsgId":61}"#).unwrap();
+    let grammar = codec::ibkr_tws::SENT_GRAMMAR;
+    unready(session.send(permitted("ibkr/elsewhere", grammar, positions())));
+    whole(session.send(permitted("ibkr/tws-api", grammar, positions())));
     let stream = session.stream().unwrap();
     let mut whole_units = 0;
     while whole_units < 2 {
@@ -1400,9 +1407,13 @@ fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
     assert!(of_kind(&frames, Dir::In, UNIT_PART)
         .iter()
         .all(|part| part.bytes.len() <= PART_BYTES));
-    // No row describes what the desk sends on a session, so codec writes none of it, and the
-    // session sends nothing but its opening and its start.
-    assert!(units(&frames, Dir::Out, UNIT_PART, UNIT_END).is_empty());
+    // The one act the session carried is on the tape as the request's own bytes, the length
+    // before it the wire's alone; the act for another channel never reached it.
+    let sent: Vec<Vec<u8>> = units(&frames, Dir::Out, UNIT_PART, UNIT_END)
+        .into_iter()
+        .map(|(unit, _)| unit)
+        .collect();
+    assert_eq!(sent, vec![REQ_POSITIONS.to_vec()]);
     let fault =
         PartialUnit::decode(&of_kind(&frames, Dir::In, PARTIAL_OR_MALFORMED)[0].bytes).unwrap();
     assert_eq!(fault.reason, "the session closed within a unit's length");
