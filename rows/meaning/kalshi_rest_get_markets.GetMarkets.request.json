@@ -1,0 +1,45 @@
+{
+  "fields": {
+    "query.limit": {"presence": "always"},
+    "query.limit.0": {
+      "kind": "token",
+      "read": {
+        "label": "page_size",
+        "kind": "keyOf",
+        "registry": "kalshi page size",
+        "table": [{"token": {"kind": "text", "value": "1000"}, "symbol": "1000"}]
+      }
+    },
+    "query.status": {"presence": "always"},
+    "query.status.0": {
+      "kind": "token",
+      "read": {
+        "label": "market_status",
+        "kind": "keyOf",
+        "registry": "kalshi market status filter",
+        "table": [
+          {"token": {"kind": "text", "value": "open"}, "symbol": "open"},
+          {"token": {"kind": "text", "value": "unopened"}, "symbol": "unopened"},
+          {"token": {"kind": "text", "value": "paused"}, "symbol": "paused"},
+          {"token": {"kind": "text", "value": "closed"}, "symbol": "closed"},
+          {"token": {"kind": "text", "value": "settled"}, "symbol": "settled"}
+        ]
+      }
+    },
+    "query.mve_filter": {"presence": "always"},
+    "query.mve_filter.0": {
+      "kind": "token",
+      "read": {
+        "label": "combos",
+        "kind": "keyOf",
+        "registry": "kalshi mve filter",
+        "table": [
+          {"token": {"kind": "text", "value": "exclude"}, "symbol": "exclude"},
+          {"token": {"kind": "text", "value": "only"}, "symbol": "only"}
+        ]
+      }
+    }
+  },
+  "instants": {},
+  "outputs": []
+}

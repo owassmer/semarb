@@ -100051,19 +100051,28 @@
                   {
                     "kind": "of",
                     "key": "limit",
-                    "presence": "mayBeLeftOut",
+                    "presence": "always",
                     "shape": {
                       "kind": "tuple",
                       "parts": [
                         {
-                          "kind": "notHeld",
-                          "form": {
-                            "kind": "numeral",
-                            "written": "text",
-                            "exponents": {
-                              "kind": "none"
-                            }
-                          }
+                          "kind": "token",
+                          "read": {
+                            "label": "page_size",
+                            "kind": "keyOf",
+                            "registry": "kalshi page size",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "1000"
+                                },
+                                "symbol": "1000"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
                         }
                       ]
                     }
@@ -100279,30 +100288,30 @@
                   {
                     "kind": "of",
                     "key": "status",
-                    "presence": "mayBeLeftOut",
+                    "presence": "always",
                     "shape": {
                       "kind": "tuple",
                       "parts": [
                         {
                           "kind": "token",
                           "read": {
-                            "label": "0_2",
+                            "label": "market_status",
                             "kind": "keyOf",
-                            "registry": "kalshi.0",
+                            "registry": "kalshi market status filter",
                             "table": [
-                              {
-                                "token": {
-                                  "kind": "text",
-                                  "value": "unopened"
-                                },
-                                "symbol": "unopened"
-                              },
                               {
                                 "token": {
                                   "kind": "text",
                                   "value": "open"
                                 },
                                 "symbol": "open"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "unopened"
+                                },
+                                "symbol": "unopened"
                               },
                               {
                                 "token": {
@@ -100352,30 +100361,30 @@
                   {
                     "kind": "of",
                     "key": "mve_filter",
-                    "presence": "mayBeLeftOut",
+                    "presence": "always",
                     "shape": {
                       "kind": "tuple",
                       "parts": [
                         {
                           "kind": "token",
                           "read": {
-                            "label": "0_3",
+                            "label": "combos",
                             "kind": "keyOf",
-                            "registry": "kalshi.0",
+                            "registry": "kalshi mve filter",
                             "table": [
-                              {
-                                "token": {
-                                  "kind": "text",
-                                  "value": "only"
-                                },
-                                "symbol": "only"
-                              },
                               {
                                 "token": {
                                   "kind": "text",
                                   "value": "exclude"
                                 },
                                 "symbol": "exclude"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "only"
+                                },
+                                "symbol": "only"
                               }
                             ]
                           },
@@ -104121,19 +104130,28 @@
                   {
                     "kind": "of",
                     "key": "limit",
-                    "presence": "mayBeLeftOut",
+                    "presence": "always",
                     "shape": {
                       "kind": "tuple",
                       "parts": [
                         {
-                          "kind": "notHeld",
-                          "form": {
-                            "kind": "numeral",
-                            "written": "text",
-                            "exponents": {
-                              "kind": "none"
-                            }
-                          }
+                          "kind": "token",
+                          "read": {
+                            "label": "page_size",
+                            "kind": "keyOf",
+                            "registry": "kalshi page size",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "200"
+                                },
+                                "symbol": "200"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
                         }
                       ]
                     }
@@ -104157,6 +104175,35 @@
                   {
                     "kind": "of",
                     "key": "with_nested_markets",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "nested_markets",
+                            "kind": "keyOf",
+                            "registry": "kalshi nested markets",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "true"
+                                },
+                                "symbol": "true"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "with_milestones",
                     "presence": "mayBeLeftOut",
                     "shape": {
                       "kind": "tuple",
@@ -104192,67 +104239,31 @@
                   },
                   {
                     "kind": "of",
-                    "key": "with_milestones",
-                    "presence": "mayBeLeftOut",
-                    "shape": {
-                      "kind": "tuple",
-                      "parts": [
-                        {
-                          "kind": "token",
-                          "read": {
-                            "label": "0_3",
-                            "kind": "keyOf",
-                            "registry": "kalshi.boolean",
-                            "table": [
-                              {
-                                "token": {
-                                  "kind": "text",
-                                  "value": "true"
-                                },
-                                "symbol": "true"
-                              },
-                              {
-                                "token": {
-                                  "kind": "text",
-                                  "value": "false"
-                                },
-                                "symbol": "false"
-                              }
-                            ]
-                          },
-                          "also": [],
-                          "unsaid": null
-                        }
-                      ]
-                    }
-                  },
-                  {
-                    "kind": "of",
                     "key": "status",
-                    "presence": "mayBeLeftOut",
+                    "presence": "always",
                     "shape": {
                       "kind": "tuple",
                       "parts": [
                         {
                           "kind": "token",
                           "read": {
-                            "label": "0_4",
+                            "label": "event_status",
                             "kind": "keyOf",
-                            "registry": "kalshi.0",
+                            "registry": "kalshi event status filter",
                             "table": [
-                              {
-                                "token": {
-                                  "kind": "text",
-                                  "value": "unopened"
-                                },
-                                "symbol": "unopened"
-                              },
                               {
                                 "token": {
                                   "kind": "text",
                                   "value": "open"
                                 },
                                 "symbol": "open"
+                              },
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "unopened"
+                                },
+                                "symbol": "unopened"
                               },
                               {
                                 "token": {

@@ -1,0 +1,41 @@
+{
+  "fields": {
+    "query.limit": {"presence": "always"},
+    "query.limit.0": {
+      "kind": "token",
+      "read": {
+        "label": "page_size",
+        "kind": "keyOf",
+        "registry": "kalshi page size",
+        "table": [{"token": {"kind": "text", "value": "200"}, "symbol": "200"}]
+      }
+    },
+    "query.with_nested_markets": {"presence": "always"},
+    "query.with_nested_markets.0": {
+      "kind": "token",
+      "read": {
+        "label": "nested_markets",
+        "kind": "keyOf",
+        "registry": "kalshi nested markets",
+        "table": [{"token": {"kind": "text", "value": "true"}, "symbol": "true"}]
+      }
+    },
+    "query.status": {"presence": "always"},
+    "query.status.0": {
+      "kind": "token",
+      "read": {
+        "label": "event_status",
+        "kind": "keyOf",
+        "registry": "kalshi event status filter",
+        "table": [
+          {"token": {"kind": "text", "value": "open"}, "symbol": "open"},
+          {"token": {"kind": "text", "value": "unopened"}, "symbol": "unopened"},
+          {"token": {"kind": "text", "value": "closed"}, "symbol": "closed"},
+          {"token": {"kind": "text", "value": "settled"}, "symbol": "settled"}
+        ]
+      }
+    }
+  },
+  "instants": {},
+  "outputs": []
+}

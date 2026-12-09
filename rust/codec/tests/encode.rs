@@ -535,7 +535,9 @@ fn an_act_holding_its_record_is_not_written() {
 
 /// The writer writes what the act holds, and the row decides whether the act is one the desk may
 /// send: Kalshi's markets read with a query key `GetMarkets` does not state is written and read
-/// back as itself, and is not as described, at its row. The same read without that key is.
+/// back as itself, and is not as described, at its row. The same read without that key is. And a
+/// read of another page size than the one the row states the desk asks (1000, the most Kalshi
+/// serves) is not as described either.
 #[test]
 fn an_act_is_written_as_it_is_and_held_to_its_row() {
     let (catalog, _) = full();
@@ -544,7 +546,7 @@ fn an_act_is_written_as_it_is_and_held_to_its_row() {
     let stated = |side| {
         request(
             side,
-            r#""method":"GET","path":["trade-api","v2","markets"],"query":{"status":["open"],"limit":["100"]}"#,
+            r#""method":"GET","path":["trade-api","v2","markets"],"query":{"status":["open"],"limit":["1000"],"mve_filter":["exclude"]}"#,
         )
     };
     let result = write_and_read(&catalog, "kalshi", channel, grammar, &stated).expect("written");
@@ -556,10 +558,28 @@ fn an_act_is_written_as_it_is_and_held_to_its_row() {
     let unstated = |side| {
         request(
             side,
-            r#""method":"GET","path":["trade-api","v2","markets"],"query":{"status":["open"],"bogus":["1"]}"#,
+            r#""method":"GET","path":["trade-api","v2","markets"],"query":{"status":["open"],"limit":["1000"],"mve_filter":["exclude"],"bogus":["1"]}"#,
         )
     };
     let result = write_and_read(&catalog, "kalshi", channel, grammar, &unstated).expect("written");
+    assert!(
+        matches!(
+            result,
+            Establishes::NotAsDescribed {
+                of: Reading::Row { .. },
+                ..
+            }
+        ),
+        "{}",
+        said(&result)
+    );
+    let smaller = |side| {
+        request(
+            side,
+            r#""method":"GET","path":["trade-api","v2","markets"],"query":{"status":["open"],"limit":["100"],"mve_filter":["exclude"]}"#,
+        )
+    };
+    let result = write_and_read(&catalog, "kalshi", channel, grammar, &smaller).expect("written");
     assert!(
         matches!(
             result,
