@@ -1,0 +1,198 @@
+//! The custodian's program: one run on a tape's directory, carrying out the acts the desk
+//! instructs on it, under the keys the operator gives it, until it is asked to stop.
+//!
+//! ```text
+//! capture DIRECTORY CATALOG [--public ORIGIN]... [--key ORIGIN=ID_VAR:KEY_VAR]...
+//!         [--server CHANNEL=HOST]... [--stop-file PATH]
+//! ```
+//!
+//! - `--public ORIGIN`: an origin the run reads under no key.
+//! - `--key ORIGIN=ID_VAR:KEY_VAR`: a key the run holds for ORIGIN: the identifier the origin
+//!   issued it under, in the environment variable ID_VAR, and the key in KEY_VAR, a PEM document or
+//!   an Ed25519 key as the base64 of its seed (or of its seed and its public key). A key crosses
+//!   only to the socket; the program prints, and the tape holds, its public identifier.
+//! - `--server CHANNEL=HOST`: the server a channel the catalog serves at several is connected to.
+//! - `--stop-file PATH`: the run stops, in order, once PATH exists.
+//!
+//! The run also stops once its fold has let a record wait five seconds (the watch). A stop that has
+//! not finished thirty seconds after it was asked for ends the process, as a crash ends it.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use capture::endpoints::served;
+use capture::{Carrying, Custodian, Stop};
+use codec::rows_description::LoadedCatalog;
+use tape::receipt::{Clock, Settings};
+use tape::record::Cut;
+use tape::this_run;
+use wire::ring::Ring;
+use wire::sign::KeyText;
+use wire::tls::TrustStore;
+
+const USAGE: &str = "capture DIRECTORY CATALOG [--public ORIGIN]... \
+                     [--key ORIGIN=ID_VAR:KEY_VAR]... [--server CHANNEL=HOST]... \
+                     [--stop-file PATH]";
+
+/// What the operator gives a run.
+struct Arguments {
+    directory: PathBuf,
+    catalog: PathBuf,
+    public: Vec<String>,
+    /// Each key: its origin, and the environment variables of its identifier and of the key.
+    keys: Vec<(String, String, String)>,
+    servers: BTreeMap<String, String>,
+    stop_file: Option<PathBuf>,
+}
+
+fn arguments() -> Result<Arguments, String> {
+    let mut given = env::args().skip(1);
+    let usage = || USAGE.to_owned();
+    let directory = PathBuf::from(given.next().ok_or_else(usage)?);
+    let catalog = PathBuf::from(given.next().ok_or_else(usage)?);
+    let mut arguments = Arguments {
+        directory,
+        catalog,
+        public: Vec::new(),
+        keys: Vec::new(),
+        servers: BTreeMap::new(),
+        stop_file: None,
+    };
+    while let Some(flag) = given.next() {
+        let value = given
+            .next()
+            .ok_or_else(|| format!("{flag} takes a value; {USAGE}"))?;
+        match flag.as_str() {
+            "--public" => arguments.public.push(value),
+            "--key" => {
+                let named = value.split_once('=').and_then(|(origin, variables)| {
+                    let (id, key) = variables.split_once(':')?;
+                    Some((origin.to_owned(), id.to_owned(), key.to_owned()))
+                });
+                let Some(named) = named else {
+                    return Err(format!("--key {value} is not ORIGIN=ID_VAR:KEY_VAR"));
+                };
+                arguments.keys.push(named);
+            }
+            "--server" => {
+                let Some((channel, host)) = value.split_once('=') else {
+                    return Err(format!("--server {value} is not CHANNEL=HOST"));
+                };
+                arguments
+                    .servers
+                    .insert(channel.to_owned(), host.to_owned());
+            }
+            "--stop-file" => arguments.stop_file = Some(PathBuf::from(value)),
+            other => return Err(format!("no flag {other}; {USAGE}")),
+        }
+    }
+    Ok(arguments)
+}
+
+/// A key's text, by its form: a PEM document by the first token of its encapsulation boundary,
+/// `-----BEGIN` (RFC 7468 section 2), and otherwise the base64 of an Ed25519 seed, 32 bytes in 44
+/// characters, or of the seed and its public key, 64 bytes.
+fn key_text(text: &str) -> KeyText<'_> {
+    let text = text.trim();
+    if text
+        .split_once(' ')
+        .is_some_and(|(first, _)| first == "-----BEGIN")
+    {
+        KeyText::Pem(text)
+    } else if text.len() <= 44 {
+        KeyText::Ed25519Seed(text)
+    } else {
+        KeyText::Ed25519SeedAndPublicKey(text)
+    }
+}
+
+/// Ask the run to stop, and end the process as a crash ends it where the stop has not finished
+/// within thirty seconds.
+fn stopping(stop: &Stop) {
+    stop.request();
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(30));
+        eprintln!("capture: the stop did not finish within thirty seconds; ending as a crash");
+        std::process::exit(3);
+    });
+}
+
+fn carry() -> Result<Cut, String> {
+    let arguments = arguments()?;
+    let catalog = fs::read(&arguments.catalog)
+        .map_err(|error| format!("the catalog {}: {error}", arguments.catalog.display()))?;
+    let channels = LoadedCatalog::from_json_bytes(&catalog)
+        .map_err(|error| error.to_string())?
+        .channels;
+    let endpoint = served(&channels, &arguments.servers).map_err(|error| error.to_string())?;
+    let mut ring = Ring::new();
+    for (origin, id_variable, key_variable) in &arguments.keys {
+        let id = env::var(id_variable).map_err(|_| format!("{id_variable} is not set"))?;
+        let key = env::var(key_variable).map_err(|_| format!("{key_variable} is not set"))?;
+        ring.hold(origin, key_text(&key), &id)
+            .map_err(|error| format!("the key for {origin}: {error:?}"))?;
+    }
+    for held in ring.holdings() {
+        println!("holding {} under {}", held.origin(), held.fingerprint());
+    }
+    let run = this_run::run().map_err(|error| format!("this run: {error}"))?;
+    let settings = Settings {
+        level: 3,
+        segment_bytes: 64 << 20,
+        mark_every: Duration::from_millis(200),
+        hold_bytes: 256 << 20,
+        feeds: 1,
+    };
+    let clock: Clock = Arc::new(this_run::now);
+    let custodian = Custodian::open(&arguments.directory, &settings, run, clock, &catalog)
+        .map_err(|error| error.to_string())?;
+    println!(
+        "run {} on {}",
+        custodian.receipt().run().0 .0,
+        arguments.directory.display()
+    );
+    let stop = custodian.stop();
+    let watch = {
+        let stop = stop.clone();
+        custodian.watch(Duration::from_secs(5), move || stopping(&stop))
+    };
+    if let Some(path) = arguments.stop_file {
+        let stop = stop.clone();
+        thread::spawn(move || {
+            while !matches!(path.try_exists(), Ok(true)) {
+                thread::sleep(Duration::from_millis(250));
+            }
+            stopping(&stop);
+        });
+    }
+    let carrying = Carrying {
+        public: arguments.public,
+        ring,
+        endpoint,
+        trust: TrustStore::webpki_mozilla(),
+        connect_timeout: Duration::from_secs(10),
+        io_timeout: Duration::from_secs(15),
+    };
+    let carried = custodian.carry(carrying).map_err(|error| error.to_string());
+    drop(watch);
+    carried
+}
+
+fn main() -> ExitCode {
+    match carry() {
+        Ok(cut) => {
+            println!("the run stopped at record {}", cut.next.0);
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("capture: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -344,6 +344,24 @@ impl ShutdownHandle {
     }
 }
 
+pub fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
+    let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
+    let mut last = None;
+    for socket_addr in addrs {
+        match TcpStream::connect_timeout(&socket_addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(match last {
+        Some(error) => error,
+        None => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{addr:?} resolves to no socket address"),
+        ),
+    })
+}
+
 #[cfg(test)]
 mod shutdown_tests {
     use super::ShutdownHandle;
@@ -379,22 +397,4 @@ mod shutdown_tests {
         assert_eq!(reader.join().unwrap().unwrap(), 0);
         handle.shut().unwrap();
     }
-}
-
-pub fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
-    let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
-    let mut last = None;
-    for socket_addr in addrs {
-        match TcpStream::connect_timeout(&socket_addr, timeout) {
-            Ok(stream) => return Ok(stream),
-            Err(error) => last = Some(error),
-        }
-    }
-    Err(match last {
-        Some(error) => error,
-        None => io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{addr:?} resolves to no socket address"),
-        ),
-    })
 }

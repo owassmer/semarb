@@ -7,6 +7,9 @@
 //!   is taken up again by the next one (the custodian's next run), and a writer that has taken a
 //!   tape may not yet have written its beginning, so nothing the tape holds says it is finished,
 //!   and following never ends on its own.
+//! - `desk record <tape>` instructs the reads and subscriptions the desk records the markets by,
+//!   within every scope the custodian's live run states it carries, each to be committed within
+//!   two minutes on that run's own clock. It waits for a live run that has stated its scopes.
 //!
 //! The catalog it reads by is the one the desk reads, `rows/compiled/full.json`, as it stood when
 //! the program was built: a count is made under the catalog of the commit that built it. The
@@ -14,18 +17,27 @@
 
 use std::path::Path;
 use std::process::ExitCode;
+use std::thread;
 use std::time::Duration;
 
 use desk::Desk;
-use exact::evidence::Descriptions;
+use exact::evidence::{BootClock, Descriptions};
+use exact::instruct::{instruction_to, Claim, Deadline, Instruction, Intent};
+use exact::num::Mag;
+use exact::opt::Opt;
 use exact::terms::Terms;
 use exact::text::Text;
-use exact::view::{Desk as Channels, View, Writers};
+use exact::tree::{Member, Node};
+use exact::view::{Desk as Channels, Gave, View, Writers};
 use intake::count::{Count, Uses};
 use intake::door::{INSTRUCTS_ON, SENDS_ON};
-use intake::fold::Fold;
+use intake::fold::{Fold, Took};
+use intake::statement;
 use latent::Latent;
-use tape::directory::End;
+use tape::directory::{Delivery, End, Reader};
+use tape::record::{Run, What};
+use tape::submission::Submitter;
+use tape::this_run;
 
 /// The catalog the desk reads, as compiled when this program was built.
 const CATALOG: &[u8] = include_bytes!(concat!(
@@ -199,13 +211,215 @@ fn follow(tape: &Path) -> ExitCode {
     }
 }
 
+fn text(written: &str) -> Text {
+    Text::from_bytes(written.as_bytes())
+}
+
+/// A name the kernel holds as bytes, as the text it is.
+fn written(name: &Text) -> Result<String, String> {
+    String::from_utf8(name.bytes().to_vec()).map_err(|_| "a name that is not text".to_owned())
+}
+
+fn object(members: Vec<(&str, Node)>) -> Node {
+    Node::Object {
+        members: members
+            .into_iter()
+            .map(|(key, value)| Member {
+                key: text(key),
+                value,
+            })
+            .collect(),
+    }
+}
+
+fn token(written: &str) -> Node {
+    Node::Text {
+        bytes: text(written),
+    }
+}
+
+/// An HTTP request that reads, as the desk sends it: its method, the segments of its path, and its
+/// query.
+fn get(path: &[&str]) -> Node {
+    object(vec![
+        ("method", token("GET")),
+        (
+            "path",
+            Node::Array {
+                items: path.iter().map(|segment| token(segment)).collect(),
+            },
+        ),
+        ("query", object(Vec::new())),
+    ])
+}
+
+/// Kalshi's command to subscribe its socket to one channel of messages, for every market, under
+/// the command's identifier.
+fn kalshi_subscribe(id: u32, channel: &str) -> Node {
+    object(vec![
+        (
+            "id",
+            Node::Number {
+                bytes: text(&id.to_string()),
+            },
+        ),
+        ("cmd", token("subscribe")),
+        (
+            "params",
+            object(vec![(
+                "channels",
+                Node::Array {
+                    items: vec![token(channel)],
+                },
+            )]),
+        ),
+    ])
+}
+
+/// The acts the desk records an origin by, under a key of its or none: each act's channel and
+/// frame. The settlement complex first: Kalshi's prints, tickers and determinations for every
+/// market and its relay of CF Benchmarks' real-time indices, and PMUS's account.
+fn recorded_by(origin: &str, keyed: bool) -> Vec<(&'static str, Node)> {
+    match (origin, keyed) {
+        ("polymarket-us", true) => vec![(
+            "api.polymarket.us/v1/account/balances",
+            get(&["v1", "account", "balances"]),
+        )],
+        ("kalshi", true) => [
+            "trade",
+            "ticker",
+            "market_lifecycle_v2",
+            "cfbenchmarks_value_5hz",
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|(channel, id)| ("kalshi/trade-api/ws/v2", kalshi_subscribe(id, channel)))
+        .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// How long after the desk instructs an act the custodian may commit it, on its run's clock.
+const COMMIT_WITHIN_NS: u64 = 120_000_000_000;
+
+/// The custodian's live run, and every scope it has stated it carries: an origin, and the public
+/// identifier of a key or none.
+struct Live {
+    run: Run,
+    scopes: Vec<(String, Option<String>)>,
+}
+
+/// The custodian's live run on the tape. None where no run is live, or the live run has stated no
+/// scope yet.
+fn live_run(tape: &Path) -> Result<Option<Live>, String> {
+    let mut fold = Fold::of_catalog(CATALOG, view).map_err(|error| error.to_string())?;
+    let mut reader = Reader::open(tape);
+    let mut live: Option<Live> = None;
+    loop {
+        let delivered = match reader.next_delivered().map_err(|error| error.to_string())? {
+            Delivery::Record(delivered) => delivered,
+            Delivery::Marked { .. } => continue,
+            Delivery::End(_) => break,
+        };
+        match &delivered.record.what {
+            What::Began(run) => {
+                live = Some(Live {
+                    run: run.clone(),
+                    scopes: Vec::new(),
+                });
+            }
+            What::Stopped { .. } => live = None,
+            What::Opened(_)
+            | What::Received { .. }
+            | What::Sent { .. }
+            | What::Ended { .. }
+            | What::Stated { .. } => {}
+        }
+        let took = fold.take(&delivered).map_err(|error| error.to_string())?;
+        if let (
+            Some(Live { scopes, .. }),
+            Took::Gave {
+                gave: Gave::Holding { holding },
+                ..
+            },
+        ) = (&mut live, &took)
+        {
+            let credential = match &holding.credential {
+                Opt::Some { value } => Some(written(value)?),
+                Opt::None => None,
+            };
+            scopes.push((written(&holding.origin)?, credential));
+        }
+    }
+    Ok(live.filter(|live| !live.scopes.is_empty()))
+}
+
+/// Instruct the acts the desk records the markets by, within the live run's scopes: how many.
+fn instructed(tape: &Path) -> Result<usize, String> {
+    let Live { run, scopes } = loop {
+        if let Some(live) = live_run(tape)? {
+            break live;
+        }
+        thread::sleep(WAIT);
+    };
+    let last = this_run::now().monotonic_ns + COMMIT_WITHIN_NS;
+    let deadline = Deadline {
+        clock: BootClock {
+            host: text(&run.host),
+            boot: text(&run.boot),
+            clock: text(&run.monotonic_clock),
+        },
+        last: Mag::from_u64(last),
+    };
+    let mut desk = Submitter::connect(tape).map_err(|error| error.to_string())?;
+    let mut count = 0;
+    for (origin, credential) in scopes {
+        for (channel, frame) in recorded_by(&origin, credential.is_some()) {
+            let instruction = Instruction {
+                follows: Opt::None,
+                act: Intent {
+                    origin: text(&origin),
+                    channel: text(channel),
+                    credential: match &credential {
+                        Some(key) => Opt::Some { value: text(key) },
+                        None => Opt::None,
+                    },
+                    frame,
+                },
+                claim: Claim::Informs,
+                deadline: deadline.clone(),
+            };
+            let bytes = statement::bytes_of(&instruction_to(&instruction));
+            desk.submit(INSTRUCTS_ON, &bytes)
+                .map_err(|error| format!("{error:?}"))?;
+            println!("instructed {origin} {channel}");
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn record(tape: &Path) -> ExitCode {
+    match instructed(tape) {
+        Ok(count) => {
+            println!("{count} acts instructed");
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("desk record: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [word, tape] if word == "count" => count(Path::new(tape)),
         [word, tape] if word == "follow" => follow(Path::new(tape)),
+        [word, tape] if word == "record" => record(Path::new(tape)),
         _ => {
-            eprintln!("usage: desk count <tape> | desk follow <tape>");
+            eprintln!("usage: desk count <tape> | desk follow <tape> | desk record <tape>");
             ExitCode::from(2)
         }
     }
