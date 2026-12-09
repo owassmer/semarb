@@ -2210,14 +2210,19 @@ def requests_and_terms(
     return requests, terms, notes
 
 
-def licensed_outputs(manifest: dict[str, dict[str, Any]], outputs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def licensed_outputs(
+    manifest: dict[str, dict[str, Any]], row_id: str, outputs: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
     """A row's outputs as its meaning states them, each with the passages that license it (`by`)
-    resolved into the catalog's one citation form, each from a spec of its document and place."""
+    resolved into the catalog's one citation form, each from a spec of its document and place. An
+    output that cites nothing is refused, by its row and place: a meaning that rests on no passage
+    is no meaning."""
     licensed = []
-    for output in outputs:
+    for at, output in enumerate(outputs):
+        if not output.get("by"):
+            raise ValueError(f"{row_id}: outputs[{at}] cites no passage that licenses it (`by`)")
         out = copy.deepcopy(output)
-        if "by" in out:
-            out["by"] = [resolve_citation_spec(manifest, spec) for spec in out["by"]]
+        out["by"] = [resolve_citation_spec(manifest, spec) for spec in out["by"]]
         licensed.append(out)
     return licensed
 
@@ -2356,7 +2361,7 @@ def compile_catalog(
             "passages": passages,
             "fixtures": rspec["fixtures"],
             "group": group,
-            "outputs": licensed_outputs(manifest, rm.get("outputs", [])) if mode == "full" else [],
+            "outputs": licensed_outputs(manifest, rid, rm.get("outputs", [])) if mode == "full" else [],
         }
         rows_out.append(row_obj)
         row_objs[rid] = row_obj

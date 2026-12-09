@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 125,
-  "total_bytes": 14449048,
+  "document_count": 126,
+  "total_bytes": 14462289,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -1504,6 +1504,18 @@
       "http_or_ftp_status": 200,
       "content_type": "text/markdown; charset=utf-8",
       "bytes": 6562
+    },
+    {
+      "doc_key": "kalshi_rest_get_order",
+      "sha256": "2c694c4d999f642190a2e2e41171433a77451595baeb764611940b52e783dc88",
+      "file": "2c694c4d999f642190a2e2e41171433a77451595baeb764611940b52e783dc88.md",
+      "origin": "kalshi",
+      "issuer": "KalshiEX LLC",
+      "url": "https://docs.kalshi.com/api-reference/orders/get-order.md",
+      "fetched_utc": "2026-12-09T01:21:49.608166+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 13241
     }
   ]
 }

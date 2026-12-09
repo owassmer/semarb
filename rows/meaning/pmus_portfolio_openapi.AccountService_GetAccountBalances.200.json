@@ -7,6 +7,7 @@
   },
   "outputs": [
     {
+      "by": [{"doc_key": "pmus_portfolio_openapi", "from": "Get user's current account balances including buying power, asset values, and pending transactions", "through": "Get user's current account balances including buying power, asset values, and pending transactions"}],
       "scope": [0],
       "condition": {"kind": "always"},
       "key": {"registry": "polymarket-us balance", "first": "balance_currency", "more": [], "at": null, "seq": null},
@@ -14,6 +15,7 @@
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "attestation", "projection": {"kind": "stated", "code": {"registry": "quantity", "code": "balance"}}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "valuationBasis": {"kind": "stated", "code": {"registry": "quantity", "code": "cash"}}, "value": {"kind": "input", "binding": "current_balance"}, "inUnit": {"numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}, "prospectiveAct": null}}
     },
     {
+      "by": [{"doc_key": "pmus_portfolio_openapi", "from": "Get user's current account balances including buying power, asset values, and pending transactions", "through": "Get user's current account balances including buying power, asset values, and pending transactions"}],
       "scope": [0],
       "condition": {"kind": "always"},
       "key": {"registry": "polymarket-us buying power", "first": "balance_currency", "more": [], "at": null, "seq": null},
@@ -21,6 +23,7 @@
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "attestation", "projection": {"kind": "stated", "code": {"registry": "quantity", "code": "buying power"}}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "valuationBasis": {"kind": "stated", "code": {"registry": "quantity", "code": "cash"}}, "value": {"kind": "input", "binding": "buying_power"}, "inUnit": {"numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}, "prospectiveAct": null}}
     },
     {
+      "by": [{"doc_key": "pmus_portfolio_openapi", "from": "Get user's current account balances including buying power, asset values, and pending transactions", "through": "Get user's current account balances including buying power, asset values, and pending transactions"}],
       "scope": [0],
       "condition": {"kind": "always"},
       "key": {"registry": "polymarket-us withdrawable", "first": "balance_currency", "more": [], "at": null, "seq": null},

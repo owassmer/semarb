@@ -1,0 +1,2313 @@
+{
+ "captured_by": "india",
+ "method": "GET only",
+ "entries": [
+  {
+   "file": "kalshi/portfolio_balance.json",
+   "venue": "kalshi",
+   "method": "GET",
+   "path": "/trade-api/v2/portfolio/balance",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:47Z",
+   "bytes": 306,
+   "note": ""
+  },
+  {
+   "file": "kalshi/portfolio_fills_p1.json",
+   "venue": "kalshi",
+   "method": "GET",
+   "path": "/trade-api/v2/portfolio/fills",
+   "params": {
+    "limit": 200
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:48Z",
+   "bytes": 102578,
+   "note": ""
+  },
+  {
+   "file": "kalshi/portfolio_fills_p2.json",
+   "venue": "kalshi",
+   "method": "GET",
+   "path": "/trade-api/v2/portfolio/fills",
+   "params": {
+    "limit": 200,
+    "cursor": "EhIKEAcq1swfAYNvPttavZhHkC4aDAjeg8XYBhDop9y8AQ"
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:48Z",
+   "bytes": 4134,
+   "note": ""
+  },
+  {
+   "file": "kalshi/portfolio_orders_executed_p1.json",
+   "venue": "kalshi",
+   "method": "GET",
+   "path": "/trade-api/v2/portfolio/orders",
+   "params": {
+    "status": "executed",
+    "limit": 200
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:48Z",
+   "bytes": 126028,
+   "note": ""
+  },
+  {
+   "file": "kalshi/portfolio_orders_canceled_p1.json",
+   "venue": "kalshi",
+   "method": "GET",
+   "path": "/trade-api/v2/portfolio/orders",
+   "params": {
+    "status": "canceled",
+    "limit": 200
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:48Z",
+   "bytes": 149472,
+   "note": ""
+  },
+  {
+   "file": "kalshi/portfolio_orders_canceled_p2.json",
+   "venue": "kalshi",
+   "method": "GET",
+   "path": "/trade-api/v2/portfolio/orders",
+   "params": {
+    "status": "canceled",
+    "limit": 200,
+    "cursor": "EhIKEAGiPXJpcHVYpHhqj6wGwRUaDAjGjsfYBhCAnL_UAQ"
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:48Z",
+   "bytes": 149531,
+   "note": ""
+  },
+  {
+   "file": "kalshi/portfolio_orders_resting_p1.json",
+   "venue": "kalshi",
+   "method": "GET",
+   "path": "/trade-api/v2/portfolio/orders",
+   "params": {
+    "status": "resting",
+    "limit": 200
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:49Z",
+   "bytes": 25,
+   "note": ""
+  },
+  {
+   "file": "kalshi/order_01a23d7e-e0d8-7025-a35a-7ed277960096.json",
+   "venue": "kalshi",
+   "method": "GET",
+   "path": "/trade-api/v2/portfolio/orders/01a23d7e-e0d8-7025-a35a-7ed277960096",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:49Z",
+   "bytes": 758,
+   "note": "single order by id"
+  },
+  {
+   "file": "kalshi/order_01a23d7e-e0d8-7ef9-9b06-5cc9bd0767e3.json",
+   "venue": "kalshi",
+   "method": "GET",
+   "path": "/trade-api/v2/portfolio/orders/01a23d7e-e0d8-7ef9-9b06-5cc9bd0767e3",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:49Z",
+   "bytes": 759,
+   "note": "single order by id"
+  },
+  {
+   "file": "kalshi/order_01a23d78-f538-7bee-b103-0264d8feaf87.json",
+   "venue": "kalshi",
+   "method": "GET",
+   "path": "/trade-api/v2/portfolio/orders/01a23d78-f538-7bee-b103-0264d8feaf87",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:49Z",
+   "bytes": 760,
+   "note": "single order by id"
+  },
+  {
+   "file": "kalshi/portfolio_positions_unsettled_default.json",
+   "venue": "kalshi",
+   "method": "GET",
+   "path": "/trade-api/v2/portfolio/positions",
+   "params": {
+    "limit": 200
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:49Z",
+   "bytes": 56,
+   "note": ""
+  },
+  {
+   "file": "kalshi/portfolio_positions_settlement_all.json",
+   "venue": "kalshi",
+   "method": "GET",
+   "path": "/trade-api/v2/portfolio/positions",
+   "params": {
+    "limit": 200,
+    "settlement_status": "all"
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:49Z",
+   "bytes": 35516,
+   "note": ""
+  },
+  {
+   "file": "kalshi/portfolio_positions_settled.json",
+   "venue": "kalshi",
+   "method": "GET",
+   "path": "/trade-api/v2/portfolio/positions",
+   "params": {
+    "limit": 200,
+    "settlement_status": "settled"
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:50Z",
+   "bytes": 35516,
+   "note": ""
+  },
+  {
+   "file": "kalshi/portfolio_positions_count_filter_total_traded.json",
+   "venue": "kalshi",
+   "method": "GET",
+   "path": "/trade-api/v2/portfolio/positions",
+   "params": {
+    "limit": 200,
+    "count_filter": "total_traded"
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:50Z",
+   "bytes": 56,
+   "note": ""
+  },
+  {
+   "file": "kalshi/portfolio_settlements_p1.json",
+   "venue": "kalshi",
+   "method": "GET",
+   "path": "/trade-api/v2/portfolio/settlements",
+   "params": {
+    "limit": 200
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:50Z",
+   "bytes": 32942,
+   "note": ""
+  },
+  {
+   "file": "pmus/account_balances.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/account/balances",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:51Z",
+   "bytes": 439,
+   "note": ""
+  },
+  {
+   "file": "pmus/portfolio_positions.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/positions",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:53Z",
+   "bytes": 67,
+   "note": ""
+  },
+  {
+   "file": "pmus/orders_open.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/orders/open",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:54Z",
+   "bytes": 13,
+   "note": ""
+  },
+  {
+   "file": "pmus/incentives_earnings.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/incentives/earnings",
+   "params": {
+    "pageSize": 100
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:00:56Z",
+   "bytes": 14,
+   "note": ""
+  },
+  {
+   "file": "pmus/portfolio_activities_p1.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:01:01Z",
+   "bytes": 148992,
+   "note": ""
+  },
+  {
+   "file": "pmus/portfolio_activities_p2.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "cursor": "eyJUcmFkZUN1cnNvciI6IiIsIlRyYWRlQ3Vyc29yT2Zmc2V0IjoxMywiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yIjoiIiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yT2Zmc2V0Ijo2LCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvciI6IiIsIkFjY291bnRCYWxhbmNlQ2hhbmdlQ3Vyc29yT2Zmc2V0IjoxfQ=="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:01:02Z",
+   "bytes": 204124,
+   "note": ""
+  },
+  {
+   "file": "pmus/portfolio_activities_p3.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "cursor": "eyJUcmFkZUN1cnNvciI6IjZiMTFjOWMzYmEwYmE3ZDNlYjM0NWJhZSIsIlRyYWRlQ3Vyc29yT2Zmc2V0IjoxMSwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yIjoiIiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yT2Zmc2V0Ijo3LCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvciI6IiIsIkFjY291bnRCYWxhbmNlQ2hhbmdlQ3Vyc29yT2Zmc2V0IjoxfQ=="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:01:04Z",
+   "bytes": 166026,
+   "note": ""
+  },
+  {
+   "file": "pmus/portfolio_activities_p4.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "cursor": "eyJUcmFkZUN1cnNvciI6IjZiMTFjNzEzYmEwYmE3ZDNlYjMwMDI2NyIsIlRyYWRlQ3Vyc29yT2Zmc2V0IjoyLCJQb3NpdGlvblJlc29sdXRpb25DdXJzb3IiOiIiLCJQb3NpdGlvblJlc29sdXRpb25DdXJzb3JPZmZzZXQiOjE0LCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvciI6IiIsIkFjY291bnRCYWxhbmNlQ2hhbmdlQ3Vyc29yT2Zmc2V0IjoyfQ=="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:01:05Z",
+   "bytes": 156261,
+   "note": ""
+  },
+  {
+   "file": "pmus/order_E44C1GJG15P5.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E44C1GJG15P5",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:01:07Z",
+   "bytes": 1169,
+   "note": "single order by id"
+  },
+  {
+   "file": "pmus/order_E3V47MDG15S4.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3V47MDG15S4",
+   "params": {},
+   "http_status": 404,
+   "fetched_at_utc": "2026-12-05T07:01:08Z",
+   "bytes": 51,
+   "note": "single order by id"
+  },
+  {
+   "file": "pmus/order_E44C1D6015P8.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E44C1D6015P8",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:01:10Z",
+   "bytes": 1169,
+   "note": "single order by id"
+  },
+  {
+   "file": "pmus/order_E3V23NF0165C.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3V23NF0165C",
+   "params": {},
+   "http_status": 404,
+   "fetched_at_utc": "2026-12-05T07:01:11Z",
+   "bytes": 51,
+   "note": "single order by id"
+  },
+  {
+   "file": "pmus/order_E44C0XSG15PA.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E44C0XSG15PA",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:01:13Z",
+   "bytes": 1166,
+   "note": "single order by id"
+  },
+  {
+   "file": "pmus/order_E3KE4R9095X4.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3KE4R9095X4",
+   "params": {},
+   "http_status": 404,
+   "fetched_at_utc": "2026-12-05T07:01:14Z",
+   "bytes": 51,
+   "note": "single order by id"
+  },
+  {
+   "file": "pmus/order_E44C11VG15PA.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E44C11VG15PA",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:01:16Z",
+   "bytes": 1168,
+   "note": "single order by id"
+  },
+  {
+   "file": "pmus/order_E3W1W7GG35PP.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3W1W7GG35PP",
+   "params": {},
+   "http_status": 404,
+   "fetched_at_utc": "2026-12-05T07:01:17Z",
+   "bytes": 51,
+   "note": "single order by id"
+  },
+  {
+   "file": "pmus/activities_full_p001.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "limit": 100
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:39Z",
+   "bytes": 880187,
+   "note": "full history, limit=100, newest first"
+  },
+  {
+   "file": "pmus/activities_full_p002.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "limit": 100,
+    "cursor": "eyJUcmFkZUN1cnNvciI6IiIsIlRyYWRlQ3Vyc29yT2Zmc2V0Ijo3MiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yIjoiIiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yT2Zmc2V0IjoyNiwiQWNjb3VudEJhbGFuY2VDaGFuZ2VDdXJzb3IiOiIiLCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvck9mZnNldCI6Mn0="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:40Z",
+   "bytes": 1012374,
+   "note": "full history, limit=100, newest first"
+  },
+  {
+   "file": "pmus/activities_full_p003.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "limit": 100,
+    "cursor": "eyJUcmFkZUN1cnNvciI6IjZiMTFiOTJjYmEwYmE3ZDNlYjEyOTA0NiIsIlRyYWRlQ3Vyc29yT2Zmc2V0Ijo2NCwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yIjoiIiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yT2Zmc2V0IjozMiwiQWNjb3VudEJhbGFuY2VDaGFuZ2VDdXJzb3IiOiIiLCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvck9mZnNldCI6M30="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:41Z",
+   "bytes": 986966,
+   "note": "full history, limit=100, newest first"
+  },
+  {
+   "file": "pmus/activities_full_p004.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "limit": 100,
+    "cursor": "eyJUcmFkZUN1cnNvciI6IjZiMTFiNTVlYmEwYmE3ZDNlYjA5MDE5NyIsIlRyYWRlQ3Vyc29yT2Zmc2V0Ijo1MiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yIjoiIiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yT2Zmc2V0Ijo0MywiQWNjb3VudEJhbGFuY2VDaGFuZ2VDdXJzb3IiOiIiLCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvck9mZnNldCI6M30="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:42Z",
+   "bytes": 981141,
+   "note": "full history, limit=100, newest first"
+  },
+  {
+   "file": "pmus/activities_full_p005.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "limit": 100,
+    "cursor": "eyJUcmFkZUN1cnNvciI6IjZiMTFhOWFmYmEwYmE3ZDNlYmVmODQwYyIsIlRyYWRlQ3Vyc29yT2Zmc2V0IjozNywiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yIjoiIiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yT2Zmc2V0Ijo1NywiQWNjb3VudEJhbGFuY2VDaGFuZ2VDdXJzb3IiOiIiLCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvck9mZnNldCI6M30="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:43Z",
+   "bytes": 1000893,
+   "note": "full history, limit=100, newest first"
+  },
+  {
+   "file": "pmus/activities_full_p006.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "limit": 100,
+    "cursor": "eyJUcmFkZUN1cnNvciI6IjZiMTFhNDZkYmEwYmE3ZDNlYmU0NjBhMyIsIlRyYWRlQ3Vyc29yT2Zmc2V0IjoyOCwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yIjoiIiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yT2Zmc2V0Ijo2NSwiQWNjb3VudEJhbGFuY2VDaGFuZ2VDdXJzb3IiOiIiLCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvck9mZnNldCI6M30="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:44Z",
+   "bytes": 978082,
+   "note": "full history, limit=100, newest first"
+  },
+  {
+   "file": "pmus/activities_full_p007.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "limit": 100,
+    "cursor": "eyJUcmFkZUN1cnNvciI6IjZiMTE3NjdmNWM4NDQxODZkN2EzYjhjMiIsIlRyYWRlQ3Vyc29yT2Zmc2V0IjoxNSwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yIjoiIiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yT2Zmc2V0Ijo3NywiQWNjb3VudEJhbGFuY2VDaGFuZ2VDdXJzb3IiOiIiLCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvck9mZnNldCI6M30="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:45Z",
+   "bytes": 968854,
+   "note": "full history, limit=100, newest first"
+  },
+  {
+   "file": "pmus/activities_full_p008.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "limit": 100,
+    "cursor": "eyJUcmFkZUN1cnNvciI6IjZiMTE3NjdmNWM4NDQxODZkN2EzYjhjMiIsIlRyYWRlQ3Vyc29yT2Zmc2V0Ijo5OSwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yIjoiIiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yT2Zmc2V0Ijo5MywiQWNjb3VudEJhbGFuY2VDaGFuZ2VDdXJzb3IiOiIiLCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvck9mZnNldCI6M30="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:46Z",
+   "bytes": 1021238,
+   "note": "full history, limit=100, newest first"
+  },
+  {
+   "file": "pmus/activities_full_p009.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "limit": 100,
+    "cursor": "eyJUcmFkZUN1cnNvciI6IjZiMTE3MDU5NWM4NDQxODZkNzk5ZTE2OSIsIlRyYWRlQ3Vyc29yT2Zmc2V0Ijo5NCwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yIjoiIiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yT2Zmc2V0Ijo5NywiQWNjb3VudEJhbGFuY2VDaGFuZ2VDdXJzb3IiOiIiLCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvck9mZnNldCI6M30="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:47Z",
+   "bytes": 1006027,
+   "note": "full history, limit=100, newest first"
+  },
+  {
+   "file": "pmus/activities_full_p010.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "limit": 100,
+    "cursor": "eyJUcmFkZUN1cnNvciI6IjZiMTE2YTJhNWM4NDQxODZkNzkxYTNmOSIsIlRyYWRlQ3Vyc29yT2Zmc2V0Ijo4NiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yIjoiNmIxMTZhMzM3MGRhOWM4YWZmMDAwMTIyIiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yT2Zmc2V0IjozLCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvciI6IiIsIkFjY291bnRCYWxhbmNlQ2hhbmdlQ3Vyc29yT2Zmc2V0IjozfQ=="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:48Z",
+   "bytes": 931661,
+   "note": "full history, limit=100, newest first"
+  },
+  {
+   "file": "pmus/activities_full_p011.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "limit": 100,
+    "cursor": "eyJUcmFkZUN1cnNvciI6IjZiMTE2Nzk1NWM4NDQxODZkNzhkZTUyNCIsIlRyYWRlQ3Vyc29yT2Zmc2V0Ijo2MiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yIjoiNmIxMTZhMzM3MGRhOWM4YWZmMDAwMTIyIiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yT2Zmc2V0IjoyNiwiQWNjb3VudEJhbGFuY2VDaGFuZ2VDdXJzb3IiOiIiLCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvck9mZnNldCI6M30="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:49Z",
+   "bytes": 1046544,
+   "note": "full history, limit=100, newest first"
+  },
+  {
+   "file": "pmus/activities_full_p012.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "limit": 100,
+    "cursor": "eyJUcmFkZUN1cnNvciI6IjZiMTE2NTRhNWM4NDQxODZkNzhhODc4OCIsIlRyYWRlQ3Vyc29yT2Zmc2V0Ijo2MCwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yIjoiNmIxMTZhMzM3MGRhOWM4YWZmMDAwMTIyIiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yT2Zmc2V0IjoyNywiQWNjb3VudEJhbGFuY2VDaGFuZ2VDdXJzb3IiOiIiLCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvck9mZnNldCI6M30="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:50Z",
+   "bytes": 1009741,
+   "note": "full history, limit=100, newest first"
+  },
+  {
+   "file": "pmus/activities_full_p013.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "limit": 100,
+    "cursor": "eyJUcmFkZUN1cnNvciI6IjZiMTE2NDdlNWM4NDQxODZkNzg5NjU0YiIsIlRyYWRlQ3Vyc29yT2Zmc2V0Ijo1MiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yIjoiNmIxMTZhMzM3MGRhOWM4YWZmMDAwMTIyIiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yT2Zmc2V0IjozNCwiQWNjb3VudEJhbGFuY2VDaGFuZ2VDdXJzb3IiOiIiLCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvck9mZnNldCI6M30="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:51Z",
+   "bytes": 969891,
+   "note": "full history, limit=100, newest first"
+  },
+  {
+   "file": "pmus/activities_full_p014.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "limit": 100,
+    "cursor": "eyJUcmFkZUN1cnNvciI6IjZiMTE1YzZmNWM4NDQxODZkNzdlNTYzZCIsIlRyYWRlQ3Vyc29yT2Zmc2V0IjozNiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yIjoiNmIxMTZhMzM3MGRhOWM4YWZmMDAwMTIyIiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yT2Zmc2V0Ijo0OSwiQWNjb3VudEJhbGFuY2VDaGFuZ2VDdXJzb3IiOiIiLCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvck9mZnNldCI6M30="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:52Z",
+   "bytes": 1050201,
+   "note": "full history, limit=100, newest first"
+  },
+  {
+   "file": "pmus/activities_full_p015.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/activities",
+   "params": {
+    "limit": 100,
+    "cursor": "eyJUcmFkZUN1cnNvciI6IjZiMTE0YTkwNWM4NDQxODZkNzc5MTQ3MCIsIlRyYWRlQ3Vyc29yT2Zmc2V0IjozNSwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yIjoiNmIxMTZhMzM3MGRhOWM4YWZmMDAwMTIyIiwiUG9zaXRpb25SZXNvbHV0aW9uQ3Vyc29yT2Zmc2V0Ijo0OSwiQWNjb3VudEJhbGFuY2VDaGFuZ2VDdXJzb3IiOiIiLCJBY2NvdW50QmFsYW5jZUNoYW5nZUN1cnNvck9mZnNldCI6M30="
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:53Z",
+   "bytes": 140185,
+   "note": "full history, limit=100, newest first"
+  },
+  {
+   "file": "pmus/order_E3H0958015P6.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3H0958015P6",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:53Z",
+   "bytes": 1380,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3H095P015P5.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3H095P015P5",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:54Z",
+   "bytes": 1378,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3H0EYVG15P4.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3H0EYVG15P4",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:55Z",
+   "bytes": 1384,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3H2SE4015P8.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3H2SE4015P8",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:55Z",
+   "bytes": 1385,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3JQ4Z7015P2.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3JQ4Z7015P2",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:56Z",
+   "bytes": 1396,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3JTPPW015P6.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3JTPPW015P6",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:57Z",
+   "bytes": 1396,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3JX54AG55P1.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3JX54AG55P1",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:57Z",
+   "bytes": 1396,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3JZ228G15PB.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3JZ228G15PB",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:58Z",
+   "bytes": 1376,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3K0RK1015P9.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3K0RK1015P9",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:59Z",
+   "bytes": 1411,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3K2E8XG55PB.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3K2E8XG55PB",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:36:59Z",
+   "bytes": 1409,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3K5337G15P6.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3K5337G15P6",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:00Z",
+   "bytes": 1404,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3K7BVE055PB.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3K7BVE055PB",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:01Z",
+   "bytes": 1403,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3KADQ0G15P4.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3KADQ0G15P4",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:01Z",
+   "bytes": 1382,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3KD4MC015P4.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3KD4MC015P4",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:02Z",
+   "bytes": 1403,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3KEACHG15P5.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3KEACHG15P5",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:03Z",
+   "bytes": 1402,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3KG2TH015P2.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3KG2TH015P2",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:03Z",
+   "bytes": 1400,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3KJ7YDG15P1.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3KJ7YDG15P1",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:04Z",
+   "bytes": 1404,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3KM0NM015P2.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3KM0NM015P2",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:05Z",
+   "bytes": 1390,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3KPCWGG15PA.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3KPCWGG15PA",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:05Z",
+   "bytes": 1404,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3KSHM4G15PA.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3KSHM4G15PA",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:06Z",
+   "bytes": 1385,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3KW1W2G15P1.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3KW1W2G15P1",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:07Z",
+   "bytes": 1385,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3KYPAPG15PA.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3KYPAPG15PA",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:07Z",
+   "bytes": 1393,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3M15A4G55P9.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3M15A4G55P9",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:08Z",
+   "bytes": 1404,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3M8NPDG15PB.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3M8NPDG15PB",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:09Z",
+   "bytes": 1405,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3MBX0Z055PB.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3MBX0Z055PB",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:09Z",
+   "bytes": 1406,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3MF0BDG15P9.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3MF0BDG15P9",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:10Z",
+   "bytes": 1410,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3Q2EPF015P1.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3Q2EPF015P1",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:11Z",
+   "bytes": 1383,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3Q611MG15P7.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3Q611MG15P7",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:11Z",
+   "bytes": 1401,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3Q9508G15P1.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3Q9508G15P1",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:12Z",
+   "bytes": 1377,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3QCV48G15P9.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3QCV48G15P9",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:13Z",
+   "bytes": 1387,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3QG0TCG15P8.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3QG0TCG15P8",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:13Z",
+   "bytes": 1397,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3QTB1R015P2.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3QTB1R015P2",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:14Z",
+   "bytes": 1409,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3QZS95015P8.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3QZS95015P8",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:15Z",
+   "bytes": 1385,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3R16MVG15PB.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3R16MVG15PB",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:15Z",
+   "bytes": 1401,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3R2JGR055PB.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3R2JGR055PB",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:16Z",
+   "bytes": 1401,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3R3R1N015P7.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3R3R1N015P7",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:17Z",
+   "bytes": 1400,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3R4VN0G15P8.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3R4VN0G15P8",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:17Z",
+   "bytes": 1406,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3R61FMG15PA.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3R61FMG15PA",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:18Z",
+   "bytes": 1401,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3R7AM91D5P4.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3R7AM91D5P4",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:18Z",
+   "bytes": 1406,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3R8MPKG15P2.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3R8MPKG15P2",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:19Z",
+   "bytes": 1401,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3R9YJTG35P8.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3R9YJTG35P8",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:20Z",
+   "bytes": 1390,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3RBQB0G55P7.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3RBQB0G55P7",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:21Z",
+   "bytes": 1404,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3RHERWG15P2.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3RHERWG15P2",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:21Z",
+   "bytes": 1389,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3S8WC8G15P6.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3S8WC8G15P6",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:22Z",
+   "bytes": 1385,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3SAPEJG35P2.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3SAPEJG35P2",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:23Z",
+   "bytes": 1387,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3SAPHW015P4.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3SAPHW015P4",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:23Z",
+   "bytes": 1388,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3SAPY1G15P6.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3SAPY1G15P6",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:24Z",
+   "bytes": 1388,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E3SAR0PG15P6.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3SAR0PG15P6",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:25Z",
+   "bytes": 1388,
+   "note": "single order by id (journal sample)"
+  },
+  {
+   "file": "pmus/order_E44BZ6YG15P5.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E44BZ6YG15P5",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:25Z",
+   "bytes": 1416,
+   "note": "single order by id (dec4 probe log)"
+  },
+  {
+   "file": "pmus/order_v2_E3H0958015P6.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v2/order/E3H0958015P6",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:26Z",
+   "bytes": 523,
+   "note": "v2 read of a ORDER_STATE_EXPIRED order"
+  },
+  {
+   "file": "pmus/order_v2_E3H0EYVG15P4.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v2/order/E3H0EYVG15P4",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:27Z",
+   "bytes": 522,
+   "note": "v2 read of a ORDER_STATE_FILLED order"
+  },
+  {
+   "file": "pmus/order_v2_E3JQ4Z7015P2.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v2/order/E3JQ4Z7015P2",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:27Z",
+   "bytes": 522,
+   "note": "v2 read of a ORDER_STATE_CANCELED order"
+  },
+  {
+   "file": "pmus/order_v2_E44BZ6YG15P5.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v2/order/E44BZ6YG15P5",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:28Z",
+   "bytes": 483,
+   "note": "v2 read of a ORDER_STATE_REJECTED order"
+  },
+  {
+   "file": "pmus/order_v2_E44C1GJG15P5.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v2/order/E44C1GJG15P5",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:29Z",
+   "bytes": 515,
+   "note": "v2 read of a filled order already captured in v1 shape"
+  },
+  {
+   "file": "pmus/order_v2_E44C0XSG15PA.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v2/order/E44C0XSG15PA",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:29Z",
+   "bytes": 515,
+   "note": "v2 read of a filled order already captured in v1 shape"
+  },
+  {
+   "file": "pmus/orders_open_v2.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v2/orders/open",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:30Z",
+   "bytes": 13,
+   "note": ""
+  },
+  {
+   "file": "pmus/rfqs_user_id.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/rfqs/user-id",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:31Z",
+   "bytes": 59,
+   "note": ""
+  },
+  {
+   "file": "pmus/rfqs_quotes_self.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/rfqs/quotes",
+   "params": {
+    "userFilter": "USER_FILTER_SELF"
+   },
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:33Z",
+   "bytes": 25,
+   "note": ""
+  },
+  {
+   "file": "pmus/account_balances_2.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/account/balances",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:34Z",
+   "bytes": 439,
+   "note": ""
+  },
+  {
+   "file": "pmus/portfolio_positions_2.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/portfolio/positions",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:37:34Z",
+   "bytes": 67,
+   "note": ""
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1100z-53000.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1100z-53000",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:48Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1300z-50900.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1300z-50900",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:49Z",
+   "bytes": 3448,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1300z-51200.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1300z-51200",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:49Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1300z-51800.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1300z-51800",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:50Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1300z-52300.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1300z-52300",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:50Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1300z-52400.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1300z-52400",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:50Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1400z-51600.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1400z-51600",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:51Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1400z-51700.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1400z-51700",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:52Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1400z-51900.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1400z-51900",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:52Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1400z-52000.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1400z-52000",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:53Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1400z-52100.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1400z-52100",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:53Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1400z-52400.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1400z-52400",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:54Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1800z-53900.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1800z-53900",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:54Z",
+   "bytes": 3446,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1900z-51800.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1900z-51800",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:55Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1900z-51900.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1900z-51900",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:55Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-updown-15m-2026-12-03-1330z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-updown-15m-2026-12-03-1330z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:56Z",
+   "bytes": 3410,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-updown-15m-2026-12-03-1345z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-updown-15m-2026-12-03-1345z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:56Z",
+   "bytes": 3410,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-updown-15m-2026-12-03-1730z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-updown-15m-2026-12-03-1730z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:57Z",
+   "bytes": 3414,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-updown-15m-2026-12-03-1745z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-updown-15m-2026-12-03-1745z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:57Z",
+   "bytes": 3412,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-updown-15m-2026-12-03-1815z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-updown-15m-2026-12-03-1815z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:58Z",
+   "bytes": 3410,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-updown-15m-2026-12-03-1945z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-updown-15m-2026-12-03-1945z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:58Z",
+   "bytes": 3410,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-updown-5m-2026-12-03-1255z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-updown-5m-2026-12-03-1255z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:59Z",
+   "bytes": 3402,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-updown-5m-2026-12-03-1710z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-updown-5m-2026-12-03-1710z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:43:59Z",
+   "bytes": 3406,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-updown-5m-2026-12-03-1725z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-updown-5m-2026-12-03-1725z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:00Z",
+   "bytes": 3406,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-updown-5m-2026-12-03-1730z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-updown-5m-2026-12-03-1730z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:00Z",
+   "bytes": 3406,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-updown-5m-2026-12-03-1800z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-updown-5m-2026-12-03-1800z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:01Z",
+   "bytes": 3402,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-updown-5m-2026-12-03-1820z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-updown-5m-2026-12-03-1820z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:02Z",
+   "bytes": 3402,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-above-hr-2026-12-03-1300z-1525.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-above-hr-2026-12-03-1300z-1525",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:02Z",
+   "bytes": 3487,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-above-hr-2026-12-03-1400z-1505.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-above-hr-2026-12-03-1400z-1505",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:03Z",
+   "bytes": 3487,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-above-hr-2026-12-03-1400z-1520.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-above-hr-2026-12-03-1400z-1520",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:03Z",
+   "bytes": 3487,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-above-hr-2026-12-03-1400z-1525.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-above-hr-2026-12-03-1400z-1525",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:04Z",
+   "bytes": 3487,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-above-hr-2026-12-03-1400z-1535.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-above-hr-2026-12-03-1400z-1535",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:04Z",
+   "bytes": 3487,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-above-hr-2026-12-03-1400z-1550.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-above-hr-2026-12-03-1400z-1550",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:05Z",
+   "bytes": 3487,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-above-hr-2026-12-03-1800z-1595.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-above-hr-2026-12-03-1800z-1595",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:05Z",
+   "bytes": 3487,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-above-hr-2026-12-03-1900z-1580.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-above-hr-2026-12-03-1900z-1580",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:06Z",
+   "bytes": 3487,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-updown-15m-2026-12-03-1045z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-updown-15m-2026-12-03-1045z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:06Z",
+   "bytes": 3456,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-updown-15m-2026-12-03-1315z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-updown-15m-2026-12-03-1315z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:07Z",
+   "bytes": 3456,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-updown-15m-2026-12-03-1330z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-updown-15m-2026-12-03-1330z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:07Z",
+   "bytes": 3456,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-updown-15m-2026-12-03-1415z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-updown-15m-2026-12-03-1415z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:08Z",
+   "bytes": 3456,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-updown-15m-2026-12-03-1730z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-updown-15m-2026-12-03-1730z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:08Z",
+   "bytes": 3460,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-updown-1h-2026-12-03-1300z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-updown-1h-2026-12-03-1300z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:09Z",
+   "bytes": 3465,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-updown-1h-2026-12-03-1700z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-updown-1h-2026-12-03-1700z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:09Z",
+   "bytes": 3467,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-updown-5m-2026-12-03-1225z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-updown-5m-2026-12-03-1225z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:10Z",
+   "bytes": 3448,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-updown-5m-2026-12-03-1230z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-updown-5m-2026-12-03-1230z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:10Z",
+   "bytes": 3448,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-updown-5m-2026-12-03-1250z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-updown-5m-2026-12-03-1250z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:11Z",
+   "bytes": 3448,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-updown-5m-2026-12-03-1255z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-updown-5m-2026-12-03-1255z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:11Z",
+   "bytes": 3448,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-updown-5m-2026-12-03-1335z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-updown-5m-2026-12-03-1335z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:12Z",
+   "bytes": 3448,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-updown-5m-2026-12-03-1345z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-updown-5m-2026-12-03-1345z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:13Z",
+   "bytes": 3448,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-updown-5m-2026-12-03-1350z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-updown-5m-2026-12-03-1350z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:13Z",
+   "bytes": 3448,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-updown-5m-2026-12-03-1855z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-updown-5m-2026-12-03-1855z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:14Z",
+   "bytes": 3448,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcsol-sol-above-hr-2026-12-03-1900z-67.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcsol-sol-above-hr-2026-12-03-1900z-67",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:14Z",
+   "bytes": 3461,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcsol-sol-updown-15m-2026-12-03-1215z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcsol-sol-updown-15m-2026-12-03-1215z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:15Z",
+   "bytes": 3455,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcsol-sol-updown-15m-2026-12-03-1315z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcsol-sol-updown-15m-2026-12-03-1315z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:15Z",
+   "bytes": 3455,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcsol-sol-updown-15m-2026-12-03-1345z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcsol-sol-updown-15m-2026-12-03-1345z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:16Z",
+   "bytes": 3455,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcsol-sol-updown-15m-2026-12-03-1730z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcsol-sol-updown-15m-2026-12-03-1730z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:16Z",
+   "bytes": 3459,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcsol-sol-updown-15m-2026-12-03-1745z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcsol-sol-updown-15m-2026-12-03-1745z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:17Z",
+   "bytes": 3457,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcsol-sol-updown-15m-2026-12-03-1815z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcsol-sol-updown-15m-2026-12-03-1815z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:17Z",
+   "bytes": 3455,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcsol-sol-updown-5m-2026-12-03-1245z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcsol-sol-updown-5m-2026-12-03-1245z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:18Z",
+   "bytes": 3447,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcsol-sol-updown-5m-2026-12-03-1325z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcsol-sol-updown-5m-2026-12-03-1325z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:18Z",
+   "bytes": 3447,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcsol-sol-updown-5m-2026-12-03-1815z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcsol-sol-updown-5m-2026-12-03-1815z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:19Z",
+   "bytes": 3447,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcsol-sol-updown-5m-2026-12-03-1955z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcsol-sol-updown-5m-2026-12-03-1955z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:19Z",
+   "bytes": 3447,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcxrp-xrp-above-hr-2026-12-03-1800z-0p86.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcxrp-xrp-above-hr-2026-12-03-1800z-0p86",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:20Z",
+   "bytes": 3489,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcxrp-xrp-updown-15m-2026-12-03-1215z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcxrp-xrp-updown-15m-2026-12-03-1215z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:20Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcxrp-xrp-updown-15m-2026-12-03-1730z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcxrp-xrp-updown-15m-2026-12-03-1730z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:21Z",
+   "bytes": 3453,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcxrp-xrp-updown-15m-2026-12-03-1830z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcxrp-xrp-updown-15m-2026-12-03-1830z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:21Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcxrp-xrp-updown-5m-2026-12-03-1350z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcxrp-xrp-updown-5m-2026-12-03-1350z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:22Z",
+   "bytes": 3441,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcxrp-xrp-updown-5m-2026-12-03-1815z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcxrp-xrp-updown-5m-2026-12-03-1815z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:23Z",
+   "bytes": 3441,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcxrp-xrp-updown-5m-2026-12-03-1820z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcxrp-xrp-updown-5m-2026-12-03-1820z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:23Z",
+   "bytes": 3441,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_ewc-pres-fra-2027-04-11-davlis.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/ewc-pres-fra-2027-04-11-davlis",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:24Z",
+   "bytes": 2288,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_ewc-pres-fra-2027-04-11-marlep.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/ewc-pres-fra-2027-04-11-marlep",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:24Z",
+   "bytes": 2288,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_pnwpc-elonmusk-2026-12-31-gt700b.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/pnwpc-elonmusk-2026-12-31-gt700b",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:25Z",
+   "bytes": 2271,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_pnwpc-elonmusk-2026-12-31-gt800b.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/pnwpc-elonmusk-2026-12-31-gt800b",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:25Z",
+   "bytes": 2271,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_tsc-epl-cfc-liv-2026-12-05-1pt5.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/tsc-epl-cfc-liv-2026-12-05-1pt5",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:26Z",
+   "bytes": 2258,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_tsc-epl-cfc-liv-2026-12-05-2pt5.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/tsc-epl-cfc-liv-2026-12-05-2pt5",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:26Z",
+   "bytes": 2258,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1100z-52700.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1100z-52700",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:27Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1400z-51300.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1400z-51300",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:27Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-above-hr-2026-12-03-1800z-53100.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-above-hr-2026-12-03-1800z-53100",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:28Z",
+   "bytes": 3446,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-updown-15m-2026-12-03-1230z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-updown-15m-2026-12-03-1230z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:28Z",
+   "bytes": 3410,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpc-btc-updown-1h-2026-12-03-1800z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpc-btc-updown-1h-2026-12-03-1800z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:29Z",
+   "bytes": 3419,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-above-hr-2026-12-03-1300z-1495.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-above-hr-2026-12-03-1300z-1495",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:29Z",
+   "bytes": 3487,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-above-hr-2026-12-03-1800z-1625.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-above-hr-2026-12-03-1800z-1625",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:30Z",
+   "bytes": 3487,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpceth-eth-updown-15m-2026-12-03-1830z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpceth-eth-updown-15m-2026-12-03-1830z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:30Z",
+   "bytes": 3456,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcsol-sol-above-hr-2026-12-03-1300z-63.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcsol-sol-above-hr-2026-12-03-1300z-63",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:31Z",
+   "bytes": 3459,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcsol-sol-updown-15m-2026-12-03-1330z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcsol-sol-updown-15m-2026-12-03-1330z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:31Z",
+   "bytes": 3455,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcsol-sol-updown-5m-2026-12-03-1315z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcsol-sol-updown-5m-2026-12-03-1315z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:32Z",
+   "bytes": 3447,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/market_cpcxrp-xrp-updown-15m-2026-12-03-1245z.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/market/slug/cpcxrp-xrp-updown-15m-2026-12-03-1245z",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:44:32Z",
+   "bytes": 3449,
+   "note": "market object, for its settlement value"
+  },
+  {
+   "file": "pmus/order_E3HAGXY015P9.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3HAGXY015P9",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:46:20Z",
+   "bytes": 1390,
+   "note": "order that filled in part and was then canceled"
+  },
+  {
+   "file": "pmus/order_v2_E3HAGXY015P9.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v2/order/E3HAGXY015P9",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:46:20Z",
+   "bytes": 524,
+   "note": "order that filled in part and was then canceled"
+  },
+  {
+   "file": "pmus/order_E3HDRDJ015P6.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3HDRDJ015P6",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:46:21Z",
+   "bytes": 1397,
+   "note": "order that filled in part and was then canceled"
+  },
+  {
+   "file": "pmus/order_v2_E3HDRDJ015P6.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v2/order/E3HDRDJ015P6",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:46:21Z",
+   "bytes": 521,
+   "note": "order that filled in part and was then canceled"
+  },
+  {
+   "file": "pmus/order_E3JK9G7G15P9.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3JK9G7G15P9",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:46:22Z",
+   "bytes": 1404,
+   "note": "order that filled in part and was then canceled"
+  },
+  {
+   "file": "pmus/order_v2_E3JK9G7G15P9.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v2/order/E3JK9G7G15P9",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:46:22Z",
+   "bytes": 526,
+   "note": "order that filled in part and was then canceled"
+  },
+  {
+   "file": "pmus/order_E3S8STG015P7.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3S8STG015P7",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:46:23Z",
+   "bytes": 1384,
+   "note": "order that filled in part and was then canceled"
+  },
+  {
+   "file": "pmus/order_v2_E3S8STG015P7.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v2/order/E3S8STG015P7",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:46:24Z",
+   "bytes": 522,
+   "note": "order that filled in part and was then canceled"
+  },
+  {
+   "file": "pmus/order_E3S8VVR015P8.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v1/order/E3S8VVR015P8",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:46:24Z",
+   "bytes": 1401,
+   "note": "order that filled in part and was then canceled"
+  },
+  {
+   "file": "pmus/order_v2_E3S8VVR015P8.json",
+   "venue": "pmus",
+   "method": "GET",
+   "path": "/v2/order/E3S8VVR015P8",
+   "params": {},
+   "http_status": 200,
+   "fetched_at_utc": "2026-12-05T07:46:25Z",
+   "bytes": 525,
+   "note": "order that filled in part and was then canceled"
+  }
+ ]
+}

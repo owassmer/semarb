@@ -40,15 +40,15 @@
         "op": "add_property",
         "path": ["body", "activities", "*", "trade"],
         "key": "aggressorExecution",
-        "schema": {"type": "object", "properties": {"commissionNotionalCollected": {"type": "object", "properties": {"value": {"type": "string"}, "currency": {"type": "string"}}}}},
-        "evidence": "polymarket-us/account/activities_20261205: observed, not documented, on all 1,258 trades: the aggressor's execution and the commission collected on it"
+        "schema": {"type": "object", "properties": {"id": {"type": "string"}, "commissionNotionalCollected": {"type": "object", "properties": {"value": {"type": "string"}, "currency": {"type": "string"}}}}},
+        "evidence": "polymarket-us/account/activities_20261205: observed, not documented, on all 1,258 trades: the aggressor's execution, its own id (distinct from the trade's, which both sides share), and the commission collected on it"
       },
       {
         "op": "add_property",
         "path": ["body", "activities", "*", "trade"],
         "key": "passiveExecution",
-        "schema": {"type": "object", "properties": {"commissionNotionalCollected": {"type": "object", "properties": {"value": {"type": "string"}, "currency": {"type": "string"}}}}},
-        "evidence": "polymarket-us/account/activities_20261205: observed, not documented, on all 1,258 trades: the passive side's execution and the commission collected on it"
+        "schema": {"type": "object", "properties": {"id": {"type": "string"}, "commissionNotionalCollected": {"type": "object", "properties": {"value": {"type": "string"}, "currency": {"type": "string"}}}}},
+        "evidence": "polymarket-us/account/activities_20261205: observed, not documented, on all 1,258 trades: the passive side's execution, its own id (distinct from the trade's, which both sides share), and the commission collected on it"
       },
       {
         "op": "add_property",
@@ -64,9 +64,17 @@
         "schema": {"type": "array", "items": {"type": "object", "properties": {"advancedAmount": {"type": "object", "nullable": true, "properties": {"value": {"type": "string"}, "currency": {"type": "string"}}}}}},
         "evidence": "polymarket-us/account/activities_20261205: observed, not documented, on all 6 balance changes: their transactions, each with the amount PMUS credited before the funds arrived (advancedAmount), null where it advanced nothing (3 of 6)"
       }
+    ],
+    "pmus_orders_openapi.OrdersService_GetOrder.200": [
+      {
+        "op": "make_nullable",
+        "path": ["body", "order", "goodTillTime"],
+        "evidence": "polymarket-us/orders/order_reads_20261205: null on all 58 read-backs, 14 of orders whose time in force is IMMEDIATE_OR_CANCEL and 44 GOOD_TILL_CANCEL, where the schema states a date-time string"
+      }
     ]
   },
   "evidence": {
+    "polymarket-us/orders/order_reads_20261205": "GET https://api.polymarket.us/v1/order/{orderId}, 62 read-backs captured read-only by india at 2026-12-05 07:00 UTC, in rows/evidence/captures/20261205T0700Z (58 of status 200, 4 of 404). PMUS's orders schema (pmus_orders_openapi) states goodTillTime as a date-time string, not nullable; every one of the 58 has it null, and none of their orders has a good-till time: 14 are IMMEDIATE_OR_CANCEL and 44 GOOD_TILL_CANCEL. The 11 v2 read-backs of the same capture leave goodTillTime out.",
     "polymarket-us/account/rest_account_balances": "GET https://api.polymarket.us/v1/account/balances, a live read-only capture of 2026-12-07T17:10:00Z. PMUS's portfolio schema (pmus_portfolio_openapi, sha256 b4589054..., archived 2026-12-07T16:58:39Z and served unchanged on 2026-12-08) states lastUpdated as a date-time string, not nullable. The reply's eight members the schema does not state (availableToWithdraw, bonusHold, bonusPositions, bonusReservation, depositReservation, displayedAvailableSoon, displayedBonus, displayedCash) are no departure: UserBalance states no additionalProperties, so under OpenAPI 3.0 it admits other members.",
     "polymarket-us/account/balances_20261205": "GET https://api.polymarket.us/v1/account/balances in PMUS's account capture of 5 December 2026 (rows/evidence/captures/20261205T073848Z/pmus/account_balances.json). availableToWithdraw is observed, not documented; it is stated so its meaning can be read, beside the documented currentBalance and buyingPower.",
     "polymarket-us/account/activities_20261205": "GET https://api.polymarket.us/v1/portfolio/activities, the 71 pages of PMUS's account capture of 5 December 2026 (rows/evidence/captures/20261205T073848Z, 1,418 activities). PMUS's portfolio document (pmus_portfolio_openapi) does not state these members; its objects are open under OpenAPI 3.0, so they were admitted unread, and none is a departure. They are stated here, optional as observed, so their meaning can be read: read together they reproduce the account's own balance, 155.4499, to the hundredth of a cent (codec's PMUS keeper test)."

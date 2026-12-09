@@ -4616,6 +4616,7 @@
         "kalshi_rest_get_series",
         "kalshi_rest_get_balance",
         "kalshi_rest_get_orders",
+        "kalshi_rest_get_order",
         "kalshi_rest_get_fills",
         "kalshi_rest_get_positions",
         "kalshi_rest_get_settlements",

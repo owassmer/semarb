@@ -109,8 +109,9 @@ fn head_with(values: &[String]) -> String {
 
 /// An HTTP request, and the exchange its response completes, carry the key the request was signed
 /// with, as the marker in its head names it. The controls: a head whose only marker is a secret's
-/// names no key, nor does one whose markers name two keys, nor one whose value only begins like a
-/// marker.
+/// names no key, nor does one whose value only begins like a marker; and a head whose markers
+/// name two keys is no one key's, so the request and its exchange are refused, never read as
+/// ones that went under no key.
 #[test]
 fn an_exchange_carries_the_key_its_request_was_signed_with() {
     use transport::http1::*;
@@ -143,13 +144,26 @@ fn an_exchange_carries_the_key_its_request_was_signed_with() {
     );
     assert_eq!(carried(head_with(&[secret])), (None, None));
     assert_eq!(
-        carried(head_with(&[signed_marker(0xab), signed_marker(0xcd)])),
-        (None, None)
-    );
-    assert_eq!(
         carried(head_with(&[format!("{}x", signed_marker(0xab))])),
         (None, None)
     );
+    let mut stream = Stream::in_grammars(TRANSPORT, GRAMMAR_SEC_EDGAR, GRAMMAR_SEC_EDGAR).unwrap();
+    let two = head_with(&[signed_marker(0xab), signed_marker(0xcd)]);
+    part(stream.sent(1, REQUEST_PART, two.as_bytes()));
+    assert!(matches!(
+        whole(stream.sent(2, REQUEST_END, b"")),
+        Err(Refusal::BadFraming {
+            part: "credential_markers",
+            ..
+        })
+    ));
+    part(stream.received(
+        RESPONSE_HEAD_PART,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n",
+    ));
+    part(stream.received(RESPONSE_HEAD_END, b""));
+    part(stream.received(BODY_PART, b"{}"));
+    assert!(whole(stream.received(BODY_END, &BodyEnd::StatedLength(2).encode())).is_err());
 }
 
 /// A stream that authenticates at its opening carries the key of its upgrade request in every
@@ -171,6 +185,38 @@ fn a_stream_s_messages_carry_the_key_its_opening_was_signed_with() {
         );
         part(stream.sent(2, MESSAGE_PART, b"{\"cmd\":\"subscribe\"}"));
         assert_eq!(credential(stream.sent(3, MESSAGE_END, &[OPCODE_TEXT])), key);
+    }
+}
+
+/// A stream whose opening names no one key (an upgrade request that is no request head, or whose
+/// markers name two keys) has every message refused, received and sent, never read as messages
+/// that went under no key: the key they went under is unknown. The opening itself is refused.
+#[test]
+fn a_stream_whose_opening_names_no_one_key_has_its_messages_refused() {
+    use transport::ws::*;
+    for opening in [
+        b"GET /x HTTP/1.1\r\nHost x\r\n\r\n".to_vec(),
+        head_with(&[signed_marker(0xab), signed_marker(0xcd)]).into_bytes(),
+    ] {
+        let mut stream =
+            Stream::in_grammars(TRANSPORT, GRAMMAR_SEC_EDGAR, GRAMMAR_SEC_EDGAR).unwrap();
+        assert!(own(stream.sent(1, UPGRADE_REQUEST, &opening)).is_err());
+        part(stream.received(MESSAGE_PART, b"{\"type\":\"ok\"}"));
+        assert!(matches!(
+            whole(stream.received(MESSAGE_END, &[OPCODE_TEXT])),
+            Err(Refusal::BadFraming {
+                part: "ws_upgrade_request",
+                ..
+            })
+        ));
+        part(stream.sent(2, MESSAGE_PART, b"{\"cmd\":\"subscribe\"}"));
+        assert!(matches!(
+            whole(stream.sent(3, MESSAGE_END, &[OPCODE_TEXT])),
+            Err(Refusal::BadFraming {
+                part: "ws_upgrade_request",
+                ..
+            })
+        ));
     }
 }
 

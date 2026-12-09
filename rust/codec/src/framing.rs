@@ -283,9 +283,10 @@ fn whole_unit(parts: &mut Vec<u8>) -> Vec<u8> {
     std::mem::take(parts)
 }
 
-/// The key a head's credentials were made with: the one key its markers name, where they name
-/// exactly one. A head whose markers name no key, or two keys, names none.
-fn credential_of(headers: &[(String, String)]) -> Option<Text> {
+/// The key a head's credentials were made with: the one key its markers name, or none where they
+/// name no key. A head whose markers name two keys is no one key's: refused, never read as a head
+/// that went under none.
+fn credential_of(headers: &[(String, String)]) -> Result<Option<Text>, Refusal> {
     let mut named: Option<String> = None;
     for (_, value) in headers {
         let Some(key) = Marker::read(value.as_bytes()).and_then(|marker| marker.key()) else {
@@ -294,10 +295,18 @@ fn credential_of(headers: &[(String, String)]) -> Option<Text> {
         match &named {
             None => named = Some(key),
             Some(seen) if *seen == key => {}
-            Some(_) => return None,
+            Some(seen) => {
+                return Err(Refusal::BadFraming {
+                    part: "credential_markers",
+                    detail: format!(
+                        "the head's markers name two keys, {seen} and {key}, so it is no one \
+                         key's"
+                    ),
+                })
+            }
         }
     }
-    named.map(|key| Text::from_bytes(key.as_bytes()))
+    Ok(named.map(|key| Text::from_bytes(key.as_bytes())))
 }
 
 // --- HTTP/1.1 ------------------------------------------------------------------------------------
@@ -424,6 +433,7 @@ impl Http1 {
         };
         let (head, body) = request.split_at(split);
         let head = http1::request_head(head)?;
+        let credential = credential_of(&head.headers)?;
         let tree = crate::tree::http_request_node(
             record,
             &head.method,
@@ -436,7 +446,7 @@ impl Http1 {
             target: head.target,
             body: body.to_vec(),
             grammar: grammar.to_owned(),
-            credential: credential_of(&head.headers),
+            credential,
         });
         Ok(tree)
     }
@@ -510,6 +520,9 @@ struct Ws {
     sent: Vec<u8>,
     /// The key the stream's opening was signed with, where its upgrade request names one.
     credential: Option<Text>,
+    /// Why the stream's opening names no one key, where it could not be read: then the key every
+    /// message on the stream went under is unknown.
+    unopened: Option<String>,
 }
 
 /// A message's end carries its opcode: text or binary.
@@ -528,6 +541,22 @@ fn control(name: &[u8], bytes: &[u8]) -> Read {
 }
 
 impl Ws {
+    /// The stream's opening was read, naming its key or none. A message on a stream whose opening
+    /// could not be read went under a key nobody can say, so it is refused, never read as a
+    /// message that went under no key.
+    fn opened(&self) -> Result<(), Refusal> {
+        match &self.unopened {
+            None => Ok(()),
+            Some(why) => Err(Refusal::BadFraming {
+                part: "ws_upgrade_request",
+                detail: format!(
+                    "the stream's opening names no one key, so whose message this is is \
+                     unknown: {why}"
+                ),
+            }),
+        }
+    }
+
     fn received(&mut self, grammar: &str, kind: u8, bytes: &[u8]) -> Read {
         use transport::ws;
         match kind {
@@ -554,7 +583,9 @@ impl Ws {
             ws::MESSAGE_END => {
                 let message = whole_unit(&mut self.received);
                 Read::Whole {
-                    tree: message_end(bytes)
+                    tree: self
+                        .opened()
+                        .and_then(|()| message_end(bytes))
                         .and_then(|()| crate::project_grammar_node(grammar, &message)),
                     credential: self.credential.clone(),
                 }
@@ -575,13 +606,21 @@ impl Ws {
         use transport::ws;
         match kind {
             ws::UPGRADE_REQUEST => {
-                // The opening's key, where its request names one. A request that is no head names
-                // none; the frame is the transport's either way.
-                self.credential = match http1::request_head(bytes) {
-                    Ok(head) => credential_of(&head.headers),
-                    Err(_) => None,
-                };
-                own_bytes(b"upgradeRequest", bytes)
+                // The opening's key, where its request names one. An opening that is no request
+                // head, or whose markers name two keys, names no one key: it is refused, and so is
+                // every message after it on the stream.
+                match http1::request_head(bytes).and_then(|head| credential_of(&head.headers)) {
+                    Ok(credential) => {
+                        self.credential = credential;
+                        self.unopened = None;
+                        own_bytes(b"upgradeRequest", bytes)
+                    }
+                    Err(refusal) => {
+                        self.credential = None;
+                        self.unopened = Some(refusal.to_string());
+                        Read::Transport { tree: Err(refusal) }
+                    }
+                }
             }
             ws::MESSAGE_PART => {
                 self.sent.extend_from_slice(bytes);
@@ -590,7 +629,9 @@ impl Ws {
             ws::MESSAGE_END => {
                 let message = whole_unit(&mut self.sent);
                 Read::Whole {
-                    tree: message_end(bytes)
+                    tree: self
+                        .opened()
+                        .and_then(|()| message_end(bytes))
                         .and_then(|()| crate::project_grammar_node(grammar, &message)),
                     credential: self.credential.clone(),
                 }

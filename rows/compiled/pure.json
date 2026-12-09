@@ -3833,6 +3833,326 @@
       "flow": {
         "kind": "received",
         "origin": "kalshi",
+        "channel": "external-api.kalshi.com/trade-api/v2/portfolio/orders/{order_id}"
+      },
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_order.GetOrder.200"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "401"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_order.GetOrder.401"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "404"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_order.GetOrder.404"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "500"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_order.GetOrder.500"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "kalshi",
+        "channel": "external-api.kalshi.com/trade-api/v2/portfolio/orders/{order_id}"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "httpExchange": false,
+      "telling": {
+        "kind": "row",
+        "row": "kalshi_rest_get_order.GetOrder.request"
+      }
+    },
+    {
+      "flow": {
+        "kind": "received",
+        "origin": "kalshi",
+        "channel": "api.elections.kalshi.com/trade-api/v2/portfolio/orders/{order_id}"
+      },
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_order.GetOrder.200"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "401"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_order.GetOrder.401"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "404"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_order.GetOrder.404"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "500"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_order.GetOrder.500"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "kalshi",
+        "channel": "api.elections.kalshi.com/trade-api/v2/portfolio/orders/{order_id}"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "httpExchange": false,
+      "telling": {
+        "kind": "row",
+        "row": "kalshi_rest_get_order.GetOrder.request"
+      }
+    },
+    {
+      "flow": {
+        "kind": "received",
+        "origin": "kalshi",
+        "channel": "external-api.demo.kalshi.co/trade-api/v2/portfolio/orders/{order_id}"
+      },
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_order.GetOrder.200"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "401"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_order.GetOrder.401"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "404"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_order.GetOrder.404"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "500"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_order.GetOrder.500"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "kalshi",
+        "channel": "external-api.demo.kalshi.co/trade-api/v2/portfolio/orders/{order_id}"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "httpExchange": false,
+      "telling": {
+        "kind": "row",
+        "row": "kalshi_rest_get_order.GetOrder.request"
+      }
+    },
+    {
+      "flow": {
+        "kind": "received",
+        "origin": "kalshi",
+        "channel": "demo-api.kalshi.co/trade-api/v2/portfolio/orders/{order_id}"
+      },
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_order.GetOrder.200"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "401"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_order.GetOrder.401"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "404"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_order.GetOrder.404"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "500"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_order.GetOrder.500"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "kalshi",
+        "channel": "demo-api.kalshi.co/trade-api/v2/portfolio/orders/{order_id}"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "httpExchange": false,
+      "telling": {
+        "kind": "row",
+        "row": "kalshi_rest_get_order.GetOrder.request"
+      }
+    },
+    {
+      "flow": {
+        "kind": "received",
+        "origin": "kalshi",
         "channel": "external-api.kalshi.com/trade-api/v2/portfolio/fills"
       },
       "party": {
@@ -60697,6 +61017,1747 @@
                           }
                         }
                       ],
+                      "additional": {
+                        "kind": "absent"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "status",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "headers",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "any"
+                },
+                "why": "HTTP transport response headers"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "body",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "code",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "message",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "details",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "oas_3_0_3"
+                    },
+                    "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                    "span": {
+                      "start": 92433,
+                      "stop": 92666
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi_rest_get_order.GetOrder.request"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "external-api.kalshi.com/trade-api/v2/portfolio/orders/{order_id}",
+        "api.elections.kalshi.com/trade-api/v2/portfolio/orders/{order_id}",
+        "external-api.demo.kalshi.co/trade-api/v2/portfolio/orders/{order_id}",
+        "demo-api.kalshi.co/trade-api/v2/portfolio/orders/{order_id}"
+      ],
+      "schemaSource": {
+        "kind": "openapi_request",
+        "docKey": "kalshi_rest_get_order"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_order"
+          },
+          "version": "2c694c4d999f642190a2e2e41171433a77451595baeb764611940b52e783dc88",
+          "span": {
+            "start": 799,
+            "stop": 13124
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "carries",
+              "key": "record",
+              "coordinate": {
+                "kind": "record"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "method",
+              "presence": "always",
+              "shape": {
+                "kind": "token",
+                "read": {
+                  "label": "method",
+                  "kind": "keyOf",
+                  "registry": "kalshi.method",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "text",
+                        "value": "GET"
+                      },
+                      "symbol": "GET"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
+              }
+            },
+            {
+              "kind": "of",
+              "key": "path",
+              "presence": "always",
+              "shape": {
+                "kind": "tuple",
+                "parts": [
+                  {
+                    "kind": "token",
+                    "read": {
+                      "label": "0",
+                      "kind": "keyOf",
+                      "registry": "kalshi.path",
+                      "table": [
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "trade-api"
+                          },
+                          "symbol": "trade-api"
+                        }
+                      ]
+                    },
+                    "also": [],
+                    "unsaid": null
+                  },
+                  {
+                    "kind": "token",
+                    "read": {
+                      "label": "1",
+                      "kind": "keyOf",
+                      "registry": "kalshi.path",
+                      "table": [
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "v2"
+                          },
+                          "symbol": "v2"
+                        }
+                      ]
+                    },
+                    "also": [],
+                    "unsaid": null
+                  },
+                  {
+                    "kind": "token",
+                    "read": {
+                      "label": "2",
+                      "kind": "keyOf",
+                      "registry": "kalshi.path",
+                      "table": [
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "portfolio"
+                          },
+                          "symbol": "portfolio"
+                        }
+                      ]
+                    },
+                    "also": [],
+                    "unsaid": null
+                  },
+                  {
+                    "kind": "token",
+                    "read": {
+                      "label": "3",
+                      "kind": "keyOf",
+                      "registry": "kalshi.path",
+                      "table": [
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "orders"
+                          },
+                          "symbol": "orders"
+                        }
+                      ]
+                    },
+                    "also": [],
+                    "unsaid": null
+                  },
+                  {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "kind": "of",
+              "key": "query",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi request"
+        },
+        "step": {
+          "registry": "kalshi request",
+          "code": "GetOrder"
+        },
+        "account": null,
+        "authenticated": true,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi_rest_get_order.GetOrder.200"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "external-api.kalshi.com/trade-api/v2/portfolio/orders/{order_id}",
+        "api.elections.kalshi.com/trade-api/v2/portfolio/orders/{order_id}",
+        "external-api.demo.kalshi.co/trade-api/v2/portfolio/orders/{order_id}",
+        "demo-api.kalshi.co/trade-api/v2/portfolio/orders/{order_id}"
+      ],
+      "schemaSource": {
+        "kind": "openapi",
+        "docKey": "kalshi_rest_get_order"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_order"
+          },
+          "version": "2c694c4d999f642190a2e2e41171433a77451595baeb764611940b52e783dc88",
+          "span": {
+            "start": 799,
+            "stop": 13124
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "request",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "record",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "method",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "method",
+                        "kind": "keyOf",
+                        "registry": "kalshi.method",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "GET"
+                            },
+                            "symbol": "GET"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "path",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "0",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "trade-api"
+                                },
+                                "symbol": "trade-api"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "1",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "v2"
+                                },
+                                "symbol": "v2"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "2",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "portfolio"
+                                },
+                                "symbol": "portfolio"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "3",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "orders"
+                                },
+                                "symbol": "orders"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "query",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "object",
+                      "members": [],
+                      "additional": {
+                        "kind": "absent"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "status",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "headers",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "any"
+                },
+                "why": "HTTP transport response headers"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "body",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "order",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "order_id",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "user_id",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "client_order_id",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "ticker",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "side",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "token",
+                            "read": {
+                              "label": "side",
+                              "kind": "keyOf",
+                              "registry": "kalshi.side",
+                              "table": [
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "yes"
+                                  },
+                                  "symbol": "yes"
+                                },
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "no"
+                                  },
+                                  "symbol": "no"
+                                }
+                              ]
+                            },
+                            "also": [],
+                            "unsaid": null
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "action",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "token",
+                            "read": {
+                              "label": "action",
+                              "kind": "keyOf",
+                              "registry": "kalshi.action",
+                              "table": [
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "buy"
+                                  },
+                                  "symbol": "buy"
+                                },
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "sell"
+                                  },
+                                  "symbol": "sell"
+                                }
+                              ]
+                            },
+                            "also": [],
+                            "unsaid": null
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "outcome_side",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "token",
+                            "read": {
+                              "label": "outcome_side",
+                              "kind": "keyOf",
+                              "registry": "kalshi.outcome_side",
+                              "table": [
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "yes"
+                                  },
+                                  "symbol": "yes"
+                                },
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "no"
+                                  },
+                                  "symbol": "no"
+                                }
+                              ]
+                            },
+                            "also": [],
+                            "unsaid": null
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "book_side",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "token",
+                            "read": {
+                              "label": "book_side",
+                              "kind": "keyOf",
+                              "registry": "kalshi.book_side",
+                              "table": [
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "bid"
+                                  },
+                                  "symbol": "bid"
+                                },
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "ask"
+                                  },
+                                  "symbol": "ask"
+                                }
+                              ]
+                            },
+                            "also": [],
+                            "unsaid": null
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "type",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "token",
+                            "read": {
+                              "label": "type",
+                              "kind": "keyOf",
+                              "registry": "kalshi.type",
+                              "table": [
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "limit"
+                                  },
+                                  "symbol": "limit"
+                                },
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "market"
+                                  },
+                                  "symbol": "market"
+                                }
+                              ]
+                            },
+                            "also": [],
+                            "unsaid": null
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "status",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "token",
+                            "read": {
+                              "label": "status",
+                              "kind": "keyOf",
+                              "registry": "kalshi.status",
+                              "table": [
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "resting"
+                                  },
+                                  "symbol": "resting"
+                                },
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "canceled"
+                                  },
+                                  "symbol": "canceled"
+                                },
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "executed"
+                                  },
+                                  "symbol": "executed"
+                                }
+                              ]
+                            },
+                            "also": [],
+                            "unsaid": null
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "yes_price_dollars",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "no_price_dollars",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "fill_count_fp",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "remaining_count_fp",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "initial_count_fp",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "taker_fill_cost_dollars",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "maker_fill_cost_dollars",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "taker_fees_dollars",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "maker_fees_dollars",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "expiration_time",
+                          "presence": "mayBeLeftOutOrNull",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "created_time",
+                          "presence": "mayBeLeftOutOrNull",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "last_update_time",
+                          "presence": "mayBeLeftOutOrNull",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "self_trade_prevention_type",
+                          "presence": "mayBeLeftOutOrNull",
+                          "shape": {
+                            "kind": "token",
+                            "read": {
+                              "label": "self_trade_prevention_type",
+                              "kind": "keyOf",
+                              "registry": "kalshi.self_trade_prevention_type",
+                              "table": [
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "taker_at_cross"
+                                  },
+                                  "symbol": "taker_at_cross"
+                                },
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "maker"
+                                  },
+                                  "symbol": "maker"
+                                }
+                              ]
+                            },
+                            "also": [],
+                            "unsaid": null
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "order_group_id",
+                          "presence": "mayBeLeftOutOrNull",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "cancel_order_on_pause",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "flag"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "subaccount_number",
+                          "presence": "mayBeLeftOutOrNull",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "none"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "exchange_index",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "none"
+                              }
+                            }
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "unread",
+                        "by": {
+                          "source": {
+                            "registry": "source",
+                            "code": "oas_3_0_3"
+                          },
+                          "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                          "span": {
+                            "start": 92433,
+                            "stop": 92666
+                          }
+                        }
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "oas_3_0_3"
+                    },
+                    "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                    "span": {
+                      "start": 92433,
+                      "stop": 92666
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi_rest_get_order.GetOrder.401"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "external-api.kalshi.com/trade-api/v2/portfolio/orders/{order_id}",
+        "api.elections.kalshi.com/trade-api/v2/portfolio/orders/{order_id}",
+        "external-api.demo.kalshi.co/trade-api/v2/portfolio/orders/{order_id}",
+        "demo-api.kalshi.co/trade-api/v2/portfolio/orders/{order_id}"
+      ],
+      "schemaSource": {
+        "kind": "openapi",
+        "docKey": "kalshi_rest_get_order"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_order"
+          },
+          "version": "2c694c4d999f642190a2e2e41171433a77451595baeb764611940b52e783dc88",
+          "span": {
+            "start": 799,
+            "stop": 13124
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "request",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "record",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "method",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "method",
+                        "kind": "keyOf",
+                        "registry": "kalshi.method",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "GET"
+                            },
+                            "symbol": "GET"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "path",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "0",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "trade-api"
+                                },
+                                "symbol": "trade-api"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "1",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "v2"
+                                },
+                                "symbol": "v2"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "2",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "portfolio"
+                                },
+                                "symbol": "portfolio"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "3",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "orders"
+                                },
+                                "symbol": "orders"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "query",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "object",
+                      "members": [],
+                      "additional": {
+                        "kind": "absent"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "status",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "headers",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "any"
+                },
+                "why": "HTTP transport response headers"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "body",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "code",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "message",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "details",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "oas_3_0_3"
+                    },
+                    "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                    "span": {
+                      "start": 92433,
+                      "stop": 92666
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi_rest_get_order.GetOrder.404"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "external-api.kalshi.com/trade-api/v2/portfolio/orders/{order_id}",
+        "api.elections.kalshi.com/trade-api/v2/portfolio/orders/{order_id}",
+        "external-api.demo.kalshi.co/trade-api/v2/portfolio/orders/{order_id}",
+        "demo-api.kalshi.co/trade-api/v2/portfolio/orders/{order_id}"
+      ],
+      "schemaSource": {
+        "kind": "openapi",
+        "docKey": "kalshi_rest_get_order"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_order"
+          },
+          "version": "2c694c4d999f642190a2e2e41171433a77451595baeb764611940b52e783dc88",
+          "span": {
+            "start": 799,
+            "stop": 13124
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "request",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "record",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "method",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "method",
+                        "kind": "keyOf",
+                        "registry": "kalshi.method",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "GET"
+                            },
+                            "symbol": "GET"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "path",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "0",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "trade-api"
+                                },
+                                "symbol": "trade-api"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "1",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "v2"
+                                },
+                                "symbol": "v2"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "2",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "portfolio"
+                                },
+                                "symbol": "portfolio"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "3",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "orders"
+                                },
+                                "symbol": "orders"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "query",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "object",
+                      "members": [],
+                      "additional": {
+                        "kind": "absent"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "status",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "headers",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "any"
+                },
+                "why": "HTTP transport response headers"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "body",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "code",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "message",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "details",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "oas_3_0_3"
+                    },
+                    "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                    "span": {
+                      "start": 92433,
+                      "stop": 92666
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi_rest_get_order.GetOrder.500"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "external-api.kalshi.com/trade-api/v2/portfolio/orders/{order_id}",
+        "api.elections.kalshi.com/trade-api/v2/portfolio/orders/{order_id}",
+        "external-api.demo.kalshi.co/trade-api/v2/portfolio/orders/{order_id}",
+        "demo-api.kalshi.co/trade-api/v2/portfolio/orders/{order_id}"
+      ],
+      "schemaSource": {
+        "kind": "openapi",
+        "docKey": "kalshi_rest_get_order"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_order"
+          },
+          "version": "2c694c4d999f642190a2e2e41171433a77451595baeb764611940b52e783dc88",
+          "span": {
+            "start": 799,
+            "stop": 13124
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "request",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "record",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "method",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "method",
+                        "kind": "keyOf",
+                        "registry": "kalshi.method",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "GET"
+                            },
+                            "symbol": "GET"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "path",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "0",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "trade-api"
+                                },
+                                "symbol": "trade-api"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "1",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "v2"
+                                },
+                                "symbol": "v2"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "2",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "portfolio"
+                                },
+                                "symbol": "portfolio"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "3",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "orders"
+                                },
+                                "symbol": "orders"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "query",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "object",
+                      "members": [],
                       "additional": {
                         "kind": "absent"
                       }
@@ -258977,6 +261038,30 @@
           {
             "step": {
               "registry": "kalshi request",
+              "code": "GetOrder"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "kalshi_rest_get_order"
+                },
+                "version": "2c694c4d999f642190a2e2e41171433a77451595baeb764611940b52e783dc88",
+                "span": {
+                  "start": 799,
+                  "stop": 13124
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "kalshi request",
               "code": "GetFills"
             },
             "from": null,
@@ -259123,6 +261208,17 @@
             "span": {
               "start": 630,
               "stop": 15686
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_rest_get_order"
+            },
+            "version": "2c694c4d999f642190a2e2e41171433a77451595baeb764611940b52e783dc88",
+            "span": {
+              "start": 799,
+              "stop": 13124
             }
           },
           {

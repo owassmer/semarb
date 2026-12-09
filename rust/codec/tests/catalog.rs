@@ -224,7 +224,7 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     // is seen: what 167 channels' origins send; what the desk sends on 163 of them (each
     // request as its operation states it, every operation of the archived API documents at
     // every server they state, and every stream's commands and subscriptions, Coinbase's
-    // subscribe and unsubscribe each its own row); and 437 rows.
+    // subscribe and unsubscribe each its own row); and 442 rows.
     let flows = |kind: &str| {
         catalog
             .channels
@@ -232,9 +232,9 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
             .filter(|meta| meta.flow_kind == kind)
             .count()
     };
-    assert_eq!((flows("received"), flows("sent")), (167, 163));
-    assert_eq!(catalog.channels.len(), 330);
-    assert_eq!(catalog.rows.len(), 437);
+    assert_eq!((flows("received"), flows("sent")), (171, 167));
+    assert_eq!(catalog.channels.len(), 338);
+    assert_eq!(catalog.rows.len(), 442);
     // The channels whose sent side is not yet described, by name: no stream on them can be
     // read, and that is stated here so that it is seen when it changes.
     let mut unsent: Vec<&str> = catalog
@@ -583,17 +583,18 @@ fn every_request_states_whether_it_is_authenticated() {
         };
         stated.insert(code, authenticated);
     }
-    assert_eq!(stated.len(), 100, "requests");
+    assert_eq!(stated.len(), 101, "requests");
     assert_eq!(
         stated
             .values()
             .filter(|authenticated| **authenticated)
             .count(),
-        47,
+        48,
         "authenticated requests"
     );
     for (row, expected) in [
         ("kalshi_rest_get_balance.GetBalance.request", true),
+        ("kalshi_rest_get_order.GetOrder.request", true),
         ("kalshi_rest_get_markets.GetMarkets.request", false),
         (
             "pmus_portfolio_openapi.AccountService_GetAccountBalances.request",
@@ -802,9 +803,9 @@ fn pmus_s_account_ties_to_its_own_balance() {
         counted,
         vec![
             ("polymarket-us balance change", 6),
+            ("polymarket-us execution", 1258),
+            ("polymarket-us execution fee", 1258),
             ("polymarket-us resolution", 154),
-            ("polymarket-us trade", 1258),
-            ("polymarket-us trade fee", 1258),
         ]
     );
     let balance = kept.attested.get("balance").expect("the balance attested");
