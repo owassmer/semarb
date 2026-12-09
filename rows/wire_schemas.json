@@ -497,6 +497,10 @@
       ]
     }
   },
+  "ibkr_tws_proto_req_account_summary": {"doc_key": "ibkr_tws_account_summary", "schema": {"type": "object", "properties": {"canonicalMsgId": {"type": "integer", "const": 62}, "reqId": {"type": "integer"}, "group": {"type": "string"}, "tags": {"type": "string"}}, "required": ["canonicalMsgId", "reqId", "group", "tags"], "additionalProperties": false}},
+  "ibkr_tws_proto_cancel_account_summary": {"doc_key": "ibkr_tws_account_summary", "schema": {"type": "object", "properties": {"canonicalMsgId": {"type": "integer", "const": 63}, "reqId": {"type": "integer"}}, "required": ["canonicalMsgId", "reqId"], "additionalProperties": false}},
+  "ibkr_tws_proto_req_positions": {"doc_key": "ibkr_tws_positions", "schema": {"type": "object", "properties": {"canonicalMsgId": {"type": "integer", "const": 61}}, "required": ["canonicalMsgId"], "additionalProperties": false}},
+  "ibkr_tws_proto_cancel_positions": {"doc_key": "ibkr_tws_positions", "schema": {"type": "object", "properties": {"canonicalMsgId": {"type": "integer", "const": 64}}, "required": ["canonicalMsgId"], "additionalProperties": false}},
   "ibkr_tws_handshake": {
     "doc_key": "ibkr_tws_connection",
     "schema": {

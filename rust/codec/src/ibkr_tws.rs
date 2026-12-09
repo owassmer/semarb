@@ -2483,7 +2483,9 @@ fn parse_v228_proto_fields<'a>(
 /// frame is not of the TWS grammar.
 /// Grammar of what the desk sends on a TWS session: its requests, each a protobuf frame
 /// `[u32_be wire_msg_id][protobuf]` whose `wire_msg_id` is the request's canonical id plus
-/// [`PROTOBUF_MSG_ID_OFFSET`], read into the tree its row describes. The exact inverse of
+/// [`PROTOBUF_MSG_ID_OFFSET`], read into the tree its row describes: the request's kind
+/// (`canonicalMsgId`) and its own fields. The frame's wire id and its being protobuf are how the
+/// transport writes that kind, so they are no members of the act. The exact inverse of
 /// [`Request::to_v228_payload`], so an act is written and read back as itself.
 pub const SENT_GRAMMAR: &str = "ibkr/tws-api/sent";
 
@@ -2580,12 +2582,7 @@ pub fn project_request_node(payload: &[u8]) -> Result<Node, Refusal> {
         });
     }
     let canonical_id = wire_id - PROTOBUF_MSG_ID_OFFSET;
-    let mut members = vec![
-        member(b"handshake", node_flag(false)),
-        member(b"wireMsgId", node_num(wire_id)),
-        member(b"canonicalMsgId", node_num(canonical_id)),
-        member(b"isProtobuf", node_flag(true)),
-    ];
+    let mut members = vec![member(b"canonicalMsgId", node_num(canonical_id))];
     let mut reader = PbReader::new(body);
     while let Some((field, value)) = reader.next_field()? {
         match (canonical_id, field) {
@@ -3090,15 +3087,10 @@ mod sent_tests {
     use super::{project_request_node, PROTOBUF_MSG_ID_OFFSET, SENT_GRAMMAR};
     use crate::encode::{unit, Unit};
     use crate::transport::tws::TRANSPORT;
-    use crate::tree::{member, node_flag, node_num, node_text, Member, Node};
+    use crate::tree::{member, node_num, node_text, Member, Node};
 
     fn act(canonical: u32, fields: Vec<Member>) -> Node {
-        let mut members = vec![
-            member(b"handshake", node_flag(false)),
-            member(b"wireMsgId", node_num(canonical + PROTOBUF_MSG_ID_OFFSET)),
-            member(b"canonicalMsgId", node_num(canonical)),
-            member(b"isProtobuf", node_flag(true)),
-        ];
+        let mut members = vec![member(b"canonicalMsgId", node_num(canonical))];
         members.extend(fields);
         Node::Object { members }
     }

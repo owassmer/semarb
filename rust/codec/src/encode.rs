@@ -95,8 +95,20 @@ fn session_request(grammar: &str, act: &Node) -> Result<Vec<u8>, Refusal> {
             value: grammar.to_owned(),
         });
     }
-    let payload = crate::ibkr_tws::request_of(act)?.to_v228_payload()?;
-    if crate::ibkr_tws::project_request_node(&payload)? != *act {
+    let request = crate::ibkr_tws::request_of(act)?;
+    let payload = request.to_v228_payload()?;
+    let read = crate::ibkr_tws::project_request_node(&payload)?;
+    // A protobuf message carries its fields by number, not in an order, so the act read back is
+    // the same request with the same members, whatever their order in the act's tree.
+    let members = |node: &Node| match node {
+        Node::Object { members } => members.len(),
+        Node::Array { .. }
+        | Node::Text { .. }
+        | Node::Number { .. }
+        | Node::Flag { .. }
+        | Node::Null => 0,
+    };
+    if crate::ibkr_tws::request_of(&read)? != request || members(&read) != members(act) {
         return Err(Refusal::BadFraming {
             part: "tws_request",
             detail: "the request written does not read back as the act".to_owned(),

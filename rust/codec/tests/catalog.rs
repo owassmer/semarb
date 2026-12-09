@@ -296,9 +296,10 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     };
     // Kalshi's demo is another exchange instance, so none of its 24 places is a channel of
     // Kalshi's.
-    assert_eq!((flows("received"), flows("sent")), (147, 143));
-    assert_eq!(catalog.channels.len(), 290);
-    assert_eq!(catalog.rows.len(), 442);
+    // TWS's requests are a sent flow of its own: the account read's four.
+    assert_eq!((flows("received"), flows("sent")), (147, 144));
+    assert_eq!(catalog.channels.len(), 291);
+    assert_eq!(catalog.rows.len(), 446);
     // The channels whose sent side is not yet described, by name: no stream on them can be
     // read, and that is stated here so that it is seen when it changes.
     let mut unsent: Vec<&str> = catalog
@@ -320,8 +321,7 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
         [
             "bison/reply",
             "forecastex/public-s3/pairs",
-            "forecastex/public-s3/prices",
-            "ibkr/tws-api"
+            "forecastex/public-s3/prices"
         ]
     );
 }
@@ -647,7 +647,7 @@ fn every_request_states_whether_it_is_authenticated() {
         };
         stated.insert(code, authenticated);
     }
-    assert_eq!(stated.len(), 101, "requests");
+    assert_eq!(stated.len(), 105, "requests");
     assert_eq!(
         stated
             .values()

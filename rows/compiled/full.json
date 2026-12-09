@@ -14,6 +14,70 @@
   "channels": [
     {
       "flow": {
+        "kind": "sent",
+        "origin": "ibkr",
+        "channel": "ibkr/tws-api"
+      },
+      "party": {
+        "registry": "party",
+        "code": "ibkr"
+      },
+      "grammar": "ibkr/tws-api/sent",
+      "httpExchange": false,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "canonicalMsgId"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "61"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "ibkr.tws_proto.req_positions"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "62"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "ibkr.tws_proto.req_account_summary"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "63"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "ibkr.tws_proto.cancel_account_summary"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "64"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "ibkr.tws_proto.cancel_positions"
+            }
+          }
+        ]
+      },
+      "servers": []
+    },
+    {
+      "flow": {
         "kind": "received",
         "origin": "kalshi",
         "channel": "kalshi/trade-api/ws/v2"
@@ -48399,6 +48463,314 @@
         "instants": []
       },
       "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "ibkr.tws_proto.req_account_summary"
+      },
+      "origin": "ibkr",
+      "channels": [
+        "ibkr/tws-api"
+      ],
+      "schemaSource": {
+        "kind": "wire_schema",
+        "docKey": "ibkr_tws_account_summary"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_account_summary"
+          },
+          "version": "98e274d412b312284e444ca6cdbc95a963070c23f3d17a5ce60c42e374b1ab14",
+          "span": {
+            "start": 15212,
+            "stop": 15712
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "canonicalMsgId",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "reqId",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "group",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "tags",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "ibkr subscription"
+        },
+        "step": {
+          "registry": "ibkr subscription",
+          "code": "req_account_summary"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "ibkr.tws_proto.cancel_account_summary"
+      },
+      "origin": "ibkr",
+      "channels": [
+        "ibkr/tws-api"
+      ],
+      "schemaSource": {
+        "kind": "wire_schema",
+        "docKey": "ibkr_tws_account_summary"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_account_summary"
+          },
+          "version": "98e274d412b312284e444ca6cdbc95a963070c23f3d17a5ce60c42e374b1ab14",
+          "span": {
+            "start": 0,
+            "stop": 26797
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "canonicalMsgId",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "reqId",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "ibkr subscription"
+        },
+        "step": {
+          "registry": "ibkr subscription",
+          "code": "cancel_account_summary"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "ibkr.tws_proto.req_positions"
+      },
+      "origin": "ibkr",
+      "channels": [
+        "ibkr/tws-api"
+      ],
+      "schemaSource": {
+        "kind": "wire_schema",
+        "docKey": "ibkr_tws_positions"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_positions"
+          },
+          "version": "b0272ae11b67e999231dbe6b8420da01e8d794373d0621d3bf907776a0a679bf",
+          "span": {
+            "start": 0,
+            "stop": 31467
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "canonicalMsgId",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "ibkr subscription"
+        },
+        "step": {
+          "registry": "ibkr subscription",
+          "code": "req_positions"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "ibkr.tws_proto.cancel_positions"
+      },
+      "origin": "ibkr",
+      "channels": [
+        "ibkr/tws-api"
+      ],
+      "schemaSource": {
+        "kind": "wire_schema",
+        "docKey": "ibkr_tws_positions"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "ibkr_tws_positions"
+          },
+          "version": "b0272ae11b67e999231dbe6b8420da01e8d794373d0621d3bf907776a0a679bf",
+          "span": {
+            "start": 0,
+            "stop": 31467
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "canonicalMsgId",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "ibkr subscription"
+        },
+        "step": {
+          "registry": "ibkr subscription",
+          "code": "cancel_positions"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": []
+      }
     },
     {
       "rowId": {
@@ -271448,6 +271820,210 @@
   ],
   "terms": {
     "protocols": [
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "ibkr subscription"
+        },
+        "states": [
+          {
+            "code": "subscribed",
+            "terminal": false
+          },
+          {
+            "code": "unsubscribed",
+            "terminal": true
+          }
+        ],
+        "steps": [
+          {
+            "step": {
+              "registry": "ibkr subscription",
+              "code": "req_account_summary"
+            },
+            "from": null,
+            "to": "subscribed",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_account_summary"
+                },
+                "version": "98e274d412b312284e444ca6cdbc95a963070c23f3d17a5ce60c42e374b1ab14",
+                "span": {
+                  "start": 15212,
+                  "stop": 15712
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_connection"
+                },
+                "version": "6df4b21b53102440372cd3d945ba3c998dc6b2db352d611101f1047b494f67ea",
+                "span": {
+                  "start": 8582,
+                  "stop": 8710
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "ibkr subscription",
+              "code": "cancel_account_summary"
+            },
+            "from": "subscribed",
+            "to": "unsubscribed",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_account_summary"
+                },
+                "version": "98e274d412b312284e444ca6cdbc95a963070c23f3d17a5ce60c42e374b1ab14",
+                "span": {
+                  "start": 0,
+                  "stop": 26797
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_connection"
+                },
+                "version": "6df4b21b53102440372cd3d945ba3c998dc6b2db352d611101f1047b494f67ea",
+                "span": {
+                  "start": 8582,
+                  "stop": 8710
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "ibkr subscription",
+              "code": "req_positions"
+            },
+            "from": null,
+            "to": "subscribed",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_positions"
+                },
+                "version": "b0272ae11b67e999231dbe6b8420da01e8d794373d0621d3bf907776a0a679bf",
+                "span": {
+                  "start": 0,
+                  "stop": 31467
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_connection"
+                },
+                "version": "6df4b21b53102440372cd3d945ba3c998dc6b2db352d611101f1047b494f67ea",
+                "span": {
+                  "start": 8582,
+                  "stop": 8710
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "ibkr subscription",
+              "code": "cancel_positions"
+            },
+            "from": "subscribed",
+            "to": "unsubscribed",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_positions"
+                },
+                "version": "b0272ae11b67e999231dbe6b8420da01e8d794373d0621d3bf907776a0a679bf",
+                "span": {
+                  "start": 0,
+                  "stop": 31467
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_connection"
+                },
+                "version": "6df4b21b53102440372cd3d945ba3c998dc6b2db352d611101f1047b494f67ea",
+                "span": {
+                  "start": 8582,
+                  "stop": 8710
+                }
+              }
+            ]
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "ibkr_tws_account_summary"
+            },
+            "version": "98e274d412b312284e444ca6cdbc95a963070c23f3d17a5ce60c42e374b1ab14",
+            "span": {
+              "start": 15212,
+              "stop": 15712
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "ibkr_tws_connection"
+            },
+            "version": "6df4b21b53102440372cd3d945ba3c998dc6b2db352d611101f1047b494f67ea",
+            "span": {
+              "start": 8582,
+              "stop": 8710
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "ibkr_tws_account_summary"
+            },
+            "version": "98e274d412b312284e444ca6cdbc95a963070c23f3d17a5ce60c42e374b1ab14",
+            "span": {
+              "start": 0,
+              "stop": 26797
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "ibkr_tws_positions"
+            },
+            "version": "b0272ae11b67e999231dbe6b8420da01e8d794373d0621d3bf907776a0a679bf",
+            "span": {
+              "start": 0,
+              "stop": 31467
+            }
+          }
+        ]
+      },
       {
         "protocol": {
           "registry": "protocol",

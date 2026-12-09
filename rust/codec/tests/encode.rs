@@ -219,6 +219,7 @@ fn transport_of(
     match grammar {
         codec::primary_sources::GRAMMAR_NTP_V4 => transport::ntp::TRANSPORT,
         codec::catalog_sources::GRAMMAR_CME_FTP => transport::ftp::TRANSPORT,
+        codec::ibkr_tws::SENT_GRAMMAR => transport::tws::TRANSPORT,
         codec::kalshi_ws_v2::GRAMMAR
         | codec::pmus_ws_retail::GRAMMAR_MARKETS
         | codec::pmus_ws_retail::GRAMMAR_PRIVATE
@@ -485,10 +486,11 @@ fn every_act_the_catalog_describes_is_written_and_read_back_as_itself() {
         failures.len(),
         failures.join("\n")
     );
-    // 143 flows of what the desk sends, and the rows their tellings lead to (Coinbase's subscribe
+    // 144 flows of what the desk sends, and the rows their tellings lead to (Coinbase's subscribe
     // and unsubscribe each its own row on both of its sockets; Kalshi's operations at its two
-    // production hosts, its demo being another exchange instance): 161 acts.
-    assert_eq!(written, 161, "acts written and read back");
+    // production hosts, its demo being another exchange instance; TWS's four account reads, as
+    // IBKR's protobuf frames): 165 acts.
+    assert_eq!(written, 165, "acts written and read back");
 }
 
 /// The tape's place is the tape's: an act that holds `record` is not written.
