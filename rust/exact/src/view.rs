@@ -4443,23 +4443,28 @@ fn cash_in(
     }
 }
 
-fn include_listing(found: &mut Vec<ListingMark>, mark: ListingMark) {
-    if let Some(last) = found.last_mut() {
-        if last.agreement == mark.agreement {
-            if mark.record.compare(&last.record) == Cmp::Less {
-                last.record = mark.record;
+fn include_listing(mut found: Vec<ListingMark>, entry: &Entered) -> Vec<ListingMark> {
+    let Some(mark) = declared_by(entry) else {
+        return found;
+    };
+    if !found.is_empty() {
+        let last = found.len() - 1;
+        if found[last].agreement == mark.agreement {
+            if mark.record.compare(&found[last].record) == Cmp::Less {
+                found[last] = mark;
             }
-            return;
+            return found;
         }
     }
     found.push(mark);
+    found
 }
 
 /// Obligations of one venue subject are contiguous in the tree. Read their declarations in
 /// order, retaining the first usable record for each listing.
-fn listings_in(kept: &Map<Entered>, prefix: &[u8], found: &mut Vec<ListingMark>) {
+fn listings_in(kept: &Map<Entered>, prefix: &[u8], found: Vec<ListingMark>) -> Vec<ListingMark> {
     match kept {
-        Map::Empty => {}
+        Map::Empty => found,
         Map::Node {
             key,
             value,
@@ -4470,11 +4475,9 @@ fn listings_in(kept: &Map<Entered>, prefix: &[u8], found: &mut Vec<ListingMark>)
             Lies::Before => listings_in(higher, prefix, found),
             Lies::After => listings_in(lower, prefix, found),
             Lies::Among => {
-                listings_in(lower, prefix, found);
-                if let Some(mark) = declared_by(value) {
-                    include_listing(found, mark);
-                }
-                listings_in(higher, prefix, found);
+                let below = listings_in(lower, prefix, found);
+                let with_here = include_listing(below, value);
+                listings_in(higher, prefix, with_here)
             }
         },
     }
@@ -7981,6 +7984,30 @@ fn awaiting_on(due: &Map<Due>, acts: &Map<Instructed>, so_far: Vec<Digest>) -> V
     }
 }
 
+fn range_prefix(mechanism: &Mechanism, registry: &Opt<Text>) -> Vec<u8> {
+    let prefix = with_mechanism(Vec::new(), mechanism);
+    match registry {
+        Opt::Some { value } => with_run(prefix, value.bytes()),
+        Opt::None => prefix,
+    }
+}
+
+fn read_selected_page(
+    reading: PageEntries,
+    kept: &Map<Entered>,
+    page: &Page,
+    prefix: &[u8],
+    through: &Opt<UtcInstant>,
+    expected: &Mag,
+    index: usize,
+) -> (PageEntries, usize) {
+    if &page.at == expected {
+        (read_page(reading, kept, page, prefix, through), index + 1)
+    } else {
+        (reading, index)
+    }
+}
+
 impl View {
     fn covered_reply(&self, read: &Read, mechanism: &Mechanism, range: &Range) -> Reply {
         let Opt::Some { value: list } = &range.list else {
@@ -7992,10 +8019,7 @@ impl View {
         if force_where(writer_of(&self.known, mechanism), &coverage.party) != Force::Constitutive {
             return wants_coverage(read);
         }
-        let mut prefix = with_mechanism(Vec::new(), mechanism);
-        if let Opt::Some { value } = &range.registry {
-            prefix = with_run(prefix, value.bytes());
-        }
+        let prefix = range_prefix(mechanism, &range.registry);
         let mut reading = PageEntries::Reading {
             seen: Map::Empty,
             entries: Vec::new(),
@@ -8003,11 +8027,15 @@ impl View {
         let mut index = 0;
         let mut at = 0;
         while both(at < self.pages.len(), index < coverage.records.len()) {
-            let page = &self.pages[at];
-            if page.at == coverage.records[index] {
-                reading = read_page(reading, &self.kept, page, &prefix, &range.through);
-                index += 1;
-            }
+            (reading, index) = read_selected_page(
+                reading,
+                &self.kept,
+                &self.pages[at],
+                &prefix,
+                &range.through,
+                &coverage.records[index],
+                index,
+            );
             at += 1;
         }
         match reading {
@@ -8043,8 +8071,7 @@ impl View {
 
     /// Every listing its venue has declared by this cut, including those that have no book.
     pub fn listings(&self) -> Vec<Listing> {
-        let mut declared = Vec::new();
-        listings_in(&self.kept, &venue_prefix(Vec::new()), &mut declared);
+        let declared = listings_in(&self.kept, &venue_prefix(Vec::new()), Vec::new());
         let mut listings = Vec::new();
         let mut i = 0;
         while i < declared.len() {
@@ -8057,11 +8084,11 @@ impl View {
     /// The terms read of one listing, when its venue has declared it by this cut.
     pub fn listing(&self, agreement: &Agreement) -> Option<Listing> {
         let prefix = with_scoped(venue_prefix(Vec::new()), agreement.id());
-        let mut declared = Vec::new();
-        listings_in(&self.kept, &prefix, &mut declared);
-        match declared.pop() {
-            Some(mark) => Some(read_listing(&self.kept, &self.terms_in_force, &mark)),
-            None => None,
+        let declared = listings_in(&self.kept, &prefix, Vec::new());
+        if declared.is_empty() {
+            None
+        } else {
+            Some(read_listing(&self.kept, &self.terms_in_force, &declared[0]))
         }
     }
 

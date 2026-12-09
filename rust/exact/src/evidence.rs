@@ -1602,19 +1602,24 @@ fn selected(request: &Node, cursor: &[Text], from: usize, top: bool) -> Option<N
     if from >= cursor.len() {
         return None;
     }
-    let key = &cursor[from];
     let is_holder = from + 1 == cursor.len();
-    if !is_holder && !matches!(held_under(members, key.bytes()), Held::Once { .. }) {
+    if !either(is_holder, has_one_key(members, cursor[from].bytes())) {
         return None;
     }
     let mut sorted = Some(Vec::new());
-    for member in members {
-        sorted = selected_member(sorted, member, cursor, from, top);
+    let mut at = 0;
+    while at < members.len() {
+        sorted = selected_member(sorted, &members[at], cursor, from, top);
+        at += 1;
     }
     match sorted {
         Some(members) => Some(Node::Object { members }),
         None => None,
     }
+}
+
+fn has_one_key(members: &[Member], key: &[u8]) -> bool {
+    matches!(held_under(members, key), Held::Once { .. })
 }
 
 fn selected_member(

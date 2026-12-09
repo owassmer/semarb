@@ -3000,12 +3000,18 @@ fn values_place(term_values: &[TermValuesWritten], term: &Code) -> Opt<usize> {
     let mut found: Opt<usize> = Opt::None;
     let mut i: usize = 0;
     while i < term_values.len() {
-        if same_code(&term_values[i].term, term) {
-            found = Opt::Some { value: i };
-        }
+        found = values_at(same_code(&term_values[i].term, term), i, found);
         i += 1;
     }
     found
+}
+
+fn values_at(here: bool, index: usize, found: Opt<usize>) -> Opt<usize> {
+    if here {
+        Opt::Some { value: index }
+    } else {
+        found
+    }
 }
 
 /// Whether one of these codes is this one.
@@ -3135,26 +3141,35 @@ fn unstated_value(
         if of_one_group(&fill_pay[k], &fill_pay[head]) {
             let mut w: usize = 0;
             while w < fill_pay[k].when.len() {
-                let condition = &fill_pay[k].when[w];
-                let stated = match values_place(term_values, &condition.term) {
-                    Opt::Some { value } => holds_code(&term_values[value].values, &condition.is),
-                    Opt::None => true,
-                };
-                if !stated {
-                    found = or_first(
-                        found,
-                        Some(Fault::FillPay {
-                            at: k,
-                            rule: Rule::NotAStatedValue,
-                        }),
-                    );
-                }
+                let stated = condition_value_is_stated(term_values, &fill_pay[k].when[w]);
+                found = fault_if_unstated(found, k, stated);
                 w += 1;
             }
         }
         k += 1;
     }
     found
+}
+
+fn fault_if_unstated(found: Option<Fault>, at: usize, stated: bool) -> Option<Fault> {
+    if stated {
+        found
+    } else {
+        or_first(
+            found,
+            Some(Fault::FillPay {
+                at,
+                rule: Rule::NotAStatedValue,
+            }),
+        )
+    }
+}
+
+fn condition_value_is_stated(term_values: &[TermValuesWritten], condition: &TermIs) -> bool {
+    match values_place(term_values, &condition.term) {
+        Opt::Some { value } => holds_code(&term_values[value].values, &condition.is),
+        Opt::None => true,
+    }
 }
 
 /// The value the assignment numbered `number` gives the term at `slot` among these, counting the
@@ -3188,15 +3203,26 @@ fn holds_under(
     while w < when.len() {
         let mut slot: usize = 0;
         while slot < places.len() {
-            if same_code(&term_values[places[slot]].term, &when[w].term) {
-                let value = assigned(term_values, places, number, slot);
-                all = both(all, same_code(value, &when[w].is));
-            }
+            all = both(all, assignment_matches(&when[w], term_values, places, number, slot));
             slot += 1;
         }
         w += 1;
     }
     all
+}
+
+fn assignment_matches(
+    condition: &TermIs,
+    term_values: &[TermValuesWritten],
+    places: &[usize],
+    number: usize,
+    slot: usize,
+) -> bool {
+    if same_code(&term_values[places[slot]].term, &condition.term) {
+        same_code(assigned(term_values, places, number, slot), &condition.is)
+    } else {
+        true
+    }
 }
 
 /// Whether some charge of the group headed at `head` holds under the assignment numbered `number`.
