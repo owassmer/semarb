@@ -27,10 +27,19 @@
 //! or never, so the run ends instead, and its sockets close with it, which is what a venue's
 //! cancel on disconnect waits for.
 //!
-//! The act loop (each act the fold admits tied, the fold's verdict on the tie made the right to
-//! send, and the right spent by a transport or a withhold) comes with the kernel's act that sends.
+//! # Its acts
+//!
+//! A run carries out its acts ([`Custodian::carry`], the loop in [`acts`]): it states every scope
+//! it carries, ties each act its fold admits, makes the right to send it of the tie's witness and
+//! its own fold, spends the right on the connection the act goes on, and states the use. Its stop
+//! is a crash with a grace period: its writes end, every connection's owner states the use of
+//! each right it holds and is joined, and the run says it stopped.
 
 #![forbid(unsafe_code)]
+
+pub mod acts;
+
+pub use acts::{Carrying, ChannelEndpoints, Endpoint, Stop};
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -100,6 +109,8 @@ pub struct Custodian {
     submissions: Submissions,
     /// How many records the fold has taken, which is the place of the next it takes.
     taken: Arc<AtomicU64>,
+    /// Another thread has asked the run to stop ([`Stop`]).
+    requested: Arc<AtomicBool>,
 }
 
 impl Custodian {
@@ -132,7 +143,19 @@ impl Custodian {
             own,
             submissions,
             taken: Arc::new(AtomicU64::new(beginning)),
+            requested: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// A way for another thread to stop the run while it carries out its acts.
+    pub fn stop(&self) -> Stop {
+        Stop::new(self.requested.clone(), self.own.waker())
+    }
+
+    /// Carry out the acts the run's fold admits, until the run is asked to stop ([`Custodian::stop`])
+    /// or its tape is closed; then stop the run in order ([`acts`]). The cut the tape stops at.
+    pub fn carry(self, carrying: Carrying) -> Result<Cut, Stopped> {
+        acts::carry(self, carrying)
     }
 
     /// The way in to the run's tape, to be cloned to each thread that hands records over.

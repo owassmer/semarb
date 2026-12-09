@@ -22,7 +22,7 @@ use exact::schema::Digest;
 use exact::terms::Terms;
 use exact::view::{Advanced, Applied, Gave, View};
 use tape::directory::{self, Delivered, Delivery, Reader};
-use tape::receipt::{Feed, Polled, Receipt, Tape};
+use tape::receipt::{Feed, Polled, Receipt, Tape, Waited, Waker};
 
 use crate::door::{Carried, Custody, Door, NotOfItsGrammar, Passed, Refused};
 
@@ -54,6 +54,17 @@ pub enum Took {
     },
     /// A record before the view's cut, taken already: neither the door nor the view moved.
     NotAfter,
+}
+
+/// What the fold of a writer's own tape finds when it waits: the writer's next record and what it
+/// came to, or a wake from another thread.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one of these is made for a record and taken apart at once by the caller"
+)]
+pub enum Awaited {
+    Taken(Delivered, Took),
+    Woken,
 }
 
 /// Why the fold took a record no further.
@@ -205,6 +216,24 @@ impl Own {
     pub fn take_next(&mut self) -> Option<Result<(Delivered, Took), NotTaken>> {
         let delivered = self.feed.next()?;
         Some(self.fold.take(&delivered).map(|took| (delivered, took)))
+    }
+
+    /// The writer's next record and what it came to, or a wake ([`Own::waker`]), waiting for
+    /// whichever comes first. None once the tape is closed and every record taken.
+    pub fn take_next_or_woken(&mut self) -> Option<Result<Awaited, NotTaken>> {
+        match self.feed.next_or_woken()? {
+            Waited::Record(delivered) => Some(
+                self.fold
+                    .take(&delivered)
+                    .map(|took| Awaited::Taken(delivered, took)),
+            ),
+            Waited::Woken => Some(Ok(Awaited::Woken)),
+        }
+    }
+
+    /// A way for another thread to wake the thread that waits on this fold.
+    pub fn waker(&self) -> Waker {
+        self.feed.waker()
     }
 
     /// The writer's next record, if one waits, and what it came to.

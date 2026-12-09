@@ -221,6 +221,13 @@ enum Message {
     Sync,
 }
 
+/// What a consumer's queue carries: a record handed over, or a wake for the consumer that waits
+/// for its next record ([`Waker`]).
+enum Fed {
+    Record(Arc<Record>),
+    Wake,
+}
+
 struct Order {
     /// The place the next record takes.
     next: u64,
@@ -234,7 +241,7 @@ struct Order {
     /// The run has begun to stop: no write is entered after this.
     stopping: bool,
     /// Each consumer's queue, and the bytes it has taken.
-    feeds: Vec<(Sender<Arc<Record>>, Arc<AtomicU64>)>,
+    feeds: Vec<(Sender<Fed>, Arc<AtomicU64>)>,
 }
 
 struct Progress {
@@ -340,7 +347,7 @@ impl Shared {
         // A consumer that has gone is fed no more, and no hold waits for it.
         order
             .feeds
-            .retain(|(feed, _)| feed.send(record.clone()).is_ok());
+            .retain(|(feed, _)| feed.send(Fed::Record(record.clone())).is_ok());
         order.next += 1;
         order.handed += bytes;
         Ok(seq)
@@ -645,7 +652,7 @@ pub enum Polled {
 /// clocks stamped it. The writer's own decisions read its records here, at once, and stand where
 /// a reader of its tape will.
 pub struct Feed {
-    records: Receiver<Arc<Record>>,
+    records: Receiver<Fed>,
     taken: Arc<AtomicU64>,
     shared: Arc<Shared>,
     /// The writers live and the streams open at the place of the next record fed.
@@ -655,10 +662,33 @@ pub struct Feed {
 impl Feed {
     /// The next record if one has been handed over.
     pub fn poll(&mut self) -> Polled {
-        match self.records.try_recv() {
-            Ok(record) => Polled::Record(self.deliver(record)),
-            Err(mpsc::TryRecvError::Empty) => Polled::Nothing,
-            Err(mpsc::TryRecvError::Disconnected) => Polled::Closed,
+        loop {
+            match self.records.try_recv() {
+                Ok(Fed::Record(record)) => return Polled::Record(self.deliver(record)),
+                // A wake is for a consumer that waits; one that asks without waiting has its
+                // answer already.
+                Ok(Fed::Wake) => {}
+                Err(mpsc::TryRecvError::Empty) => return Polled::Nothing,
+                Err(mpsc::TryRecvError::Disconnected) => return Polled::Closed,
+            }
+        }
+    }
+
+    /// The next record, or a wake, waiting for whichever comes first. None once the tape is closed
+    /// and every record given.
+    pub fn next_or_woken(&mut self) -> Option<Waited> {
+        match self.records.recv() {
+            Ok(Fed::Record(record)) => Some(Waited::Record(self.deliver(record))),
+            Ok(Fed::Wake) => Some(Waited::Woken),
+            Err(mpsc::RecvError) => None,
+        }
+    }
+
+    /// A way for another thread to wake this feed's consumer where it waits.
+    pub fn waker(&self) -> Waker {
+        Waker {
+            shared: self.shared.clone(),
+            taken: self.taken.clone(),
         }
     }
 
@@ -684,9 +714,53 @@ impl Iterator for Feed {
 
     /// The next record, waiting for it. None once the tape is closed and every record given.
     fn next(&mut self) -> Option<Delivered> {
-        match self.records.recv() {
-            Ok(record) => Some(self.deliver(record)),
-            Err(mpsc::RecvError) => None,
+        loop {
+            match self.next_or_woken()? {
+                Waited::Record(delivered) => return Some(delivered),
+                Waited::Woken => {}
+            }
+        }
+    }
+}
+
+/// What a consumer finds when it waits on its feed.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one of these is made for a record and taken apart at once by the consumer; a box \
+              would add an allocation to every record fed"
+)]
+#[derive(Debug)]
+pub enum Waited {
+    /// The next record, as a reader of the tape delivers it.
+    Record(Delivered),
+    /// Another thread woke it ([`Waker::wake`]), after every record handed over before the wake.
+    Woken,
+}
+
+/// A way to wake one feed's consumer where it waits for its next record, from another thread: so a
+/// thread that waits for records and for word from other threads waits in one place. It wakes
+/// through the tape's own queue to that feed, so a feed the tape feeds no longer is not woken, and
+/// no waker keeps a closed tape's feed from ending.
+#[derive(Clone)]
+pub struct Waker {
+    shared: Arc<Shared>,
+    taken: Arc<AtomicU64>,
+}
+
+impl Waker {
+    /// Wake the feed's consumer: its wait returns woken, after every record handed over before
+    /// this call.
+    pub fn wake(&self) {
+        let order = self.shared.order();
+        let feed = order
+            .feeds
+            .iter()
+            .find(|(_, taken)| Arc::ptr_eq(taken, &self.taken));
+        if let Some((feed, _)) = feed {
+            match feed.send(Fed::Wake) {
+                // A consumer that has gone needs no waking.
+                Ok(()) | Err(_) => {}
+            }
         }
     }
 }
@@ -901,6 +975,17 @@ impl Tape {
     /// record on its channel (`submission`).
     pub fn take_submissions(&self, channels: Vec<String>) -> io::Result<Submissions> {
         Submissions::open(&self.directory, self.receipt.clone(), channels)
+    }
+
+    /// Begin the run's stop: no write is entered on its streams from here, and the hold counts the
+    /// appender alone, so whatever the run still hands over while it drains (an entered write's
+    /// remainder, the statement of a use) never waits on a consumer, which may be the very thread
+    /// that is stopping the run. Statements are still taken until [`Tape::close`].
+    pub fn begin_stop(&self) {
+        let shared = &self.receipt.shared;
+        shared.order().stopping = true;
+        // A hand-over that waits for room counts the appender alone from now.
+        shared.room.notify_all();
     }
 
     /// Close the tape: the writer says it stopped, which ends every stream it still held, and

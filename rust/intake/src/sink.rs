@@ -28,7 +28,7 @@ use std::fmt;
 use codec::encode::Bound;
 use exact::evidence::BootClock;
 use exact::instruct::{
-    custody_to, within, Attempt, Custody, Deadline, Returned, Standing, Tie, Why, Withhold,
+    custody_to, within, Attempt, Custody, Deadline, Holding, Returned, Standing, Tie, Why, Withhold,
 };
 use exact::name::Scoped;
 use exact::num::{Cmp, Mag};
@@ -49,6 +49,22 @@ use crate::statement;
 pub fn tie(instruction: Digest, key: Opt<Scoped>) -> Vec<u8> {
     stated(Custody::Tie {
         tie: Tie { instruction, key },
+    })
+}
+
+/// The custodian's statement that its run carries acts to an origin, under one of its keys, named
+/// by the key's public identifier, or under none: what a run states of every scope it carries,
+/// public ones included, before it ties any act.
+pub fn holding(origin: &str, credential: Option<&str>) -> Vec<u8> {
+    let text = |written: &str| Text::from_bytes(written.as_bytes());
+    stated(Custody::Holding {
+        holding: Holding {
+            origin: text(origin),
+            credential: match credential {
+                Some(key) => Opt::Some { value: text(key) },
+                None => Opt::None,
+            },
+        },
     })
 }
 
