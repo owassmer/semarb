@@ -162,11 +162,17 @@ Measured in s1-lab:
 - **Walls and mass.** A pair's reading says which of its four joint cells are empty. An empty cell
   is a wall, and each wall is a linear restriction on prices: both-true empty gives
   P(A) + P(B) ≤ 1; A-alone empty gives P(A) ≤ P(B); B-alone empty gives P(B) ≤ P(A); neither
-  empty gives P(A) + P(B) ≥ 1. Prices that cross a wall are certified arbitrage. How full the open
-  cells are is mass, the dependence between the two claims within their Fréchet bounds, which the
-  latent state learns and history measures (settled pairs, price paths). A wall is asserted only
-  where the reading supports it in both orders. Thin mass read as a wall is the error that costs
+  empty gives P(A) + P(B) ≥ 1. Prices that cross a wall the venue itself states and enforces (a
+  Kalshi event whose markets are mutually exclusive) are certified arbitrage. A wall that rests on
+  a reading, the pair question's or the compile's, is a credal restriction: a trade across it is a
+  risk-budgeted edge whose losing world is the wall's failure, priced at that reader version's
+  measured soundness for that kind of wall (refutations of committed walls, against the
+  price-implied mass of the forbidden cells). Thin mass read as a wall is the error that costs
   money: in scenario-ledger it was 28 of bison-1's 31 false bounds, on its coordinator's reading.
+  System One publishes both orders and their pool whole; whether a wall is acted on is the funding
+  law's decision, never a cutoff inside the reader. How full the open cells are is mass, the
+  dependence between the two claims within their Fréchet bounds, which the latent state learns and
+  history measures (settled pairs, price paths).
 - **Coverage.** Pairs are quadratic in claims. The latent state's single-text map places every
   claim and surfaces candidate pairs across every venue, and the pair question reads every
   candidate where a wall would matter. Its miss rate is measured on pairs the venues' own structure
@@ -175,9 +181,11 @@ Measured in s1-lab:
   everywhere; identical except in named worlds; implication; partition; affine. The exact core
   prices each one:
   - certified surplus, where the minimum payout over every admissible world, less the cost of the
-    books, is positive;
+    books, is positive, and every restriction it rests on is established by the records (the
+    venue's own stated and enforced structure), not by a reading;
   - a risk-budgeted edge, where the worlds in which the claims diverge carry the weight the forecast
-    gives the world facts behind them;
+    gives the world facts behind them, and where a reading's failure is itself a losing world,
+    weighted at that reader version's measured soundness;
   - a refusal, where an apparent arbitrage's own terms admit a losing world.
 
   Identical claims share every restriction on the common pricing law, which tightens each one's
