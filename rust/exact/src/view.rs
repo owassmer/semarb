@@ -139,7 +139,7 @@ use alloc::vec::Vec;
 
 use crate::description::{Citation, Code};
 use crate::evidence::{
-    asks, cursor_asked, establishes, Arrived, Assertion, BootClock, Descriptions, Ends,
+    asks, cursor_asked, establishes, Arrived, Assertion, BootClock, Carriage, Descriptions, Ends,
     Establishes, Flow, Page, Projected, Reading, Sequenced, Unframed, Writer,
 };
 use crate::funding::{funded, order_debit, Funded};
@@ -415,12 +415,29 @@ pub enum Read {
     Some { mechanism: Mechanism, key: EntryKey },
     /// Every entry a mechanism wrote under the keys of a range.
     Whole { mechanism: Mechanism, range: Range },
-    /// A listing's whole book under one protocol, as a run of its venue's sequence folds it from
-    /// the venue's own snapshot and the changes after it (the book law).
+    /// A listing's book under one protocol, as the streams still open carry it (the book law).
     Book {
         listing: Agreement,
         protocol: Protocol,
     },
+}
+
+/// One statement of a book that streams still open carry: the entry, under its own position, and
+/// each path that carries it.
+pub struct Carried {
+    pub entry: Occurrence,
+    pub delivered: Vec<Delivered>,
+}
+
+/// A path that carries a statement of a book: the tape's stream, the subscription on it where the
+/// frames state one, the greatest reading of a delivery on it on the clock of the run that holds
+/// it, and the step within which the venue combines the book's changes before sending them on it,
+/// none where it sends each change.
+pub struct Delivered {
+    pub stream: Mag,
+    pub subscription: Opt<Mag>,
+    pub reading: Mag,
+    pub conflated: Opt<Precision>,
 }
 
 /// What would fix a read that is not fixed.
@@ -439,6 +456,15 @@ pub enum Wanted {
 pub enum Reply {
     /// The entries, which every history compatible with the view gives.
     Fixed { entries: Vec<Occurrence> },
+    /// A book, as the streams still open carry it: each kind's latest statement of it (a run's
+    /// fold, and the venue's latest carried statement of the whole), each under its own position,
+    /// latest first where their positions compare, with the paths that carry it; and the greatest
+    /// reading of the clock of the run that holds them, which each path's latest delivery is read
+    /// against. Every message the venue sent on a path before its latest delivery has arrived, so
+    /// what the view may not hold is what was sent since: the gap between the two readings, with
+    /// the step within which the venue combines changes where it does. The view judges nothing of
+    /// the gap.
+    Book { carried: Vec<Carried>, now: Mag },
     /// The evidence in hand does not settle it.
     NotFixed { wants: Wanted },
 }
@@ -843,42 +869,56 @@ fn with_obligations(kept: Map<Entered>, held: &[Held]) -> Map<Entered> {
 }
 
 // The book law. A venue's book is folded from its own snapshot of the book and every change it
-// states after it, on one run of a writer's sequence of deliveries: a stream of the tape, and the
+// states after it, on one run of a writer's numbered deliveries: a stream of the tape, and the
 // subscription the writer numbers within on it. The writer numbers each delivery of the run one
 // more than the last, so a number that is not the next is a delivery missed, and every book the
 // run folded is unknown from there until the venue's next snapshot of it on the run. The run's
-// stream ending, or its writer's run stopping, ends what it can say. A book is read fixed where a
-// run covers it. Where several runs cover it (the desk's connections to one venue), the fold
-// through the latest position its keys state is the book (for Kalshi, the exchange's clock of the
-// last change folded, the same on every connection): a run folded through an earlier one is
-// behind, not in disagreement, and only two folds at one position that show the book differently
-// want the venue's read-back. A change stated at a position before its book's on a live run is a
-// clock that fell, which Kalshi allows only across an exchange maintenance period ("don't compare
-// clocks from before a maintenance period with clocks after it"), so every book the run folded is
-// of the period before and unknown until its next snapshot. What this does not yet see is a run
-// that crossed a maintenance period and states no change of a book after it: its fold of that book
-// stands at the old period's clock, which the operator's statement of its maintenance periods
-// places.
+// stream ending, its writer's run stopping, or a later run of the tape's appender beginning (one
+// appender writes a tape at a time, so a later run's first record proves every earlier run over,
+// stopped or not) ends what it can say. Where several runs fold one book (the desk's connections
+// to one venue), the fold through the latest position its keys state is the runs' statement of it
+// (for Kalshi, the exchange's clock of the last change folded, the same on every connection): a
+// run folded through an earlier one is behind, not in disagreement, and only two folds at one
+// position that show the book differently want the venue's read-back. A change stated at a
+// position before its book's on a live run is a clock that fell, which Kalshi allows only across
+// an exchange maintenance period ("don't compare clocks from before a maintenance period with
+// clocks after it"), so every book the run folded is of the period before and unknown until its
+// next snapshot. A run that crossed a maintenance period and states no change of a book after it
+// still holds that book at the old period's clock: the operator's own statement of its
+// maintenance periods is what places it.
 //
-// A venue may also state a book whole within its extent in every message and number none of its
+// A venue may also state a book whole within its extent in every message, numbering none of its
 // deliveries: Kalshi's ticker states each market's best level on each side, PMUS's markets socket
 // its top levels. Each such statement is the book as of the instant its key states, the venue's
-// own time of it, so the book is the statement at the latest instant, and two statements at one
-// instant that show it differently leave it not known until a later one. A stream that states a
-// book states its next change too, so a book stated this way stands while a stream that has
-// stated it is open, and goes when the last of them ends. A statement placed at no instant (a
-// read whose reply states no time of the book) is not ordered against the others here. Where a
-// run covers a book, the run's fold is what is read: it holds every change, where a statement of
-// the whole may skip some.
+// own time of it, so the latest is the book, and two statements at one instant that show it
+// differently leave it not known until a later one. Whether a stream carries such a statement past
+// its instant is the venue's to say, and the output says it (`description::Changes`): the stream
+// sends each later change of the book, or the changes within each step of the venue's schedule
+// combined at the step's end. A statement whose output says neither is the book at its instant and
+// no later, and no stream carries it: a read of the book now does not read it. A carried statement
+// stands while a path that carried it is open (its stream, and the subscription on it where the
+// frames state one) and goes when the last of them ends.
+//
+// A read of a book gives each kind's latest statement of it, a run's fold and the latest carried
+// statement of the whole, each under its own position and latest first where their positions
+// compare: a fold's last change stands at the instant its frame states, where it states one, and
+// a statement of the whole at its key's. Two at one instant that show the top differently want the
+// venue's read-back. With each statement go the paths that carry it, each with the greatest
+// reading of a frame delivered on it, and with them the greatest reading of the clock of the run
+// that holds them: every message the venue sent on a path before its latest delivery has arrived,
+// so what the view may not hold of the book is what was sent since. The view states those readings
+// and judges nothing of the gap between them.
 
-/// One listing's book under one protocol, as one run folds it: what the venue shows of it, and
-/// the sequence number of the last entry folded, as its key states it (for Kalshi, the exchange's
-/// own clock for the book), where the key states one.
+/// One listing's book under one protocol, as one run folds it: what the venue shows of it; the
+/// sequence number of the last entry folded, as its key states it (for Kalshi, the exchange's own
+/// clock for the book), where the key states one; and the instant that entry is valid at, where
+/// its frame states one.
 struct Folded {
     listing: Agreement,
     protocol: Protocol,
     shown: Shown,
     through: Opt<Mag>,
+    at: Opt<UtcInstant>,
 }
 
 /// A book's two sides, each by price.
@@ -902,20 +942,76 @@ enum Shown {
     Hidden,
 }
 
-/// One run of a writer's sequence of deliveries: the tape's stream it comes on, the writer's run
-/// that holds the stream, the number of the last delivery, and each book the run folds, by its
-/// listing and its protocol.
+/// One run of a writer's numbered deliveries: the tape's stream it comes on, the subscription on it
+/// where the writer numbers each apart, the writer's run that holds the stream, the number of the
+/// last delivery, and each book the run folds, by its listing and its protocol.
 struct Sequence {
     stream: Mag,
+    subscription: Opt<Mag>,
     writer: Mag,
     last: Mag,
     books: Map<Folded>,
 }
 
-/// A stream that has stated a book whole: the tape's stream, and the writer's run that holds it.
+/// Where a frame stands in a run of its writer's numbered deliveries: its stream, the subscription
+/// numbered within on it where the writer numbers each apart, and its number.
+struct RunAt {
+    stream: Mag,
+    subscription: Opt<Mag>,
+    number: Mag,
+}
+
+/// A path the desk receives the world on: a stream of the tape, and the subscription on it where
+/// the frames state one.
+struct Path {
+    stream: Mag,
+    subscription: Opt<Mag>,
+}
+
+/// A path that has carried a book's whole statement: the tape's stream, the subscription on it
+/// where the frames state one, the writer's run that holds the stream, and the step within which
+/// the venue combines the book's changes before sending them on it, where it does.
 struct Carrier {
     stream: Mag,
+    subscription: Opt<Mag>,
     writer: Mag,
+    conflated: Opt<Precision>,
+}
+
+/// The latest delivery on a path, kept under the path's place (its stream, and the subscription on
+/// it where the frame states one): the stream, the writer's run that holds it, and the greatest
+/// reading of that run's clock a frame on the path bears.
+struct Delivery {
+    stream: Mag,
+    writer: Mag,
+    reading: Mag,
+}
+
+/// The run of the tape's appender that wrote the latest record, and the greatest reading of its
+/// clock that any of its records bears.
+struct Now {
+    run: Mag,
+    reading: Mag,
+}
+
+/// What the book law holds at a cut: each run of a writer's numbered deliveries with the books it
+/// folds; each book a venue states whole with the paths that carry it; the latest delivery on every
+/// open path; and the run that wrote the latest record, with its clock's greatest reading.
+struct Books {
+    sequences: Map<Sequence>,
+    stated: Map<Stated>,
+    delivered: Map<Delivery>,
+    now: Opt<Now>,
+}
+
+/// What has ended at a record: nothing; a stream, and every path on it; a writer's run, and every
+/// path it holds; or, at the first record of a later run of the tape's appender, every path of
+/// every other run.
+enum PathsEnded {
+    Nothing,
+    Stream { stream: Mag },
+    Run { run: Mag },
+    AllBut { run: Mag },
 }
 
 /// A book as the latest of the venue's whole statements of it shows it: the instant of the
@@ -959,13 +1055,10 @@ fn book_place(listing: &Agreement, protocol: &Protocol) -> Vec<u8> {
     with_scoped(with_scoped(Vec::new(), listing.id()), protocol.id())
 }
 
-/// The place a run is kept under: its stream, and its subscription where the writer numbers each
-/// apart.
-fn sequence_place(sequenced: &Sequenced) -> Vec<u8> {
-    with_opt_mag(
-        with_mag(Vec::new(), &sequenced.stream),
-        &sequenced.subscription,
-    )
+/// The place a path is kept under, and a run on it: its stream, and the subscription on it where
+/// the frames state one.
+fn path_place(stream: &Mag, subscription: &Opt<Mag>) -> Vec<u8> {
+    with_opt_mag(with_mag(Vec::new(), stream), subscription)
 }
 
 /// A side of a snapshot, by price. A level the snapshot states twice is kept as stated last, and
@@ -1039,6 +1132,14 @@ fn resting(side: &Map<BookLevel>, price: &Q) -> Q {
     }
 }
 
+/// Where a statement of a book or of one of its levels stands in its venue's log: the sequence
+/// number its key states (for Kalshi, the exchange's clock), and the instant its frame says it is
+/// valid at.
+struct Position {
+    through: Opt<Mag>,
+    at: Opt<UtcInstant>,
+}
+
 /// A folded book after a change of the level at a price on a side, by this many, or after the
 /// level is stated to rest this many: none where what would rest is below zero, which no book
 /// holds, so the book is not known.
@@ -1047,20 +1148,20 @@ fn changed_book(
     side: Side,
     price: &Q,
     qty: LevelIs,
-    key: &EntryKey,
+    position: &Position,
 ) -> Option<Folded> {
     let Folded {
         listing,
         protocol,
         shown,
         through: _,
+        at: _,
     } = book;
-    let through = key.seq.clone();
     match shown {
         Shown::Levels { sides, extent } => {
             let whole = extent == BookExtent::Whole;
             let changed = sides_if_whole(sides, side, price, qty, whole);
-            folded_with(listing, protocol, changed, through)
+            folded_with(listing, protocol, changed, position)
         }
         Shown::Hidden => None,
     }
@@ -1099,12 +1200,13 @@ fn sides_after(sides: BookSides, side: Side, price: &Q, qty: LevelIs) -> Option<
     }
 }
 
-/// A run's fold of a book, whole, where its sides are known.
+/// A run's fold of a book, whole, where its sides are known, at the position of the entry that
+/// left it so.
 fn folded_with(
     listing: Agreement,
     protocol: Protocol,
     sides: Option<BookSides>,
-    through: Opt<Mag>,
+    position: &Position,
 ) -> Option<Folded> {
     match sides {
         Some(sides) => Some(Folded {
@@ -1114,7 +1216,8 @@ fn folded_with(
                 sides,
                 extent: BookExtent::Whole,
             },
-            through,
+            through: position.through.clone(),
+            at: position.at.clone(),
         }),
         None => None,
     }
@@ -1161,18 +1264,18 @@ fn with_level_stated(
     side: Side,
     price: &Q,
     qty: LevelIs,
-    key: &EntryKey,
+    position: &Position,
 ) -> Map<Folded> {
     let place = book_place(listing, protocol);
-    let fell = falls_on(&books, &place, key);
-    level_stated_unless_fell(books, place, side, price, qty, key, fell)
+    let fell = falls_on(&books, &place, position);
+    level_stated_unless_fell(books, place, side, price, qty, position, fell)
 }
 
 /// Whether a statement of a level is placed before the last entry its book folded on the run: a
 /// clock that fell on a live run.
-fn falls_on(books: &Map<Folded>, place: &[u8], key: &EntryKey) -> bool {
+fn falls_on(books: &Map<Folded>, place: &[u8], position: &Position) -> bool {
     match get(books, place) {
-        Some(book) => fell_below(&book.through, &key.seq),
+        Some(book) => fell_below(&book.through, &position.through),
         None => false,
     }
 }
@@ -1203,14 +1306,14 @@ fn level_stated_unless_fell(
     side: Side,
     price: &Q,
     qty: LevelIs,
-    key: &EntryKey,
+    position: &Position,
     fell: bool,
 ) -> Map<Folded> {
     if fell {
         Map::Empty
     } else {
         let Taken { rest, value } = take(books, &place);
-        let changed = book_changed(value, side, price, qty, key);
+        let changed = book_changed(value, side, price, qty, position);
         put_or_leave(rest, place, changed)
     }
 }
@@ -1222,10 +1325,10 @@ fn book_changed(
     side: Side,
     price: &Q,
     qty: LevelIs,
-    key: &EntryKey,
+    position: &Position,
 ) -> Option<Folded> {
     match book {
-        Some(book) => changed_book(book, side, price, qty, key),
+        Some(book) => changed_book(book, side, price, qty, position),
         None => None,
     }
 }
@@ -1245,7 +1348,7 @@ fn with_venue_entry(
     books: Map<Folded>,
     listing: &Agreement,
     entry: &VenueEntry,
-    key: &EntryKey,
+    position: &Position,
 ) -> Map<Folded> {
     match entry {
         VenueEntry::BookSnapshot {
@@ -1260,7 +1363,8 @@ fn with_venue_entry(
                 listing: listing.clone(),
                 protocol: protocol.clone(),
                 shown: shown_of_snapshot(bids, asks, *extent),
-                through: key.seq.clone(),
+                through: position.through.clone(),
+                at: position.at.clone(),
             },
         ),
         VenueEntry::BookHidden { protocol } => put(
@@ -1270,7 +1374,8 @@ fn with_venue_entry(
                 listing: listing.clone(),
                 protocol: protocol.clone(),
                 shown: Shown::Hidden,
-                through: key.seq.clone(),
+                through: position.through.clone(),
+                at: position.at.clone(),
             },
         ),
         VenueEntry::LevelChange {
@@ -1285,7 +1390,7 @@ fn with_venue_entry(
             *side,
             price,
             LevelIs::By { by: by.clone() },
-            key,
+            position,
         ),
         VenueEntry::LevelNow {
             protocol,
@@ -1299,7 +1404,7 @@ fn with_venue_entry(
             *side,
             price,
             LevelIs::Now { now: qty.clone() },
-            key,
+            position,
         ),
         VenueEntry::RowInserted { .. }
         | VenueEntry::RowUpdated { .. }
@@ -1331,19 +1436,29 @@ fn books_after(books: Map<Folded>, held: &[Held]) -> Map<Folded> {
 /// A run's books after one assertion of a frame, where it is a constitutive statement.
 fn books_with(books: Map<Folded>, one: &Held) -> Map<Folded> {
     let constitutive = one.force == Force::Constitutive;
-    books_with_occurrence(books, one.stated.occurrence(), constitutive)
+    books_with_occurrence(
+        books,
+        one.stated.occurrence(),
+        one.stated.valid(),
+        constitutive,
+    )
 }
 
-/// A run's books after one entry: a venue's own statement of its book folds, and anything else
-/// leaves them.
+/// A run's books after one entry: a venue's own statement of its book folds, at the position its
+/// key and its frame state, and anything else leaves them.
 fn books_with_occurrence(
     books: Map<Folded>,
     occurrence: &Occurrence,
+    valid: &Opt<UtcInstant>,
     constitutive: bool,
 ) -> Map<Folded> {
     match &occurrence.written {
         Written::Venue { listing, entry } => {
-            folded_if(books, listing, entry, &occurrence.key, constitutive)
+            let position = Position {
+                through: occurrence.key.seq.clone(),
+                at: valid.clone(),
+            };
+            folded_if(books, listing, entry, &position, constitutive)
         }
         Written::Publisher { .. }
         | Written::Power { .. }
@@ -1359,20 +1474,20 @@ fn folded_if(
     books: Map<Folded>,
     listing: &Agreement,
     entry: &VenueEntry,
-    key: &EntryKey,
+    position: &Position,
     constitutive: bool,
 ) -> Map<Folded> {
     if constitutive {
-        with_venue_entry(books, listing, entry, key)
+        with_venue_entry(books, listing, entry, position)
     } else {
         books
     }
 }
 
-/// Where a frame stands in its writer's sequence: every assertion of one frame stands where the
-/// frame does, so the first that says.
-fn frame_sequence(held: &[Held]) -> Option<Sequenced> {
-    let mut found: Option<Sequenced> = None;
+/// Where a frame stands in a run of its writer's numbered deliveries: every assertion of one frame
+/// stands where the frame does, so the first that says; none where the frame is numbered in none.
+fn frame_sequence(held: &[Held]) -> Option<RunAt> {
+    let mut found: Option<RunAt> = None;
     let mut i: usize = 0;
     while i < held.len() {
         found = sequence_or(found, &held[i]);
@@ -1382,17 +1497,28 @@ fn frame_sequence(held: &[Held]) -> Option<Sequenced> {
 }
 
 /// Where a frame stands, as found so far, or as this assertion says where nothing is found yet.
-fn sequence_or(so_far: Option<Sequenced>, one: &Held) -> Option<Sequenced> {
+fn sequence_or(so_far: Option<RunAt>, one: &Held) -> Option<RunAt> {
     match so_far {
         Some(found) => Some(found),
         None => sequence_stated(one.stated.sequence()),
     }
 }
 
-/// Where an assertion says its frame stands, where it says.
-fn sequence_stated(stated: &Opt<Sequenced>) -> Option<Sequenced> {
+/// Where an assertion says its frame stands in a run, where it says the frame is numbered.
+fn sequence_stated(stated: &Opt<Sequenced>) -> Option<RunAt> {
     match stated {
-        Opt::Some { value } => Some(value.clone()),
+        Opt::Some { value } => numbered_at(value),
+        Opt::None => None,
+    }
+}
+
+fn numbered_at(sequenced: &Sequenced) -> Option<RunAt> {
+    match &sequenced.number {
+        Opt::Some { value } => Some(RunAt {
+            stream: sequenced.stream.clone(),
+            subscription: sequenced.subscription.clone(),
+            number: value.clone(),
+        }),
         Opt::None => None,
     }
 }
@@ -1404,30 +1530,26 @@ fn with_frame(sequences: Map<Sequence>, held: &[Held], writer: &Mag) -> Map<Sequ
     let stands = frame_sequence(held);
     match stands {
         None => sequences,
-        Some(sequenced) => stepped_run(sequences, sequenced, held, writer),
+        Some(at) => stepped_run(sequences, at, held, writer),
     }
 }
 
-/// The runs after a frame that stands at this place in its writer's sequence.
-fn stepped_run(
-    sequences: Map<Sequence>,
-    sequenced: Sequenced,
-    held: &[Held],
-    writer: &Mag,
-) -> Map<Sequence> {
-    let place = sequence_place(&sequenced);
+/// The runs after a frame that stands at this place in a run of its writer's numbered deliveries.
+fn stepped_run(sequences: Map<Sequence>, at: RunAt, held: &[Held], writer: &Mag) -> Map<Sequence> {
+    let place = path_place(&at.stream, &at.subscription);
     let Taken { rest, value } = take(sequences, &place);
-    let books = books_carried(value, &sequenced.number);
-    let Sequenced {
+    let books = books_carried(value, &at.number);
+    let RunAt {
         stream,
-        subscription: _,
+        subscription,
         number,
-    } = sequenced;
+    } = at;
     put(
         rest,
         place,
         Sequence {
             stream,
+            subscription,
             writer: writer.clone(),
             last: number,
             books: books_after(books, held),
@@ -1442,6 +1564,7 @@ fn books_carried(run: Option<Sequence>, number: &Mag) -> Map<Folded> {
         Some(run) => {
             let Sequence {
                 stream: _,
+                subscription: _,
                 writer: _,
                 last,
                 books,
@@ -1477,13 +1600,55 @@ fn with_gave(sequences: Map<Sequence>, gave: &Gave, writer: &Mag) -> Map<Sequenc
     }
 }
 
-/// Whether a run is one a record says has ended: on the stream that ended, or of the writer's
-/// run that stopped.
-fn ends_run(run: &Sequence, ends: &Ends) -> bool {
+/// Whether a path is one that has ended: on the stream that ended, held by the writer's run that
+/// stopped, or held by a run before the one that has begun.
+fn path_ended(stream: &Mag, writer: &Mag, ended: &PathsEnded) -> bool {
+    match ended {
+        PathsEnded::Nothing => false,
+        PathsEnded::Stream { stream: gone } => *stream == *gone,
+        PathsEnded::Run { run } => *writer == *run,
+        PathsEnded::AllBut { run } => *writer != *run,
+    }
+}
+
+fn ends_run(run: &Sequence, ended: &PathsEnded) -> bool {
+    path_ended(&run.stream, &run.writer, ended)
+}
+
+/// What a record says has ended, as the book law reads it.
+fn ended_as_said(ends: &Ends) -> PathsEnded {
     match ends {
-        Ends::Nothing => false,
-        Ends::Stream { stream } => run.stream == *stream,
-        Ends::Run { run: stopped } => run.writer == *stopped,
+        Ends::Nothing => PathsEnded::Nothing,
+        Ends::Stream { stream } => PathsEnded::Stream {
+            stream: stream.clone(),
+        },
+        Ends::Run { run } => PathsEnded::Run { run: run.clone() },
+    }
+}
+
+/// What a record of this run ends of the paths held: every path of every other run, where the
+/// latest record before it was of another run, since one appender writes a tape at a time and a
+/// later run's first record proves the run before it over, stopped or not; nothing otherwise.
+fn began_after(now: &Opt<Now>, run: &Mag) -> PathsEnded {
+    match now {
+        Opt::Some { value } => began_unless_same(&value.run, run),
+        Opt::None => PathsEnded::Nothing,
+    }
+}
+
+fn began_unless_same(held: &Mag, run: &Mag) -> PathsEnded {
+    if *held == *run {
+        PathsEnded::Nothing
+    } else {
+        PathsEnded::AllBut { run: run.clone() }
+    }
+}
+
+/// Whether anything has ended.
+fn ends_nothing(ended: &PathsEnded) -> bool {
+    match ended {
+        PathsEnded::Nothing => true,
+        PathsEnded::Stream { .. } | PathsEnded::Run { .. } | PathsEnded::AllBut { .. } => false,
     }
 }
 
@@ -1503,7 +1668,7 @@ fn with_ended(so_far: Vec<Vec<u8>>, key: &[u8], ended: bool) -> Vec<Vec<u8>> {
     }
 }
 
-fn ended_places(map: &Map<Sequence>, ends: &Ends, so_far: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+fn ended_places(map: &Map<Sequence>, ended: &PathsEnded, so_far: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     match map {
         Map::Empty => so_far,
         Map::Node {
@@ -1513,40 +1678,71 @@ fn ended_places(map: &Map<Sequence>, ends: &Ends, so_far: Vec<Vec<u8>>) -> Vec<V
             lower,
             higher,
         } => {
-            let below = ended_places(lower, ends, so_far);
-            let with_this = with_ended(below, key, ends_run(value, ends));
-            ended_places(higher, ends, with_this)
+            let below = ended_places(lower, ended, so_far);
+            let with_this = with_ended(below, key, ends_run(value, ended));
+            ended_places(higher, ended, with_this)
         }
     }
 }
 
-/// The runs after a record that says a stream or a writer's run has ended: each run on it goes,
-/// with every book it folded.
-fn ended(sequences: Map<Sequence>, ends: &Ends) -> Map<Sequence> {
-    let gone = ended_places(&sequences, ends, Vec::new());
-    let mut out = sequences;
-    for place in gone {
-        let Taken { rest, value: _ } = take(out, &place);
-        out = rest;
+/// The runs after a record at which a stream, a writer's run, or every run before a later one has
+/// ended: each run on it goes, with every book it folded.
+fn ended(sequences: Map<Sequence>, ended: &PathsEnded) -> Map<Sequence> {
+    if ends_nothing(ended) {
+        sequences
+    } else {
+        let gone = ended_places(&sequences, ended, Vec::new());
+        let mut out = sequences;
+        for place in gone {
+            let Taken { rest, value: _ } = take(out, &place);
+            out = rest;
+        }
+        out
     }
-    out
 }
 
-/// The stream that carries what a record states of a book whole: the stream it came on, where its
-/// channel's origin sends on its streams unasked and so would state the book's next change; none
-/// where each frame of the channel answers a request the desk sent. A read states the book at its
-/// instant and states no change after it, however long its connection stays open, so it is no
-/// statement of the book now.
-fn carrier_of(stream: &Opt<Mag>, answers: bool) -> Opt<Mag> {
-    if answers {
-        Opt::None
-    } else {
-        stream.clone()
+/// The path that carries an assertion's statement of a book whole: the stream it came on, with the
+/// subscription its frame states it was delivered on, where its output says how that stream states
+/// the book's later changes; none where it says nothing of it, since then the statement is the
+/// book at its instant and no later.
+fn carrier_of(
+    changes: &Opt<Carriage>,
+    sequence: &Opt<Sequenced>,
+    stream: &Mag,
+    writer: &Mag,
+) -> Option<Carrier> {
+    match changes {
+        Opt::Some { value } => Some(Carrier {
+            stream: stream.clone(),
+            subscription: subscription_of(sequence),
+            writer: writer.clone(),
+            conflated: conflation_of(value),
+        }),
+        Opt::None => None,
+    }
+}
+
+/// The subscription a frame says it was delivered on, where it says one.
+fn subscription_of(sequence: &Opt<Sequenced>) -> Opt<Mag> {
+    match sequence {
+        Opt::Some { value } => value.subscription.clone(),
+        Opt::None => Opt::None,
+    }
+}
+
+/// The step within which a venue combines a book's changes before sending them, where it does.
+fn conflation_of(carriage: &Carriage) -> Opt<Precision> {
+    match carriage {
+        Carriage::Every => Opt::None,
+        Carriage::Conflated { step } => Opt::Some {
+            value: step.clone(),
+        },
     }
 }
 
 /// The whole statements after what one record gave: a frame of the world that came on a stream
-/// that carries it states its books.
+/// states its books, each carried by its path where its output says how the stream states the
+/// book's later changes.
 fn with_gave_whole(
     stated: Map<Stated>,
     gave: &Gave,
@@ -1600,24 +1796,18 @@ fn wholes_after(stated: Map<Stated>, held: &[Held], stream: &Mag, writer: &Mag) 
     out
 }
 
-/// The whole statements after one assertion of a frame, where it is constitutive.
+/// The whole statements after one assertion of a frame, where it is constitutive and carried.
 fn whole_with(stated: Map<Stated>, one: &Held, stream: &Mag, writer: &Mag) -> Map<Stated> {
     let constitutive = one.force == Force::Constitutive;
-    whole_with_occurrence(
-        stated,
-        one.stated.occurrence(),
-        constitutive,
-        stream,
-        writer,
-    )
+    let carrier = carrier_of(one.stated.changes(), one.stated.sequence(), stream, writer);
+    whole_with_occurrence(stated, one.stated.occurrence(), constitutive, carrier)
 }
 
 fn whole_with_occurrence(
     stated: Map<Stated>,
     occurrence: &Occurrence,
     constitutive: bool,
-    stream: &Mag,
-    writer: &Mag,
+    carrier: Option<Carrier>,
 ) -> Map<Stated> {
     match &occurrence.written {
         Written::Venue { listing, entry } => whole_if_constitutive(
@@ -1626,8 +1816,7 @@ fn whole_with_occurrence(
             entry,
             &occurrence.key,
             constitutive,
-            stream,
-            writer,
+            carrier,
         ),
         Written::Publisher { .. }
         | Written::Power { .. }
@@ -1638,17 +1827,33 @@ fn whole_with_occurrence(
     }
 }
 
+/// The whole statements after a venue's entry, where the statement of it is the venue's own and a
+/// path carries it; a statement no path carries is the book at its instant, which no read of the
+/// book now reads.
 fn whole_if_constitutive(
     stated: Map<Stated>,
     listing: &Agreement,
     entry: &VenueEntry,
     key: &EntryKey,
     constitutive: bool,
-    stream: &Mag,
-    writer: &Mag,
+    carrier: Option<Carrier>,
+) -> Map<Stated> {
+    match carrier {
+        Some(carrier) => whole_if_own(stated, listing, entry, key, constitutive, carrier),
+        None => stated,
+    }
+}
+
+fn whole_if_own(
+    stated: Map<Stated>,
+    listing: &Agreement,
+    entry: &VenueEntry,
+    key: &EntryKey,
+    constitutive: bool,
+    carrier: Carrier,
 ) -> Map<Stated> {
     if constitutive {
-        with_whole_entry(stated, listing, entry, key, stream, writer)
+        with_whole_entry(stated, listing, entry, key, carrier)
     } else {
         stated
     }
@@ -1661,8 +1866,7 @@ fn with_whole_entry(
     listing: &Agreement,
     entry: &VenueEntry,
     key: &EntryKey,
-    stream: &Mag,
-    writer: &Mag,
+    carrier: Carrier,
 ) -> Map<Stated> {
     match entry {
         VenueEntry::BookSnapshot {
@@ -1676,8 +1880,7 @@ fn with_whole_entry(
             protocol,
             shown_of_snapshot(bids, asks, *extent),
             &key.at_utc,
-            stream,
-            writer,
+            carrier,
         ),
         VenueEntry::BookHidden { protocol } => stated_at(
             stated,
@@ -1685,8 +1888,7 @@ fn with_whole_entry(
             protocol,
             Shown::Hidden,
             &key.at_utc,
-            stream,
-            writer,
+            carrier,
         ),
         VenueEntry::LevelChange { .. }
         | VenueEntry::LevelNow { .. }
@@ -1713,13 +1915,10 @@ fn stated_at(
     protocol: &Protocol,
     shown: Shown,
     at: &Opt<UtcInstant>,
-    stream: &Mag,
-    writer: &Mag,
+    carrier: Carrier,
 ) -> Map<Stated> {
     match at {
-        Opt::Some { value } => {
-            statement_placed(stated, listing, protocol, shown, value, stream, writer)
-        }
+        Opt::Some { value } => statement_placed(stated, listing, protocol, shown, value, carrier),
         Opt::None => stated,
     }
 }
@@ -1730,12 +1929,11 @@ fn statement_placed(
     protocol: &Protocol,
     shown: Shown,
     at: &UtcInstant,
-    stream: &Mag,
-    writer: &Mag,
+    carrier: Carrier,
 ) -> Map<Stated> {
     let place = book_place(listing, protocol);
     let Taken { rest, value } = take(stated, &place);
-    let book = book_stated(value, listing, protocol, shown, at, stream, writer);
+    let book = book_stated(value, listing, protocol, shown, at, carrier);
     put(rest, place, book)
 }
 
@@ -1747,31 +1945,30 @@ fn book_stated(
     protocol: &Protocol,
     shown: Shown,
     at: &UtcInstant,
-    stream: &Mag,
-    writer: &Mag,
+    carrier: Carrier,
 ) -> Stated {
     match held {
-        Some(book) => restated(book, shown, at, stream, writer),
+        Some(book) => restated(book, shown, at, carrier),
         None => Stated {
             listing: listing.clone(),
             protocol: protocol.clone(),
             at: at.clone(),
             shown,
             agreed: true,
-            carriers: with_carrier(Vec::new(), stream, writer),
+            carriers: with_carrier(Vec::new(), carrier),
         },
     }
 }
 
 /// A book stated again: by the new statement where it is later than the one held, as held where
-/// it is earlier, and at one instant agreed only where both show the same. The stream that stated
+/// it is earlier, and at one instant agreed only where both show the same. The path that carried
 /// it is among its carriers either way.
-fn restated(book: Stated, shown: Shown, at: &UtcInstant, stream: &Mag, writer: &Mag) -> Stated {
+fn restated(book: Stated, shown: Shown, at: &UtcInstant, carrier: Carrier) -> Stated {
     let later = book.at.strictly_before(at);
     let earlier = at.strictly_before(&book.at);
     let same = same_showing(&showing_of_shown(&book.shown), &showing_of_shown(&shown));
     let order = falls(later, earlier, same);
-    let carried = with_carrier_on(book, stream, writer);
+    let carried = with_carrier_on(book, carrier);
     stated_by(carried, at.clone(), shown, order)
 }
 
@@ -1824,7 +2021,7 @@ fn stated_by(held: Stated, at: UtcInstant, shown: Shown, order: Falls) -> Stated
     }
 }
 
-fn with_carrier_on(book: Stated, stream: &Mag, writer: &Mag) -> Stated {
+fn with_carrier_on(book: Stated, carrier: Carrier) -> Stated {
     let Stated {
         listing,
         protocol,
@@ -1839,37 +2036,38 @@ fn with_carrier_on(book: Stated, stream: &Mag, writer: &Mag) -> Stated {
         at,
         shown,
         agreed,
-        carriers: with_carrier(carriers, stream, writer),
+        carriers: with_carrier(carriers, carrier),
     }
 }
 
-/// The streams that have stated a book, with this one, once.
-fn with_carrier(carriers: Vec<Carrier>, stream: &Mag, writer: &Mag) -> Vec<Carrier> {
-    let held = stream_has_stated(&carriers, stream);
-    carrier_if(carriers, stream.clone(), writer.clone(), held)
+/// The paths that have carried a book, with this one, once.
+fn with_carrier(carriers: Vec<Carrier>, carrier: Carrier) -> Vec<Carrier> {
+    let held = path_has_stated(&carriers, &carrier.stream, &carrier.subscription);
+    carrier_if(carriers, carrier, held)
 }
 
-/// Whether a stream is among a book's carriers.
-fn stream_has_stated(carriers: &[Carrier], stream: &Mag) -> bool {
+/// Whether a path is among a book's carriers.
+fn path_has_stated(carriers: &[Carrier], stream: &Mag, subscription: &Opt<Mag>) -> bool {
     let mut found = false;
     let mut i: usize = 0;
     while i < carriers.len() {
-        found = carried_by(found, &carriers[i], stream);
+        found = carried_by(found, &carriers[i], stream, subscription);
         i += 1;
     }
     found
 }
 
-fn carried_by(found: bool, carrier: &Carrier, stream: &Mag) -> bool {
-    let this = carrier.stream == *stream;
-    either(found, this)
+fn carried_by(found: bool, carrier: &Carrier, stream: &Mag, subscription: &Opt<Mag>) -> bool {
+    let on_stream = carrier.stream == *stream;
+    let on_subscription = carrier.subscription == *subscription;
+    either(found, both(on_stream, on_subscription))
 }
 
-fn carrier_if(carriers: Vec<Carrier>, stream: Mag, writer: Mag, held: bool) -> Vec<Carrier> {
+fn carrier_if(carriers: Vec<Carrier>, carrier: Carrier, held: bool) -> Vec<Carrier> {
     if held {
         carriers
     } else {
-        with_carrier_pushed(carriers, Carrier { stream, writer })
+        with_carrier_pushed(carriers, carrier)
     }
 }
 
@@ -1879,21 +2077,22 @@ fn with_carrier_pushed(carriers: Vec<Carrier>, carrier: Carrier) -> Vec<Carrier>
     out
 }
 
-/// The whole statements after a record that says a stream or a writer's run has ended: each book
-/// loses the streams among its carriers that ended, and a book none of whose carriers is open
-/// goes, since nothing open would state its next change.
-fn unstated(stated: Map<Stated>, ends: &Ends) -> Map<Stated> {
-    match ends {
-        Ends::Nothing => stated,
-        Ends::Stream { .. } | Ends::Run { .. } => carried_after(stated, ends),
+/// The whole statements after a record at which a stream, a writer's run, or every run before a
+/// later one has ended: each book loses the paths among its carriers that ended, and a book none of
+/// whose carriers is open goes, since nothing open would state its next change.
+fn unstated(stated: Map<Stated>, ended: &PathsEnded) -> Map<Stated> {
+    if ends_nothing(ended) {
+        stated
+    } else {
+        carried_after(stated, ended)
     }
 }
 
-fn carried_after(stated: Map<Stated>, ends: &Ends) -> Map<Stated> {
+fn carried_after(stated: Map<Stated>, ended: &PathsEnded) -> Map<Stated> {
     let places = stated_places(&stated, Vec::new());
     let mut out = stated;
     for place in places {
-        out = carried_at(out, place, ends);
+        out = carried_at(out, place, ended);
     }
     out
 }
@@ -1916,15 +2115,20 @@ fn stated_places(map: &Map<Stated>, so_far: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     }
 }
 
-fn carried_at(stated: Map<Stated>, place: Vec<u8>, ends: &Ends) -> Map<Stated> {
+fn carried_at(stated: Map<Stated>, place: Vec<u8>, ended: &PathsEnded) -> Map<Stated> {
     let Taken { rest, value } = take(stated, &place);
     match value {
-        Some(book) => kept_if_carried(rest, place, book, ends),
+        Some(book) => kept_if_carried(rest, place, book, ended),
         None => rest,
     }
 }
 
-fn kept_if_carried(stated: Map<Stated>, place: Vec<u8>, book: Stated, ends: &Ends) -> Map<Stated> {
+fn kept_if_carried(
+    stated: Map<Stated>,
+    place: Vec<u8>,
+    book: Stated,
+    ended: &PathsEnded,
+) -> Map<Stated> {
     let Stated {
         listing,
         protocol,
@@ -1933,7 +2137,7 @@ fn kept_if_carried(stated: Map<Stated>, place: Vec<u8>, book: Stated, ends: &End
         agreed,
         carriers,
     } = book;
-    let open = open_carriers(carriers, ends);
+    let open = open_carriers(carriers, ended);
     let carried = !open.is_empty();
     let book = Stated {
         listing,
@@ -1954,17 +2158,17 @@ fn put_if_carried(stated: Map<Stated>, place: Vec<u8>, book: Stated, carried: bo
     }
 }
 
-/// The carriers that are still open after a record says what has ended.
-fn open_carriers(carriers: Vec<Carrier>, ends: &Ends) -> Vec<Carrier> {
+/// The carriers that are still open after a record at which something has ended.
+fn open_carriers(carriers: Vec<Carrier>, ended: &PathsEnded) -> Vec<Carrier> {
     let mut out: Vec<Carrier> = Vec::new();
     for carrier in carriers {
-        out = open_with(out, carrier, ends);
+        out = open_with(out, carrier, ended);
     }
     out
 }
 
-fn open_with(open: Vec<Carrier>, carrier: Carrier, ends: &Ends) -> Vec<Carrier> {
-    let gone = carrier_ended(&carrier, ends);
+fn open_with(open: Vec<Carrier>, carrier: Carrier, ended: &PathsEnded) -> Vec<Carrier> {
+    let gone = path_ended(&carrier.stream, &carrier.writer, ended);
     carrier_kept(open, carrier, gone)
 }
 
@@ -1976,12 +2180,255 @@ fn carrier_kept(open: Vec<Carrier>, carrier: Carrier, gone: bool) -> Vec<Carrier
     }
 }
 
-/// Whether a carrier is on the stream that ended, or of the writer's run that stopped.
-fn carrier_ended(carrier: &Carrier, ends: &Ends) -> bool {
-    match ends {
-        Ends::Nothing => false,
-        Ends::Stream { stream } => carrier.stream == *stream,
-        Ends::Run { run } => carrier.writer == *run,
+// The latest delivery on each path, and the clock of the run that holds them.
+
+/// Whether a flow is one the world sends the desk.
+fn is_received(flow: &Flow) -> bool {
+    match flow {
+        Flow::Received { .. } => true,
+        Flow::Sent { .. } | Flow::Stated { .. } => false,
+    }
+}
+
+/// The latest deliveries after a record: where it is a frame received on a stream, it is the
+/// latest delivery on the stream, and on each subscription one of its assertions says it was
+/// delivered on.
+fn delivered_after(delivered: Map<Delivery>, gave: &Gave, arrived: &Arrived) -> Map<Delivery> {
+    match arrived.stream() {
+        Opt::Some { value } => delivered_if_received(
+            delivered,
+            gave,
+            value,
+            &arrived.writer().run,
+            &arrived.stamp().monotonic_ns,
+            is_received(arrived.flow()),
+        ),
+        Opt::None => delivered,
+    }
+}
+
+fn delivered_if_received(
+    delivered: Map<Delivery>,
+    gave: &Gave,
+    stream: &Mag,
+    writer: &Mag,
+    reading: &Mag,
+    received: bool,
+) -> Map<Delivery> {
+    if received {
+        let on_stream = delivered_on(delivered, stream, &Opt::None, writer, reading);
+        delivered_by_subscription(on_stream, gave, stream, writer, reading)
+    } else {
+        delivered
+    }
+}
+
+fn delivered_by_subscription(
+    delivered: Map<Delivery>,
+    gave: &Gave,
+    stream: &Mag,
+    writer: &Mag,
+    reading: &Mag,
+) -> Map<Delivery> {
+    match gave {
+        Gave::World { held } => subscriptions_delivered(delivered, held, stream, writer, reading),
+        Gave::Instructed { .. }
+        | Gave::Tied { .. }
+        | Gave::Attempted { .. }
+        | Gave::Withheld { .. }
+        | Gave::Holding { .. }
+        | Gave::Opening { .. }
+        | Gave::Word { .. }
+        | Gave::Owed { .. } => delivered,
+    }
+}
+
+fn subscriptions_delivered(
+    delivered: Map<Delivery>,
+    held: &[Held],
+    stream: &Mag,
+    writer: &Mag,
+    reading: &Mag,
+) -> Map<Delivery> {
+    let mut out = delivered;
+    let mut i: usize = 0;
+    while i < held.len() {
+        out = subscription_delivered(out, &held[i], stream, writer, reading);
+        i += 1;
+    }
+    out
+}
+
+fn subscription_delivered(
+    delivered: Map<Delivery>,
+    one: &Held,
+    stream: &Mag,
+    writer: &Mag,
+    reading: &Mag,
+) -> Map<Delivery> {
+    match subscription_of(one.stated.sequence()) {
+        Opt::Some { value } => {
+            delivered_on(delivered, stream, &Opt::Some { value }, writer, reading)
+        }
+        Opt::None => delivered,
+    }
+}
+
+/// The latest deliveries with one more on a path: its reading, or the greater one held where the
+/// path is held for the same run.
+fn delivered_on(
+    delivered: Map<Delivery>,
+    stream: &Mag,
+    subscription: &Opt<Mag>,
+    writer: &Mag,
+    reading: &Mag,
+) -> Map<Delivery> {
+    let place = path_place(stream, subscription);
+    let Taken { rest, value } = take(delivered, &place);
+    let latest = latest_reading(value, writer, reading);
+    put(
+        rest,
+        place,
+        Delivery {
+            stream: stream.clone(),
+            writer: writer.clone(),
+            reading: latest,
+        },
+    )
+}
+
+fn latest_reading(held: Option<Delivery>, writer: &Mag, reading: &Mag) -> Mag {
+    match held {
+        Some(delivery) => greater_if_same(delivery, writer, reading),
+        None => reading.clone(),
+    }
+}
+
+fn greater_if_same(delivery: Delivery, writer: &Mag, reading: &Mag) -> Mag {
+    if delivery.writer == *writer {
+        greater(&delivery.reading, reading)
+    } else {
+        reading.clone()
+    }
+}
+
+/// The latest deliveries after a record at which something has ended: every path that ended goes.
+fn undelivered(delivered: Map<Delivery>, ended: &PathsEnded) -> Map<Delivery> {
+    if ends_nothing(ended) {
+        delivered
+    } else {
+        let gone = delivered_ended(&delivered, ended, Vec::new());
+        let mut out = delivered;
+        for place in gone {
+            let Taken { rest, value: _ } = take(out, &place);
+            out = rest;
+        }
+        out
+    }
+}
+
+fn delivered_ended(map: &Map<Delivery>, ended: &PathsEnded, so_far: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    match map {
+        Map::Empty => so_far,
+        Map::Node {
+            key,
+            value,
+            height: _,
+            lower,
+            higher,
+        } => {
+            let below = delivered_ended(lower, ended, so_far);
+            let gone = path_ended(&value.stream, &value.writer, ended);
+            let with_this = with_ended(below, key, gone);
+            delivered_ended(higher, ended, with_this)
+        }
+    }
+}
+
+/// The run that wrote the latest record, and its clock's greatest reading, after one more record.
+fn now_after(now: Opt<Now>, run: &Mag, reading: &Mag) -> Opt<Now> {
+    match now {
+        Opt::Some { value } => Opt::Some {
+            value: now_of_run(value, run, reading),
+        },
+        Opt::None => Opt::Some {
+            value: Now {
+                run: run.clone(),
+                reading: reading.clone(),
+            },
+        },
+    }
+}
+
+fn now_of_run(held: Now, run: &Mag, reading: &Mag) -> Now {
+    if held.run == *run {
+        Now {
+            reading: greater(&held.reading, reading),
+            run: held.run,
+        }
+    } else {
+        Now {
+            run: run.clone(),
+            reading: reading.clone(),
+        }
+    }
+}
+
+/// The book law's holdings at the empty prefix.
+fn no_books() -> Books {
+    Books {
+        sequences: Map::Empty,
+        stated: Map::Empty,
+        delivered: Map::Empty,
+        now: Opt::None,
+    }
+}
+
+/// The book law's holdings after a record that arrived: a later run's first record ends every path
+/// of the runs before it; the run the frame stands in steps; its carried whole statements enter;
+/// and it is the latest delivery on its paths.
+fn books_after_frame(books: Books, gave: &Gave, arrived: &Arrived) -> Books {
+    let Books {
+        sequences,
+        stated,
+        delivered,
+        now,
+    } = books;
+    let run = &arrived.writer().run;
+    let began = began_after(&now, run);
+    let sequences = with_gave(ended(sequences, &began), gave, run);
+    let stated = with_gave_whole(unstated(stated, &began), gave, arrived.stream(), run);
+    let delivered = delivered_after(undelivered(delivered, &began), gave, arrived);
+    let now = now_after(now, run, &arrived.stamp().monotonic_ns);
+    Books {
+        sequences,
+        stated,
+        delivered,
+        now,
+    }
+}
+
+/// The book law's holdings after a record that is no frame: a later run's first record ends every
+/// path of the runs before it, and what the record says has ended goes.
+fn books_after_unframed(books: Books, unframed: &Unframed) -> Books {
+    let Books {
+        sequences,
+        stated,
+        delivered,
+        now,
+    } = books;
+    let run = &unframed.writer().run;
+    let began = began_after(&now, run);
+    let said = ended_as_said(unframed.ends());
+    let sequences = ended(ended(sequences, &began), &said);
+    let stated = unstated(unstated(stated, &began), &said);
+    let delivered = undelivered(undelivered(delivered, &began), &said);
+    let now = now_after(now, run, &unframed.stamp().monotonic_ns);
+    Books {
+        sequences,
+        stated,
+        delivered,
+        now,
     }
 }
 
@@ -2023,8 +2470,9 @@ fn showing_of_shown(shown: &Shown) -> Showing {
 }
 
 /// What the runs say of one book so far: no run folds it; or the fold through the latest position
-/// any run has folded it through, which is the book, with whether every fold at that position
-/// shows the same. A run folded through an earlier position is behind, not in disagreement.
+/// any run has folded it through, which is the runs' statement of the book, with whether every fold
+/// at that position shows the same, and the paths of the runs at it. A run folded through an
+/// earlier position is behind, not in disagreement, and carries nothing of the latest.
 #[allow(
     clippy::large_enum_variant,
     reason = "one of these is carried through one walk of the runs and taken apart at once"
@@ -2036,7 +2484,22 @@ enum Covered {
         showing: Showing,
         through: Opt<Mag>,
         agreed: bool,
+        paths: Vec<Path>,
     },
+}
+
+/// The path a run comes on.
+fn path_of_run(run: &Sequence) -> Path {
+    Path {
+        stream: run.stream.clone(),
+        subscription: run.subscription.clone(),
+    }
+}
+
+fn with_path(paths: Vec<Path>, path: Path) -> Vec<Path> {
+    let mut out = paths;
+    out.push(path);
+    out
 }
 
 /// Where one run's fold of a book stands against the latest held: past it, behind it, or at its
@@ -2067,7 +2530,7 @@ fn ahead_by(held: Cmp) -> Ahead {
 }
 
 /// What the runs say of a book, with one more run's fold of it.
-fn covered_fold(so_far: Covered, fold: &Folded) -> Covered {
+fn covered_fold(so_far: Covered, fold: &Folded, run: &Sequence) -> Covered {
     let showing = showing_of(fold);
     match so_far {
         Covered::NoRun => Covered::At {
@@ -2075,12 +2538,14 @@ fn covered_fold(so_far: Covered, fold: &Folded) -> Covered {
             showing,
             through: fold.through.clone(),
             agreed: true,
+            paths: with_path(Vec::new(), path_of_run(run)),
         },
         Covered::At {
             book,
             showing: held,
             through,
             agreed,
+            paths,
         } => {
             let ahead = ahead_of(&through, &fold.through);
             let same = same_showing(&held, &showing);
@@ -2089,29 +2554,32 @@ fn covered_fold(so_far: Covered, fold: &Folded) -> Covered {
                 showing,
                 through: fold.through.clone(),
                 agreed: true,
+                paths: with_path(Vec::new(), path_of_run(run)),
             };
             let kept = Covered::At {
                 book,
                 showing: held,
                 through,
                 agreed,
+                paths,
             };
-            covered_after(kept, fresh, ahead, same)
+            covered_after(kept, fresh, ahead, same, path_of_run(run))
         }
     }
 }
 
 /// The book after one more fold of it: the fold where it is past the one held, the one held where
-/// the fold is behind it, and at one position the one held, agreed only where both show the same.
-fn covered_after(held: Covered, fresh: Covered, ahead: Ahead, same: bool) -> Covered {
+/// the fold is behind it, and at one position the one held, agreed only where both show the same,
+/// with the fold's path among the paths at it.
+fn covered_after(held: Covered, fresh: Covered, ahead: Ahead, same: bool, path: Path) -> Covered {
     match ahead {
         Ahead::Past => fresh,
         Ahead::Behind => held,
-        Ahead::Level => agreed_with(held, same),
+        Ahead::Level => agreed_with(held, same, path),
     }
 }
 
-fn agreed_with(held: Covered, same: bool) -> Covered {
+fn agreed_with(held: Covered, same: bool, path: Path) -> Covered {
     match held {
         Covered::NoRun => Covered::NoRun,
         Covered::At {
@@ -2119,20 +2587,22 @@ fn agreed_with(held: Covered, same: bool) -> Covered {
             showing,
             through,
             agreed,
+            paths,
         } => Covered::At {
             book,
             showing,
             through,
             agreed: both(agreed, same),
+            paths: with_path(paths, path),
         },
     }
 }
 
 /// What the runs say of a book, with one more run's books: its fold of the book, where it folds
 /// it.
-fn covered_by(so_far: Covered, books: &Map<Folded>, place: &[u8]) -> Covered {
-    match get(books, place) {
-        Some(fold) => covered_fold(so_far, fold),
+fn covered_by(so_far: Covered, run: &Sequence, place: &[u8]) -> Covered {
+    match get(&run.books, place) {
+        Some(fold) => covered_fold(so_far, fold, run),
         None => so_far,
     }
 }
@@ -2149,7 +2619,7 @@ fn covered_in(map: &Map<Sequence>, place: &[u8], so_far: Covered) -> Covered {
             higher,
         } => {
             let below = covered_in(lower, place, so_far);
-            let with_this = covered_by(below, &value.books, place);
+            let with_this = covered_by(below, value, place);
             covered_in(higher, place, with_this)
         }
     }
@@ -2294,8 +2764,9 @@ fn below(left: &Q, right: &Q) -> bool {
 }
 
 /// The key a book is read under in its venue's log: its protocol, in the registry of books, with
-/// the instant of the statement it is read from where it is read from a statement of the whole,
-/// and the sequence number of the last entry folded into it where a run folds it.
+/// the instant of the statement it is read from (a statement of the whole, or the last entry a run
+/// folded) where it states one, and the sequence number of the last entry folded into it where a
+/// run folds it.
 fn book_key(protocol: &Protocol, at: &Opt<UtcInstant>, through: &Opt<Mag>) -> EntryKey {
     EntryKey {
         id: Scoped::of(b"book", &with_scoped(Vec::new(), protocol.id())),
@@ -2308,7 +2779,7 @@ fn book_key(protocol: &Protocol, at: &Opt<UtcInstant>, through: &Opt<Mag>) -> En
 /// venue states, or the venue's statement that it hides the book.
 fn book_occurrence(book: &Folded) -> Occurrence {
     Occurrence {
-        key: book_key(&book.protocol, &Opt::None, &book.through),
+        key: book_key(&book.protocol, &book.at, &book.through),
         written: Written::Venue {
             listing: book.listing.clone(),
             entry: shown_entry(&book.protocol, &book.shown),
@@ -2331,26 +2802,367 @@ fn shown_entry(protocol: &Protocol, shown: &Shown) -> VenueEntry {
     }
 }
 
-/// The reply to a read of a book, from what the runs say of it: the fold through the latest
-/// position, fixed where every fold at that position shows the same and the venue's read-back
-/// where two there differ; and where no run folds it, from the latest of the venue's whole
-/// statements of it, where an open stream has stated it.
+/// The reply to a read of a book: what the runs say of it and the latest carried statement of its
+/// whole, each with the paths that carry it, against the run's clock; the venue's read-back where
+/// two statements at one position show it differently; and the venue's log where nothing carries
+/// it.
 fn book_reply(
     covered: Covered,
     whole: Option<&Stated>,
     read: &Read,
     listing: &Agreement,
     protocol: &Protocol,
+    books: &Books,
+) -> Reply {
+    match &books.now {
+        Opt::Some { value } => book_reply_now(
+            covered,
+            whole,
+            read,
+            listing,
+            protocol,
+            &books.delivered,
+            &value.reading,
+        ),
+        Opt::None => wants_coverage(read),
+    }
+}
+
+fn book_reply_now(
+    covered: Covered,
+    whole: Option<&Stated>,
+    read: &Read,
+    listing: &Agreement,
+    protocol: &Protocol,
+    delivered: &Map<Delivery>,
+    now: &Mag,
 ) -> Reply {
     match covered {
-        Covered::NoRun => whole_reply(whole, read, listing, protocol),
+        Covered::NoRun => whole_reply(whole, read, listing, protocol, delivered, now),
         Covered::At {
             book,
-            showing: _,
+            showing,
             through: _,
             agreed,
-        } => reply_if_agreed(agreed, book, listing, protocol),
+            paths,
+        } => {
+            let run_at = book.key.at_utc.clone();
+            let run = Carried {
+                entry: book,
+                delivered: run_deliveries(&paths, delivered),
+            };
+            let read = run_reply_if_agreed(agreed, run, &run_at, &showing, whole, delivered, now);
+            reply_or_read_back(read, listing, protocol)
+        }
     }
+}
+
+fn reply_or_read_back(reply: Option<Reply>, listing: &Agreement, protocol: &Protocol) -> Reply {
+    match reply {
+        Some(reply) => reply,
+        None => read_back(listing, protocol),
+    }
+}
+
+fn run_reply_if_agreed(
+    agreed: bool,
+    run: Carried,
+    run_at: &Opt<UtcInstant>,
+    showing: &Showing,
+    whole: Option<&Stated>,
+    delivered: &Map<Delivery>,
+    now: &Mag,
+) -> Option<Reply> {
+    if agreed {
+        run_reply(run, run_at, showing, whole, delivered, now)
+    } else {
+        None
+    }
+}
+
+/// A read of a book a run folds: the run's statement, with the latest carried statement of the
+/// whole where one is held, latest first where their positions compare; none where the two stand at
+/// one instant and show the top differently, or the statements of the whole at their instant
+/// conflict and the run is not past it, which wants the venue's read-back.
+fn run_reply(
+    run: Carried,
+    run_at: &Opt<UtcInstant>,
+    showing: &Showing,
+    whole: Option<&Stated>,
+    delivered: &Map<Delivery>,
+    now: &Mag,
+) -> Option<Reply> {
+    match whole {
+        Some(stated) => {
+            let against = against_run(run_at, stated, showing);
+            let carried = carried_stated(stated, delivered);
+            both_kinds(run, carried, against, stated.agreed, now)
+        }
+        None => Some(book_of(one_carried(run), now)),
+    }
+}
+
+/// Where the latest carried statement of a book's whole stands against a run's fold of it: the
+/// fold's last change stands at no instant, so the two do not compare; the statement is before it;
+/// after it; or at its instant, showing the top as the fold does, or otherwise.
+enum Against {
+    Apart,
+    Before,
+    After,
+    AtSame,
+    AtOther,
+}
+
+fn against_run(run_at: &Opt<UtcInstant>, stated: &Stated, showing: &Showing) -> Against {
+    match run_at {
+        Opt::Some { value } => against_at(value, stated, showing),
+        Opt::None => Against::Apart,
+    }
+}
+
+fn against_at(run_at: &UtcInstant, stated: &Stated, showing: &Showing) -> Against {
+    let before = stated.at.strictly_before(run_at);
+    let after = run_at.strictly_before(&stated.at);
+    let agrees = top_agrees(&stated.shown, showing);
+    against_of(before, after, agrees)
+}
+
+fn against_of(before: bool, after: bool, agrees: bool) -> Against {
+    if before {
+        Against::Before
+    } else if after {
+        Against::After
+    } else if agrees {
+        Against::AtSame
+    } else {
+        Against::AtOther
+    }
+}
+
+/// The two kinds' statements of a book as they stand against each other: latest first where their
+/// positions compare; the run's alone where the statements of the whole conflict before it; none
+/// where they conflict anywhere else, or the two at one instant show the top differently.
+fn both_kinds(
+    run: Carried,
+    stated: Carried,
+    against: Against,
+    agreed: bool,
+    now: &Mag,
+) -> Option<Reply> {
+    match against {
+        Against::Before => Some(book_of(earlier_kept(run, stated, agreed), now)),
+        Against::After => kinds_if_agreed(stated, run, agreed, now),
+        Against::Apart | Against::AtSame => kinds_if_agreed(run, stated, agreed, now),
+        Against::AtOther => None,
+    }
+}
+
+/// The run's statement with an earlier statement of the whole, where the statements of the whole
+/// at its instant agree; the run's alone where they conflict, since the run is past them.
+fn earlier_kept(run: Carried, stated: Carried, agreed: bool) -> Vec<Carried> {
+    if agreed {
+        two_carried(run, stated)
+    } else {
+        one_carried(run)
+    }
+}
+
+/// Two statements in this order, where the statements of the whole agree; none where they
+/// conflict.
+fn kinds_if_agreed(first: Carried, second: Carried, agreed: bool, now: &Mag) -> Option<Reply> {
+    if agreed {
+        Some(book_of(two_carried(first, second), now))
+    } else {
+        None
+    }
+}
+
+fn book_of(carried: Vec<Carried>, now: &Mag) -> Reply {
+    Reply::Book {
+        carried,
+        now: now.clone(),
+    }
+}
+
+fn one_carried(only: Carried) -> Vec<Carried> {
+    with_carried(Vec::new(), only)
+}
+
+fn two_carried(first: Carried, second: Carried) -> Vec<Carried> {
+    with_carried(one_carried(first), second)
+}
+
+fn with_carried(so_far: Vec<Carried>, one: Carried) -> Vec<Carried> {
+    let mut out = so_far;
+    out.push(one);
+    out
+}
+
+fn wants_coverage(read: &Read) -> Reply {
+    Reply::NotFixed {
+        wants: Wanted::Coverage { of: read.clone() },
+    }
+}
+
+/// The paths of the runs at a fold's position, each with the greatest reading of a delivery on it.
+/// A run sends each change of the book, so none is combined.
+fn run_deliveries(paths: &[Path], delivered: &Map<Delivery>) -> Vec<Delivered> {
+    let mut out: Vec<Delivered> = Vec::new();
+    let mut i: usize = 0;
+    while i < paths.len() {
+        out = with_delivered(
+            out,
+            delivered,
+            &paths[i].stream,
+            &paths[i].subscription,
+            &Opt::None,
+        );
+        i += 1;
+    }
+    out
+}
+
+/// The paths that carry a statement of a book's whole, each with the greatest reading of a
+/// delivery on it and the step within which the venue combines the book's changes on it.
+fn carrier_deliveries(carriers: &[Carrier], delivered: &Map<Delivery>) -> Vec<Delivered> {
+    let mut out: Vec<Delivered> = Vec::new();
+    let mut i: usize = 0;
+    while i < carriers.len() {
+        out = with_delivered(
+            out,
+            delivered,
+            &carriers[i].stream,
+            &carriers[i].subscription,
+            &carriers[i].conflated,
+        );
+        i += 1;
+    }
+    out
+}
+
+/// The paths so far, with one more where it is open: a path whose latest delivery is not held has
+/// ended, and carries nothing.
+fn with_delivered(
+    so_far: Vec<Delivered>,
+    delivered: &Map<Delivery>,
+    stream: &Mag,
+    subscription: &Opt<Mag>,
+    conflated: &Opt<Precision>,
+) -> Vec<Delivered> {
+    match get(delivered, &path_place(stream, subscription)) {
+        Some(delivery) => {
+            let mut out = so_far;
+            out.push(Delivered {
+                stream: stream.clone(),
+                subscription: subscription.clone(),
+                reading: delivery.reading.clone(),
+                conflated: conflated.clone(),
+            });
+            out
+        }
+        None => so_far,
+    }
+}
+
+/// A statement of a book's whole as it is carried.
+fn carried_stated(book: &Stated, delivered: &Map<Delivery>) -> Carried {
+    Carried {
+        entry: stated_occurrence(book),
+        delivered: carrier_deliveries(&book.carriers, delivered),
+    }
+}
+
+/// Whether a statement of a book's whole shows the top as a run's fold of it does, to the extent
+/// the statement states: the same levels on each side where it states the whole; where it states
+/// the top, the fold's best levels on each side, as many as the statement states, and none on a
+/// side it states with none; or that the venue hides it, both.
+fn top_agrees(stated: &Shown, fold: &Showing) -> bool {
+    match stated {
+        Shown::Levels { sides, extent } => levels_agree(sides, *extent, fold),
+        Shown::Hidden => is_hidden(fold),
+    }
+}
+
+fn levels_agree(sides: &BookSides, extent: BookExtent, fold: &Showing) -> bool {
+    match fold {
+        Showing::Levels {
+            bids,
+            asks,
+            extent: _,
+        } => {
+            let stated_bids = by_price(levels_in(&sides.bids, Vec::new()));
+            let stated_asks = by_price(levels_in(&sides.asks, Vec::new()));
+            let fold_bids = by_price(copied_levels(bids));
+            let fold_asks = by_price(copied_levels(asks));
+            sides_agree(&stated_bids, &stated_asks, &fold_bids, &fold_asks, extent)
+        }
+        Showing::Hidden => false,
+    }
+}
+
+fn sides_agree(
+    stated_bids: &[BookLevel],
+    stated_asks: &[BookLevel],
+    fold_bids: &[BookLevel],
+    fold_asks: &[BookLevel],
+    extent: BookExtent,
+) -> bool {
+    match extent {
+        BookExtent::Whole => {
+            let bids = same_levels(stated_bids, fold_bids);
+            let asks = same_levels(stated_asks, fold_asks);
+            both(bids, asks)
+        }
+        BookExtent::Top => {
+            let bids = top_side_agrees(stated_bids, fold_bids, true);
+            let asks = top_side_agrees(stated_asks, fold_asks, false);
+            both(bids, asks)
+        }
+    }
+}
+
+fn copied_levels(levels: &[BookLevel]) -> Vec<BookLevel> {
+    let mut out: Vec<BookLevel> = Vec::new();
+    let mut i: usize = 0;
+    while i < levels.len() {
+        out.push(levels[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Whether a statement of a side's top, by price the least first, is the fold's best levels on that
+/// side: the highest prices on the bids, the lowest on the asks, as many as the statement states;
+/// a side stated with none is one the fold has none on.
+fn top_side_agrees(stated: &[BookLevel], fold: &[BookLevel], highest: bool) -> bool {
+    let n = stated.len();
+    if n == 0 {
+        fold.is_empty()
+    } else if n > fold.len() {
+        false
+    } else {
+        let start = top_start(fold.len(), n, highest);
+        same_from(stated, fold, start)
+    }
+}
+
+fn top_start(len: usize, n: usize, highest: bool) -> usize {
+    if highest {
+        len - n
+    } else {
+        0
+    }
+}
+
+fn same_from(stated: &[BookLevel], fold: &[BookLevel], start: usize) -> bool {
+    let mut same = true;
+    let mut i: usize = 0;
+    while i < stated.len() {
+        let this = same_level(&stated[i], &fold[start + i]);
+        same = both(same, this);
+        i += 1;
+    }
+    same
 }
 
 /// The venue's read-back of a book.
@@ -2365,39 +3177,32 @@ fn read_back(listing: &Agreement, protocol: &Protocol) -> Reply {
     }
 }
 
-/// The reply to a read of a book no run folds: the latest whole statement of it, where an open
-/// stream has stated it and every statement at its instant shows the same; the venue's read-back
-/// where two at that instant show it differently; and the venue's log where none stands.
+/// The reply to a read of a book no run folds: the latest carried statement of its whole, with the
+/// paths that carry it, where every statement at its instant shows the same; the venue's read-back
+/// where two at that instant show it differently; and the venue's log where none is carried.
 fn whole_reply(
     whole: Option<&Stated>,
     read: &Read,
     listing: &Agreement,
     protocol: &Protocol,
+    delivered: &Map<Delivery>,
+    now: &Mag,
 ) -> Reply {
     match whole {
-        Some(book) => stated_reply(book, listing, protocol),
-        None => Reply::NotFixed {
-            wants: Wanted::Coverage { of: read.clone() },
-        },
+        Some(book) => stated_reply(book, listing, protocol, delivered, now),
+        None => wants_coverage(read),
     }
 }
 
-fn stated_reply(book: &Stated, listing: &Agreement, protocol: &Protocol) -> Reply {
-    let agreed = book.agreed;
-    let entry = stated_occurrence(book);
-    reply_if_agreed(agreed, entry, listing, protocol)
-}
-
-fn reply_if_agreed(
-    agreed: bool,
-    entry: Occurrence,
+fn stated_reply(
+    book: &Stated,
     listing: &Agreement,
     protocol: &Protocol,
+    delivered: &Map<Delivery>,
+    now: &Mag,
 ) -> Reply {
-    if agreed {
-        Reply::Fixed {
-            entries: with_entry(Vec::new(), entry),
-        }
+    if book.agreed {
+        book_of(one_carried(carried_stated(book, delivered)), now)
     } else {
         read_back(listing, protocol)
     }
@@ -5325,8 +6130,7 @@ pub struct View {
     own: Opt<Own>,
     next: Mag,
     kept: Map<Entered>,
-    sequences: Map<Sequence>,
-    stated: Map<Stated>,
+    books: Books,
     /// Every page of a paged list, as its reply read as described states it, in the order the
     /// replies were taken: the chains a list's Coverage is derived from.
     pages: Vec<Page>,
@@ -6206,17 +7010,14 @@ fn extended(before: View, arrived: Arrived) -> Extended {
         own,
         next: _,
         kept,
-        sequences,
-        stated,
+        books,
         pages,
     } = before;
     let after = arrived.position().add(&Mag::one());
     match own {
         Opt::None => {
             let OfWorld { kept, gave, page } = of_world(&descriptions, &known, kept, &arrived);
-            let sequences = with_gave(sequences, &gave, &arrived.writer().run);
-            let carrier = carrier_of(arrived.stream(), descriptions.answers(arrived.flow()));
-            let stated = with_gave_whole(stated, &gave, &carrier, &arrived.writer().run);
+            let books = books_after_frame(books, &gave, &arrived);
             Extended {
                 now: View {
                     descriptions,
@@ -6225,8 +7026,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                     own: Opt::None,
                     next: after,
                     kept,
-                    sequences,
-                    stated,
+                    books,
                     pages: filed(pages, page),
                 },
                 gave,
@@ -6310,9 +7110,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                 acts
             };
             let scope = scope_after(scope, &gave);
-            let sequences = with_gave(sequences, &gave, &arrived.writer().run);
-            let carrier = carrier_of(arrived.stream(), descriptions.answers(arrived.flow()));
-            let stated = with_gave_whole(stated, &gave, &carrier, &arrived.writer().run);
+            let books = books_after_frame(books, &gave, &arrived);
             Extended {
                 now: View {
                     descriptions,
@@ -6331,8 +7129,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                     },
                     next: after,
                     kept,
-                    sequences,
-                    stated,
+                    books,
                     pages: filed(pages, page),
                 },
                 gave,
@@ -6386,8 +7183,7 @@ impl View {
             own: Opt::None,
             next: Mag::zero(),
             kept: Map::Empty,
-            sequences: Map::Empty,
-            stated: Map::Empty,
+            books: no_books(),
             pages: Vec::new(),
         }
     }
@@ -6484,8 +7280,7 @@ impl View {
                 },
                 next: Mag::zero(),
                 kept: Map::Empty,
-                sequences: Map::Empty,
-                stated: Map::Empty,
+                books: no_books(),
                 pages: Vec::new(),
             })
         }
@@ -6614,13 +7409,11 @@ impl View {
                     own,
                     next: _,
                     kept,
-                    sequences,
-                    stated,
+                    books,
                     pages,
                 } = self;
                 let after = unframed.position().add(&Mag::one());
-                let sequences = ended(sequences, unframed.ends());
-                let stated = unstated(stated, unframed.ends());
+                let books = books_after_unframed(books, &unframed);
                 match own {
                     Opt::None => Advanced::After {
                         now: View {
@@ -6630,8 +7423,7 @@ impl View {
                             own: Opt::None,
                             next: after,
                             kept,
-                            sequences,
-                            stated,
+                            books,
                             pages,
                         },
                         expired: Vec::new(),
@@ -6685,8 +7477,7 @@ impl View {
                                 },
                                 next: after,
                                 kept,
-                                sequences,
-                                stated,
+                                books,
                                 pages,
                             },
                             expired,
@@ -6725,9 +7516,9 @@ impl View {
             },
             Read::Book { listing, protocol } => {
                 let place = book_place(listing, protocol);
-                let covered = covered_in(&self.sequences, &place, Covered::NoRun);
-                let whole = get(&self.stated, &place);
-                book_reply(covered, whole, read, listing, protocol)
+                let covered = covered_in(&self.books.sequences, &place, Covered::NoRun);
+                let whole = get(&self.books.stated, &place);
+                book_reply(covered, whole, read, listing, protocol, &self.books)
             }
         }
     }
@@ -6867,10 +7658,11 @@ mod tests {
     use crate::amount::ScalarExpr;
     use crate::decimal::Exponents;
     use crate::description::{
-        Additional, Binding, Citation, Code, CodeSlot, Condition, Coordinate, CountAt, Description,
-        ExtentSlot, Form, Group, Instant, InstantAt, Key, KeyAt, LevelSlots, Levels, Made, Measure,
-        NameSlot, NumberAt, NumberSlot, Output, Part, Presence, Request, SequenceSlot, Shape,
-        SideSlot, StatedDimension, Telling, Template, TextAt, TextSlot, VenueTemplate, Written,
+        Additional, Binding, Changes, Citation, Code, CodeSlot, Condition, Coordinate, CountAt,
+        Description, ExtentSlot, Form, Group, Instant, InstantAt, Key, KeyAt, LevelSlots, Levels,
+        Made, Measure, NameSlot, NumberAt, NumberSlot, Output, Part, Presence, Request,
+        SequenceSlot, Shape, SideSlot, StatedDimension, Telling, Template, TextAt, TextSlot,
+        VenueTemplate, Written,
     };
     use crate::evidence::{
         in_force, Arrived, BootClock, Channel, Descriptions, Ends, Flow, Projected, Reading, Stamp,
@@ -6968,6 +7760,7 @@ mod tests {
                 instants: Vec::new(),
             },
             outputs: vec![Output {
+                changes: Opt::None,
                 sequence: Opt::None,
                 by: vec![passage()],
                 scope: Vec::new(),
@@ -7013,6 +7806,7 @@ mod tests {
                 instants: Vec::new(),
             },
             outputs: vec![Output {
+                changes: Opt::None,
                 sequence: Opt::None,
                 by: vec![passage()],
                 scope: Vec::new(),
@@ -7570,6 +8364,7 @@ mod tests {
                     | Entry::Parties { .. } => panic!("the entry is a venue's"),
                 }
             }
+            Reply::Book { .. } => panic!("a read of a log's entry is answered with no book"),
             Reply::NotFixed { .. } => None,
         }
     }
@@ -7894,10 +8689,13 @@ mod tests {
                 instants: Vec::new(),
             },
             outputs: vec![Output {
+                changes: Opt::None,
                 sequence: Opt::Some {
                     value: SequenceSlot {
                         subscription: Opt::None,
-                        number: CountAt { out: 0, at: 0 },
+                        number: Opt::Some {
+                            value: CountAt { out: 0, at: 0 },
+                        },
                     },
                 },
                 by: vec![passage()],
@@ -8045,10 +8843,11 @@ mod tests {
         }
     }
 
-    /// The venue's entry a read of a book is fixed by, where it is fixed.
+    /// The venue's entry of the latest statement a read of a book is answered with, where it is
+    /// answered with one.
     fn shown(reply: &Reply) -> Option<VenueEntry> {
         match reply {
-            Reply::Fixed { entries } => match &entries[0].written {
+            Reply::Book { carried, now: _ } => match &carried[0].entry.written {
                 Entry::Venue { listing: _, entry } => Some(entry.clone()),
                 Entry::Publisher { .. }
                 | Entry::Power { .. }
@@ -8057,7 +8856,7 @@ mod tests {
                 | Entry::Issuer { .. }
                 | Entry::Parties { .. } => None,
             },
-            Reply::NotFixed { .. } => None,
+            Reply::Fixed { .. } | Reply::NotFixed { .. } => None,
         }
     }
 
@@ -8158,9 +8957,10 @@ mod tests {
     }
 
     /// A venue's statements of the top of a listing's book, each at the instant it names in
-    /// milliseconds and numbered in no sequence: on a channel each of whose frames answers a request
-    /// the desk sent, or on one whose origin sends unasked.
-    fn tops(answers: bool) -> Descriptions {
+    /// milliseconds and numbered in no sequence, on a channel each of whose frames answers a request
+    /// the desk sent or on one whose origin sends unasked, its output saying this of how its stream
+    /// states the book's later changes; where these are in force.
+    fn tops(answers: bool, changes: Opt<Changes>) -> Option<Descriptions> {
         in_force(
             vec![Channel {
                 flow: received("the venue's tops"),
@@ -8195,6 +8995,7 @@ mod tests {
                     }],
                 },
                 outputs: vec![Output {
+                    changes,
                     sequence: Opt::None,
                     by: vec![passage()],
                     scope: Vec::new(),
@@ -8228,17 +9029,71 @@ mod tests {
                 request: Opt::None,
             }],
         )
-        .expect("the descriptions are in force")
+    }
+
+    /// A venue's statement that its stream sends each later change of a book.
+    fn every() -> Opt<Changes> {
+        Opt::Some {
+            value: Changes::Every {
+                by: vec![passage()],
+            },
+        }
+    }
+
+    /// A second, as a step of a venue's schedule.
+    fn a_second() -> Precision {
+        Precision::of(PosMag::from_u64(1_000_000_000).expect("a second is not zero"))
+    }
+
+    /// A venue's statement that its stream sends a book's changes of each second combined, at the
+    /// second's end.
+    fn each_second() -> Opt<Changes> {
+        Opt::Some {
+            value: Changes::Conflated {
+                step: a_second(),
+                by: vec![passage()],
+            },
+        }
+    }
+
+    /// A frame of the venue's tops on a stream of the tape, written by the first run at a reading
+    /// of its clock.
+    fn on_stream(position: u64, stream: u64, ns: u64, frame: Projected) -> Arrived {
+        Arrived::from_delivered(
+            Mag::from_u64(position),
+            received("the venue's tops"),
+            Opt::Some {
+                value: Mag::from_u64(stream),
+            },
+            read_at(ns),
+            run_on(1, first_boot()),
+            Opt::None,
+            Opt::None,
+            frame,
+        )
+    }
+
+    /// A view of the venue's tops whose output says this of its stream's later changes, after one
+    /// statement of KXBTC's top, on stream 4 at reading 10.
+    fn a_top_stated(changes: Opt<Changes>) -> View {
+        let described = tops(false, changes).expect("the descriptions are in force");
+        let seen = View::under(described, the_venue_writes_its_books(), Terms::none());
+        after(seen, on_stream(0, 4, 10, a_top("1796608977309")))
     }
 
     /// The top of KXBTC's book at a millisecond: 5 bid at 0.40, 7 offered at 0.45.
     fn a_top(at: &str) -> Projected {
+        a_top_of("KXBTC", at)
+    }
+
+    /// The top of a listing's book at a millisecond: 5 bid at 0.40, 7 offered at 0.45.
+    fn a_top_of(id: &str, at: &str) -> Projected {
         Projected::Tree {
             root: Node::Object {
                 members: vec![
                     Member {
                         key: held("id"),
-                        value: text("KXBTC"),
+                        value: text(id),
                     },
                     Member {
                         key: held("at"),
@@ -8261,30 +9116,133 @@ mod tests {
         }
     }
 
-    /// A book a read states, by a frame that answers a request the desk sent, is the book at the
-    /// instant the frame names and no later: its stream states no change after it, however long its
-    /// connection stays open, so it fixes no read of the book now. The same frame on a channel whose
-    /// origin sends unasked fixes the book while its stream is open.
+    /// Whether a stream carries a statement of a book past its instant is the venue's to say: a
+    /// statement whose output says nothing of how its stream states later changes is the book at
+    /// its instant, and no read of the book now reads it. Where the venue says its stream sends each
+    /// change, the statement is carried by its path; where it says the changes of each second are
+    /// combined, the path is given with that step.
     #[test]
-    fn a_book_a_read_states_is_not_the_book_now() {
-        let read = |answers: bool| {
-            let seen = View::under(tops(answers), the_venue_writes_its_books(), Terms::none());
-            let seen = after(seen, arrived(0, "the venue's tops", a_top("1796608977309")));
-            seen.reply(&the_book("KXBTC"))
-        };
+    fn a_statement_is_carried_only_where_its_output_says_how_its_stream_states_later_changes() {
+        let unsaid = a_top_stated(Opt::None).reply(&the_book("KXBTC"));
         assert!(
-            wants_coverage(&read(true)),
-            "a book a read stated was read as the book now"
+            wants_coverage(&unsaid),
+            "a statement whose output says nothing of its stream's later changes was read as the \
+             book now"
+        );
+        match a_top_stated(every()).reply(&the_book("KXBTC")) {
+            Reply::Book { carried, now } => {
+                assert_eq!(carried.len(), 1, "one kind of statement was read as two");
+                assert!(
+                    matches!(
+                        &carried[0].entry.written,
+                        Entry::Venue {
+                            listing: _,
+                            entry: VenueEntry::BookSnapshot {
+                                extent: BookExtent::Top,
+                                ..
+                            }
+                        }
+                    ),
+                    "the statement carried is not the venue's top"
+                );
+                let paths = &carried[0].delivered;
+                assert_eq!(
+                    paths.len(),
+                    1,
+                    "the statement was carried by other than its path"
+                );
+                assert!(
+                    paths[0].stream == Mag::from_u64(4)
+                        && matches!(paths[0].subscription, Opt::None)
+                        && paths[0].reading == Mag::from_u64(10)
+                        && matches!(paths[0].conflated, Opt::None),
+                    "the path is not the statement's stream at its delivery"
+                );
+                assert!(
+                    now == Mag::from_u64(10),
+                    "the run's clock is not its reading"
+                );
+            }
+            Reply::Fixed { .. } | Reply::NotFixed { .. } => {
+                panic!("a statement its venue says its stream sends each change of was not carried")
+            }
+        }
+        match a_top_stated(each_second()).reply(&the_book("KXBTC")) {
+            Reply::Book { carried, now: _ } => assert!(
+                carried[0].delivered[0].conflated == Opt::Some { value: a_second() },
+                "the venue's step was not given with the path it combines changes on"
+            ),
+            Reply::Fixed { .. } | Reply::NotFixed { .. } => {
+                panic!("a statement its venue says its stream conflates was not carried")
+            }
+        }
+    }
+
+    /// A frame that answers a request the desk sent states what was asked and nothing after it, so
+    /// no row of a channel whose frames answer requests may say its stream states a book's later
+    /// changes: such descriptions are not in force. The controls: the same row saying nothing of
+    /// it there, and saying it on a channel whose origin sends unasked.
+    #[test]
+    fn no_channel_whose_frames_answer_requests_says_its_stream_carries_a_book() {
+        assert!(
+            tops(true, every()).is_none(),
+            "a channel whose frames answer requests was let say its stream carries a book"
+        );
+        assert!(tops(true, Opt::None).is_some());
+        assert!(tops(false, every()).is_some());
+    }
+
+    /// A carried book is given with the greatest reading of a frame delivered on its path, which
+    /// any frame on the path is, whatever it states; a frame on another stream is no delivery on
+    /// it. Beside it goes the greatest reading of the run's clock, which a record that is no frame
+    /// moves too. The view states the two and judges nothing of the gap.
+    #[test]
+    fn a_carried_book_gives_its_path_s_latest_delivery_and_the_run_s_clock() {
+        let seen = a_top_stated(every());
+        let seen = after(
+            seen,
+            on_stream(1, 4, 20, a_top_of("KXETH", "1796608977400")),
+        );
+        let seen = after(
+            seen,
+            on_stream(2, 5, 30, a_top_of("KXSOL", "1796608977500")),
+        );
+        let (seen, _) = advanced_by(seen, unframed(3, 35, run_on(1, first_boot()), false));
+        match seen.reply(&the_book("KXBTC")) {
+            Reply::Book { carried, now } => {
+                assert!(
+                    carried[0].delivered[0].reading == Mag::from_u64(20),
+                    "the path's latest delivery is not the latest frame on it"
+                );
+                assert!(
+                    now == Mag::from_u64(35),
+                    "the run's clock is not the greatest reading its records bear"
+                );
+            }
+            Reply::Fixed { .. } | Reply::NotFixed { .. } => panic!("the book was not carried"),
+        }
+    }
+
+    /// One appender writes a tape at a time, so the first record of a later run proves every
+    /// earlier run over, stopped or not, and every path it held ended: a book they carried is no
+    /// longer carried. The control: a record of the same run leaves it carried.
+    #[test]
+    fn a_later_run_s_first_record_ends_every_path_of_the_runs_before_it() {
+        let (same_run, _) = advanced_by(
+            a_top_stated(every()),
+            unframed(1, 20, run_on(1, first_boot()), false),
         );
         assert!(
-            matches!(
-                shown(&read(false)),
-                Some(VenueEntry::BookSnapshot {
-                    extent: BookExtent::Top,
-                    ..
-                })
-            ),
-            "a book its origin stated unasked was not read"
+            matches!(same_run.reply(&the_book("KXBTC")), Reply::Book { .. }),
+            "a record of the run that holds the path ended it"
+        );
+        let (later_run, _) = advanced_by(
+            a_top_stated(every()),
+            unframed(1, 20, run_on(2, first_boot()), true),
+        );
+        assert!(
+            wants_coverage(&later_run.reply(&the_book("KXBTC"))),
+            "a path of a run before the one that began still carried a book"
         );
     }
 
@@ -9412,8 +10370,7 @@ mod tests {
             own,
             next,
             kept,
-            sequences,
-            stated,
+            books,
             pages,
         } = seen;
         let place = place_of(&entry.written.mechanism(), &entry.key);
@@ -9424,8 +10381,7 @@ mod tests {
             own,
             next,
             kept: kept_with(kept, place, entry, Mag::from_u64(record)),
-            sequences,
-            stated,
+            books,
             pages,
         }
     }

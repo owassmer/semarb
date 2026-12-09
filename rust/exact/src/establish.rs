@@ -24,13 +24,14 @@ use alloc::vec::Vec;
 
 use crate::amount::Inputs;
 use crate::description::{
-    BasisAt, BasisSlot, CodeSlot, Condition, CountAt, CountSlot, DigestAt, DirectionAt,
+    BasisAt, BasisSlot, Changes, CodeSlot, Condition, CountAt, CountSlot, DigestAt, DirectionAt,
     ExerciseTemplate, ExtentSlot, FlagAt, FlagSlot, InstantAt, IssuerTemplate, KeeperTemplate, Key,
     KeyAt, KeyPart, Legs, LevelSlots, Levels, NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot,
     Output, ParamSlot, PartiesTemplate, Place, ProvisionSlot, ReportTemplate, SequenceSlot, SideAt,
     SideSlot, StatedDimension, TargetSlot, Template, TextAt, TextSlot, UnitSlot, ValueSlot,
     VenueTemplate, VersionSlot,
 };
+use crate::evidence::Carriage;
 use crate::fit::{group_at, within, Scope, Values};
 use crate::history::{
     BookExtent, BookLevel, DeskEntry, EntryKey, ExerciseEntry, FixBasis, IssuerEntry, KeeperEntry,
@@ -49,20 +50,30 @@ use crate::text::Text;
 use crate::unit::{Denominator, Dimension, UnitSpec};
 
 /// One thing a message establishes: an occurrence in a mechanism's log, the instant it is valid
-/// at where the message says one, and the frame's number in its writer's sequence of deliveries
-/// where the row says where the frame states it and the frame states it.
+/// at where the message says one, the frame's place among its writer's deliveries where the row
+/// says where the frame states it and the frame states it, and how the stream it came on states
+/// the later changes of what it states whole, where its output says.
 pub struct Given {
     pub occurrence: Occurrence,
     pub valid: Opt<UtcInstant>,
-    pub sequence: Opt<Numbered>,
+    pub sequence: Opt<Delivery>,
+    pub changes: Opt<Carriage>,
 }
 
-/// A frame's number in its writer's sequence of deliveries, and the subscription the writer
-/// numbers within, where it numbers each subscription apart.
+/// A frame's place among its writer's deliveries on its stream: the subscription it is delivered
+/// on, where its writer delivers by subscription, and its number, where its writer numbers them.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Numbered {
+pub struct Delivery {
     pub subscription: Opt<Mag>,
-    pub number: Mag,
+    pub number: Opt<Mag>,
+}
+
+/// One coordinate of a frame's place among its writer's deliveries, as its row asks for it: not
+/// asked for, said, or asked for and not said.
+enum Coordinate {
+    NotAsked,
+    Said { value: Mag },
+    Unsaid,
 }
 
 /// What a message establishes, in its row's order of outputs and, within one, in the order of
@@ -1193,35 +1204,71 @@ fn written_of(written: &Template, env: &[Values], own: &Scope) -> Option<Written
     }
 }
 
-/// The frame's number in its writer's sequence, where the row says where the frame states it
-/// and the frame states it, with the subscription it is numbered within where the row says the
-/// frame states one. A frame whose row says it states its subscription and that does not state
-/// it is numbered in no sequence a law can follow.
-fn sequence_of(slot: &Opt<SequenceSlot>, env: &[Values]) -> Opt<Numbered> {
+/// The frame's place among its writer's deliveries, where the row says where the frame states it:
+/// the subscription it is delivered on and its number, each where the row says the frame states
+/// it. A frame that does not state a coordinate its row says it states has no place a law can
+/// follow.
+fn sequence_of(slot: &Opt<SequenceSlot>, env: &[Values]) -> Opt<Delivery> {
     match slot {
         Opt::None => Opt::None,
-        Opt::Some { value } => match count_at(env, value.number) {
-            None => Opt::None,
-            Some(number) => match &value.subscription {
-                Opt::None => Opt::Some {
-                    value: Numbered {
-                        subscription: Opt::None,
-                        number,
-                    },
-                },
-                Opt::Some { value: place } => match count_at(env, *place) {
-                    Some(subscription) => Opt::Some {
-                        value: Numbered {
-                            subscription: Opt::Some {
-                                value: subscription,
-                            },
-                            number,
-                        },
-                    },
-                    None => Opt::None,
-                },
+        Opt::Some { value } => delivery_from(
+            coordinate_of(env, &value.subscription),
+            coordinate_of(env, &value.number),
+        ),
+    }
+}
+
+fn coordinate_of(env: &[Values], at: &Opt<CountAt>) -> Coordinate {
+    match at {
+        Opt::None => Coordinate::NotAsked,
+        Opt::Some { value } => match count_at(env, *value) {
+            Some(count) => Coordinate::Said { value: count },
+            None => Coordinate::Unsaid,
+        },
+    }
+}
+
+fn delivery_from(subscription: Coordinate, number: Coordinate) -> Opt<Delivery> {
+    match subscription {
+        Coordinate::Unsaid => Opt::None,
+        Coordinate::NotAsked => delivery_numbered(Opt::None, number),
+        Coordinate::Said { value } => delivery_numbered(Opt::Some { value }, number),
+    }
+}
+
+fn delivery_numbered(subscription: Opt<Mag>, number: Coordinate) -> Opt<Delivery> {
+    match number {
+        Coordinate::Unsaid => Opt::None,
+        Coordinate::NotAsked => Opt::Some {
+            value: Delivery {
+                subscription,
+                number: Opt::None,
             },
         },
+        Coordinate::Said { value } => Opt::Some {
+            value: Delivery {
+                subscription,
+                number: Opt::Some { value },
+            },
+        },
+    }
+}
+
+/// How an output says the stream that delivers it states the later changes of what it states
+/// whole, without the passages that say so, which stay with its description.
+fn carriage_of(changes: &Opt<Changes>) -> Opt<Carriage> {
+    match changes {
+        Opt::None => Opt::None,
+        Opt::Some { value } => Opt::Some {
+            value: carriage_stated(value),
+        },
+    }
+}
+
+fn carriage_stated(changes: &Changes) -> Carriage {
+    match changes {
+        Changes::Every { by: _ } => Carriage::Every,
+        Changes::Conflated { step, by: _ } => Carriage::Conflated { step: step.clone() },
     }
 }
 
@@ -1249,6 +1296,7 @@ fn given_at(output: &Output, env: &[Values], own: &Scope, so_far: Vec<Given>) ->
                     occurrence,
                     valid: optional_instant_of(&output.valid, env),
                     sequence: sequence_of(&output.sequence, env),
+                    changes: carriage_of(&output.changes),
                 });
                 entries
             }
@@ -1637,6 +1685,7 @@ mod tests {
                 instants: Vec::new(),
             },
             outputs: vec![Output {
+                changes: Opt::None,
                 sequence: Opt::None,
                 by: vec![passage()],
                 scope: Vec::new(),
@@ -1728,6 +1777,7 @@ mod tests {
             instants: Vec::new(),
         };
         let level_now = |when: Condition, registry: &str| Output {
+            changes: Opt::None,
             sequence: Opt::None,
             by: vec![passage()],
             scope: vec![0],
@@ -1905,6 +1955,7 @@ mod tests {
             },
             outputs: vec![
                 Output {
+                    changes: Opt::None,
                     sequence: Opt::None,
                     by: vec![passage()],
                     scope: Vec::new(),
@@ -1947,6 +1998,7 @@ mod tests {
                     },
                 },
                 Output {
+                    changes: Opt::None,
                     sequence: Opt::None,
                     by: vec![passage()],
                     scope: Vec::new(),
@@ -2061,6 +2113,7 @@ mod tests {
 
     fn at_root(registry: &str, first: usize, written: Template) -> Output {
         Output {
+            changes: Opt::None,
             sequence: Opt::None,
             by: vec![passage()],
             scope: Vec::new(),
@@ -2524,6 +2577,7 @@ mod tests {
                 }],
             },
             outputs: vec![Output {
+                changes: Opt::None,
                 sequence: Opt::None,
                 by: vec![passage()],
                 scope: Vec::new(),
@@ -2719,6 +2773,7 @@ mod tests {
     #[test]
     fn a_venue_s_statement_of_a_quantity_of_its_logs_is_an_attestation() {
         let stated_of = |projection: &str, at: usize| Output {
+            changes: Opt::None,
             sequence: Opt::None,
             by: vec![passage()],
             scope: Vec::new(),

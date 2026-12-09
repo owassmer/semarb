@@ -3069,15 +3069,25 @@ def licensed_outputs(
     manifest: dict[str, dict[str, Any]], row_id: str, outputs: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """A row's outputs as its meaning states them, each with the passages that license it (`by`)
-    resolved into the catalog's one citation form, each from a spec of its document and place. An
-    output that cites nothing is refused, by its row and place: a meaning that rests on no passage
-    is no meaning."""
+    resolved into the catalog's one citation form, each from a spec of its document and place, and
+    so the passages that say how its stream states the later changes of what it states whole
+    (`changes`), where it says. An output that cites nothing is refused, by its row and place, and
+    so is a statement of how a stream states later changes that cites nothing: a meaning that rests
+    on no passage is no meaning."""
     licensed = []
     for at, output in enumerate(outputs):
         if not output.get("by"):
             raise ValueError(f"{row_id}: outputs[{at}] cites no passage that licenses it (`by`)")
         out = copy.deepcopy(output)
         out["by"] = [resolve_citation_spec(manifest, spec) for spec in out["by"]]
+        changes = out.get("changes")
+        if changes is not None:
+            if not changes.get("by"):
+                raise ValueError(
+                    f"{row_id}: outputs[{at}].changes cites no passage that says how its stream "
+                    "states later changes (`by`)"
+                )
+            changes["by"] = [resolve_citation_spec(manifest, spec) for spec in changes["by"]]
         licensed.append(out)
     return licensed
 

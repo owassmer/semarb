@@ -316161,14 +316161,17 @@
               "key": "sid",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
+                "kind": "token",
+                "read": {
+                  "label": "sid",
+                  "kind": "count",
                   "written": "number",
                   "exponents": {
                     "kind": "none"
                   }
-                }
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -316749,8 +316752,41 @@
                 "start": 6845,
                 "stop": 7034
               }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 532058,
+                "stop": 532523
+              }
             }
           ],
+          "sequence": {
+            "subscription": "sid"
+          },
+          "changes": {
+            "kind": "conflated",
+            "step": {
+              "stepNs": 1000000000
+            },
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "kalshi_ws_ticker"
+                },
+                "version": "7e78de8e590da7e26efd0f53df7b142396687157f018a4d69d1a0542441fea50",
+                "span": {
+                  "start": 590,
+                  "stop": 962
+                }
+              }
+            ]
+          },
           "scope": [],
           "condition": {
             "kind": "always"

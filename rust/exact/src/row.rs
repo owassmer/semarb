@@ -1243,16 +1243,26 @@ fn optional_count_is_placed(at: &Opt<CountAt>, env: &[Counts]) -> bool {
     }
 }
 
-/// Where a frame states its number in its writer's sequence, and its subscription where the row
-/// says it states one: each a count that is there.
+/// Where a frame states its place among its writer's deliveries: the subscription it is delivered
+/// on and its number, each a count that is there where the row says the frame states it, and one
+/// of them at least, since a place of neither is no place.
 fn sequence_is_placed(slot: &Opt<SequenceSlot>, env: &[Counts]) -> bool {
     match slot {
         Opt::None => true,
         Opt::Some { value } => {
-            let numbered = is_count(env, value.number);
+            let numbered = optional_count_is_placed(&value.number, env);
             let within = optional_count_is_placed(&value.subscription, env);
-            both(numbered, within)
+            let stated = either(is_asked(&value.number), is_asked(&value.subscription));
+            both(both(numbered, within), stated)
         }
+    }
+}
+
+/// Whether a row says a frame states this coordinate of its place.
+fn is_asked(at: &Opt<CountAt>) -> bool {
+    match at {
+        Opt::None => false,
+        Opt::Some { value: _ } => true,
     }
 }
 
@@ -2404,6 +2414,7 @@ mod tests {
     /// An output keyed by the key at a place, given in the group a chain of lists leads to.
     fn output(scope: Vec<usize>, first: KeyAt, written: Template) -> Output {
         Output {
+            changes: Opt::None,
             sequence: Opt::None,
             by: vec![passage()],
             scope,

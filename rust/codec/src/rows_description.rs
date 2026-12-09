@@ -20,7 +20,7 @@ use std::fmt;
 use exact::amount::{Rounding, ScalarExpr};
 use exact::decimal::{read as read_decimal, Exponents};
 use exact::description::{
-    Additional, BasisAt, BasisSlot, Binding, Choice, Citation, Code, CodeSlot, Condition,
+    Additional, BasisAt, BasisSlot, Binding, Changes, Choice, Citation, Code, CodeSlot, Condition,
     Coordinate, CountAt, CountSlot, Description, DigestAt, Direction, DirectionAt,
     ExerciseTemplate, ExtentSlot, FlagAt, FlagSlot, Form, Group, Instant, InstantAt,
     IssuerTemplate, KeeperTemplate, Key, KeyAt, KeyForm, KeyPart, LegSlots, Legs, LevelSlots,
@@ -2369,6 +2369,12 @@ fn parse_output(
             value: parse_sequence(sn, &env, &format!("{path}.sequence"))?,
         },
     };
+    let changes = match opt_member(m, "changes", path)? {
+        Some(Node::Null) | None => Opt::None,
+        Some(cn) => Opt::Some {
+            value: parse_changes(cn, &format!("{path}.changes"))?,
+        },
+    };
     Ok(Output {
         scope,
         condition,
@@ -2376,13 +2382,59 @@ fn parse_output(
         valid,
         written,
         sequence,
+        changes,
         by,
     })
 }
 
-/// Where a frame states its number in its writer's sequence of deliveries: `number`, the label of
-/// a count, and `subscription`, the label of the count the writer numbers within, where it numbers
-/// each subscription apart. Nothing else is read there.
+/// How the stream delivering an output states the later changes of what it states whole, as the
+/// venue states it: `{"kind": "every", "by": [...]}`, each change sent as it happens, or
+/// `{"kind": "conflated", "step": {"stepNs": N}, "by": [...]}`, the changes within each step of the
+/// venue's schedule combined and sent at its end; each citing at least one passage, and nothing
+/// else read there.
+fn parse_changes(node: &Node, path: &str) -> Result<Changes, DescriptionError> {
+    let m = expect_object(node, path)?;
+    let kind = req_str(m, "kind", path)?;
+    let allowed: &[&[u8]] = match kind {
+        "every" => &[b"kind", b"by"],
+        "conflated" => &[b"kind", b"step", b"by"],
+        other => {
+            return Err(DescriptionError::new(
+                format!("{path}.kind"),
+                format!("a stream states later changes every one or conflated, not {other}"),
+            ))
+        }
+    };
+    for member in m {
+        let key = member.key.bytes();
+        if !allowed.contains(&key) {
+            return Err(DescriptionError::new(
+                format!("{path}.{}", String::from_utf8_lossy(key)),
+                "how a stream states later changes holds its kind, its step where conflated, and \
+                 the passages that say so, and nothing else",
+            ));
+        }
+    }
+    let by = parse_citations(req_array(m, "by", path)?, &format!("{path}.by"))?;
+    if by.is_empty() {
+        return Err(DescriptionError::new(
+            format!("{path}.by"),
+            "how a stream states later changes cites no passage",
+        ));
+    }
+    match kind {
+        "every" => Ok(Changes::Every { by }),
+        _ => Ok(Changes::Conflated {
+            step: parse_precision(req_member(m, "step", path)?, &format!("{path}.step"))?,
+            by,
+        }),
+    }
+}
+
+/// Where a frame states its place among its writer's deliveries: `subscription`, the label of the
+/// count naming the subscription it is delivered on, and `number`, the label of the count its
+/// writer numbers it by, each where the frame states it and one at least. Nothing else is read
+/// there.
 fn parse_sequence(
     node: &Node,
     env: &[&GroupLabels],
@@ -2398,30 +2450,41 @@ fn parse_sequence(
             ));
         }
     }
-    let (no, na) = resolve_typed_in_scope(
-        env,
-        req_str(m, "number", path)?,
-        BindingType::Count,
-        &format!("{path}.number"),
-    )?;
-    let subscription = match opt_member(m, "subscription", path)? {
-        Some(Node::Null) | None => Opt::None,
-        Some(sn) => {
-            let (so, sa) = resolve_typed_in_scope(
-                env,
-                expect_str(sn, &format!("{path}.subscription"))?,
-                BindingType::Count,
-                &format!("{path}.subscription"),
-            )?;
-            Opt::Some {
-                value: CountAt { out: so, at: sa },
-            }
-        }
-    };
+    let number = optional_count(env, m, "number", path)?;
+    let subscription = optional_count(env, m, "subscription", path)?;
+    if matches!(number, Opt::None) && matches!(subscription, Opt::None) {
+        return Err(DescriptionError::new(
+            path.to_owned(),
+            "a frame's place among deliveries states its subscription, its number, or both",
+        ));
+    }
     Ok(SequenceSlot {
         subscription,
-        number: CountAt { out: no, at: na },
+        number,
     })
+}
+
+/// The place of a count a member names by its label, where the member is there.
+fn optional_count(
+    env: &[&GroupLabels],
+    m: &[exact::tree::Member],
+    name: &str,
+    path: &str,
+) -> Result<Opt<CountAt>, DescriptionError> {
+    match opt_member(m, name, path)? {
+        Some(Node::Null) | None => Ok(Opt::None),
+        Some(node) => {
+            let (out, at) = resolve_typed_in_scope(
+                env,
+                expect_str(node, &format!("{path}.{name}"))?,
+                BindingType::Count,
+                &format!("{path}.{name}"),
+            )?;
+            Ok(Opt::Some {
+                value: CountAt { out, at },
+            })
+        }
+    }
 }
 
 fn parse_condition(

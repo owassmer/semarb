@@ -529,14 +529,27 @@ pub enum Template {
     },
 }
 
-/// Where a frame states its number in its writer's sequence of deliveries: the number, and the
-/// subscription the writer numbers within, where it numbers each of a stream's subscriptions
-/// apart (Kalshi numbers each `sid`'s messages from one). A writer that numbers its deliveries
-/// consecutively makes a number skipped a delivery missed, and that is what lets a book folded
-/// from changes be the venue's book (`view`'s book law).
+/// Where a frame states its place among its writer's deliveries on its stream: the subscription it
+/// is delivered on, where the writer delivers a stream's messages by subscription (Kalshi's
+/// `sid`), and its number, where the writer numbers its deliveries (Kalshi numbers each `sid`'s
+/// orderbook messages from one, and states no number on its ticker). A writer that numbers its
+/// deliveries consecutively makes a number skipped a delivery missed, and that is what lets a book
+/// folded from changes be the venue's book (`view`'s book law); the subscription is what a
+/// statement of a book is carried by, and what a delivery on it is a delivery of.
 pub struct SequenceSlot {
     pub subscription: Opt<CountAt>,
-    pub number: CountAt,
+    pub number: Opt<CountAt>,
+}
+
+/// How a venue states that the stream delivering an output states the later changes of what the
+/// output states whole, with the passages that say so.
+pub enum Changes {
+    /// Each change, sent as it happens.
+    Every { by: Vec<Citation> },
+    /// The changes within each step of the venue's schedule, combined and sent at the step's end
+    /// as the current values (Kalshi's ticker: "Changes are combined and sent on a flush scheduled
+    /// every second").
+    Conflated { step: Precision, by: Vec<Citation> },
 }
 
 /// One thing a message of a kind establishes.
@@ -549,8 +562,12 @@ pub struct Output {
     /// The instant the entry is valid at, where the message says one.
     pub valid: Opt<InstantAt>,
     pub written: Template,
-    /// Where the frame states its number in its writer's sequence of deliveries, where it does.
+    /// Where the frame states its place among its writer's deliveries on its stream, where it does.
     pub sequence: Opt<SequenceSlot>,
+    /// How the stream that delivers this output states the later changes of what it states whole,
+    /// as the venue states it; none where the venue states nothing of it, so a statement of it is
+    /// the book at its instant, which no stream carries past it.
+    pub changes: Opt<Changes>,
     /// The passages that license what this output establishes: at least one.
     pub by: Vec<Citation>,
 }

@@ -259,6 +259,7 @@ fn licence() -> Citation {
 /// keys.
 pub fn output(registry: &str, key: usize, valid: Opt<InstantAt>, written: Template) -> Output {
     Output {
+        changes: Opt::None,
         sequence: Opt::None,
         by: vec![licence()],
         scope: Vec::new(),

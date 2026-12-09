@@ -4,13 +4,16 @@
 //! leaves the book unknown until the next snapshot; the stream's end ends what its runs say; of two
 //! runs, the one folded through the later clock is the book and the other is behind, and only two
 //! at one clock that differ want the venue's read-back; a clock that falls on a run leaves every
-//! book it folded unknown; a change that would rest less than nothing is no book; and a relay's statement of a book folds nothing. A book Kalshi states whole in every
-//! message (its ticker, each market's best level on each side) is the latest statement by Kalshi's
-//! instant, while a stream that stated it is open, and two statements at one instant that differ
-//! want the read-back; a run that covers a book is read before any statement of its top. A reply
-//! to a read states its book at its instant and no later, so only a stream whose origin sends on
-//! it unasked carries what it states, and the catalog says which those are of every channel it
-//! receives on. Each law stands beside the same frames changed where it turns.
+//! book it folded unknown; a change that would rest less than nothing is no book; and a relay's
+//! statement of a book folds nothing. A book Kalshi states whole in every message (its ticker, each
+//! market's best level on each side) is the latest statement by Kalshi's instant, carried by the
+//! subscription it is delivered on, with the flush within which Kalshi combines a market's changes,
+//! while that subscription's stream is open; two statements at one instant that differ want the
+//! read-back. The two kinds of statement stand by their own positions: a run's fold at its last
+//! change's instant, a statement of the top at its own, latest first where they compare, and at one
+//! instant they agree or want the read-back. A reply to a read states its book at its instant and no
+//! later, and the catalog says of every channel it receives on whether its frames answer requests.
+//! Each law stands beside the same frames changed where it turns.
 //!
 //! (This file makes an `Arrived` outside `intake`, as `catalog.rs` does, because the frames and
 //! the catalog that reads them are both here.)
@@ -237,13 +240,11 @@ impl Tape {
     }
 }
 
-/// The one book a reply fixes.
+/// The latest statement a read of a book is answered with.
 fn fixed(reply: &Reply) -> &Occurrence {
     match reply {
-        Reply::Fixed { entries } => {
-            assert_eq!(entries.len(), 1, "a book is read as one entry");
-            &entries[0]
-        }
+        Reply::Book { carried, now: _ } => &carried[0].entry,
+        Reply::Fixed { .. } => panic!("a book was read as a log's entries"),
         Reply::NotFixed { .. } => panic!("the book was not read fixed"),
     }
 }
@@ -604,7 +605,7 @@ fn ticker(ms: u64, bid_size: Option<&str>) -> Value {
 }
 
 fn is_fixed(reply: &Reply) -> bool {
-    matches!(reply, Reply::Fixed { .. })
+    matches!(reply, Reply::Book { .. })
 }
 
 /// How far the book read reaches.
@@ -811,30 +812,157 @@ fn a_channel_s_frames_answer_requests_exactly_where_it_is_an_exchange() {
     );
 }
 
-/// Where a run of Kalshi's sequence covers a book, the run's fold is what is read: it holds every
-/// change, where a ticker may skip some. A ticker of the market still stands beside it, and is
-/// what is read once the run's stream ends.
+/// The instant Kalshi says the captured bid delta's change happened, in milliseconds from the
+/// Unix epoch.
+const CHANGED_AT: u64 = 1_796_680_831_746;
+
+/// How far each statement a read of a book gives reaches, latest first.
+fn reaches(reply: &Reply) -> Vec<BookExtent> {
+    match reply {
+        Reply::Book { carried, now: _ } => {
+            carried.iter().map(|one| extent_of(&one.entry)).collect()
+        }
+        Reply::Fixed { .. } | Reply::NotFixed { .. } => Vec::new(),
+    }
+}
+
+/// Kalshi's captured ticker at this millisecond, stating this top: the best bid and its size, the
+/// best ask and its size.
+fn ticker_top(ms: u64, bid: &str, bid_size: &str, ask: &str, ask_size: &str) -> Value {
+    let mut payload = ticker(ms, Some(bid_size));
+    payload["msg"]["yes_bid_dollars"] = Value::from(bid);
+    payload["msg"]["yes_ask_dollars"] = Value::from(ask);
+    payload["msg"]["yes_ask_size_fp"] = Value::from(ask_size);
+    payload
+}
+
+/// The two kinds of statement of a book stand by their own positions in Kalshi's time: the run's
+/// fold at the instant of its last change, where its frame states one, and a ticker at its own.
+/// A fold of a snapshot alone stands at no instant, so the two do not compare and both are given;
+/// a ticker after the fold's last change is the later and is given first, one before it after the
+/// fold; and at the fold's instant a ticker that shows the top otherwise wants the venue's
+/// read-back, where the fold's own top agrees.
 #[test]
-fn a_run_that_covers_a_book_is_read_before_any_statement_of_its_top() {
+fn statements_of_two_kinds_stand_by_their_venue_positions() {
+    use BookExtent::{Top, Whole};
+    let run = || {
+        let mut tape = Tape::new(true);
+        tape.received(3, &snapshot(1, 1));
+        tape
+    };
+    let mut apart = run();
+    apart.received(5, &of_market(ticker(TICKED, None), MARKET));
+    assert!(
+        reaches(&apart.book()) == vec![Whole, Top],
+        "a fold at no instant and a ticker were not both given"
+    );
+
+    let changed = || {
+        let mut tape = run();
+        tape.received(3, &bid_change(1, 2, None));
+        tape
+    };
+    let mut later = changed();
+    later.received(5, &of_market(ticker(CHANGED_AT + 1_000, None), MARKET));
+    assert!(
+        reaches(&later.book()) == vec![Top, Whole],
+        "a ticker after the fold's last change was not given first"
+    );
+    let mut earlier = changed();
+    earlier.received(5, &of_market(ticker(CHANGED_AT - 1_000, None), MARKET));
+    assert!(
+        reaches(&earlier.book()) == vec![Whole, Top],
+        "a ticker before the fold's last change was given first"
+    );
+    let mut other = changed();
+    other.received(5, &of_market(ticker(CHANGED_AT, None), MARKET));
+    assert!(
+        matches!(
+            other.book(),
+            Reply::NotFixed {
+                wants: Wanted::ReadBack { .. }
+            }
+        ),
+        "a ticker at the fold's instant showing another top did not want the read-back"
+    );
+    let mut same = changed();
+    let shown = ticker_top(CHANGED_AT, "0.3200", "1794.75", "0.3300", "14441.57");
+    same.received(5, &of_market(shown, MARKET));
+    assert!(
+        reaches(&same.book()) == vec![Whole, Top],
+        "a ticker at the fold's instant showing the fold's own top was read as disagreeing"
+    );
+}
+
+/// A captured frame delivered on this subscription.
+fn with_sid(mut payload: Value, sid: u64) -> Value {
+    payload["sid"] = Value::from(sid);
+    payload
+}
+
+/// A reading the tests make, as the one word it is.
+fn word(mag: &Mag) -> u64 {
+    match mag {
+        Mag::Small { value } => *value,
+        Mag::Wide { .. } => panic!("a reading these tests make is one word"),
+    }
+}
+
+/// A path as these tests read it: its stream, its subscription, the reading of its latest delivery,
+/// and the step within which Kalshi combines changes on it, in nanoseconds.
+type PathRead = (u64, Option<u64>, u64, Option<u64>);
+
+/// The paths of the latest statement a read of a book gives, and the run's clock.
+fn paths_of(reply: &Reply) -> (Vec<PathRead>, u64) {
+    match reply {
+        Reply::Book { carried, now } => {
+            let paths = carried[0]
+                .delivered
+                .iter()
+                .map(|path| {
+                    let subscription = match &path.subscription {
+                        Opt::Some { value } => Some(word(value)),
+                        Opt::None => None,
+                    };
+                    let step = match &path.conflated {
+                        Opt::Some { value } => Some(word(value.step_ns().as_mag())),
+                        Opt::None => None,
+                    };
+                    (word(&path.stream), subscription, word(&path.reading), step)
+                })
+                .collect();
+            (paths, word(now))
+        }
+        Reply::Fixed { .. } | Reply::NotFixed { .. } => panic!("the book was not carried"),
+    }
+}
+
+/// Kalshi delivers its ticker on a subscription of its stream (`sid`) and combines a market's
+/// changes of each second before sending them (its flush), so a ticker's statement is carried by
+/// that subscription with the flush's step. Another subscription on the same stream is not its
+/// path: a frame there is no delivery of it, where a later frame on its own subscription is. The
+/// run's clock is the greatest reading of any record.
+#[test]
+fn a_ticker_is_carried_by_its_subscription_with_kalshi_s_flush() {
     let mut tape = Tape::new(true);
-    tape.received(3, &snapshot(1, 1));
-    tape.received(5, &of_market(ticker(TICKED, None), MARKET));
-    let read = tape.book();
-    let book = fixed(&read);
+    tape.received(3, &with_sid(ticker(TICKED, None), 7));
+    let (paths, now) = paths_of(&tape.book_of(0));
     assert!(
-        extent_of(book) == BookExtent::Whole,
-        "a statement of the top was read where a run covers the whole book"
+        paths == vec![(3, Some(7), 1_000, Some(1_000_000_000))],
+        "the ticker was not carried by its subscription with Kalshi's flush"
     );
-    assert_eq!(sides(book).0.len(), levels_captured().0);
-    tape.ends(Ends::Stream {
-        stream: Mag::from_u64(3),
-    });
-    let after = tape.book();
+    assert_eq!(now, 1_000);
+    tape.received(3, &with_sid(of_market(ticker(TICKED + 1, None), OTHER), 8));
+    let (paths, now) = paths_of(&tape.book_of(0));
     assert!(
-        is_fixed(&after),
-        "the ticker did not stand once the run ended"
+        paths[0].2 == 1_000,
+        "a frame on another subscription was read as a delivery of this one"
     );
-    let top = fixed(&after);
-    assert!(extent_of(top) == BookExtent::Top);
-    assert!(read_at(top, TICKED));
+    assert_eq!(now, 1_001);
+    tape.received(3, &with_sid(of_market(ticker(TICKED + 2, None), OTHER), 7));
+    let (paths, _) = paths_of(&tape.book_of(0));
+    assert!(
+        paths[0].2 == 1_002,
+        "a later frame on its own subscription was not read as its latest delivery"
+    );
 }

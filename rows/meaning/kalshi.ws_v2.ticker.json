@@ -1,5 +1,9 @@
 {
   "fields": {
+    "sid": {
+      "kind": "token",
+      "read": {"label": "sid", "kind": "count", "written": "number", "exponents": {"kind": "none"}}
+    },
     "msg.market_ticker": {
       "kind": "token",
       "read": {"label": "market_ticker", "kind": "key", "registry": "kalshi market", "written": "text"}
@@ -92,8 +96,25 @@
           "doc_key": "kalshi_ws_ticker",
           "from": "- name: ts_ms",
           "through": "milliseconds)"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "description: Total contract size of orders to buy YES at the best bid price",
+          "through": "description: Total contract size of orders to sell YES at the best ask price (fixed-point count string)."
         }
       ],
+      "sequence": {"subscription": "sid"},
+      "changes": {
+        "kind": "conflated",
+        "step": {"stepNs": 1000000000},
+        "by": [
+          {
+            "doc_key": "kalshi_ws_ticker",
+            "from": "- Changes are combined and sent on a flush scheduled every second: each flush sends",
+            "through": "use the `trade` or `orderbook_delta` channel"
+          }
+        ]
+      },
       "scope": [],
       "condition": {"kind": "always"},
       "key": {"registry": "kalshi ticker", "first": "market_ticker", "more": [], "at": "updated_at", "seq": null},

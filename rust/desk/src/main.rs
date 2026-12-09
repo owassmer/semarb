@@ -18,9 +18,10 @@
 //!   stream of each origin or channel named, as bytes.
 //! - `desk books <tape>` reads the tape through the desk's fold to where it stands now, then reads
 //!   the book of every listing a venue stated one of, under the protocol it named, and tallies the
-//!   view's replies: fixed whole, fixed to its top (with how far each top's instant stands behind
-//!   the latest), hidden, or wanting the venue's read-back or coverage. The learned state is not
-//!   stepped.
+//!   view's replies: the statements carried, latest first, each by how far it reaches, or what
+//!   would fix the read; and, over every book carried, the distribution of the time since any path
+//!   carrying it last delivered, exactly, with the step within which the venue combines changes on
+//!   that path where it does. The learned state is not stepped.
 //!
 //! The catalog it reads by is the one the desk reads, `rows/compiled/full.json`, as it stood when
 //! the program was built: a count is made under the catalog of the commit that built it. The
@@ -38,8 +39,7 @@ use exact::evidence::{BootClock, Descriptions};
 use exact::history::{BookExtent, Occurrence, VenueEntry, Written};
 use exact::instruct::{instruction_to, Claim, Connection, Deadline, Instruction, Intent};
 use exact::name::{Agreement, Protocol};
-use exact::num::Int;
-use exact::num::Mag;
+use exact::num::{Cmp, Int, Mag, PosMag, Sign};
 use exact::opt::Opt;
 use exact::terms::Terms;
 use exact::text::Text;
@@ -218,61 +218,106 @@ fn book_name(listing: &Agreement, protocol: &Protocol) -> Vec<u8> {
     name
 }
 
-/// How the view answers a read of a book: fixed whole, fixed to its top, hidden, or what would fix
-/// it; and the instant of the statement a top was read from, in nanoseconds, where it is one.
-fn book_read(reply: &Reply) -> (&'static str, Option<u128>) {
-    match reply {
-        Reply::NotFixed {
-            wants: Lacks::ReadBack { .. },
-        } => ("wanting the venue's read-back", None),
-        Reply::NotFixed {
-            wants: Lacks::Coverage { .. },
-        } => ("wanting coverage", None),
-        Reply::Fixed { entries } => {
-            let Some(Occurrence {
-                key,
-                written: Written::Venue { entry, .. },
-            }) = entries.first()
-            else {
-                return ("fixed as no venue's entry", None);
-            };
-            if let VenueEntry::BookSnapshot {
-                extent: BookExtent::Whole,
-                ..
-            } = entry
-            {
-                ("fixed whole", None)
-            } else if let VenueEntry::BookSnapshot {
-                extent: BookExtent::Top,
-                ..
-            } = entry
-            {
-                let at = match &key.at_utc {
-                    Opt::Some { value } => nanoseconds(value.ticks_ns()),
-                    Opt::None => None,
-                };
-                ("fixed to its top", at)
-            } else if matches!(entry, VenueEntry::BookHidden { .. }) {
-                ("fixed hidden", None)
-            } else {
-                ("fixed as another entry", None)
-            }
-        }
+/// How far a statement of a book reaches: the whole book, its top, or the venue's statement that it
+/// hides it.
+fn reach(entry: &Occurrence) -> &'static str {
+    let Written::Venue { entry, .. } = &entry.written else {
+        return "no venue's entry";
+    };
+    if let VenueEntry::BookSnapshot {
+        extent: BookExtent::Whole,
+        ..
+    } = entry
+    {
+        "the whole book"
+    } else if let VenueEntry::BookSnapshot {
+        extent: BookExtent::Top,
+        ..
+    } = entry
+    {
+        "its top"
+    } else if matches!(entry, VenueEntry::BookHidden { .. }) {
+        "that the venue hides it"
+    } else {
+        "another entry"
     }
 }
 
-/// Nanoseconds after the Unix epoch, where an instant is after it and within a word's reach.
-fn nanoseconds(ticks: &Int) -> Option<u128> {
-    let Int::Of {
-        sign: exact::num::Sign::Pos,
-        mag,
-    } = ticks
-    else {
+/// How the view answers a read of a book: the statements it carries, latest first, each by how far
+/// it reaches; or what would fix it.
+fn book_read(reply: &Reply) -> String {
+    match reply {
+        Reply::Book { carried, now: _ } => {
+            let reaches: Vec<&str> = carried.iter().map(|one| reach(&one.entry)).collect();
+            format!("carried: {}", reaches.join(", then "))
+        }
+        Reply::NotFixed {
+            wants: Lacks::ReadBack { .. },
+        } => "wanting the venue's read-back".to_owned(),
+        Reply::NotFixed {
+            wants: Lacks::Coverage { .. },
+        } => "wanting coverage".to_owned(),
+        Reply::Fixed { .. } => "fixed as a log's entries, which a read of a book is not".to_owned(),
+    }
+}
+
+/// For a book carried: how long, on the clock of the run that holds its paths, since any of them
+/// last delivered (the view's greatest reading less the greatest reading of a delivery on any of
+/// its paths), and the step within which the venue combines the book's changes on that path, where
+/// it does. None where no open path carries it.
+fn since_delivered(reply: &Reply) -> Option<(Int, Option<Mag>)> {
+    let Reply::Book { carried, now } = reply else {
         return None;
     };
-    match mag.as_mag() {
-        Mag::Small { value } => Some(u128::from(*value)),
-        Mag::Wide { .. } => None,
+    let mut freshest: Option<(Mag, Option<Mag>)> = None;
+    for one in carried {
+        for path in &one.delivered {
+            let fresher = match &freshest {
+                Some((reading, _)) => matches!(reading.compare(&path.reading), Cmp::Less),
+                None => true,
+            };
+            if fresher {
+                let step = match &path.conflated {
+                    Opt::Some { value } => Some(value.step_ns().as_mag().clone()),
+                    Opt::None => None,
+                };
+                freshest = Some((path.reading.clone(), step));
+            }
+        }
+    }
+    freshest.map(|(reading, step)| (now.difference(&reading), step))
+}
+
+/// A natural number in decimal, exactly, however wide.
+fn decimal(mag: &Mag) -> String {
+    let ten = PosMag::from_u64(10).expect("ten is not zero");
+    let mut digits: Vec<u8> = Vec::new();
+    let mut rest = mag.clone();
+    loop {
+        let parts = rest.div_rem(&ten);
+        let digit = u8::try_from(parts.rem.limb_at(0)).expect("a remainder of ten is below ten");
+        digits.push(b'0' + digit);
+        if parts.quot.is_zero() {
+            break;
+        }
+        rest = parts.quot;
+    }
+    digits.reverse();
+    String::from_utf8(digits).expect("digits are text")
+}
+
+/// An integer in decimal, exactly.
+fn int_decimal(value: &Int) -> String {
+    match value {
+        Int::Zero => "0".to_owned(),
+        Int::Of {
+            sign: Sign::Pos,
+            mag,
+        } => decimal(mag.as_mag()),
+        Int::Of {
+            sign: Sign::Neg,
+            mag,
+        } => format!("-{}", decimal(mag.as_mag())),
     }
 }
 
@@ -349,17 +394,22 @@ fn books(tape: &Path) -> ExitCode {
         }
     }
     let view = fold.view();
-    let mut tally: BTreeMap<&'static str, u64> = BTreeMap::new();
-    let mut tops: Vec<u128> = Vec::new();
+    let mut tally: BTreeMap<String, u64> = BTreeMap::new();
+    let mut windows: Vec<Int> = Vec::new();
+    let mut steps: BTreeMap<String, u64> = BTreeMap::new();
     for (listing, protocol) in stated.values() {
         let reply = view.reply(&ViewRead::Book {
             listing: listing.clone(),
             protocol: protocol.clone(),
         });
-        let (how, at) = book_read(&reply);
-        *tally.entry(how).or_default() += 1;
-        if let Some(at) = at {
-            tops.push(at);
+        *tally.entry(book_read(&reply)).or_default() += 1;
+        if let Some((window, step)) = since_delivered(&reply) {
+            windows.push(window);
+            let combined = match step {
+                Some(step) => format!("combined within {} ns", decimal(&step)),
+                None => "each change sent".to_owned(),
+            };
+            *steps.entry(combined).or_default() += 1;
         }
     }
     let whole = u64::try_from(stated.len()).expect("a count of books fits 64 bits");
@@ -367,15 +417,25 @@ fn books(tape: &Path) -> ExitCode {
     for (how, count) in &tally {
         println!("  {how}: {count} ({})", percent(*count, whole));
     }
-    if let Some(latest) = tops.iter().max().copied() {
-        let behind = |ns: u128| tops.iter().filter(|at| latest - **at > ns).count();
+    windows.sort_by(|left, right| match left.compare(right) {
+        Cmp::Less => std::cmp::Ordering::Less,
+        Cmp::Equal => std::cmp::Ordering::Equal,
+        Cmp::Greater => std::cmp::Ordering::Greater,
+    });
+    let n = windows.len();
+    if n > 0 {
         println!(
-            "tops behind the latest top's instant: over a second {}, over a minute {}, over an hour {}, of {}",
-            behind(1_000_000_000),
-            behind(60_000_000_000),
-            behind(3_600_000_000_000),
-            tops.len()
+            "since a path carrying the book last delivered, ns, over {n} books carried: least {}, \
+             median {}, 90th percentile {}, 99th percentile {}, greatest {}",
+            int_decimal(&windows[0]),
+            int_decimal(&windows[n / 2]),
+            int_decimal(&windows[n * 9 / 10]),
+            int_decimal(&windows[n * 99 / 100]),
+            int_decimal(&windows[n - 1]),
         );
+        for (combined, count) in &steps {
+            println!("  freshest path {combined}: {count}");
+        }
     }
     ExitCode::SUCCESS
 }

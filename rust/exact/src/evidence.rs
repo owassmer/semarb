@@ -52,11 +52,13 @@
 
 use alloc::vec::Vec;
 
-use crate::description::{Code, Description, Part, Presence, Shape, Telling, Told, ToldByKey};
-use crate::establish::{establish, requested, Given, Numbered};
+use crate::description::{
+    Code, Description, Output, Part, Presence, Shape, Telling, Told, ToldByKey,
+};
+use crate::establish::{establish, requested, Delivery, Given};
 use crate::fit::{fit, kind_of, Fitted, Kinded};
 use crate::history::{DeskEntry, Occurrence};
-use crate::instant::UtcInstant;
+use crate::instant::{Precision, UtcInstant};
 use crate::name::{Party, Scoped};
 use crate::num::Mag;
 use crate::opt::Opt;
@@ -334,14 +336,24 @@ impl Unframed {
     }
 }
 
-/// Where a frame stands in its writer's sequence of deliveries: the tape's stream it came on,
-/// the subscription its writer numbers within on that stream where it numbers each apart, and
-/// the frame's number.
+/// Where a frame stands among its writer's deliveries: the tape's stream it came on, the
+/// subscription it is delivered on there where its writer delivers by subscription, and its
+/// number where its writer numbers its deliveries. Only a numbered frame stands in a sequence
+/// whose numbers witness that nothing between was missed.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Sequenced {
     pub stream: Mag,
     pub subscription: Opt<Mag>,
-    pub number: Mag,
+    pub number: Opt<Mag>,
+}
+
+/// How the stream a statement came on states the later changes of what it states whole, as the
+/// statement's output says (`description::Changes`, whose passages say so): each change, or the
+/// changes within each step of the venue's schedule combined and sent at its end.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Carriage {
+    Every,
+    Conflated { step: Precision },
 }
 
 /// One thing a record establishes: an occurrence in a mechanism's log, the instant it is valid
@@ -356,6 +368,7 @@ pub struct Assertion {
     stamp: Stamp,
     party: Party,
     sequence: Opt<Sequenced>,
+    changes: Opt<Carriage>,
 }
 
 impl Assertion {
@@ -389,6 +402,13 @@ impl Assertion {
     /// frame states it, the frame states it, and the frame came on a stream.
     pub fn sequence(&self) -> &Opt<Sequenced> {
         &self.sequence
+    }
+
+    /// How the stream its record came on states the later changes of what it states whole, where
+    /// its output says; none where the output says nothing of it, so it is a statement at its
+    /// instant that no stream carries past it.
+    pub fn changes(&self) -> &Opt<Carriage> {
+        &self.changes
     }
 }
 
@@ -986,10 +1006,75 @@ fn channels_are_sound(channels: &[Channel], rows: &[Row]) -> bool {
             keyed: Vec::new(),
         };
         let sound = telling_is_sound(&channels[i].telling, rows, &start);
-        all = both(all, sound);
+        let carried = carriage_is_sound(&channels[i], rows);
+        all = both(all, both(sound, carried));
         i += 1;
     }
     all
+}
+
+// A frame that answers a request the desk sent states what was asked and nothing after it, so no
+// row of a channel whose frames answer requests says its stream states a book's later changes.
+// These call one another, so each goes over a table by calling itself on the rest.
+
+fn carriage_is_sound(channel: &Channel, rows: &[Row]) -> bool {
+    if channel.answers {
+        rows_state_no_changes(&channel.telling, rows)
+    } else {
+        true
+    }
+}
+
+fn rows_state_no_changes(telling: &Telling, rows: &[Row]) -> bool {
+    match telling {
+        Telling::Row { row: index } => {
+            if *index < rows.len() {
+                outputs_state_no_changes(&rows[*index].written().outputs)
+            } else {
+                false
+            }
+        }
+        Telling::ByToken { path: _, kinds } => told_state_no_changes(kinds, 0, rows),
+        Telling::ByKey { path: _, kinds } => keyed_state_no_changes(kinds, 0, rows),
+    }
+}
+
+fn told_state_no_changes(kinds: &[Told], from: usize, rows: &[Row]) -> bool {
+    if from < kinds.len() {
+        let this = rows_state_no_changes(&kinds[from].telling, rows);
+        let rest = told_state_no_changes(kinds, from + 1, rows);
+        both(this, rest)
+    } else {
+        true
+    }
+}
+
+fn keyed_state_no_changes(kinds: &[ToldByKey], from: usize, rows: &[Row]) -> bool {
+    if from < kinds.len() {
+        let this = rows_state_no_changes(&kinds[from].telling, rows);
+        let rest = keyed_state_no_changes(kinds, from + 1, rows);
+        both(this, rest)
+    } else {
+        true
+    }
+}
+
+fn outputs_state_no_changes(outputs: &[Output]) -> bool {
+    let mut none = true;
+    let mut i: usize = 0;
+    while i < outputs.len() {
+        let this = states_no_changes(&outputs[i]);
+        none = both(none, this);
+        i += 1;
+    }
+    none
+}
+
+fn states_no_changes(output: &Output) -> bool {
+    match &output.changes {
+        Opt::None => true,
+        Opt::Some { value: _ } => false,
+    }
 }
 
 /// The rows compiled so far, and one more description as a row, where each is one.
@@ -1059,9 +1144,10 @@ fn party_of(code: &Code) -> Party {
     Party::of(Scoped::of(code.registry.bytes(), code.code.bytes()))
 }
 
-/// Where a frame numbered in its writer's sequence stands, where it came on a stream.
-fn sequenced(numbered: Opt<Numbered>, stream: &Opt<Mag>) -> Opt<Sequenced> {
-    match numbered {
+/// Where a frame that states its place among its writer's deliveries stands, where it came on a
+/// stream.
+fn sequenced(delivery: Opt<Delivery>, stream: &Opt<Mag>) -> Opt<Sequenced> {
+    match delivery {
         Opt::None => Opt::None,
         Opt::Some { value } => match stream {
             Opt::None => Opt::None,
@@ -1084,6 +1170,7 @@ fn stamped(entries: Vec<Given>, arrived: &Arrived, party: &Party) -> Vec<Asserti
             occurrence,
             valid,
             sequence,
+            changes,
         } = entry;
         assertions.push(Assertion {
             occurrence,
@@ -1093,6 +1180,7 @@ fn stamped(entries: Vec<Given>, arrived: &Arrived, party: &Party) -> Vec<Asserti
             stamp: arrived.stamp.clone(),
             party: party.clone(),
             sequence: sequenced(sequence, &arrived.stream),
+            changes,
         });
     }
     assertions
@@ -1690,6 +1778,7 @@ mod tests {
                 instants: Vec::new(),
             },
             outputs: vec![Output {
+                changes: Opt::None,
                 sequence: Opt::None,
                 by: vec![crate::description::Citation {
                     source: code("sources", "a venue's documents"),
