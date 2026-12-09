@@ -14,6 +14,7 @@ publish.workspace = true
 exact = { path = "../exact" }
 intake = { path = "../intake" }
 latent = { path = "../latent" }
+reading = { path = "../reading", default-features = false }
 tape = { path = "../tape" }
 
 [build-dependencies]

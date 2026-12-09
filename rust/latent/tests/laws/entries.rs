@@ -31,6 +31,7 @@ use exact::description::{
     Written,
 };
 use exact::establish::{establish, Given};
+use exact::evidence::{in_force, Arrived, BootClock, Channel, Flow, Projected, Writer};
 use exact::fit::{fit, Fitted};
 use exact::history::{BookExtent, FixBasis, Side};
 use exact::instant::Precision;
@@ -38,8 +39,10 @@ use exact::num::{Mag, PosMag, PosQ};
 use exact::opt::Opt;
 use exact::row::compile;
 use exact::schema::{ByteSpan, Digest};
+use exact::terms::Terms;
 use exact::text::Text;
 use exact::tree::{Member, Node};
+use exact::view::{writers, Applied, LogKind, View, Writes};
 
 pub fn text(written: &str) -> Text {
     Text::from_bytes(written.as_bytes())
@@ -793,6 +796,62 @@ pub fn venue_entries(market: &str, trade: &str) -> Vec<Given> {
 /// on, and `expiry`, the instant it fixes, to the second, from a count of seconds; the two in the
 /// order asked for, which a statement of terms means nothing by.
 pub fn terms(market: &str, quantity: &str, expiry: &str, expiry_first: bool) -> Vec<Given> {
+    let (described, frame) = terms_message(market, quantity, expiry, expiry_first);
+    as_described(described, &frame)
+}
+
+pub fn terms_view(market: &str, quantity: &str, expiry: &str, expiry_first: bool) -> View {
+    let (description, root) = terms_message(market, quantity, expiry, expiry_first);
+    let flow = Flow::Received {
+        origin: text("fixture venue"),
+        channel: text("terms"),
+    };
+    let party = code("party", "fixture venue");
+    let channel = Channel {
+        flow: flow.clone(),
+        party: party.clone(),
+        telling: exact::description::Telling::Row { row: 0 },
+        answers: false,
+    };
+    let descriptions =
+        in_force(vec![channel], vec![description]).expect("the listing declaration row");
+    let authority = writers(vec![Writes {
+        kind: LogKind::Venue,
+        registry: text("kalshi.mkt"),
+        party,
+        by: vec![licence()],
+    }])
+    .expect("the venue writes its listings");
+    let view = View::under(descriptions, authority, Terms::none());
+    let arrived = Arrived::from_delivered(
+        Mag::zero(),
+        flow,
+        Opt::Some { value: Mag::zero() },
+        crate::common::stamp(1),
+        Writer {
+            run: Mag::zero(),
+            clock: BootClock {
+                host: text("fixture host"),
+                boot: text("fixture boot"),
+                clock: text("fixture clock"),
+            },
+        },
+        Opt::None,
+        Opt::None,
+        Projected::Tree { root },
+    );
+    let Applied::After { now, .. } = view.apply(arrived) else {
+        panic!("the declaration arrived at the view's cut");
+    };
+    now
+}
+
+fn terms_message(
+    market: &str,
+    quantity: &str,
+    expiry: &str,
+    expiry_first: bool,
+) -> (Description, Node) {
     let underlying = ParamSlot {
         quantity: stated("term", "underlying"),
         value: ValueSlot::Quantity {
@@ -833,7 +892,7 @@ pub fn terms(market: &str, quantity: &str, expiry: &str, expiry_first: bool) -> 
         )],
     };
     let frame = n_object(vec![("mkt", n_text(market)), ("expiry", n_number(expiry))]);
-    as_described(described, &frame)
+    (described, frame)
 }
 
 /// One publisher's report of a quantity, in dollars per coin, valid at the message's own time, a

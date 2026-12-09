@@ -179,18 +179,18 @@ fn relative_indices(n: usize) -> Result<(Vec<i64>, Vec<i64>), EncoderError> {
 
 /// A linear map as `torch.nn.Linear` computes it, `x · Wᵀ + b`, with `Wᵀ` held as `[in, out]`.
 #[derive(Module, Debug)]
-struct Linear {
+pub(crate) struct Linear {
     weight: Param<Tensor<2>>,
     bias: Param<Tensor<1>>,
 }
 
 impl Linear {
-    fn forward2(&self, x: Tensor<2>) -> Tensor<2> {
+    pub(crate) fn forward2(&self, x: Tensor<2>) -> Tensor<2> {
         x.matmul(self.weight.val())
             .add(self.bias.val().unsqueeze::<2>())
     }
 
-    fn forward3(&self, x: Tensor<3>) -> Tensor<3> {
+    pub(crate) fn forward3(&self, x: Tensor<3>) -> Tensor<3> {
         let [b, n, width] = x.dims();
         let out = self.weight.val().dims()[1];
         self.forward2(x.reshape([b * n, width]))
@@ -201,18 +201,22 @@ impl Linear {
 /// Layer norm over the last dimension, as `torch.nn.LayerNorm` computes it on the CPU:
 /// `(x · r − m · r) · γ + β`, with `m` the mean, `r = 1 / √(v + ε)` and `v` the biased variance.
 #[derive(Module, Debug)]
-struct Norm {
+pub(crate) struct Norm {
     gamma: Param<Tensor<1>>,
     beta: Param<Tensor<1>>,
 }
 
 impl Norm {
     fn forward<const D: usize>(&self, x: Tensor<D>) -> Tensor<D> {
+        self.with_epsilon(x, EPS)
+    }
+
+    pub(crate) fn with_epsilon<const D: usize>(&self, x: Tensor<D>, epsilon: f32) -> Tensor<D> {
         let last = D - 1;
         let mean = x.clone().mean_dim(last);
         let centered = x.clone().sub(mean.clone());
         let variance = centered.clone().mul(centered).mean_dim(last);
-        let rstd = variance.add_scalar(EPS).sqrt().recip();
+        let rstd = variance.add_scalar(epsilon).sqrt().recip();
         let shift = rstd.clone().mul(mean).neg();
         x.mul(rstd)
             .add(shift)
@@ -447,13 +451,17 @@ fn transposed(values: &[f32], out: usize, inner: usize) -> Vec<f32> {
     turned
 }
 
-struct Loader<'a> {
-    file: &'a Tensors,
-    device: &'a Device,
+pub(crate) struct Loader<'a> {
+    pub(crate) file: &'a Tensors,
+    pub(crate) device: &'a Device,
 }
 
 impl Loader<'_> {
-    fn tensor1(&self, name: &str, width: usize) -> Result<Param<Tensor<1>>, EncoderError> {
+    pub(crate) fn tensor1(
+        &self,
+        name: &str,
+        width: usize,
+    ) -> Result<Param<Tensor<1>>, EncoderError> {
         let values = self.file.f32(name, &[width])?;
         Ok(Param::from_tensor(Tensor::from_data(
             TensorData::new(values, [width]),
@@ -474,7 +482,12 @@ impl Loader<'_> {
         )))
     }
 
-    fn linear(&self, prefix: &str, inner: usize, out: usize) -> Result<Linear, EncoderError> {
+    pub(crate) fn linear(
+        &self,
+        prefix: &str,
+        inner: usize,
+        out: usize,
+    ) -> Result<Linear, EncoderError> {
         let weight = self.file.f32(&format!("{prefix}.weight"), &[out, inner])?;
         Ok(Linear {
             weight: Param::from_tensor(Tensor::from_data(
@@ -486,9 +499,13 @@ impl Loader<'_> {
     }
 
     fn norm(&self, prefix: &str) -> Result<Norm, EncoderError> {
+        self.normalization(prefix, HIDDEN)
+    }
+
+    pub(crate) fn normalization(&self, prefix: &str, width: usize) -> Result<Norm, EncoderError> {
         Ok(Norm {
-            gamma: self.tensor1(&format!("{prefix}.weight"), HIDDEN)?,
-            beta: self.tensor1(&format!("{prefix}.bias"), HIDDEN)?,
+            gamma: self.tensor1(&format!("{prefix}.weight"), width)?,
+            beta: self.tensor1(&format!("{prefix}.bias"), width)?,
         })
     }
 
@@ -564,6 +581,12 @@ impl Encoder {
     /// The last layer's states of each sequence, `[n, 768]` row by row, each sequence encoded
     /// alone with every token attended to.
     pub fn encode(&self, sequence: &[u32]) -> Result<Vec<f32>, EncoderError> {
+        self.states(sequence)?
+            .try_into_vec_as::<f32>()
+            .map_err(|e| EncoderError::ReadBack(format!("{e:?}")))
+    }
+
+    pub(crate) fn states(&self, sequence: &[u32]) -> Result<Tensor<2>, EncoderError> {
         let n = sequence.len();
         if n == 0 || n > MAX_LEN {
             return Err(EncoderError::Length { length: n });
@@ -608,9 +631,7 @@ impl Encoder {
         for layer in &self.model.layers {
             h = layer.forward(h, &context);
         }
-        h.reshape([n * HIDDEN])
-            .try_into_vec_as::<f32>()
-            .map_err(|e| EncoderError::ReadBack(format!("{e:?}")))
+        Ok(h.reshape([n, HIDDEN]))
     }
 }
 

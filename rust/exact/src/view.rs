@@ -1236,6 +1236,58 @@ fn book_place(listing: &Agreement, protocol: &Protocol) -> Vec<u8> {
     with_scoped(with_scoped(Vec::new(), listing.id()), protocol.id())
 }
 
+fn name_book(reads: Map<Read>, listing: &Agreement, protocol: &Protocol) -> Map<Read> {
+    put(
+        reads,
+        book_place(listing, protocol),
+        Read::Book {
+            listing: listing.clone(),
+            protocol: protocol.clone(),
+        },
+    )
+}
+
+fn name_folded(books: &Map<Folded>, reads: Map<Read>) -> Map<Read> {
+    match books {
+        Map::Empty => reads,
+        Map::Node { value, lower, higher, .. } => {
+            let before = name_folded(lower, reads);
+            name_folded(higher, name_book(before, &value.listing, &value.protocol))
+        }
+    }
+}
+
+fn name_sequences(sequences: &Map<Sequence>, reads: Map<Read>) -> Map<Read> {
+    match sequences {
+        Map::Empty => reads,
+        Map::Node { value, lower, higher, .. } => {
+            let before = name_sequences(lower, reads);
+            name_sequences(higher, name_folded(&value.books, before))
+        }
+    }
+}
+
+fn name_stated(books: &Map<Stated>, reads: Map<Read>) -> Map<Read> {
+    match books {
+        Map::Empty => reads,
+        Map::Node { value, lower, higher, .. } => {
+            let before = name_stated(lower, reads);
+            name_stated(higher, name_book(before, &value.listing, &value.protocol))
+        }
+    }
+}
+
+fn list_book_reads(reads: Map<Read>, mut out: Vec<Read>) -> Vec<Read> {
+    match reads {
+        Map::Empty => out,
+        Map::Node { value, lower, higher, .. } => {
+            out = list_book_reads(*lower, out);
+            out.push(value);
+            list_book_reads(*higher, out)
+        }
+    }
+}
+
 /// The place a path is kept under, and a run on it: its stream, and the subscription on it where
 /// the frames state one.
 fn path_place(stream: &Mag, subscription: &Opt<Mag>) -> Vec<u8> {
@@ -4416,6 +4468,37 @@ fn add_cash(found: &mut CashMovement, stated: &Entered, asset: &Code, window: &C
     }
 }
 
+fn with_attestation(out: Vec<Occurrence>, state: &Entered) -> Vec<Occurrence> {
+    match state {
+        Entered::One { entry, .. } => {
+            if is_current_state(&entry.written) {
+                with_entry(out, entry.clone())
+            } else {
+                out
+            }
+        }
+        Entered::Two { .. } => out,
+    }
+}
+
+fn collect_attestations(
+    kept: &Map<Entered>,
+    prefix: &[u8],
+    out: Vec<Occurrence>,
+) -> Vec<Occurrence> {
+    match kept {
+        Map::Empty => out,
+        Map::Node { key, value, lower, higher, .. } => match lies(key, prefix) {
+            Lies::Before => collect_attestations(higher, prefix, out),
+            Lies::After => collect_attestations(lower, prefix, out),
+            Lies::Among => {
+                let below = collect_attestations(lower, prefix, out);
+                collect_attestations(higher, prefix, with_attestation(below, value))
+            }
+        },
+    }
+}
+
 fn cash_in(
     kept: &Map<Entered>,
     prefix: &[u8],
@@ -4751,7 +4834,9 @@ fn named_with(so_far: Named, param: &Param) -> Named {
         | ParamValue::Asset { asset: _ }
         | ParamValue::Quantity { quantity: _ }
         | ParamValue::Flag { value: _ }
-        | ParamValue::Legs { items: _ } => so_far,
+        | ParamValue::Legs { items: _ }
+        | ParamValue::Source { source: _ }
+        | ParamValue::Inline { source: _, text: _ } => so_far,
     }
 }
 
@@ -7110,7 +7195,7 @@ fn year_of_two_digits(two_digits: &Mag, now: &Mag) -> Option<Mag> {
 fn year_named(members: &[Member], written: &Mag) -> Option<Mag> {
     match number_under(members, b"year") {
         Some(year) => Some(year),
-        None => match number_under(members, "yy".as_bytes()) {
+        None => match number_under(members, b"twoDigitYear") {
             Some(two_digits) => match year_of(written) {
                 Some(now) => year_of_two_digits(&two_digits, &now),
                 None => None,
@@ -8075,6 +8160,22 @@ impl View {
         &self.pages
     }
 
+    /// One read per book named by a path the view keeps, with duplicate deliveries sharing a read.
+    pub fn book_reads(&self) -> Vec<Read> {
+        let stated = name_stated(&self.books.stated, Map::Empty);
+        list_book_reads(name_sequences(&self.books.sequences, stated), Vec::new())
+    }
+
+    /// The authoritative terms used by this cut, including by order admission.
+    pub fn terms(&self) -> &Terms {
+        &self.terms_in_force
+    }
+
+    /// The keeper assertions used to read balances, with their account, unit and projection.
+    pub fn keeper_attestations(&self) -> Vec<Occurrence> {
+        collect_attestations(&self.kept, &pushed(Vec::new(), 4), Vec::new())
+    }
+
     /// Every listing its venue has declared by this cut, including those that have no book.
     pub fn listings(&self) -> Vec<Listing> {
         let declared = listings_in(&self.kept, &venue_prefix(Vec::new()), Vec::new());
@@ -8565,12 +8666,12 @@ mod answer_tests {
         );
         let four = wait_of(Some(&date("year", "1994")), &origin, &written);
         assert!(until(&four) == the_sixth_of_november(1994));
-        let past = wait_of(Some(&date("yy", "94")), &origin, &written);
+        let past = wait_of(Some(&date("twoDigitYear", "94")), &origin, &written);
         assert!(
             until(&past) == the_sixth_of_november(1994),
             "2094 would be more than fifty years ahead of 2026"
         );
-        let ahead = wait_of(Some(&date("yy", "30")), &origin, &written);
+        let ahead = wait_of(Some(&date("twoDigitYear", "30")), &origin, &written);
         assert!(until(&ahead) == the_sixth_of_november(2030));
         assert!(wait_of(Some(&text("soon")), &origin, &written) == Wait::Unread);
         let twice = Node::Array {

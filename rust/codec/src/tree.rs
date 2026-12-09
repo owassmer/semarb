@@ -439,8 +439,9 @@ fn retry_after_node(value: &str) -> Node {
             let parts: Vec<&str> = date.split('-').collect();
             match (parts.as_slice(), time_of_day(time)) {
                 ([day, month, year], Some(time)) if digits_of(day, 2) && digits_of(year, 2) => {
-                    month_number(month)
-                        .map(|month| date_node("rfc850-date", b"yy", year, month, day, time))
+                    month_number(month).map(|month| {
+                        date_node("rfc850-date", b"twoDigitYear", year, month, day, time)
+                    })
                 }
                 _ => None,
             }
@@ -1440,7 +1441,14 @@ mod retry_after_tests {
     #[test]
     fn a_retry_after_date_is_sliced_in_each_form_a_recipient_accepts() {
         let keys = [
-            "form", "year", "yy", "month", "day", "hour", "minute", "second",
+            "form",
+            "year",
+            "twoDigitYear",
+            "month",
+            "day",
+            "hour",
+            "minute",
+            "second",
         ];
         let some = |values: [Option<&str>; 8]| -> Vec<Option<String>> {
             values

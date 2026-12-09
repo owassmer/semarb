@@ -1046,7 +1046,9 @@ fn param_names(param: &Param, term: &TermIs) -> bool {
         | ParamValue::Asset { asset: _ }
         | ParamValue::Flag { value: _ }
         | ParamValue::Legs { items: _ }
-        | ParamValue::Agreement { agreement: _ } => false,
+        | ParamValue::Agreement { agreement: _ }
+        | ParamValue::Source { source: _ }
+        | ParamValue::Inline { source: _, text: _ } => false,
     };
     both(of_term, is_code)
 }
@@ -1092,7 +1094,9 @@ fn param_said_with(so_far: Said, param: &Param, named: &Code) -> Said {
             | ParamValue::Quantity { quantity: _ }
             | ParamValue::Flag { value: _ }
             | ParamValue::Legs { items: _ }
-            | ParamValue::Agreement { agreement: _ } => Said::Disagree,
+            | ParamValue::Agreement { agreement: _ }
+            | ParamValue::Source { source: _ }
+            | ParamValue::Inline { source: _, text: _ } => Said::Disagree,
         }
     } else {
         so_far
@@ -2115,7 +2119,9 @@ fn positive_value(value: &ParamValue) -> Opt<PosQ> {
         | ParamValue::Quantity { quantity: _ }
         | ParamValue::Flag { value: _ }
         | ParamValue::Legs { items: _ }
-        | ParamValue::Agreement { agreement: _ } => Opt::None,
+        | ParamValue::Agreement { agreement: _ }
+        | ParamValue::Source { source: _ }
+        | ParamValue::Inline { source: _, text: _ } => Opt::None,
     }
 }
 

@@ -40,7 +40,9 @@ use exact::history::{
     VenueEntry, Written,
 };
 use exact::instant::UtcInstant;
-use exact::instruct::{Attempt, Deadline, Holding, Instructed as Kept, Returned, Standing, Why};
+use exact::instruct::{
+    Attempt, Deadline, Holding, Instructed as Kept, Returned, Standing, Why, Word,
+};
 use exact::name::{Agreement, Asset, Party, Quantity, Source};
 use exact::num::{Int, Mag, Q};
 use exact::opt::Opt;
@@ -56,7 +58,7 @@ use crate::number::{count, count_of, integer, offset, positive, rational, since,
 use crate::subject::Subject;
 
 /// How many kinds of entry the model reads, each with its own weights.
-pub(crate) const KINDS: usize = 42;
+pub(crate) const KINDS: usize = 45;
 /// How many coordinates a record's row has.
 pub(crate) const WIDTH: usize = 64;
 /// How many kinds of set there are.
@@ -109,6 +111,9 @@ pub(crate) enum Kind {
     BookHidden,
     RowsReset,
     Alias,
+    Served,
+    Opening,
+    Word,
     AgreementTerms,
 }
 
@@ -156,7 +161,10 @@ impl Kind {
             Kind::BookHidden => 38,
             Kind::RowsReset => 39,
             Kind::Alias => 40,
-            Kind::AgreementTerms => 41,
+            Kind::Served => 41,
+            Kind::Opening => 42,
+            Kind::Word => 43,
+            Kind::AgreementTerms => 44,
         }
     }
 }
@@ -618,8 +626,9 @@ impl<'a> Builder<'a> {
                 5
             }
             ParamValue::Agreement { agreement: _ } => 6,
+            ParamValue::Source { source: _ } | ParamValue::Inline { source: _, text: _ } => 7,
         };
-        let mut out = one_hot(index, 7);
+        let mut out = one_hot(index, 8);
         out.extend_from_slice(&scalar);
         out.extend_from_slice(&instant);
         out.push(flag);
@@ -712,7 +721,7 @@ impl<'a> Builder<'a> {
                         listing,
                         side,
                         fields,
-                        terms: _,
+                        terms,
                     },
             } => {
                 self.flag(true);
@@ -727,6 +736,7 @@ impl<'a> Builder<'a> {
                     }
                 }
                 self.named(fields);
+                self.params(terms);
             }
         }
     }
@@ -847,6 +857,10 @@ pub(crate) enum DeskRecord<'a> {
     },
     /// The custodian's statement that its run carries acts to an origin, under a key or none.
     Holding { holding: &'a Holding },
+    /// A connection its run opened and whether the run carries a key for that origin.
+    Opening { keyed: bool },
+    /// The loss bound and holdings in the word its run was started on.
+    Word { word: &'a Word },
 }
 
 /// One of the desk's own records, with the envelope of the record that carries it and the clock
@@ -944,6 +958,21 @@ pub(crate) fn desk(
         DeskRecord::Holding { holding } => {
             b.said(&holding.credential);
             Kind::Holding
+        }
+        DeskRecord::Opening { keyed } => {
+            b.flag(*keyed);
+            Kind::Opening
+        }
+        DeskRecord::Word { word } => {
+            b.push(positive(&word.bound.loss));
+            let keyed = word
+                .acting
+                .iter()
+                .filter(|holding| said(&holding.credential))
+                .count();
+            b.push(count_of(keyed));
+            b.push(count_of(word.acting.len() - keyed));
+            Kind::Word
         }
     };
     b.finish(kind)
@@ -1418,6 +1447,10 @@ fn issuer(b: &mut Builder, entry: &IssuerEntry) -> Kind {
             b.version(version);
             b.instant(effective_at);
             Kind::Withdrawn
+        }
+        IssuerEntry::Served { version } => {
+            b.version(version);
+            Kind::Served
         }
     }
 }

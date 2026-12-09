@@ -16,6 +16,7 @@
 //! Its acts, the instructions it states to the custodian, come with the kernel's form of an act.
 
 pub mod carried;
+pub mod settlement;
 
 use std::fmt;
 use std::path::Path;
@@ -26,6 +27,7 @@ use intake::door::{clock_of, stamp_of};
 use intake::fold::{Fold, NotTaken, Took};
 use latent::{Arrival, Latent, LatentError, LatentState};
 use tape::directory::{self, Delivery, End, Reader};
+use tape::record::{Cut, Stamp};
 
 /// Why the desk stopped reading its tape.
 #[derive(Debug)]
@@ -54,6 +56,13 @@ impl fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
+/// A marked prefix whose records the desk has taken, or the current end of the tape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reached {
+    Mark { cut: Cut, written: Stamp },
+    End(End),
+}
+
 /// The desk, at the record of its tape it has reached.
 pub struct Desk {
     reader: Reader,
@@ -61,6 +70,7 @@ pub struct Desk {
     latent: Latent,
     state: LatentState,
     count: Count,
+    cut: Cut,
     /// How many times the learned state was stepped: once for each frame the view applied.
     stepped: u64,
     /// It stopped, and reads no further.
@@ -76,6 +86,7 @@ impl Desk {
             latent,
             state: LatentState::new(),
             count: Count::default(),
+            cut: Cut::empty(),
             stepped: 0,
             stopped: false,
         }
@@ -84,6 +95,16 @@ impl Desk {
     /// Take every record the tape holds now, in its order, and say where the tape stands once
     /// it gives no more for now. Asking again takes what has been written since.
     pub fn catch_up(&mut self) -> Result<End, Stopped> {
+        loop {
+            if let Reached::End(end) = self.next_mark()? {
+                return Ok(end);
+            }
+        }
+    }
+
+    /// Advance the same view and learned state that `catch_up` advances, to one authenticated
+    /// prefix. A read issued here can name its tape digest before any later record enters the desk.
+    pub fn next_mark(&mut self) -> Result<Reached, Stopped> {
         if self.stopped {
             return Err(Stopped::Before);
         }
@@ -92,7 +113,7 @@ impl Desk {
         reached
     }
 
-    fn read_on(&mut self) -> Result<End, Stopped> {
+    fn read_on(&mut self) -> Result<Reached, Stopped> {
         loop {
             match self.reader.next_delivered().map_err(Stopped::Tape)? {
                 Delivery::Record(delivered) => {
@@ -118,8 +139,12 @@ impl Desk {
                     }
                     self.count.took(&took);
                 }
-                Delivery::Marked { .. } => self.count.marked(),
-                Delivery::End(end) => return Ok(end),
+                Delivery::Marked { cut, written } => {
+                    self.count.marked();
+                    self.cut = cut;
+                    return Ok(Reached::Mark { cut, written });
+                }
+                Delivery::End(end) => return Ok(Reached::End(end)),
             }
         }
     }
@@ -129,9 +154,22 @@ impl Desk {
         self.fold.view()
     }
 
+    /// The authenticated tape prefix reached by the desk and its learned state.
+    pub fn cut(&self) -> Option<Cut> {
+        if self.stopped || *self.view().next() != exact::num::Mag::from_u64(self.cut.next.0) {
+            return None;
+        }
+        Some(self.cut)
+    }
+
     /// The learned state, after every record taken.
     pub fn state(&self) -> &LatentState {
         &self.state
+    }
+
+    /// The weights advancing and reading this state.
+    pub fn latent(&self) -> &Latent {
+        &self.latent
     }
 
     /// Every record taken, filed under what it is.

@@ -1422,10 +1422,7 @@ fn page_at(
             let Some(Node::Array { items }) = at_path(root, list, 0) else {
                 return None;
             };
-            let Ok(held) = u64::try_from(items.len()) else {
-                return None;
-            };
-            let held = Mag::from_u64(held);
+            let held = count_items(items.len());
             page.first = skipped.is_zero();
             page.ended = held.is_zero();
             page.returned = Opt::Some {
@@ -1436,15 +1433,25 @@ fn page_at(
     Some(page)
 }
 
+fn count_items(length: usize) -> Mag {
+    let mut count = Mag::zero();
+    let mut at = 0;
+    while at < length {
+        count = count.add(&Mag::one());
+        at += 1;
+    }
+    count
+}
+
 /// A natural number written in decimal digits, from byte `from` on, given the value of those
 /// before: none where a byte is no digit, or where it is written with no digit or with a zero
 /// before others, so each number has one written form.
 fn decimal_of(bytes: &[u8], from: usize, before: Mag) -> Option<Mag> {
     if from < bytes.len() {
         let byte = bytes[from];
-        if byte.is_ascii_digit() && !(from == 1 && bytes[0] == b'0') {
+        if is_digit(byte) && in_one_form(bytes, from) {
             let ten = Mag::from_u64(10);
-            let digit = Mag::from_u64(u64::from(byte - b'0'));
+            let digit = Mag::from_u64(u64::from(byte - 48));
             decimal_of(bytes, from + 1, before.mul(&ten).add(&digit))
         } else {
             None
@@ -1456,6 +1463,23 @@ fn decimal_of(bytes: &[u8], from: usize, before: Mag) -> Option<Mag> {
     }
 }
 
+/// The byte that writes a digit, the remainder of a division by ten.
+fn digit_byte(digit: u64) -> u8 {
+    match digit {
+        0 => b'0',
+        1 => b'1',
+        2 => b'2',
+        3 => b'3',
+        4 => b'4',
+        5 => b'5',
+        6 => b'6',
+        7 => b'7',
+        8 => b'8',
+        9 => b'9',
+        _ => unreachable!("a remainder of ten is a digit"),
+    }
+}
+
 /// A natural number in its one decimal form: its digits, the most significant first, with no
 /// zero before others.
 fn decimal(number: &Mag) -> Vec<u8> {
@@ -1464,16 +1488,12 @@ fn decimal(number: &Mag) -> Vec<u8> {
         None => unreachable!("ten is positive"),
     };
     let parts = number.div_rem(&ten);
-    let digit = match u8::try_from(parts.rem.limb_at(0)) {
-        Ok(digit) => digit,
-        Err(_) => unreachable!("a remainder of ten is a digit"),
-    };
     let mut out = if parts.quot.is_zero() {
         Vec::new()
     } else {
         decimal(&parts.quot)
     };
-    out.push(b'0' + digit);
+    out.push(digit_byte(parts.rem.limb_at(0)));
     out
 }
 

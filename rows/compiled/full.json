@@ -323214,10 +323214,15 @@
                           "key": "contract_url",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "contract_filing",
+                              "kind": "key",
+                              "registry": "url",
+                              "written": "text"
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -323225,10 +323230,15 @@
                           "key": "contract_terms_url",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "contract_terms",
+                              "kind": "key",
+                              "registry": "url",
+                              "written": "text"
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -323726,6 +323736,38 @@
                     "value": {
                       "kind": "input",
                       "binding": "fee_multiplier"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "contract terms"
+                    }
+                  },
+                  "value": {
+                    "kind": "source",
+                    "source": {
+                      "kind": "at",
+                      "key": "contract_terms"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "contract filing"
+                    }
+                  },
+                  "value": {
+                    "kind": "source",
+                    "source": {
+                      "kind": "at",
+                      "key": "contract_filing"
                     }
                   }
                 }
@@ -325073,10 +325115,15 @@
                               "key": "contract_url",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "contract_filing",
+                                  "kind": "key",
+                                  "registry": "url",
+                                  "written": "text"
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -325084,10 +325131,15 @@
                               "key": "contract_terms_url",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "contract_terms",
+                                  "kind": "key",
+                                  "registry": "url",
+                                  "written": "text"
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -325590,6 +325642,38 @@
                     "value": {
                       "kind": "input",
                       "binding": "fee_multiplier"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "contract terms"
+                    }
+                  },
+                  "value": {
+                    "kind": "source",
+                    "source": {
+                      "kind": "at",
+                      "key": "contract_terms"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "contract filing"
+                    }
+                  },
+                  "value": {
+                    "kind": "source",
+                    "source": {
+                      "kind": "at",
+                      "key": "contract_filing"
                     }
                   }
                 }
@@ -330157,10 +330241,13 @@
                               "key": "rules_primary",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
+                                "kind": "token",
+                                "read": {
+                                  "label": "primary_rules",
                                   "kind": "text"
-                                }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -330168,10 +330255,13 @@
                               "key": "rules_secondary",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
+                                "kind": "token",
+                                "read": {
+                                  "label": "secondary_rules",
                                   "kind": "text"
-                                }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -330956,6 +331046,72 @@
                     "quantity": {
                       "kind": "at",
                       "key": "price_level_structure"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "primary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "primary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "primary_rules"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "secondary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "secondary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "secondary_rules"
                     }
                   }
                 }
@@ -335638,10 +335794,13 @@
                           "key": "rules_primary",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
+                            "kind": "token",
+                            "read": {
+                              "label": "primary_rules",
                               "kind": "text"
-                            }
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -335649,10 +335808,13 @@
                           "key": "rules_secondary",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
+                            "kind": "token",
+                            "read": {
+                              "label": "secondary_rules",
                               "kind": "text"
-                            }
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -336419,6 +336581,72 @@
                     "quantity": {
                       "kind": "at",
                       "key": "price_level_structure"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "primary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "primary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "primary_rules"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "secondary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "secondary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "secondary_rules"
                     }
                   }
                 }
@@ -344999,10 +345227,13 @@
                                         "key": "rules_primary",
                                         "presence": "always",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
+                                          "kind": "token",
+                                          "read": {
+                                            "label": "primary_rules",
                                             "kind": "text"
-                                          }
+                                          },
+                                          "also": [],
+                                          "unsaid": null
                                         }
                                       },
                                       {
@@ -345010,10 +345241,13 @@
                                         "key": "rules_secondary",
                                         "presence": "always",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
+                                          "kind": "token",
+                                          "read": {
+                                            "label": "secondary_rules",
                                             "kind": "text"
-                                          }
+                                          },
+                                          "also": [],
+                                          "unsaid": null
                                         }
                                       },
                                       {
@@ -347135,6 +347369,72 @@
                     "quantity": {
                       "kind": "at",
                       "key": "price_level_structure"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "primary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "primary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "primary_rules"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "secondary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "secondary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "secondary_rules"
                     }
                   }
                 }
@@ -352133,10 +352433,13 @@
                                         "key": "rules_primary",
                                         "presence": "always",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
+                                          "kind": "token",
+                                          "read": {
+                                            "label": "primary_rules",
                                             "kind": "text"
-                                          }
+                                          },
+                                          "also": [],
+                                          "unsaid": null
                                         }
                                       },
                                       {
@@ -352144,10 +352447,13 @@
                                         "key": "rules_secondary",
                                         "presence": "always",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
+                                          "kind": "token",
+                                          "read": {
+                                            "label": "secondary_rules",
                                             "kind": "text"
-                                          }
+                                          },
+                                          "also": [],
+                                          "unsaid": null
                                         }
                                       },
                                       {
@@ -353470,6 +353776,72 @@
                     "quantity": {
                       "kind": "at",
                       "key": "price_level_structure"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "primary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "primary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "primary_rules"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "secondary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "secondary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "secondary_rules"
                     }
                   }
                 }
@@ -359583,10 +359955,13 @@
                                     "key": "rules_primary",
                                     "presence": "always",
                                     "shape": {
-                                      "kind": "notHeld",
-                                      "form": {
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "primary_rules",
                                         "kind": "text"
-                                      }
+                                      },
+                                      "also": [],
+                                      "unsaid": null
                                     }
                                   },
                                   {
@@ -359594,10 +359969,13 @@
                                     "key": "rules_secondary",
                                     "presence": "always",
                                     "shape": {
-                                      "kind": "notHeld",
-                                      "form": {
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "secondary_rules",
                                         "kind": "text"
-                                      }
+                                      },
+                                      "also": [],
+                                      "unsaid": null
                                     }
                                   },
                                   {
@@ -363092,10 +363470,13 @@
                               "key": "rules_primary",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
+                                "kind": "token",
+                                "read": {
+                                  "label": "primary_rules",
                                   "kind": "text"
-                                }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -363103,10 +363484,13 @@
                               "key": "rules_secondary",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
+                                "kind": "token",
+                                "read": {
+                                  "label": "secondary_rules",
                                   "kind": "text"
-                                }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -364027,6 +364411,72 @@
                       "key": "price_level_structure"
                     }
                   }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "primary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "primary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "primary_rules"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "secondary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "secondary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "secondary_rules"
+                    }
+                  }
                 }
               ],
               "legs": null,
@@ -364393,6 +364843,72 @@
                     "quantity": {
                       "kind": "at",
                       "key": "price_level_structure"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "primary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "primary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "primary_rules"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "secondary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "secondary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "secondary_rules"
                     }
                   }
                 }
@@ -613111,10 +613627,13 @@
                           "key": "rules_primary",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
+                            "kind": "token",
+                            "read": {
+                              "label": "primary_rules",
                               "kind": "text"
-                            }
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -613122,10 +613641,13 @@
                           "key": "rules_secondary",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
+                            "kind": "token",
+                            "read": {
+                              "label": "secondary_rules",
                               "kind": "text"
-                            }
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -613892,6 +614414,72 @@
                     "quantity": {
                       "kind": "at",
                       "key": "price_level_structure"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "primary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "primary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "primary_rules"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "secondary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "secondary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "secondary_rules"
                     }
                   }
                 }
@@ -672771,10 +673359,13 @@
                               "key": "rules_primary",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
+                                "kind": "token",
+                                "read": {
+                                  "label": "primary_rules",
                                   "kind": "text"
-                                }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -672782,10 +673373,13 @@
                               "key": "rules_secondary",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
+                                "kind": "token",
+                                "read": {
+                                  "label": "secondary_rules",
                                   "kind": "text"
-                                }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -673570,6 +674164,72 @@
                     "quantity": {
                       "kind": "at",
                       "key": "price_level_structure"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "primary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "primary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "primary_rules"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "secondary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "secondary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "secondary_rules"
                     }
                   }
                 }
@@ -677846,10 +678506,13 @@
                           "key": "rules_primary",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
+                            "kind": "token",
+                            "read": {
+                              "label": "primary_rules",
                               "kind": "text"
-                            }
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -677857,10 +678520,13 @@
                           "key": "rules_secondary",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
+                            "kind": "token",
+                            "read": {
+                              "label": "secondary_rules",
                               "kind": "text"
-                            }
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -678627,6 +679293,72 @@
                     "quantity": {
                       "kind": "at",
                       "key": "price_level_structure"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "primary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "primary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "primary_rules"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "secondary rules"
+                    }
+                  },
+                  "value": {
+                    "kind": "inline",
+                    "source": {
+                      "kind": "parts",
+                      "registry": "kalshi market rule descriptions",
+                      "parts": [
+                        {
+                          "kind": "at",
+                          "key": "market"
+                        },
+                        {
+                          "kind": "stated",
+                          "code": {
+                            "registry": "term",
+                            "code": "secondary rules"
+                          }
+                        }
+                      ]
+                    },
+                    "text": {
+                      "kind": "at",
+                      "at": "secondary_rules"
                     }
                   }
                 }

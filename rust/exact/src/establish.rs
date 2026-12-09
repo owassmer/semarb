@@ -1098,6 +1098,21 @@ fn value_of(slot: &ValueSlot, env: &[Values]) -> Option<ParamValue> {
             }),
             None => None,
         },
+        ValueSlot::Source { source } => match code_of_name(source, env) {
+            Some(code) => Some(ParamValue::Source {
+                source: Source::of(code),
+            }),
+            None => None,
+        },
+        ValueSlot::Inline { source, text } => {
+            match both_said(code_of_name(source, env), text_of(text, env)) {
+                Some(said) => Some(ParamValue::Inline {
+                    source: Source::of(said.left),
+                    text: said.right,
+                }),
+                None => None,
+            }
+        }
     }
 }
 

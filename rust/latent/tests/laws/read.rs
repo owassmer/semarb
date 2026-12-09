@@ -86,9 +86,12 @@ fn read(
 
 /// A state stepped through these entries, standing at a view's cut.
 fn at_cut(latent: &Latent, items: &[Entry]) -> (LatentState, View) {
+    at_terms(latent, items, a_view())
+}
+
+fn at_terms(latent: &Latent, items: &[Entry], view: View) -> (LatentState, View) {
     let party = assignee(&every_entry());
     let mut state = stepped(latent, items, &received("ws"), &party);
-    let view = a_view();
     state.pass(&view);
     (state, view)
 }
@@ -102,8 +105,15 @@ fn the_market(latent: &Latent) -> (LatentState, View, Agreement) {
 
 /// A listing's terms, naming the quantity it settles on, and one publisher's report of a
 /// quantity, then any entries more, a second apart.
-fn settling(named: &str, reported: &str, expiry: &str, more: Vec<Given>) -> Vec<Entry> {
-    let mut given = entries::terms("KXBTC-15M", named, expiry, false);
+fn settling(
+    latent: &Latent,
+    named: &str,
+    reported: &str,
+    expiry: &str,
+    expiry_first: bool,
+    more: Vec<Given>,
+) -> (LatentState, View, Agreement) {
+    let mut given = entries::terms("KXBTC-15M", named, expiry, expiry_first);
     given.extend(entries::report_at(
         "coinbase",
         reported,
@@ -111,7 +121,10 @@ fn settling(named: &str, reported: &str, expiry: &str, more: Vec<Given>) -> Vec<
         "1798070400",
     ));
     given.extend(more);
-    stamped(given)
+    let items = stamped(given);
+    let view = entries::terms_view("KXBTC-15M", named, expiry, expiry_first);
+    let (state, view) = at_terms(latent, &items, view);
+    (state, view, listing_of(&items))
 }
 
 /// A read gives one whole law in exact numbers, a part of the whole kept as the interval it is,
@@ -184,9 +197,14 @@ fn a_read_refuses_a_state_behind_the_view() {
 #[test]
 fn a_read_alone_and_in_a_batch_give_the_same_law() {
     let latent = Latent::new(1);
-    let items = settling("BTC-USD", "BTC-USD", "1798071300", Vec::new());
-    let (state, view) = at_cut(&latent, &items);
-    let listing = listing_of(&items);
+    let (state, view, listing) = settling(
+        &latent,
+        "BTC-USD",
+        "BTC-USD",
+        "1798071300",
+        false,
+        Vec::new(),
+    );
     let asked = ask(&listing);
     let alone = read(&latent, &state, &view, &asked);
     assert!(alone.answer == read(&latent, &state, &view, &asked).answer);
@@ -238,9 +256,7 @@ fn renaming_moves_no_read() {
 fn a_read_fuses_the_reports_of_what_its_terms_name() {
     let latent = Latent::new(1);
     let state_of = |named: &str, reported: &str| {
-        let items = settling(named, reported, "1798071300", Vec::new());
-        let (state, view) = at_cut(&latent, &items);
-        (state, view, listing_of(&items))
+        settling(&latent, named, reported, "1798071300", false, Vec::new())
     };
     let (related, related_view, listing) = state_of("BTC-USD", "BTC-USD");
     let (unrelated, unrelated_view, _) = state_of("ETH-USD", "BTC-USD");
@@ -278,16 +294,14 @@ fn a_read_fuses_the_reports_of_what_its_terms_name() {
 fn a_listing_s_terms_enter_whole_and_as_a_set() {
     let latent = Latent::new(1);
     let state_of = |expiry: &str, expiry_first: bool| {
-        let mut given = entries::terms("KXBTC-15M", "BTC-USD", expiry, expiry_first);
-        given.extend(entries::report_at(
-            "coinbase",
+        settling(
+            &latent,
             "BTC-USD",
-            "90135.25",
-            "1798070400",
-        ));
-        let items = stamped(given);
-        let (state, view) = at_cut(&latent, &items);
-        (state, view, listing_of(&items))
+            "BTC-USD",
+            expiry,
+            expiry_first,
+            Vec::new(),
+        )
     };
     let (in_order, in_order_view, listing) = state_of("1798071300", false);
     let (reordered, reordered_view, _) = state_of("1798071300", true);
@@ -312,9 +326,14 @@ fn a_listing_s_terms_enter_whole_and_as_a_set() {
 #[test]
 fn time_reaches_the_read_and_a_branch_elsewhere_moves_nothing() {
     let latent = Latent::new(1);
-    let items = settling("BTC-USD", "BTC-USD", "1798071300", Vec::new());
-    let (state, view) = at_cut(&latent, &items);
-    let listing = listing_of(&items);
+    let (state, view, listing) = settling(
+        &latent,
+        "BTC-USD",
+        "BTC-USD",
+        "1798071300",
+        false,
+        Vec::new(),
+    );
     let elsewhere = quantity_of(&stamped(entries::report_at(
         "coinbase",
         "ETH-USD",
@@ -345,10 +364,20 @@ fn time_reaches_the_read_and_a_branch_elsewhere_moves_nothing() {
 #[test]
 fn a_branch_is_the_record_it_describes() {
     let latent = Latent::new(1);
-    let before = settling("BTC-USD", "BTC-USD", "1798071300", Vec::new());
-    let (state, view) = at_cut(&latent, &before);
-    let listing = listing_of(&before);
-    let quantity = quantity_of(&before);
+    let (state, view, listing) = settling(
+        &latent,
+        "BTC-USD",
+        "BTC-USD",
+        "1798071300",
+        false,
+        Vec::new(),
+    );
+    let quantity = quantity_of(&stamped(entries::report_at(
+        "coinbase",
+        "BTC-USD",
+        "90135.25",
+        "1798070400",
+    )));
     let up = read(
         &latent,
         &state,
@@ -359,13 +388,14 @@ fn a_branch_is_the_record_it_describes() {
 
     // The record the branch describes, taken: the same report a second later, at 102 hundredths
     // of its value, its instant a second later too.
-    let after = settling(
+    let (taken, taken_view, _) = settling(
+        &latent,
         "BTC-USD",
         "BTC-USD",
         "1798071300",
+        false,
         entries::report_at("coinbase", "BTC-USD", "91937.955", "1798070401"),
     );
-    let (taken, taken_view) = at_cut(&latent, &after);
     assert!(
         up.answer == read(&latent, &taken, &taken_view, &ask(&listing)).answer,
         "a branch gave another read than the record it describes"

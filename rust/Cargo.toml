@@ -21,6 +21,7 @@ members = [
     "latent",
     "proposer",
     "reading",
+    "judge",
     "xtask",
 ]
 exclude = [
