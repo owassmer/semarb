@@ -2,8 +2,10 @@
 # this tree, and the workspace builds whole at every commit.
 #
 # `latent` is the desk's learned state, one Burn model that trains and runs in Rust, on the
-# kernel here alone. `capture` is the recorder, a crate and a binary of its own: the one process
-# that holds the keys and the sockets links nothing that decides. `intake` is the one door into
+# kernel here alone. `reading` is System One, the reader of governing text
+# (`docs/SYSTEM_ONE.md`), whose encoder the learned state reads too. `capture` is the recorder, a
+# crate and a binary of its own: the one process that holds the keys and the sockets links
+# nothing that decides. `intake` is the one door into
 # the kernel, which both processes read their tape through. `desk` is the process that decides,
 # which follows the tape through that door and holds no key and no socket.
 [workspace]
@@ -18,6 +20,7 @@ members = [
     "desk",
     "latent",
     "proposer",
+    "reading",
     "xtask",
 ]
 exclude = [
@@ -53,6 +56,33 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# The kernels Burn's CPU device computes with are built optimized in the test profile too, so a
+# test can run a whole model (GLiNER2.5's encoder is 12 layers over 774 MB of weights) at the
+# speed it runs at in the desk. They are numeric libraries with no state of their own. Of the
+# workspace's own crates only `reading` is built optimized here, since its checks run the model
+# over the reference's whole draw; it keeps the profile's overflow checks and debug assertions,
+# and optimization changes no value it computes (no floating-point contraction is enabled).
+[profile.dev.package.reading]
+opt-level = 3
+
+[profile.dev.package.burn-flex]
+opt-level = 3
+
+[profile.dev.package.gemm]
+opt-level = 3
+
+[profile.dev.package.gemm-common]
+opt-level = 3
+
+[profile.dev.package.gemm-f32]
+opt-level = 3
+
+[profile.dev.package.pulp]
+opt-level = 3
+
+[profile.dev.package.macerator]
+opt-level = 3
 
 # For every crate but `exact`, which states its own, stricter table. What these crates may not
 # call is in `clippy.toml` beside this file.

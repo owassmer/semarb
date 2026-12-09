@@ -1,0 +1,32 @@
+# System One: the reader of governing text (`docs/SYSTEM_ONE.md`). It compiles every governing
+# text into the joint settlement relation over one shared world, with no text generated anywhere.
+# Its encoder is GLiNER2.5's, defined once in Burn on the same device as the learned state, so the
+# span heads, the clause head and the learned state read one encoder, and what trains is what
+# runs.
+#
+# The crate graph: it holds no socket and no key, appends nothing and sends nothing. Its inputs
+# are archived documents and weights, each named by its digest, and its output is the desk's own
+# derived state.
+[package]
+name = "reading"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+burn = { version = "=0.22.1", default-features = false, features = ["std", "autodiff", "flex", "simd", "rayon"], optional = true }
+serde_json = "1"
+sha2 = "0.10"
+
+# The encoder runs a model in Burn. A reader of the relation forms alone (the pair pass, `judge`)
+# builds without it; the crate's own tests and the desk build with it.
+[features]
+default = ["encoder"]
+encoder = ["dep:burn"]
+
+[[bin]]
+name = "encoder_check"
+required-features = ["encoder"]
+
+[lints]
+workspace = true
