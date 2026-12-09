@@ -478,7 +478,9 @@ fn a_witness_states_the_grade_its_record_is_with_the_drive_at() {
     let process = receipt
         .state_synced_each("tie", vec![vec![1], vec![2]], Grade::Process)
         .unwrap();
-    assert!(process.iter().all(|witness| witness.grade() == Grade::Process));
+    assert!(process
+        .iter()
+        .all(|witness| witness.grade() == Grade::Process));
     let drive = receipt
         .state_synced_each("tie", vec![vec![3]], Grade::Drive)
         .unwrap();

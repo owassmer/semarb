@@ -3,7 +3,12 @@
     "body.events.*.slug": {"kind": "token", "read": {"label": "event", "kind": "key", "registry": "polymarket-us event", "written": "text"}},
     "body.events.*.markets.*.slug": {"kind": "token", "read": {"label": "market", "kind": "key", "registry": "polymarket-us market", "written": "text"}},
     "body.events.*.markets.*.orderPriceMinTickSize": {"kind": "token", "read": {"label": "tick", "kind": "number", "written": "number", "exponents": {"kind": "upTo", "greatest": 308}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "tick"}}}}},
-    "body.events.*.markets.*.minimumTradeQty": {"kind": "token", "read": {"label": "minimum_order_quantity", "kind": "number", "written": "number", "exponents": {"kind": "upTo", "greatest": 308}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "minimum order quantity"}}}}},
+    "body.events.*.markets.*.minimumTradeQty": {"kind": "token",
+      "read": {"label": "minimum_order_quantity", "kind": "number", "written": "number", "exponents": {"kind": "upTo", "greatest": 308}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "minimum order quantity"}}}},
+      "also": [
+        {"label": "least_fill", "kind": "number", "written": "number", "exponents": {"kind": "upTo", "greatest": 308}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "least fill"}}}}
+      ]
+    },
     "body.events.*.markets.*.feeCoefficient": {"kind": "token", "read": {"label": "fee_coefficient", "kind": "number", "written": "number", "exponents": {"kind": "upTo", "greatest": 308}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "fee coefficient"}}}}},
     "body.events.*.markets.*.assetPriceTerms.marketType": {"kind": "token", "read": {"label": "market_type", "kind": "keyOf", "registry": "polymarket-us asset price market type", "table": [
       {"token": {"kind": "text", "value": "ASSET_PRICE_MARKET_TYPE_UNSPECIFIED"}, "symbol": "ASSET_PRICE_MARKET_TYPE_UNSPECIFIED"},
@@ -87,7 +92,10 @@
     {
       "by": [
         {"doc_key": "pmus_events_openapi", "from": "\"description\": \"Unique market identifier\"", "through": "\"description\": \"Market information and configuration\""},
-        {"doc_key": "pmus_events_openapi", "from": "Reference index the market settles on", "through": "\"description\": \"Terms of a market settled against an external reference (index) price."}
+        {"doc_key": "pmus_events_openapi", "from": "Reference index the market settles on", "through": "\"description\": \"Terms of a market settled against an external reference (index) price."},
+        {"doc_key": "pmus_markets_api_overview", "from": "Use `orderPriceMinTickSize` and `minimumTradeQty` from the market response before submitting orders.", "through": "means the market supports 1% contract increments"},
+        {"doc_key": "pmus_fractional_contracts", "from": "These markets trade in steps of", "through": "still trade in **whole contracts** only."},
+        {"doc_key": "pmus_changelog", "from": "Initial partials use `fractionalQtyScale == 100` and `minimumTradeQty == 1`", "through": "so the minimum order is **1% of a contract**."}
       ],
       "scope": [12, 0],
       "condition": {"kind": "always"},
@@ -99,6 +107,7 @@
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "asset class"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "asset_class"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "tick"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "tick"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "minimum order quantity"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "minimum_order_quantity"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "least fill"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "least_fill"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "fee coefficient"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "fee_coefficient"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "settlement index"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "settlement_index"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "range kind"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "range_kind"}}},

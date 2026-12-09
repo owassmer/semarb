@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 367,
-  "total_bytes": 18613187,
+  "document_count": 369,
+  "total_bytes": 18638763,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -7138,6 +7138,30 @@
       "http_or_ftp_status": 200,
       "content_type": "application/json",
       "bytes": 86459
+    },
+    {
+      "doc_key": "pmus_fractional_contracts",
+      "sha256": "2abd2dbd86339186dde86ed283ab185f6348cee2aea9c35325dcd1f76c5994d6",
+      "file": "2abd2dbd86339186dde86ed283ab185f6348cee2aea9c35325dcd1f76c5994d6.md",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US / QCX",
+      "url": "https://docs.polymarket.us/learn/trading/basics/fractional-shares.md",
+      "fetched_utc": "2026-12-09T16:29:14.584313+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 1919
+    },
+    {
+      "doc_key": "pmus_markets_api_overview",
+      "sha256": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c",
+      "file": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c.md",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US / QCX",
+      "url": "https://docs.polymarket.us/api-reference/market/overview.md",
+      "fetched_utc": "2026-12-09T16:29:27.312956+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 23657
     }
   ]
 }

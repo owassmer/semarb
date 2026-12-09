@@ -1215,6 +1215,7 @@ fn pmus_s_events_state_their_markets_terms_and_whether_exactly_one_pays() {
     for (name, value) in [
         ("tick", q(Sign::Pos, 1, 100)),
         ("minimum order quantity", q(Sign::Pos, 1, 100)),
+        ("least fill", q(Sign::Pos, 1, 100)),
         ("fee coefficient", q(Sign::Pos, 11, 100)),
     ] {
         assert!(
@@ -1236,7 +1237,7 @@ fn pmus_s_events_state_their_markets_terms_and_whether_exactly_one_pays() {
         "a ladder has no window start"
     );
     assert!(term(params, "strike").is_none(), "a range has no strike");
-    assert_eq!(params.len(), 12, "the market's terms, each once");
+    assert_eq!(params.len(), 13, "the market's terms, each once");
 
     let mut control = fixture["payload"].clone();
     control["events"][0]["markets"][0]["assetPriceTerms"]["marketType"] =

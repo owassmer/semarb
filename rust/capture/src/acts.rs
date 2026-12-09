@@ -1314,7 +1314,10 @@ mod tests {
     fn a_batch_holding_a_lasting_act_is_tied_with_the_drive() {
         let directory =
             std::env::temp_dir().join(format!("semarb-acts-graded-{}", std::process::id()));
-        if directory.try_exists().expect("the scratch directory is looked at") {
+        if directory
+            .try_exists()
+            .expect("the scratch directory is looked at")
+        {
             std::fs::remove_dir_all(&directory).expect("an old scratch directory is removed");
         }
         let began = Instant::now();
@@ -1356,7 +1359,9 @@ mod tests {
             gathered.tie(instruction(1), false);
             gathered.tie(instruction(2), lasting);
             assert!(tied(&receipt, &mut gathered, &stopping, &to_fold, &waker));
-            let witnesses = witnessed.recv().expect("the batch's witnesses are handed back");
+            let witnesses = witnessed
+                .recv()
+                .expect("the batch's witnesses are handed back");
             assert_eq!(witnesses.len(), 2);
             assert!(
                 witnesses.iter().all(|witness| witness.grade() == grade),

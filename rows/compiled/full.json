@@ -229434,7 +229434,31 @@
                                               }
                                             }
                                           },
-                                          "also": [],
+                                          "also": [
+                                            {
+                                              "label": "least_fill",
+                                              "kind": "number",
+                                              "written": "number",
+                                              "exponents": {
+                                                "kind": "upTo",
+                                                "greatest": 308
+                                              },
+                                              "scale": {
+                                                "num": "1",
+                                                "den": "1"
+                                              },
+                                              "measure": {
+                                                "kind": "subjectNamed",
+                                                "quantity": {
+                                                  "kind": "stated",
+                                                  "code": {
+                                                    "registry": "term",
+                                                    "code": "least fill"
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          ],
                                           "unsaid": null
                                         }
                                       },
@@ -235566,6 +235590,39 @@
                 "start": 26244,
                 "stop": 32091
               }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_markets_api_overview"
+              },
+              "version": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c",
+              "span": {
+                "start": 1733,
+                "stop": 2004
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_fractional_contracts"
+              },
+              "version": "2abd2dbd86339186dde86ed283ab185f6348cee2aea9c35325dcd1f76c5994d6",
+              "span": {
+                "start": 364,
+                "stop": 518
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_changelog"
+              },
+              "version": "528a393cbe0ae7a42e4299dc34a70d01086f4b5b853b75acc798746a6cff595f",
+              "span": {
+                "start": 78920,
+                "stop": 79042
+              }
             }
           ],
           "scope": [
@@ -235669,6 +235726,22 @@
                     "value": {
                       "kind": "input",
                       "binding": "minimum_order_quantity"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "least fill"
+                    }
+                  },
+                  "value": {
+                    "kind": "number",
+                    "value": {
+                      "kind": "input",
+                      "binding": "least_fill"
                     }
                   }
                 },
