@@ -195,18 +195,18 @@ compound.
 
 ## 7. Realization
 
-- **GLiNER2.5 and the clause head**: native in Rust (Burn), deterministic, on CPU now.
+- **GLiNER2.5 and the clause head**: native in Rust (Burn), deterministic, on CPU now. Each port
+  is checked against the model's own published reference implementation, on a random sample of the
+  archive's chunks. The clause head is trained by the desk, on its own data.
 - **The decision model**: groundhog-1 through its Baseten endpoint, with s1-lab's key, for now
-  (Owen). Native once hardware with room for its weights exists.
+  (Owen). Native once the desk has earned hardware with room for its weights: compute and hosted
+  space are paid for by realized cash first (Owen).
 - **Owners:**
   - bravo: System One and the latent state;
   - mike: the exact core, meaning the payout law, the settlement-history check, cash and funding;
   - romeo: the archives, the venues' structured listing terms, and settlement history on the tape;
   - charlie: recording and custody.
-- **Reference, all in s1-lab:**
-  - `src/s1lab/` (`egraph.py`, `clause_parser.py`, `span_binder.py`, `hierarchy.py`,
-    `smt_eval.py`);
-  - `models/clause_hypergraph_head.pt`;
-  - `formal/lean/S1/CredalEGraph.lean`, `formal/lean/SEMANTIC_ARBITRAGE.md` and
-    `formal/lean/GAP1_CANONICAL_JUDGMENT.md`;
-  - the s1-lab agy session's replies 206, 220, 232 and 233.
+- **s1-lab** is where the method was found, measured and proved. The desk uses none of its code
+  or trained artifacts (Owen, 9 December). Its documents stay as references for the mathematics
+  and the measurements: `formal/lean/SEMANTIC_ARBITRAGE.md`, `formal/lean/GAP1_CANONICAL_JUDGMENT.md`,
+  `formal/lean/S1/CredalEGraph.lean`, and the s1-lab agy session's replies 206, 220, 232 and 233.
