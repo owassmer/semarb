@@ -6,7 +6,7 @@ Compiles archived primary issuer machine-readable schemas directly into
 JSON (a catalog, `schemaVersion: 6`, such as `rows/compiled/pure.json`), separating orthogonal
 coordinates:
 
-  1. Primary wire structure (`rows/evidence/sources/` + `rows/schema_sources.json` + `rows/wire_schemas.json`):
+  1. Primary wire structure (`rows/evidence/sources/` + `rows/sources/<origin>.json` + `rows/wire_schemas.json`):
      - OpenAPI 3.0 / 3.1 (JSON and Markdown-embedded YAML)
      - AsyncAPI / Mintlify `receiveMessages` YAML (`jsonPayloadSchema`)
      - FIX SBE XML (`<sbe:message>`, `<field>`, `<group>`, `<data>`, `<enum>`, `<composite>`)
@@ -53,6 +53,86 @@ SOURCES_DIR = ROWS_DIR / "evidence" / "sources"
 def load_manifest() -> dict[str, dict[str, Any]]:
     man = json.loads((SOURCES_DIR / "manifest.json").read_text(encoding="utf-8"))
     return {d["doc_key"]: d for d in man["documents"]}
+
+
+# The sections an origin's sources file holds, as lists of entries and as entries by key, and the
+# sections of the shared file, which are no origin's.
+ORIGIN_LISTS = (
+    "channels",
+    "rows",
+    "apis",
+    "sent",
+    "schedules",
+    "writers",
+    "protocols",
+    "representations",
+    "fillPay",
+    "draws",
+)
+ORIGIN_MAPS = ("asked", "channelServers")
+SHARED_SECTIONS = ("schemaVersion", "dialects", "queryListsAsked")
+
+
+def load_sources(directory: pathlib.Path) -> tuple[dict[str, Any], dict[str, str]]:
+    """The sources, merged from one file per origin (`<origin>.json`, holding that origin's entries
+    of every section) and one shared file (`shared.json`, holding the sections that are no
+    origin's): each list section is every file's entries in the order of the files' names, and each
+    keyed section every file's keys. Returned with the origin whose file states each `asked` row,
+    which the compiler holds to the row's own once the rows are generated.
+
+    Refused, by file: a file of any other name, a member no reader reads, an entry that states
+    another origin than its file's (a channel by its flow's, every other entry by its own; a
+    server list by the origin its key names), a writer whose party no channel or API of its file
+    speaks as, and a key stated twice."""
+    merged: dict[str, Any] = {section: [] for section in ORIGIN_LISTS}
+    merged.update({section: {} for section in ORIGIN_MAPS})
+    asked_by: dict[str, str] = {}
+    shared: dict[str, Any] | None = None
+    for path in sorted(directory.iterdir()):
+        if not path.is_file() or path.suffix != ".json":
+            raise ValueError(f"{path}: the sources directory holds only <origin>.json files and shared.json")
+        held = json.loads(path.read_text(encoding="utf-8"))
+        if path.stem == "shared":
+            unread = sorted(set(held) - set(SHARED_SECTIONS))
+            if unread:
+                raise ValueError(f"{path}: {unread} are no shared sections")
+            shared = held
+            continue
+        origin = held.get("origin")
+        if origin != path.stem:
+            raise ValueError(f"{path}: an origin's file is named for the origin it states, not {origin!r}")
+        unread = sorted(set(held) - {"origin"} - set(ORIGIN_LISTS) - set(ORIGIN_MAPS))
+        if unread:
+            raise ValueError(f"{path}: {unread} are no sections of an origin's sources")
+        parties = {ch["party"]["code"] for ch in held.get("channels", [])}
+        parties |= {api["party"]["code"] for api in held.get("apis", [])}
+        for section in ORIGIN_LISTS:
+            for entry in held.get(section, []):
+                if section == "writers":
+                    if entry["party"]["code"] not in parties:
+                        raise ValueError(
+                            f"{path}: the writer of {entry['registry']!r} is a party no channel or API of {origin} speaks as"
+                        )
+                else:
+                    stated = entry["flow"]["origin"] if section == "channels" else entry["origin"]
+                    if stated != origin:
+                        raise ValueError(f"{path}: a {section} entry of origin {stated!r}")
+                merged[section].append(entry)
+        for key, servers in held.get("channelServers", {}).items():
+            if key.partition("|")[0] != origin:
+                raise ValueError(f"{path}: channelServers {key!r} names another origin")
+            if key in merged["channelServers"]:
+                raise ValueError(f"{path}: channelServers {key!r} is stated twice")
+            merged["channelServers"][key] = servers
+        for row_id, entries in held.get("asked", {}).items():
+            if row_id in merged["asked"]:
+                raise ValueError(f"{path}: how {row_id!r} asks its lists is stated twice")
+            merged["asked"][row_id] = entries
+            asked_by[row_id] = origin
+    if shared is None:
+        raise ValueError(f"{directory}: no shared.json")
+    merged.update(shared)
+    return merged, asked_by
 
 
 def citation_for_doc(
@@ -1696,7 +1776,7 @@ def values_at(schema: dict[str, Any], keys: list[str]) -> list[str]:
 
 
 def generated_sent(sources_cfg: dict[str, Any], store: SchemaStore) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """The sent flows `schema_sources.json`'s `sent` section generates: from an AsyncAPI
+    """The sent flows the sources' `sent` sections generate: from an AsyncAPI
     document's send messages, one row for each value the messages are told apart by (their
     variants merged), or from transcribed wire schemas, one row each."""
     channels: list[dict[str, Any]] = []
@@ -1921,7 +2001,7 @@ def without_prose(value: Any) -> Any:
 def generated_apis(
     sources_cfg: dict[str, Any], store: SchemaStore
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-    """Every operation each API's documents state (`schema_sources.json`'s `apis`), in both
+    """Every operation each API's documents state (the sources' `apis`), in both
     directions. A channel is one path template at one exchange instance: named by the first server
     a document states for it and the template, and served at every server of that instance the
     document states, each a place the same operations are served (OpenAPI 3, section 4.8.5). Its sent flow is the request each of its methods' operation
@@ -2598,13 +2678,13 @@ def stated_asking(
 
 def compile_catalog(
     mode: str,
-    sources_path: pathlib.Path,
+    sources_dir: pathlib.Path,
     wire_schemas_path: pathlib.Path,
     departures_path: pathlib.Path | None,
     meaning_dir: pathlib.Path | None,
 ) -> dict[str, Any]:
     manifest = load_manifest()
-    sources_cfg = json.loads(sources_path.read_text(encoding="utf-8"))
+    sources_cfg, asked_by = load_sources(sources_dir)
     wire_schemas = json.loads(wire_schemas_path.read_text(encoding="utf-8"))
     departures_by_row: dict[str, list[dict[str, Any]]] = {}
     if mode == "full" and departures_path is not None and departures_path.exists():
@@ -2789,6 +2869,9 @@ def compile_catalog(
     unmeant = sorted(set(meaning_by_row) - set(row_objs))
     if unmeant:
         raise ValueError(f"meaning stated for no row: {', '.join(unmeant)}")
+    for row_id, origin in asked_by.items():
+        if row_id in row_objs and row_objs[row_id]["origin"] != origin:
+            raise ValueError(f"how {row_id} asks its lists is stated in {origin}'s sources, not its own")
 
     sent_rows = {
         row for ch in channels_out if ch["flow"]["kind"] == "sent" for row in rows_told(ch["telling"])
@@ -2834,7 +2917,7 @@ def compile_catalog(
 def main() -> None:
     ap = argparse.ArgumentParser(description="Compile primary issuer schemas into a v6 catalog")
     ap.add_argument("--mode", choices=["pure", "full"], required=True)
-    ap.add_argument("--sources", type=pathlib.Path, default=ROWS_DIR / "schema_sources.json")
+    ap.add_argument("--sources", type=pathlib.Path, default=ROWS_DIR / "sources")
     ap.add_argument("--wire-schemas", type=pathlib.Path, default=ROWS_DIR / "wire_schemas.json")
     ap.add_argument("--departures", type=pathlib.Path, default=ROWS_DIR / "schema_departures.json")
     ap.add_argument("--meaning", type=pathlib.Path, default=ROWS_DIR / "meaning")
@@ -2843,7 +2926,7 @@ def main() -> None:
 
     out = compile_catalog(
         mode=args.mode,
-        sources_path=args.sources,
+        sources_dir=args.sources,
         wire_schemas_path=args.wire_schemas,
         departures_path=args.departures,
         meaning_dir=args.meaning,

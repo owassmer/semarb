@@ -198,7 +198,7 @@ impl NormalizedOperationKind {
 /// The date-time strings a grammar's projection of an HTTP body slices into calendar field
 /// tokens, each by its path from the body's root, by the grammar's whole name; none for a grammar
 /// no HTTP body is read in. A row of a reply in that grammar describes those places as sliced,
-/// and the row compiler states the same paths (`rows/schema_sources.json`, `apis`): `codec`'s
+/// and the row compiler states the same paths (`apis` in `rows/sources/<origin>.json`): `codec`'s
 /// catalog test holds the two equal.
 pub fn http_body_date_time_paths(
     grammar: &str,

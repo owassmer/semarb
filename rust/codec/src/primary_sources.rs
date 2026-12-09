@@ -122,7 +122,7 @@ pub fn project_json_source_node(bytes: &[u8]) -> Result<Node, Refusal> {
 
 /// The date-time strings the NWS API grammar's projection slices into verbatim calendar field
 /// tokens (§3.3), each by its path from a body's root. This is their one statement: the row
-/// compiler's copy (`rows/schema_sources.json`, `apis`) is held to it by `codec`'s catalog test.
+/// compiler's copy (`apis` in `rows/sources/<origin>.json`) is held to it by `codec`'s catalog test.
 pub const NWS_DATE_TIME_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[(
     &[SliceStep::Key(b"properties"), SliceStep::Key(b"timestamp")],
     DateTimeGrammar::Rfc3339,

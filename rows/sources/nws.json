@@ -1,0 +1,49 @@
+{
+  "origin": "nws",
+  "apis": [
+    {
+      "origin": "nws",
+      "party": {
+        "registry": "party",
+        "code": "nws"
+      },
+      "grammar": "nws/api",
+      "accept": [
+        "application/geo+json",
+        "application/problem+json"
+      ],
+      "slicedDateTimes": [
+        {
+          "path": "properties.timestamp",
+          "grammar": "rfc3339"
+        }
+      ],
+      "documents": [
+        "nws_api_openapi"
+      ],
+      "uncredentialed": {
+        "userAgent": {
+          "doc_key": "nws_api_openapi",
+          "from": "We require that all consumers of the API include a User-Agent header in requests.",
+          "through": "We recommend setting the value to something that identifies your application and includes a contact email."
+        }
+      }
+    }
+  ],
+  "schedules": [
+    {
+      "origin": "nws",
+      "protocols": [
+        "request"
+      ],
+      "why": "NWS's API document states that the API is open and free to use, with no limits imposed by its optional key, so its reads are charged nothing.",
+      "passages": [
+        {
+          "doc_key": "nws_api_openapi",
+          "start": 122593,
+          "stop": 122692
+        }
+      ]
+    }
+  ]
+}

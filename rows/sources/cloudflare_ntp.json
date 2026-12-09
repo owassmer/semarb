@@ -1,0 +1,132 @@
+{
+  "origin": "cloudflare_ntp",
+  "channels": [
+    {
+      "grammar": "ntp/v4",
+      "httpExchange": false,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "mode"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "4"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "ntp.v4.server_datagram"
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "cloudflare_ntp",
+        "channel": "ntp/v4"
+      },
+      "party": {
+        "registry": "party",
+        "code": "cloudflare_ntp"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "rowId": "ntp.v4.server_datagram",
+      "origin": "cloudflare_ntp",
+      "channels": [
+        "ntp/v4"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "ntp_v4_server_datagram"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "ietf_rfc5905_ntpv4"
+          },
+          "version": "8b7abd903c60202e2953ee012fefa6916666c3b0c71825c748cdd262024fb268",
+          "span": {
+            "start": 4493,
+            "stop": 5043
+          }
+        },
+        {
+          "source": {
+            "registry": "source",
+            "code": "cloudflare_ntp_usage"
+          },
+          "version": "29064ce88cb9112b4da96b6e25083afe44656cf3a6934336e43d2cf1a30ea607",
+          "span": {
+            "start": 1288,
+            "stop": 1688
+          }
+        }
+      ],
+      "fixtures": [
+        "ntp/cloudflare_ntpv4_reply"
+      ]
+    }
+  ],
+  "sent": [
+    {
+      "rowPrefix": "ntp.v4.client",
+      "authenticated": {
+        "value": false,
+        "by": [
+          {
+            "doc_key": "ietf_rfc5905_ntpv4",
+            "from": "an optional message authentication code (MAC)",
+            "through": "an optional message authentication code (MAC)"
+          }
+        ]
+      },
+      "origin": "cloudflare_ntp",
+      "channels": [
+        "ntp/v4"
+      ],
+      "grammar": "ntp/v4",
+      "wire": {
+        "keys": [
+          "ntp_v4_client_datagram"
+        ],
+        "tellBy": []
+      },
+      "steps": {
+        "ntp_v4_client_datagram": {
+          "protocol": "request",
+          "step": "client",
+          "from": null,
+          "to": "answered"
+        }
+      }
+    }
+  ],
+  "schedules": [
+    {
+      "origin": "cloudflare_ntp",
+      "protocols": [
+        "request"
+      ],
+      "why": "Cloudflare states that it offers its NTP service for free.",
+      "passages": [
+        {
+          "doc_key": "cloudflare_ntp_usage",
+          "from": "Cloudflare offers its version of NTP for free",
+          "through": "Cloudflare offers its version of NTP for free"
+        }
+      ]
+    }
+  ]
+}

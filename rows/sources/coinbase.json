@@ -1,0 +1,626 @@
+{
+  "origin": "coinbase",
+  "channels": [
+    {
+      "grammar": "coinbase/advanced-trade/ws/public",
+      "httpExchange": false,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "channel"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "text",
+              "value": "subscriptions"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "coinbase.ws.subscriptions_ack"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "heartbeats"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "coinbase.ws.heartbeats"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "status"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "coinbase.ws.status"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "ticker"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "coinbase.ws.ticker"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "ticker_batch"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "coinbase.ws.ticker_batch"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "l2_data"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "coinbase.ws.l2_data"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "market_trades"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "coinbase.ws.market_trades"
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "coinbase",
+        "channel": "coinbase/advanced-trade/ws/public"
+      },
+      "party": {
+        "registry": "party",
+        "code": "coinbase"
+      }
+    },
+    {
+      "grammar": "coinbase/advanced-trade/ws/user",
+      "httpExchange": false,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "channel"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "text",
+              "value": "user"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "coinbase.ws_user.orders_and_positions"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "futures_balance_summary"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "coinbase.ws_user.futures_balance_summary"
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "coinbase",
+        "channel": "coinbase/advanced-trade/ws/user"
+      },
+      "party": {
+        "registry": "party",
+        "code": "coinbase"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "rowId": "coinbase.ws.subscriptions_ack",
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "coinbase_ws_subscriptions_ack"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "timestamp": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_channels"
+          },
+          "version": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e",
+          "span": {
+            "start": 1083,
+            "stop": 1591
+          }
+        }
+      ],
+      "fixtures": [
+        "coinbase/ws_subscriptions_ack"
+      ]
+    },
+    {
+      "rowId": "coinbase.ws.heartbeats",
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "coinbase_ws_heartbeats",
+        "message_id": "heartbeat"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "timestamp": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_channels"
+          },
+          "version": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e",
+          "span": {
+            "start": 514,
+            "stop": 1108
+          }
+        }
+      ],
+      "fixtures": [
+        "coinbase/ws_heartbeat"
+      ]
+    },
+    {
+      "rowId": "coinbase.ws.status",
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "coinbase_ws_status",
+        "message_id": "status"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "timestamp": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_channels"
+          },
+          "version": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e",
+          "span": {
+            "start": 1278,
+            "stop": 1768
+          }
+        }
+      ],
+      "fixtures": [
+        "coinbase/ws_status"
+      ]
+    },
+    {
+      "rowId": "coinbase.ws.ticker",
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "coinbase_ws_ticker",
+        "message_id": "ticker"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "timestamp": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_channels"
+          },
+          "version": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e",
+          "span": {
+            "start": 1435,
+            "stop": 2070
+          }
+        }
+      ],
+      "fixtures": [
+        "coinbase/ws_ticker_update"
+      ]
+    },
+    {
+      "rowId": "coinbase.ws.ticker_batch",
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "coinbase_ws_ticker_batch",
+        "message_id": "ticker_batch"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "timestamp": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_channels"
+          },
+          "version": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e",
+          "span": {
+            "start": 1598,
+            "stop": 2085
+          }
+        }
+      ],
+      "fixtures": [
+        "coinbase/ws_ticker_batch"
+      ]
+    },
+    {
+      "rowId": "coinbase.ws.l2_data",
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "coinbase_ws_level2",
+        "message_id": "l2_data"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "timestamp": "rfc3339",
+        "events.*.updates.*.event_time": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_level2"
+          },
+          "version": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213",
+          "span": {
+            "start": 329,
+            "stop": 862
+          }
+        }
+      ],
+      "fixtures": [
+        "coinbase/ws_l2_snapshot_cde",
+        "coinbase/ws_l2_update_cde"
+      ]
+    },
+    {
+      "rowId": "coinbase.ws.market_trades",
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "coinbase_ws_market_trades",
+        "message_id": "market_trades"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "timestamp": "rfc3339",
+        "events.*.trades.*.time": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_channels"
+          },
+          "version": "8936b50937d0dbb6d0396f434db357a03f636f865fff3af0b2f46e34a5367f4e",
+          "span": {
+            "start": 1919,
+            "stop": 2442
+          }
+        }
+      ],
+      "fixtures": [
+        "coinbase/ws_market_trades_snapshot",
+        "coinbase/ws_market_trades_update"
+      ]
+    },
+    {
+      "rowId": "coinbase.ws_user.orders_and_positions",
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/user"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "coinbase_ws_user",
+        "message_id": "user"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "timestamp": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_user"
+          },
+          "version": "c3b147524c524353c7550fcfaefe4e3008835ed4ae86262a479164bf72be8864",
+          "span": {
+            "start": 186,
+            "stop": 686
+          }
+        }
+      ],
+      "fixtures": [
+        "coinbase/account/ws_user_orders"
+      ]
+    },
+    {
+      "rowId": "coinbase.ws_user.futures_balance_summary",
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/user"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "coinbase_ws_futures_balance",
+        "message_id": "futures_balance_summary"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "timestamp": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_futures_balance"
+          },
+          "version": "dde29380ac1f05bd82eeb00f45075a5fbc5cb0314b4c26f791b8de0580ae0925",
+          "span": {
+            "start": 186,
+            "stop": 686
+          }
+        }
+      ],
+      "fixtures": [
+        "coinbase/account/ws_futures_balance_summary"
+      ]
+    }
+  ],
+  "apis": [
+    {
+      "origin": "coinbase",
+      "party": {
+        "registry": "party",
+        "code": "coinbase"
+      },
+      "grammar": "coinbase/api/v3/brokerage",
+      "accept": [
+        "application/json"
+      ],
+      "slicedDateTimes": [
+        {
+          "path": "accounts.*.updated_at",
+          "grammar": "rfc3339"
+        }
+      ],
+      "documents": [
+        "coinbase_rest_list_public_products",
+        "coinbase_rest_get_public_product",
+        "coinbase_rest_accounts",
+        "coinbase_rest_tx_summary",
+        "coinbase_rest_cfm_balance",
+        "coinbase_rest_cfm_positions",
+        "coinbase_rest_list_fills",
+        "coinbase_rest_margin_window",
+        "coinbase_rest_create_order",
+        "coinbase_rest_cancel_order",
+        "coinbase_rest_edit_order",
+        "coinbase_rest_preview_orders"
+      ]
+    }
+  ],
+  "sent": [
+    {
+      "rowPrefix": "coinbase.ws.command",
+      "authenticated": {
+        "value": false,
+        "by": [
+          {
+            "doc_key": "coinbase_ws_heartbeats",
+            "start": 348,
+            "stop": 387
+          },
+          {
+            "doc_key": "coinbase_ws_status",
+            "from": "CDP JWT. Optional here; recommended for connection reliability.",
+            "through": "CDP JWT. Optional here; recommended for connection reliability."
+          },
+          {
+            "doc_key": "coinbase_ws_ticker",
+            "from": "CDP JWT. Optional here; recommended for connection reliability.",
+            "through": "CDP JWT. Optional here; recommended for connection reliability."
+          },
+          {
+            "doc_key": "coinbase_ws_ticker_batch",
+            "from": "CDP JWT. Optional here; recommended for connection reliability.",
+            "through": "CDP JWT. Optional here; recommended for connection reliability."
+          },
+          {
+            "doc_key": "coinbase_ws_level2",
+            "from": "CDP JWT. Optional here; recommended for connection reliability.",
+            "through": "CDP JWT. Optional here; recommended for connection reliability."
+          },
+          {
+            "doc_key": "coinbase_ws_market_trades",
+            "from": "CDP JWT. Optional here; recommended for connection reliability.",
+            "through": "CDP JWT. Optional here; recommended for connection reliability."
+          }
+        ]
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "grammar": "coinbase/advanced-trade/ws/public",
+      "asyncapi": {
+        "documents": [
+          "coinbase_ws_heartbeats",
+          "coinbase_ws_status",
+          "coinbase_ws_ticker",
+          "coinbase_ws_ticker_batch",
+          "coinbase_ws_level2",
+          "coinbase_ws_market_trades"
+        ],
+        "tellBy": [
+          "type"
+        ]
+      },
+      "states": [
+        {
+          "code": "subscribed",
+          "terminal": false
+        },
+        {
+          "code": "unsubscribed",
+          "terminal": true
+        }
+      ],
+      "steps": {
+        "subscribe": {
+          "protocol": "subscription",
+          "from": null,
+          "to": "subscribed"
+        },
+        "unsubscribe": {
+          "protocol": "subscription",
+          "from": "subscribed",
+          "to": "unsubscribed"
+        }
+      }
+    },
+    {
+      "rowPrefix": "coinbase.ws_user.command",
+      "authenticated": {
+        "value": true,
+        "by": [
+          {
+            "doc_key": "coinbase_ws_user",
+            "from": "A JWT is required.",
+            "through": "A JWT is required."
+          }
+        ]
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/user"
+      ],
+      "grammar": "coinbase/advanced-trade/ws/user",
+      "asyncapi": {
+        "documents": [
+          "coinbase_ws_user",
+          "coinbase_ws_futures_balance"
+        ],
+        "tellBy": [
+          "type"
+        ]
+      },
+      "states": [
+        {
+          "code": "subscribed",
+          "terminal": false
+        },
+        {
+          "code": "unsubscribed",
+          "terminal": true
+        }
+      ],
+      "steps": {
+        "subscribe": {
+          "protocol": "subscription",
+          "from": null,
+          "to": "subscribed"
+        },
+        "unsubscribe": {
+          "protocol": "subscription",
+          "from": "subscribed",
+          "to": "unsubscribed"
+        }
+      }
+    }
+  ],
+  "channelServers": {
+    "coinbase|coinbase/advanced-trade/ws/public": [
+      {
+        "url": "wss://advanced-trade-ws.coinbase.com",
+        "by": [
+          {
+            "doc_key": "coinbase_ws_asyncapi"
+          }
+        ]
+      }
+    ]
+  }
+}

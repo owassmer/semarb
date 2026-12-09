@@ -1,0 +1,85 @@
+{
+  "origin": "sec_edgar",
+  "channels": [
+    {
+      "grammar": "sec/edgar",
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "sec.edgar.company_concept"
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "sec_edgar",
+        "channel": "data.sec.gov/api/xbrl/companyconcept/{cik}/{taxonomy}/{tag}"
+      },
+      "party": {
+        "registry": "party",
+        "code": "sec_edgar"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "rowId": "sec.edgar.company_concept",
+      "origin": "sec_edgar",
+      "channels": [
+        "data.sec.gov/api/xbrl/companyconcept/{cik}/{taxonomy}/{tag}"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "sec_edgar_company_concept",
+        "wrap_http_exchange": true,
+        "status": 200
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "sec_edgar_api_doc"
+          },
+          "version": "edd60f17de1bfc3f6303006a052634336efe2995ba7a491eb347b86a822f28c6",
+          "span": {
+            "start": 52540,
+            "stop": 53040
+          }
+        }
+      ],
+      "fixtures": [
+        "sources/sec_edgar_company_concept"
+      ]
+    }
+  ],
+  "channelServers": {
+    "sec_edgar|data.sec.gov/api/xbrl/companyconcept/{cik}/{taxonomy}/{tag}": [
+      {
+        "url": "https://data.sec.gov",
+        "by": [
+          {
+            "doc_key": "sec_edgar_api_doc"
+          }
+        ]
+      }
+    ]
+  }
+}

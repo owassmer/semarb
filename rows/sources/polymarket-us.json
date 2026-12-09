@@ -1,0 +1,747 @@
+{
+  "origin": "polymarket-us",
+  "channels": [
+    {
+      "grammar": "polymarket-us/v1/ws/markets",
+      "httpExchange": false,
+      "telling": {
+        "kind": "byKey",
+        "path": [],
+        "kinds": [
+          {
+            "key": "marketData",
+            "telling": {
+              "kind": "row",
+              "row": "pmus.ws_markets.book_and_stats"
+            }
+          },
+          {
+            "key": "trade",
+            "telling": {
+              "kind": "row",
+              "row": "pmus.ws_markets.trade_print"
+            }
+          },
+          {
+            "key": "error",
+            "telling": {
+              "kind": "row",
+              "row": "pmus.ws_markets.subscription_error"
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "polymarket-us",
+        "channel": "polymarket-us/v1/ws/markets"
+      },
+      "party": {
+        "registry": "party",
+        "code": "polymarket-us"
+      }
+    },
+    {
+      "grammar": "polymarket-us/v1/ws/private",
+      "httpExchange": false,
+      "telling": {
+        "kind": "byKey",
+        "path": [],
+        "kinds": [
+          {
+            "key": "accountBalancesSnapshot",
+            "telling": {
+              "kind": "row",
+              "row": "pmus.ws_private.account_balances_snapshot"
+            }
+          },
+          {
+            "key": "accountBalancesUpdate",
+            "telling": {
+              "kind": "row",
+              "row": "pmus.ws_private.account_balances_update"
+            }
+          },
+          {
+            "key": "orderSubscriptionSnapshot",
+            "telling": {
+              "kind": "row",
+              "row": "pmus.ws_private.order_snapshot"
+            }
+          },
+          {
+            "key": "orderSubscriptionUpdate",
+            "telling": {
+              "kind": "row",
+              "row": "pmus.ws_private.order_update"
+            }
+          },
+          {
+            "key": "positionSubscription",
+            "telling": {
+              "kind": "row",
+              "row": "pmus.ws_private.position_update"
+            }
+          },
+          {
+            "key": "rfqEvent",
+            "telling": {
+              "kind": "byKey",
+              "path": [
+                {
+                  "key": "rfqEvent"
+                }
+              ],
+              "kinds": [
+                {
+                  "key": "rfqCreated",
+                  "telling": {
+                    "kind": "row",
+                    "row": "pmus.ws_private.rfq_created"
+                  }
+                },
+                {
+                  "key": "rfqClosed",
+                  "telling": {
+                    "kind": "row",
+                    "row": "pmus.ws_private.rfq_closed"
+                  }
+                },
+                {
+                  "key": "rfqTrade",
+                  "telling": {
+                    "kind": "row",
+                    "row": "pmus.ws_private.rfq_trade"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "polymarket-us",
+        "channel": "polymarket-us/v1/ws/private"
+      },
+      "party": {
+        "registry": "party",
+        "code": "polymarket-us"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "rowId": "pmus.ws_markets.book_and_stats",
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/markets"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "pmus_ws_book_and_stats"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "marketData.transactTime": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_markets"
+          },
+          "version": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0",
+          "span": {
+            "start": 754,
+            "stop": 1235
+          }
+        },
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_markets_openapi"
+          },
+          "version": "20b06223b277d5cd5b88e6d63aec4848a747bfde5fd35d2d3556b33c39891c54",
+          "span": {
+            "start": 52976,
+            "stop": 53786
+          }
+        },
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_stream_mktdata"
+          },
+          "version": "e44cc8582b29f8bc18ac34b7ac3c3a905cf988a4d4f49ceee684d276dda98c09",
+          "span": {
+            "start": 28962,
+            "stop": 29471
+          }
+        }
+      ],
+      "fixtures": [
+        "polymarket-us/book_closed_tier1",
+        "polymarket-us/book_expired_tier1_binary",
+        "polymarket-us/book_expired_tier1_fractional",
+        "polymarket-us/book_expired_tier2_mtm",
+        "polymarket-us/book_halted_tier1",
+        "polymarket-us/book_open_no_settlement",
+        "polymarket-us/book_open_tier2_mtm"
+      ]
+    },
+    {
+      "rowId": "pmus.ws_markets.trade_print",
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/markets"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "pmus_ws_trade_print"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "trade.tradeTime": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_markets"
+          },
+          "version": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0",
+          "span": {
+            "start": 896,
+            "stop": 1382
+          }
+        }
+      ],
+      "fixtures": [
+        "polymarket-us/trade_public"
+      ]
+    },
+    {
+      "rowId": "pmus.ws_markets.subscription_error",
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/markets"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "pmus_ws_subscription_error"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_markets"
+          },
+          "version": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0",
+          "span": {
+            "start": 1151,
+            "stop": 1675
+          }
+        }
+      ],
+      "fixtures": [
+        "polymarket-us/book_error_envelope"
+      ]
+    },
+    {
+      "rowId": "pmus.ws_private.rfq_created",
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/private"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "pmus_ws_rfq_created"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "rfqEvent.rfqCreated.rfq.createdTime": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_private"
+          },
+          "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "span": {
+            "start": 1118,
+            "stop": 1599
+          }
+        },
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_combos_takers"
+          },
+          "version": "51b9d68b9c4c4225850d8249b8914aff2d25cac6286b0c169bf7bbbe07c46f0d",
+          "span": {
+            "start": 2495,
+            "stop": 2985
+          }
+        }
+      ],
+      "fixtures": [
+        "polymarket-us/rfq_created"
+      ]
+    },
+    {
+      "rowId": "pmus.ws_private.rfq_closed",
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/private"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "pmus_ws_rfq_closed"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "rfqEvent.rfqClosed.rfq.createdTime": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_private"
+          },
+          "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "span": {
+            "start": 4969,
+            "stop": 5454
+          }
+        }
+      ],
+      "fixtures": [
+        "polymarket-us/rfq_closed"
+      ]
+    },
+    {
+      "rowId": "pmus.ws_private.rfq_trade",
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/private"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "pmus_ws_rfq_trade"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "rfqEvent.rfqTrade.trade.executedTime": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_private"
+          },
+          "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "span": {
+            "start": 4969,
+            "stop": 5454
+          }
+        }
+      ],
+      "fixtures": [
+        "polymarket-us/rfq_trade"
+      ]
+    },
+    {
+      "rowId": "pmus.ws_private.order_snapshot",
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/private"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "pmus_ws_order_snapshot"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_private"
+          },
+          "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "span": {
+            "start": 1652,
+            "stop": 2202
+          }
+        }
+      ],
+      "fixtures": [
+        "polymarket-us/account/ws_order_snapshot"
+      ]
+    },
+    {
+      "rowId": "pmus.ws_private.order_update",
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/private"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "pmus_ws_order_update"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_private"
+          },
+          "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "span": {
+            "start": 2299,
+            "stop": 2849
+          }
+        }
+      ],
+      "fixtures": [
+        "polymarket-us/account/ws_order_update"
+      ]
+    },
+    {
+      "rowId": "pmus.ws_private.position_update",
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/private"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "pmus_ws_position_update"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "positionSubscription.updateTime": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_private"
+          },
+          "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "span": {
+            "start": 3064,
+            "stop": 3614
+          }
+        }
+      ],
+      "fixtures": [
+        "polymarket-us/account/ws_position_update"
+      ]
+    },
+    {
+      "rowId": "pmus.ws_private.account_balances_snapshot",
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/private"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "pmus_ws_account_balances_snapshot"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_private"
+          },
+          "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "span": {
+            "start": 4157,
+            "stop": 4607
+          }
+        }
+      ],
+      "fixtures": [
+        "polymarket-us/account/ws_account_balances_snapshot"
+      ]
+    },
+    {
+      "rowId": "pmus.ws_private.account_balances_update",
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/private"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "pmus_ws_account_balances_update"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "accountBalancesUpdate.balanceChange.updateTime": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_ws_private"
+          },
+          "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+          "span": {
+            "start": 4474,
+            "stop": 4974
+          }
+        }
+      ],
+      "fixtures": [
+        "polymarket-us/account/ws_account_balances_update"
+      ]
+    }
+  ],
+  "apis": [
+    {
+      "origin": "polymarket-us",
+      "party": {
+        "registry": "party",
+        "code": "polymarket-us"
+      },
+      "grammar": "polymarket-us/v1/rest",
+      "accept": [
+        "application/json"
+      ],
+      "slicedDateTimes": [
+        {
+          "path": "market.updatedAt",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "activities.*.accountBalanceChange.updateTime",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "activities.*.trade.aggressorExecution.transactTime",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "markets.*.createdAt",
+          "grammar": "rfc3339"
+        }
+      ],
+      "documents": [
+        "pmus_markets_openapi",
+        "pmus_portfolio_openapi",
+        "pmus_orders_openapi",
+        "pmus_orders_v2_openapi",
+        "pmus_rfqs_openapi"
+      ],
+      "superseded": [
+        {
+          "document": "pmus_market_slug_openapi",
+          "by": "pmus_markets_openapi",
+          "evidence": "The fixture polymarket-us/rest_market_slug_open, a reply of GET https://gateway.polymarket.us/v1/market/slug/{slug} captured 2026-12-07T03:21:06Z, carries status (MARKET_STATUS_OPEN) and bestBidQuote, which only pmus_markets_openapi (markets-schema.json) states, and no bestBid, which only pmus_market_slug_openapi (market-schema.json) states as a number. PMUS still served market-schema.json unchanged on 2026-12-08."
+        }
+      ],
+      "alsoServedAt": [
+        {
+          "document": "pmus_markets_openapi",
+          "server": "https://api.polymarket.us",
+          "operations": [
+            [
+              "get",
+              "/v1/markets"
+            ]
+          ],
+          "evidence": "The fixture polymarket-us/catalog/rest_markets_list: GET https://api.polymarket.us/v1/markets?limit=2, a live read-only capture of 2026-12-07T17:10:00Z, answered 200 with a page of markets, where pmus_markets_openapi (markets-schema.json) states gateway.polymarket.us as its only server."
+        }
+      ],
+      "account": {
+        "kind": "credential",
+        "registry": "polymarket-us credential"
+      }
+    }
+  ],
+  "sent": [
+    {
+      "rowPrefix": "pmus.ws_markets.request",
+      "authenticated": {
+        "value": true,
+        "by": [
+          {
+            "doc_key": "pmus_ws_markets",
+            "from": "This WebSocket endpoint requires API key authentication in the connection handshake.",
+            "through": "This WebSocket endpoint requires API key authentication in the connection handshake."
+          }
+        ]
+      },
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/markets"
+      ],
+      "grammar": "polymarket-us/v1/ws/markets",
+      "wire": {
+        "keys": [
+          "pmus_ws_markets_subscribe"
+        ],
+        "tellBy": []
+      },
+      "states": [
+        {
+          "code": "subscribed",
+          "terminal": false
+        }
+      ],
+      "steps": {
+        "pmus_ws_markets_subscribe": {
+          "protocol": "subscription",
+          "step": "subscribe",
+          "from": null,
+          "to": "subscribed"
+        }
+      }
+    },
+    {
+      "rowPrefix": "pmus.ws_private.request",
+      "authenticated": {
+        "value": true,
+        "by": [
+          {
+            "doc_key": "pmus_ws_private",
+            "from": "This WebSocket endpoint requires API key authentication in the connection handshake.",
+            "through": "This WebSocket endpoint requires API key authentication in the connection handshake."
+          }
+        ]
+      },
+      "origin": "polymarket-us",
+      "channels": [
+        "polymarket-us/v1/ws/private"
+      ],
+      "grammar": "polymarket-us/v1/ws/private",
+      "wire": {
+        "keys": [
+          "pmus_ws_private_subscribe"
+        ],
+        "tellBy": []
+      },
+      "states": [
+        {
+          "code": "subscribed",
+          "terminal": false
+        }
+      ],
+      "steps": {
+        "pmus_ws_private_subscribe": {
+          "protocol": "subscription",
+          "step": "subscribe",
+          "from": null,
+          "to": "subscribed"
+        }
+      },
+      "account": {
+        "kind": "credential",
+        "registry": "polymarket-us credential"
+      }
+    }
+  ],
+  "schedules": [
+    {
+      "origin": "polymarket-us",
+      "protocols": [
+        "request",
+        "subscription"
+      ],
+      "why": "PMUS's own terms make its fees the ones it posts or communicates: Rule 3.8(a)-(b) charges transactions at the rates posted on its website, and the Participant Agreement's section IV charges fees as specified on PMUS's websites or otherwise communicated to the participant. The fee schedule at this archived revision names two fee events, trades and deposits, and the legal agreements page says no terms apply beyond its five documents. The premise, confirmed by the account holder (Owen, 9 December 2026): no charge beyond the posted schedule has been agreed or communicated for the account. Its evidence besides: the account's whole history through 5 December 2026 ties to its balance at $0.000000 with no charge outside the schedule (codec's pmus_s_account_ties_to_its_own_balance). So at this revision a read and a subscription are charged nothing. 17 CFR Part 40 is no closing passage: 40.6(e)(2)(v) lets an exchange put a fee under $1.00 a contract into effect without certification or notice.",
+      "passages": [
+        {
+          "doc_key": "pmus_fees"
+        },
+        {
+          "doc_key": "pmus_rulebook_2026_09_30_pdf"
+        },
+        {
+          "doc_key": "pmus_participant_agreement_2026_08_06_pdf"
+        },
+        {
+          "doc_key": "pmus_legal_agreements",
+          "from": "## Required documents",
+          "through": "(https://polymarketexchange.com/files/legal/latest/privacy-policy) |"
+        }
+      ]
+    }
+  ],
+  "writers": [
+    {
+      "kind": "keeper",
+      "registry": "polymarket-us credential",
+      "party": {
+        "registry": "party",
+        "code": "polymarket-us"
+      },
+      "why": "PMUS's portfolio API states the user's own account balances and activities, and the Participant Agreement makes the account and its collateral held with Polymarket Clearing: so what PMUS's channels state of an account its key acts for is the keeper's own record of it.",
+      "by": [
+        {
+          "doc_key": "pmus_portfolio_openapi",
+          "from": "Get user's current account balances including buying power, asset values, and pending transactions",
+          "through": "Get user's current account balances including buying power, asset values, and pending transactions"
+        },
+        {
+          "doc_key": "pmus_portfolio_openapi",
+          "from": "Get activities for a user including trades, position resolutions, and account balance changes",
+          "through": "Get activities for a user including trades, position resolutions, and account balance changes"
+        },
+        {
+          "doc_key": "pmus_participant_agreement_2026_08_06_pdf"
+        }
+      ]
+    }
+  ],
+  "channelServers": {
+    "polymarket-us|polymarket-us/v1/ws/markets": [
+      {
+        "url": "wss://api.polymarket.us/v1/ws/markets",
+        "by": [
+          {
+            "doc_key": "pmus_ws_markets"
+          }
+        ]
+      }
+    ],
+    "polymarket-us|polymarket-us/v1/ws/private": [
+      {
+        "url": "wss://api.polymarket.us/v1/ws/private",
+        "by": [
+          {
+            "doc_key": "pmus_ws_private"
+          }
+        ]
+      }
+    ]
+  }
+}

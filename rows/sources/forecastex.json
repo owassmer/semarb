@@ -1,0 +1,137 @@
+{
+  "origin": "forecastex",
+  "channels": [
+    {
+      "grammar": "forecastex/public-s3",
+      "httpExchange": false,
+      "telling": {
+        "kind": "row",
+        "row": "forecastex.s3.daily_pair"
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "forecastex",
+        "channel": "forecastex/public-s3/pairs"
+      },
+      "party": {
+        "registry": "party",
+        "code": "forecastex"
+      }
+    },
+    {
+      "grammar": "forecastex/public-s3",
+      "httpExchange": false,
+      "telling": {
+        "kind": "row",
+        "row": "forecastex.s3.daily_price"
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "forecastex",
+        "channel": "forecastex/public-s3/prices"
+      },
+      "party": {
+        "registry": "party",
+        "code": "forecastex"
+      }
+    },
+    {
+      "grammar": "aws/s3/list-objects-v2",
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "aws.s3.list_objects_v2"
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "forecastex",
+        "channel": "forecastex-public-data.s3.amazonaws.com"
+      },
+      "party": {
+        "registry": "party",
+        "code": "forecastex"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "rowId": "forecastex.s3.daily_pair",
+      "origin": "forecastex",
+      "channels": [
+        "forecastex/public-s3/pairs"
+      ],
+      "schema": {
+        "source": "csv_header",
+        "doc_key": "forecastex_s3_pairs_20261206"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "expiration_date": "rfc3339",
+        "pair_time": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "forecastex_s3_pairs_20261206"
+          },
+          "version": "b7751f66678597b952e0730473b995617db506cce42ed791738e50bcfb260a51",
+          "span": {
+            "start": 0,
+            "stop": 181
+          }
+        }
+      ],
+      "fixtures": []
+    },
+    {
+      "rowId": "forecastex.s3.daily_price",
+      "origin": "forecastex",
+      "channels": [
+        "forecastex/public-s3/prices"
+      ],
+      "schema": {
+        "source": "csv_header",
+        "doc_key": "forecastex_s3_prices_20261206"
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {
+        "expiration_date": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "forecastex_s3_prices_20261206"
+          },
+          "version": "0c3dfd294f8c044df08b7b927085227c00f77f9a0aaade80f08f2b590fa17b5a",
+          "span": {
+            "start": 0,
+            "stop": 228
+          }
+        }
+      ],
+      "fixtures": []
+    }
+  ]
+}

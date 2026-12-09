@@ -1,0 +1,90 @@
+{
+  "origin": "pyth",
+  "channels": [
+    {
+      "grammar": "pyth/hermes",
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "pyth.hermes_v2.price_feed_meta"
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "pyth",
+        "channel": "hermes.pyth.network/v2/price_feeds"
+      },
+      "party": {
+        "registry": "party",
+        "code": "pyth"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "rowId": "pyth.hermes_v2.price_feed_meta",
+      "origin": "pyth",
+      "channels": [
+        "hermes.pyth.network/v2/price_feeds"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "pyth_hermes_price_feed_meta",
+        "wrap_http_exchange": true,
+        "status": 200
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "pyth_hermes_doc"
+          },
+          "version": "ffde80a3c724e875a442100399cc52e141b9598ba4b7ad0da83945b973df9c57",
+          "span": {
+            "start": 58494,
+            "stop": 58994
+          }
+        }
+      ],
+      "fixtures": [
+        "sources/pyth_hermes_price_feed"
+      ]
+    }
+  ],
+  "apis": [
+    {
+      "origin": "pyth",
+      "party": {
+        "registry": "party",
+        "code": "pyth"
+      },
+      "grammar": "pyth/hermes",
+      "accept": [
+        "application/json"
+      ],
+      "slicedDateTimes": [],
+      "documents": [
+        "pyth_hermes_openapi"
+      ]
+    }
+  ]
+}

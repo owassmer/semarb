@@ -165,7 +165,7 @@ pub fn decode_settlement(http_status: u16, bytes: &[u8]) -> Result<SettlementPro
 
 /// The date-time strings this grammar's projection slices into verbatim calendar field tokens
 /// (§3.3), each by its path from a body's root. This is their one statement: the row compiler's
-/// copy (`rows/schema_sources.json`, `apis`) is held to it by `codec`'s catalog test.
+/// copy (`apis` in `rows/sources/<origin>.json`) is held to it by `codec`'s catalog test.
 pub const DATE_TIME_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
     (
         &[SliceStep::Key(b"market"), SliceStep::Key(b"updatedAt")],

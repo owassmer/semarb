@@ -1,0 +1,104 @@
+{
+  "origin": "bls",
+  "channels": [
+    {
+      "grammar": "bls/api_v2",
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "byToken",
+              "path": [
+                {
+                  "key": "body"
+                },
+                {
+                  "key": "status"
+                }
+              ],
+              "kinds": [
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "REQUEST_SUCCEEDED"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "bls.api_v2.timeseries_data"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "bls",
+        "channel": "api.bls.gov/publicAPI/v2/timeseries/data/{series_id}"
+      },
+      "party": {
+        "registry": "party",
+        "code": "bls"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "rowId": "bls.api_v2.timeseries_data",
+      "origin": "bls",
+      "channels": [
+        "api.bls.gov/publicAPI/v2/timeseries/data/{series_id}"
+      ],
+      "schema": {
+        "source": "wire_schema",
+        "wire_key": "bls_api_v2_timeseries_data",
+        "wrap_http_exchange": true,
+        "status": 200
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "bls_public_api_doc"
+          },
+          "version": "7b4fd2f53ce1ca27b4a658d6df49f05c4685e4f46d6eaac81a2ff4eb02a554e3",
+          "span": {
+            "start": 35823,
+            "stop": 36323
+          }
+        }
+      ],
+      "fixtures": [
+        "sources/bls_cpi_u_latest"
+      ]
+    }
+  ],
+  "channelServers": {
+    "bls|api.bls.gov/publicAPI/v2/timeseries/data/{series_id}": [
+      {
+        "url": "https://api.bls.gov",
+        "by": [
+          {
+            "doc_key": "bls_public_api_doc"
+          }
+        ]
+      }
+    ]
+  }
+}

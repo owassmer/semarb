@@ -1,0 +1,2904 @@
+{
+  "origin": "kalshi",
+  "channels": [
+    {
+      "grammar": "kalshi/trade-api/ws/v2",
+      "httpExchange": false,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "type"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "text",
+              "value": "orderbook_snapshot"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.orderbook_snapshot.no_leg"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "orderbook_delta"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.orderbook_delta.no_leg"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "subscribed"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.subscribed_ack"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "trade"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.trade"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "ticker"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.ticker"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "market_lifecycle_v2"
+            },
+            "telling": {
+              "kind": "byToken",
+              "path": [
+                {
+                  "key": "msg"
+                },
+                {
+                  "key": "event_type"
+                }
+              ],
+              "kinds": [
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "created"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_created"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "activated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_activated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "deactivated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_deactivated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "close_date_updated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_close_date_updated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "metadata_updated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_metadata_updated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "determined"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_determined"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "settled"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_settled"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "multivariate_market_lifecycle"
+            },
+            "telling": {
+              "kind": "byToken",
+              "path": [
+                {
+                  "key": "msg"
+                },
+                {
+                  "key": "event_type"
+                }
+              ],
+              "kinds": [
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "created"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_created"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "activated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_activated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "deactivated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_deactivated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "close_date_updated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_close_date_updated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "metadata_updated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_metadata_updated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "determined"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_determined"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "settled"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_settled"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "cover_market_lifecycle"
+            },
+            "telling": {
+              "kind": "byToken",
+              "path": [
+                {
+                  "key": "msg"
+                },
+                {
+                  "key": "event_type"
+                }
+              ],
+              "kinds": [
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "created"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_created"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "activated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_activated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "deactivated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_deactivated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "close_date_updated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_close_date_updated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "metadata_updated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_metadata_updated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "determined"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_determined"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "settled"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_settled"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "event_lifecycle"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.event_lifecycle"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "milestone_updated"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.milestone_updated"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "rfq_created"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.comm_rfq_created"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "rfq_deleted"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.comm_rfq_deleted"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "cfbenchmarks_value"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.cfbenchmarks_1hz"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "cfbenchmarks_value_5hz"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.cfbenchmarks_5hz"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "pyth_value"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.pyth_value"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "fill"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.fill"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "user_order"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.user_order"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "market_position"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.market_position"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "order_group_updates"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.order_group_update"
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "kalshi",
+        "channel": "kalshi/trade-api/ws/v2"
+      },
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      }
+    },
+    {
+      "grammar": "kalshi/trade-api/ws/v2",
+      "httpExchange": false,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "type"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "text",
+              "value": "orderbook_snapshot"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.orderbook_snapshot"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "orderbook_delta"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.orderbook_delta"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "subscribed"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.subscribed_ack"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "trade"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.trade"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "ticker"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.ticker"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "market_lifecycle_v2"
+            },
+            "telling": {
+              "kind": "byToken",
+              "path": [
+                {
+                  "key": "msg"
+                },
+                {
+                  "key": "event_type"
+                }
+              ],
+              "kinds": [
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "created"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_created"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "activated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_activated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "deactivated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_deactivated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "close_date_updated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_close_date_updated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "metadata_updated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_metadata_updated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "determined"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_determined"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "settled"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_settled"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "multivariate_market_lifecycle"
+            },
+            "telling": {
+              "kind": "byToken",
+              "path": [
+                {
+                  "key": "msg"
+                },
+                {
+                  "key": "event_type"
+                }
+              ],
+              "kinds": [
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "created"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_created"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "activated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_activated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "deactivated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_deactivated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "close_date_updated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_close_date_updated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "metadata_updated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_metadata_updated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "determined"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_determined"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "settled"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_settled"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "cover_market_lifecycle"
+            },
+            "telling": {
+              "kind": "byToken",
+              "path": [
+                {
+                  "key": "msg"
+                },
+                {
+                  "key": "event_type"
+                }
+              ],
+              "kinds": [
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "created"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_created"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "activated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_activated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "deactivated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_deactivated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "close_date_updated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_close_date_updated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "metadata_updated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_metadata_updated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "determined"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_determined"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "settled"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_settled"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "event_lifecycle"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.event_lifecycle"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "milestone_updated"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.milestone_updated"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "rfq_created"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.comm_rfq_created"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "rfq_deleted"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.comm_rfq_deleted"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "cfbenchmarks_value"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.cfbenchmarks_1hz"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "cfbenchmarks_value_5hz"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.cfbenchmarks_5hz"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "pyth_value"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.pyth_value"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "fill"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.fill"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "user_order"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.user_order"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "market_position"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.market_position"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "order_group_updates"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.order_group_update"
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "kalshi",
+        "channel": "kalshi/trade-api/ws/v2;use_yes_price=true"
+      },
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      }
+    },
+    {
+      "grammar": "kalshi.predictions.sbe.v1",
+      "httpExchange": false,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "templateId"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "4"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.sbe.trade"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "33"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.sbe.cfbenchmarks_5hz"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "34"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.sbe.pyth_value"
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "kalshi",
+        "channel": "kalshi.predictions.sbe.v1"
+      },
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      }
+    },
+    {
+      "grammar": "kalshi.predictions.sbe.v1",
+      "httpExchange": false,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "templateId"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "1"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.sbe.orderbook_snapshot"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "2"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.sbe.orderbook_delta"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "4"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.sbe.trade"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "33"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.sbe.cfbenchmarks_5hz"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "34"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.sbe.pyth_value"
+            }
+          }
+        ]
+      },
+      "flow": {
+        "kind": "received",
+        "origin": "kalshi",
+        "channel": "kalshi.predictions.sbe.v1;use_yes_price=true"
+      },
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      }
+    }
+  ],
+  "rows": [
+    {
+      "rowId": "kalshi.ws_v2.subscribed_ack",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_connection",
+        "message_id": "subscribedResponse"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_connection"
+          },
+          "version": "0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad",
+          "span": {
+            "start": 1345,
+            "stop": 1845
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/ws_subscribed_ack"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.trade",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_trades",
+        "message_id": "trade"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_trades"
+          },
+          "version": "97cd5bf33648a4aea864920a5a1f3257e000d8f9b99d6bb9c7947f523ed513e8",
+          "span": {
+            "start": 178,
+            "stop": 758
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/trade_print"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.ticker",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_ticker",
+        "message_id": "ticker"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {
+        "msg.time": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_ticker"
+          },
+          "version": "7e78de8e590da7e26efd0f53df7b142396687157f018a4d69d1a0542441fea50",
+          "span": {
+            "start": 178,
+            "stop": 962
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/ticker_update"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.orderbook_snapshot",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_orderbook",
+        "message_id": "orderbookSnapshot"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_orderbook"
+          },
+          "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+          "span": {
+            "start": 962,
+            "stop": 1662
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/orderbook_snapshot",
+        "kalshi/orderbook_snapshot_populated"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.orderbook_delta",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_orderbook",
+        "message_id": "orderbookDelta"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {
+        "msg.ts": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_orderbook"
+          },
+          "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+          "span": {
+            "start": 1007,
+            "stop": 1662
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/orderbook_delta",
+        "kalshi/orderbook_delta_no"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.orderbook_snapshot.no_leg",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_orderbook",
+        "message_id": "orderbookSnapshot"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_orderbook"
+          },
+          "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+          "span": {
+            "start": 962,
+            "stop": 1662
+          }
+        }
+      ],
+      "fixtures": []
+    },
+    {
+      "rowId": "kalshi.ws_v2.orderbook_delta.no_leg",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_orderbook",
+        "message_id": "orderbookDelta"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {
+        "msg.ts": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_orderbook"
+          },
+          "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+          "span": {
+            "start": 1007,
+            "stop": 1662
+          }
+        }
+      ],
+      "fixtures": []
+    },
+    {
+      "rowId": "kalshi.ws_v2.market_created",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_lifecycle",
+        "message_id": "marketLifecycleV2"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
+          },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
+          "span": {
+            "start": 2504,
+            "stop": 3021
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/lifecycle_created"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.market_activated",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_lifecycle",
+        "message_id": "marketLifecycleV2"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
+          },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
+          "span": {
+            "start": 2513,
+            "stop": 3021
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/lifecycle_activated"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.market_deactivated",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_lifecycle",
+        "message_id": "marketLifecycleV2"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
+          },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
+          "span": {
+            "start": 2524,
+            "stop": 3021
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/lifecycle_deactivated"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.market_close_date_updated",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_lifecycle",
+        "message_id": "marketLifecycleV2"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
+          },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
+          "span": {
+            "start": 2551,
+            "stop": 2982
+          }
+        },
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_mve_lifecycle"
+          },
+          "version": "c1a00e98a632c960a3d7422b64dba832e86ba7e45199c58fba05de5ab81e0641",
+          "span": {
+            "start": 776,
+            "stop": 1180
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/lifecycle_close_date_updated",
+        "kalshi/mve_lifecycle_close_date_updated"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.market_metadata_updated",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_lifecycle",
+        "message_id": "marketMetadataUpdated"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
+          },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
+          "span": {
+            "start": 25946,
+            "stop": 26386
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/lifecycle_metadata_updated"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.market_determined",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_lifecycle",
+        "message_id": "marketLifecycleV2"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
+          },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
+          "span": {
+            "start": 2571,
+            "stop": 3052
+          }
+        },
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_mve_lifecycle"
+          },
+          "version": "c1a00e98a632c960a3d7422b64dba832e86ba7e45199c58fba05de5ab81e0641",
+          "span": {
+            "start": 2188,
+            "stop": 2690
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/lifecycle_determined_binary",
+        "kalshi/lifecycle_determined_scalar_fractional",
+        "kalshi/lifecycle_determined_scalar_unit",
+        "kalshi/mve_lifecycle_determined"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.market_settled",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_lifecycle",
+        "message_id": "marketLifecycleV2"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
+          },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
+          "span": {
+            "start": 795,
+            "stop": 1186
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/lifecycle_settled"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.event_lifecycle",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_lifecycle",
+        "message_id": "eventLifecycle"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
+          },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
+          "span": {
+            "start": 32014,
+            "stop": 32521
+          }
+        },
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_cover_lifecycle"
+          },
+          "version": "2be8343204ea7f6e8e89f5d87dbcd567e916ea24e29fe886eab80defb5fc64c5",
+          "span": {
+            "start": 16847,
+            "stop": 17354
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/lifecycle_event_lifecycle",
+        "kalshi/cover_lifecycle"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.milestone_updated",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_lifecycle",
+        "message_id": "milestoneUpdated"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {
+        "msg.milestone.last_updated_ts": "rfc3339",
+        "msg.milestone.start_date": "rfc3339",
+        "msg.milestone.end_date": "rfc3339",
+        "msg.milestone.details.away_last_games.*.date": "rfc3339",
+        "msg.milestone.details.home_last_games.*.date": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_lifecycle"
+          },
+          "version": "f3e2652104384e5c51c3dac86a34de889a0e8faec1e84ad712e8eb689f431212",
+          "span": {
+            "start": 38952,
+            "stop": 39461
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/lifecycle_milestone_updated"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.comm_rfq_created",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_communications",
+        "message_id": "rfqCreated"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {
+        "msg.created_ts": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_communications"
+          },
+          "version": "ecffd4baebc6039b96e565335729f0aa3c3ee4768b43f8f230362a4ab3f5dc41",
+          "span": {
+            "start": 6777,
+            "stop": 7280
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/comm_rfq_created"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.comm_rfq_deleted",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_communications",
+        "message_id": "rfqDeleted"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {
+        "msg.deleted_ts": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_communications"
+          },
+          "version": "ecffd4baebc6039b96e565335729f0aa3c3ee4768b43f8f230362a4ab3f5dc41",
+          "span": {
+            "start": 21041,
+            "stop": 21544
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/comm_rfq_deleted"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.cfbenchmarks_1hz",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_cfb_1hz",
+        "message_id": "cfbenchmarksValue"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_cfb_1hz"
+          },
+          "version": "8375f881ddfda4504a5e1a9a901127317c088ca9083642e19f52a65ac8edf14f",
+          "span": {
+            "start": 1757,
+            "stop": 2311
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/cfbenchmarks_1hz"
+      ],
+      "embeddedJson": {
+        "msg.data": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string"
+            },
+            "time": {
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "time",
+            "id",
+            "value"
+          ]
+        }
+      }
+    },
+    {
+      "rowId": "kalshi.ws_v2.cfbenchmarks_5hz",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_cfb_5hz",
+        "message_id": "cfbenchmarksValue5Hz"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_cfb_5hz"
+          },
+          "version": "1de0e2899ebe5741207d9621594ab7ac308fe3e9a6e9d2de1af43b4784ab12f8",
+          "span": {
+            "start": 1649,
+            "stop": 2247
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/cfbenchmarks_5hz"
+      ],
+      "embeddedJson": {
+        "msg.data": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string"
+            },
+            "time": {
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "time",
+            "id",
+            "value"
+          ]
+        }
+      }
+    },
+    {
+      "rowId": "kalshi.ws_v2.pyth_value",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_pyth_value",
+        "message_id": "pythValue"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_pyth_value"
+          },
+          "version": "9a7038511139bf94b8cca58489d86d16e90affe0fbd88f145b766bbc5958f231",
+          "span": {
+            "start": 180,
+            "stop": 680
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/catalog/ws_pyth_value"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.fill",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_fills",
+        "message_id": "fill"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_fills"
+          },
+          "version": "70b66da9e52493d72e22bf4822bb4d9f7cbb26e831fd2c9189bdfcfa6dd29200",
+          "span": {
+            "start": 180,
+            "stop": 680
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/account/ws_fill"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.user_order",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_user_orders",
+        "message_id": "userOrder"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {
+        "msg.created_time": "rfc3339",
+        "msg.last_update_time": "rfc3339",
+        "msg.expiration_time": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_user_orders"
+          },
+          "version": "4776fb523b38484dfa93ae55cc7ba038c9dd9fd36716d45e5f31f7c8dbfbe5f4",
+          "span": {
+            "start": 180,
+            "stop": 680
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/account/ws_user_order"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.market_position",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_market_positions",
+        "message_id": "marketPosition"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_market_positions"
+          },
+          "version": "919a8df1c871c71639ee50562d01b17b853eb8ad217580b2883ab73b0954b50d",
+          "span": {
+            "start": 558,
+            "stop": 1058
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/account/ws_market_position"
+      ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.order_group_update",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi/trade-api/ws/v2;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_order_group_updates",
+        "message_id": "orderGroupUpdates"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {
+        "msg.updated_ts": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_order_group_updates"
+          },
+          "version": "fe05cca439253a7b50317bcc27fe83881f4812c62cac963a4f2391885cdb9226",
+          "span": {
+            "start": 180,
+            "stop": 680
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/account/ws_order_group_update"
+      ]
+    },
+    {
+      "rowId": "kalshi.sbe.orderbook_snapshot",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi.predictions.sbe.v1;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "sbe_xml",
+        "doc_key": "kalshi_sbe_v1_schema_xml",
+        "template_id": 1
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_sbe"
+          },
+          "version": "1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040",
+          "span": {
+            "start": 755,
+            "stop": 1673
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/sbe_orderbook_snapshot"
+      ]
+    },
+    {
+      "rowId": "kalshi.sbe.orderbook_delta",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi.predictions.sbe.v1;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "sbe_xml",
+        "doc_key": "kalshi_sbe_v1_schema_xml",
+        "template_id": 2
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_sbe"
+          },
+          "version": "1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040",
+          "span": {
+            "start": 1766,
+            "stop": 2353
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/sbe_orderbook_delta",
+        "kalshi/sbe_orderbook_delta_no"
+      ]
+    },
+    {
+      "rowId": "kalshi.sbe.trade",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi.predictions.sbe.v1",
+        "kalshi.predictions.sbe.v1;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "sbe_xml",
+        "doc_key": "kalshi_sbe_v1_schema_xml",
+        "template_id": 4
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_sbe"
+          },
+          "version": "1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040",
+          "span": {
+            "start": 1026,
+            "stop": 1673
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/sbe_trade"
+      ]
+    },
+    {
+      "rowId": "kalshi.sbe.cfbenchmarks_5hz",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi.predictions.sbe.v1",
+        "kalshi.predictions.sbe.v1;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "sbe_xml",
+        "doc_key": "kalshi_sbe_v1_schema_xml",
+        "template_id": 33
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_sbe"
+          },
+          "version": "1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040",
+          "span": {
+            "start": 1238,
+            "stop": 1850
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/sbe_cfbenchmarks_5hz"
+      ],
+      "embeddedJson": {
+        "rawData": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string"
+            },
+            "time": {
+              "type": "integer"
+            },
+            "id": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "time",
+            "id",
+            "value"
+          ]
+        }
+      }
+    },
+    {
+      "rowId": "kalshi.sbe.pyth_value",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi.predictions.sbe.v1",
+        "kalshi.predictions.sbe.v1;use_yes_price=true"
+      ],
+      "schema": {
+        "source": "sbe_xml",
+        "doc_key": "kalshi_sbe_v1_schema_xml",
+        "template_id": 34
+      },
+      "additional": {
+        "kind": "absent"
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_sbe"
+          },
+          "version": "1f127070ba85712a2914c3d331c1c0a246b8fb55b54db9ecddf59b49ea40c040",
+          "span": {
+            "start": 272,
+            "stop": 772
+          }
+        }
+      ],
+      "fixtures": [
+        "kalshi/catalog/sbe_pyth_value"
+      ]
+    }
+  ],
+  "apis": [
+    {
+      "origin": "kalshi",
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "accept": [
+        "application/json"
+      ],
+      "slicedDateTimes": [
+        {
+          "path": "created_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "close_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "markets.*.created_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "markets.*.close_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "orders.*.last_update_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "order.last_update_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "fills.*.created_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "settlements.*.settled_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "series.*.last_updated_ts",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "events.*.last_updated_ts",
+          "grammar": "rfc3339"
+        }
+      ],
+      "documents": [
+        "kalshi_rest_get_markets",
+        "kalshi_rest_get_events",
+        "kalshi_rest_get_series",
+        "kalshi_rest_get_balance",
+        "kalshi_rest_get_orders",
+        "kalshi_rest_get_order",
+        "kalshi_rest_get_fills",
+        "kalshi_rest_get_positions",
+        "kalshi_rest_get_settlements",
+        "kalshi_rest_get_deposits",
+        "kalshi_rest_get_withdrawals",
+        "kalshi_rest_create_order_v2",
+        "kalshi_rest_cancel_order_v2",
+        "kalshi_rest_amend_order_v2"
+      ],
+      "otherInstances": [
+        {
+          "hosts": [
+            "external-api.demo.kalshi.co",
+            "demo-api.kalshi.co"
+          ],
+          "why": "Kalshi's demo environment: another exchange instance, with its own markets, accounts and credentials, which are not Kalshi's production",
+          "by": [
+            {
+              "doc_key": "kalshi_api_environments",
+              "from": "Kalshi provides separate production and demo environments.",
+              "through": "| Demo | `https://external-api.demo.kalshi.co/trade-api/v2` | `https://demo-api.kalshi.co/trade-api/v2` |"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "sent": [
+    {
+      "rowPrefix": "kalshi.ws_v2.command",
+      "authenticated": {
+        "value": true,
+        "by": [
+          {
+            "doc_key": "kalshi_ws_connection",
+            "from": "Authentication is required to establish the connection; include API key headers during the WebSocket handshake.",
+            "through": "the connection itself still requires authentication."
+          }
+        ]
+      },
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2",
+        "kalshi.predictions.sbe.v1"
+      ],
+      "grammar": "kalshi/trade-api/ws/v2",
+      "asyncapi": {
+        "documents": [
+          "kalshi_ws_connection"
+        ],
+        "tellBy": [
+          "cmd"
+        ]
+      },
+      "states": [
+        {
+          "code": "subscribed",
+          "terminal": false
+        },
+        {
+          "code": "unsubscribed",
+          "terminal": true
+        }
+      ],
+      "steps": {
+        "subscribe": {
+          "protocol": "subscription",
+          "from": null,
+          "to": "subscribed"
+        },
+        "update_subscription": {
+          "protocol": "subscription",
+          "from": "subscribed",
+          "to": "subscribed"
+        },
+        "unsubscribe": {
+          "protocol": "subscription",
+          "from": "subscribed",
+          "to": "unsubscribed"
+        },
+        "list_subscriptions": {
+          "protocol": "request",
+          "from": null,
+          "to": "answered"
+        }
+      }
+    },
+    {
+      "rowPrefix": "kalshi.ws_v2.yes_scale.command",
+      "authenticated": {
+        "value": true,
+        "by": [
+          {
+            "doc_key": "kalshi_ws_connection",
+            "from": "Authentication is required to establish the connection; include API key headers during the WebSocket handshake.",
+            "through": "the connection itself still requires authentication."
+          }
+        ]
+      },
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2;use_yes_price=true",
+        "kalshi.predictions.sbe.v1;use_yes_price=true"
+      ],
+      "grammar": "kalshi/trade-api/ws/v2",
+      "asyncapi": {
+        "documents": [
+          "kalshi_ws_connection"
+        ],
+        "tellBy": [
+          "cmd"
+        ]
+      },
+      "states": [
+        {
+          "code": "subscribed",
+          "terminal": false
+        },
+        {
+          "code": "unsubscribed",
+          "terminal": true
+        }
+      ],
+      "steps": {
+        "subscribe": {
+          "protocol": "subscription",
+          "from": null,
+          "to": "subscribed"
+        },
+        "update_subscription": {
+          "protocol": "subscription",
+          "from": "subscribed",
+          "to": "subscribed"
+        },
+        "unsubscribe": {
+          "protocol": "subscription",
+          "from": "subscribed",
+          "to": "unsubscribed"
+        },
+        "list_subscriptions": {
+          "protocol": "request",
+          "from": null,
+          "to": "answered"
+        }
+      }
+    }
+  ],
+  "schedules": [
+    {
+      "origin": "kalshi",
+      "protocols": [
+        "request",
+        "subscription"
+      ],
+      "why": "Kalshi's own rule makes its fees the ones it posts: Rule 3.13(b)-(d) charges trading, settlement and account-activity fees in amounts reflected from time to time on Kalshi's website. The fee schedule at this archived revision names Kalshi's fee events: trades, settlement (none), membership (none), card deposits, crypto processing, and perpetual futures. The premise, confirmed by the account holder (Owen, 9 December 2026): no charge beyond the posted schedule has been agreed or communicated for the account. Its evidence besides: Kalshi's own replies over 3 to 5 December 2026 tie to the balance Kalshi attests with nothing left over (codec's kalshi_s_account_ties_over_its_window). The fee clause of Kalshi's member agreement is owed as a passage. So at this revision a read and a subscription are charged nothing. 17 CFR Part 40 is no closing passage: 40.6(e)(2)(v) lets an exchange put a fee under $1.00 a contract into effect without certification or notice.",
+      "passages": [
+        {
+          "doc_key": "kalshi_fee_schedule_pdf"
+        },
+        {
+          "doc_key": "kalshi_rulebook_v1_32_pdf"
+        }
+      ]
+    }
+  ],
+  "protocols": [
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "why": "An order's lifecycle at Kalshi: it rests, or ends canceled or executed, Kalshi's three statuses. The desk asks a create, an amend or a cancel; Kalshi fills a resting order when a trade matches it, and ends one at its expiration time, each on its own.",
+      "states": [
+        {
+          "code": "resting",
+          "terminal": false
+        },
+        {
+          "code": "canceled",
+          "terminal": true
+        },
+        {
+          "code": "executed",
+          "terminal": true
+        }
+      ],
+      "by": [
+        {
+          "doc_key": "kalshi_rest_get_orders",
+          "from": "> Restricts the response to orders that have a certain status: resting, canceled, or executed.",
+          "through": "> Restricts the response to orders that have a certain status: resting, canceled, or executed."
+        }
+      ],
+      "steps": [
+        {
+          "step": "create",
+          "from": [],
+          "to": [
+            "resting",
+            "executed",
+            "canceled"
+          ],
+          "effect": "acts",
+          "why": "An accepted create may rest, fill whole, or end canceled: an immediate-or-cancel order's unfilled rest is canceled, as is the rest of an order that meets the member's own at the cross.",
+          "operations": [
+            {
+              "row": "kalshi_rest_create_order_v2.CreateOrderV2.request",
+              "request": {
+                "account": {
+                  "kind": "parts",
+                  "registry": "kalshi subaccount",
+                  "parts": [
+                    {
+                      "kind": "credential",
+                      "registry": "kalshi credential"
+                    },
+                    {
+                      "kind": "at",
+                      "key": "order_subaccount"
+                    }
+                  ]
+                },
+                "listing": {
+                  "kind": "at",
+                  "key": "market"
+                },
+                "interest": {
+                  "kind": "at",
+                  "key": "client_order"
+                },
+                "side": {
+                  "kind": "at",
+                  "side": "order_side"
+                },
+                "fields": [
+                  {
+                    "quantity": {
+                      "kind": "stated",
+                      "code": {
+                        "registry": "quantity",
+                        "code": "count"
+                      }
+                    },
+                    "value": {
+                      "kind": "input",
+                      "binding": "count"
+                    }
+                  },
+                  {
+                    "quantity": {
+                      "kind": "stated",
+                      "code": {
+                        "registry": "quantity",
+                        "code": "price"
+                      }
+                    },
+                    "value": {
+                      "kind": "input",
+                      "binding": "price"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "by": [
+            {
+              "doc_key": "kalshi_order_errors",
+              "from": "`201` from [Create Order]",
+              "through": "Fills ahead of your own order stand, then the rest of the incoming order is canceled"
+            },
+            {
+              "doc_key": "kalshi_rest_create_order_v2",
+              "from": "summary: Create Order (V2)",
+              "through": "operationId: CreateOrderV2"
+            }
+          ]
+        },
+        {
+          "step": "amend",
+          "from": [
+            "resting"
+          ],
+          "to": [
+            "resting",
+            "executed"
+          ],
+          "effect": "acts",
+          "by": [
+            {
+              "doc_key": "kalshi_rest_amend_order_v2",
+              "from": "summary: Amend Order (V2)",
+              "through": "operationId: AmendOrderV2"
+            }
+          ]
+        },
+        {
+          "step": "cancel",
+          "from": [
+            "resting"
+          ],
+          "to": [
+            "canceled"
+          ],
+          "effect": "acts",
+          "operations": [
+            {
+              "row": "kalshi_rest_cancel_order_v2.CancelOrderV2.request",
+              "request": {
+                "account": {
+                  "kind": "parts",
+                  "registry": "kalshi subaccount",
+                  "parts": [
+                    {
+                      "kind": "credential",
+                      "registry": "kalshi credential"
+                    },
+                    {
+                      "kind": "at",
+                      "key": "cancel_subaccount"
+                    }
+                  ]
+                },
+                "listing": {
+                  "kind": "at",
+                  "key": "cancel_market"
+                },
+                "interest": {
+                  "kind": "at",
+                  "key": "venue_order"
+                }
+              }
+            }
+          ],
+          "by": [
+            {
+              "doc_key": "kalshi_rest_cancel_order_v2",
+              "from": "summary: Cancel Order (V2)",
+              "through": "operationId: CancelOrderV2"
+            }
+          ]
+        },
+        {
+          "step": "fill",
+          "from": [
+            "resting"
+          ],
+          "to": [
+            "resting",
+            "executed"
+          ],
+          "effect": "moves",
+          "why": "A trade that matches a resting order fills it in part, and it rests on, or whole.",
+          "by": [
+            {
+              "doc_key": "kalshi_rest_get_fills",
+              "from": "summary: Get Fills",
+              "through": "you have is matched."
+            }
+          ]
+        },
+        {
+          "step": "venue cancel",
+          "from": [
+            "resting"
+          ],
+          "to": [
+            "canceled"
+          ],
+          "effect": "moves",
+          "why": "Kalshi cancels a resting order on its own for three causes its schema states: the order's expiration time comes; trading is paused while the order has cancel_order_on_pause set; or an incoming order of the same member under maker self-trade prevention meets it. A read-back states only canceled, so the three are one move, each cause cited.",
+          "by": [
+            {
+              "doc_key": "kalshi_rest_create_order_v2",
+              "from": "Optional Unix timestamp in seconds for when the order expires.",
+              "through": "Optional Unix timestamp in seconds for when the order expires."
+            },
+            {
+              "doc_key": "kalshi_rest_create_order_v2",
+              "from": "If this flag is set to true, the order will be canceled if the order",
+              "through": "is open and trading on the exchange is paused for any reason."
+            },
+            {
+              "doc_key": "kalshi_rest_create_order_v2",
+              "from": "`maker` cancels the resting maker order and continues",
+              "through": "matching."
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "representations": [
+    {
+      "origin": "kalshi",
+      "channel": "kalshi/trade-api/ws/v2",
+      "of": "kalshi/trade-api/ws/v2;use_yes_price=true",
+      "why": "use_yes_price changes only how the order book channels price their no-side levels, the complementary yes price in place of the no price; Kalshi encourages new integrations to set it, and states it will become the default and then the only behavior. The default-scale socket carries the same messages, its no-side levels on the other scale.",
+      "by": [
+        {
+          "doc_key": "kalshi_order_direction",
+          "from": "## Orderbook pricing convention",
+          "through": "flip."
+        }
+      ]
+    },
+    {
+      "origin": "kalshi",
+      "channel": "kalshi.predictions.sbe.v1",
+      "of": "kalshi.predictions.sbe.v1;use_yes_price=true",
+      "why": "The binary feed's order book prices a no-side level by its no price by default and by the complementary yes price under use_yes_price, as the JSON feed does.",
+      "by": [
+        {
+          "doc_key": "kalshi_order_direction",
+          "from": "## Orderbook pricing convention",
+          "through": "flip."
+        },
+        {
+          "doc_key": "kalshi_sbe_v1_schema_xml",
+          "from": "description=\"NO price by default;",
+          "through": "when use_yes_price is true.\" />"
+        }
+      ]
+    }
+  ],
+  "writers": [
+    {
+      "kind": "keeper",
+      "registry": "kalshi credential",
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "why": "Kalshi's portfolio API states the member's own settlements and deposits, and Kalshi's rulebook makes Kalshi the exchange and clearing organization that holds the member's account: so what Kalshi's channels state of the member a key acts for, across its subaccounts, is the keeper's own record of it.",
+      "by": [
+        {
+          "doc_key": "kalshi_rest_get_settlements",
+          "from": "summary: Get Settlements",
+          "through": "operationId: GetSettlements"
+        },
+        {
+          "doc_key": "kalshi_rest_get_deposits",
+          "from": "summary: Get Deposits",
+          "through": "operationId: GetDeposits"
+        },
+        {
+          "doc_key": "kalshi_rulebook_v1_32_pdf"
+        }
+      ]
+    },
+    {
+      "kind": "keeper",
+      "registry": "kalshi subaccount",
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "why": "Kalshi's portfolio API states a member's balance for the requested subaccount and each fill with the subaccount it was booked to, and Kalshi's rulebook makes Kalshi the exchange and clearing organization that holds the account: so what Kalshi's channels state of one subaccount of the member a key acts for is the keeper's own record of it.",
+      "by": [
+        {
+          "doc_key": "kalshi_rest_get_balance",
+          "from": "summary: Get Balance",
+          "through": "operationId: GetBalance"
+        },
+        {
+          "doc_key": "kalshi_rest_get_fills",
+          "from": "summary: Get Fills",
+          "through": "operationId: GetFills"
+        },
+        {
+          "doc_key": "kalshi_rulebook_v1_32_pdf"
+        }
+      ]
+    },
+    {
+      "kind": "venue",
+      "registry": "kalshi market",
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "why": "Kalshi's rulebook makes Kalshi the exchange its markets are listed and traded on, and its orderbook channel states each market's book as the exchange keeps it: so what Kalshi's channels state of a market's book, its trades and its terms is the venue's own record of it.",
+      "by": [
+        {
+          "doc_key": "kalshi_ws_orderbook",
+          "from": "> Real-time orderbook price level changes.",
+          "through": "Provides incremental updates to maintain a live orderbook."
+        },
+        {
+          "doc_key": "kalshi_rulebook_v1_32_pdf"
+        }
+      ]
+    }
+  ],
+  "asked": {
+    "kalshi.ws_v2.command.subscribe": [
+      {
+        "place": "params.channels",
+        "elements": "apart",
+        "why": "Kalshi holds one subscription per channel on a connection, each identified by its own sid: subscribing to each channel alone opens no more subscriptions than naming them all in one command.",
+        "by": [
+          {
+            "doc_key": "kalshi_ws_connection",
+            "from": "**One subscription per channel:** a connection holds at most one subscription to each channel.",
+            "through": "It is applied to the existing `sid`:"
+          }
+        ]
+      }
+    ],
+    "kalshi.ws_v2.yes_scale.command.subscribe": [
+      {
+        "place": "params.channels",
+        "elements": "apart",
+        "why": "Kalshi holds one subscription per channel on a connection, each identified by its own sid: subscribing to each channel alone opens no more subscriptions than naming them all in one command.",
+        "by": [
+          {
+            "doc_key": "kalshi_ws_connection",
+            "from": "**One subscription per channel:** a connection holds at most one subscription to each channel.",
+            "through": "It is applied to the existing `sid`:"
+          }
+        ]
+      }
+    ]
+  },
+  "channelServers": {
+    "kalshi|kalshi/trade-api/ws/v2": [
+      {
+        "url": "wss://external-api-ws.kalshi.com/trade-api/ws/v2",
+        "by": [
+          {
+            "doc_key": "kalshi_api_environments",
+            "from": "## WebSocket API",
+            "through": "| Production | `wss://external-api-ws.kalshi.com/trade-api/ws/v2` | `wss://api.elections.kalshi.com/trade-api/ws/v2` |"
+          }
+        ]
+      },
+      {
+        "url": "wss://api.elections.kalshi.com/trade-api/ws/v2",
+        "by": [
+          {
+            "doc_key": "kalshi_api_environments",
+            "from": "## WebSocket API",
+            "through": "| Production | `wss://external-api-ws.kalshi.com/trade-api/ws/v2` | `wss://api.elections.kalshi.com/trade-api/ws/v2` |"
+          }
+        ]
+      }
+    ],
+    "kalshi|kalshi/trade-api/ws/v2;use_yes_price=true": [
+      {
+        "url": "wss://external-api-ws.kalshi.com/trade-api/ws/v2",
+        "by": [
+          {
+            "doc_key": "kalshi_api_environments",
+            "from": "## WebSocket API",
+            "through": "| Production | `wss://external-api-ws.kalshi.com/trade-api/ws/v2` | `wss://api.elections.kalshi.com/trade-api/ws/v2` |"
+          }
+        ]
+      },
+      {
+        "url": "wss://api.elections.kalshi.com/trade-api/ws/v2",
+        "by": [
+          {
+            "doc_key": "kalshi_api_environments",
+            "from": "## WebSocket API",
+            "through": "| Production | `wss://external-api-ws.kalshi.com/trade-api/ws/v2` | `wss://api.elections.kalshi.com/trade-api/ws/v2` |"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -652,18 +652,27 @@ fn each_kalshi_socket_subscribes_in_its_own_scale() {
 }
 
 /// The date-time strings a grammar's projection slices are stated once, in `codec`, and the row
-/// compiler's copy of them for each API (`rows/schema_sources.json`, `apis`), from which every
-/// generated reply row's sliced places are computed, is that statement: equal path for path and
-/// grammar for grammar, in order.
+/// compiler's copy of them for each API (`apis` in `rows/sources/<origin>.json`), from which
+/// every generated reply row's sliced places are computed, is that statement: equal path for path
+/// and grammar for grammar, in order.
 #[test]
 fn the_compiler_slices_what_the_codec_slices() {
-    let sources: serde_json::Value = serde_json::from_slice(
-        &fs::read(root().join("rows/schema_sources.json")).expect("the sources"),
-    )
-    .expect("the sources are JSON");
-    let apis = sources["apis"].as_array().expect("apis");
+    let mut files: Vec<std::path::PathBuf> = fs::read_dir(root().join("rows/sources"))
+        .expect("the sources")
+        .map(|entry| entry.expect("a sources file").path())
+        .collect();
+    files.sort();
+    let mut apis: Vec<serde_json::Value> = Vec::new();
+    for file in &files {
+        let sources: serde_json::Value =
+            serde_json::from_slice(&fs::read(file).expect("a sources file"))
+                .expect("the sources are JSON");
+        if let Some(stated) = sources["apis"].as_array() {
+            apis.extend(stated.iter().cloned());
+        }
+    }
     assert!(!apis.is_empty());
-    for api in apis {
+    for api in &apis {
         let grammar = api["grammar"].as_str().expect("a grammar");
         let Some(table) = codec::http_body_date_time_paths(grammar) else {
             panic!("{grammar} is no grammar an HTTP body is read in");
