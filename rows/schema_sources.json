@@ -5048,7 +5048,7 @@
         "request",
         "subscription"
       ],
-      "why": "The fee schedule names two fee events, trades and deposits. Rule 3.8 imposes fees through the posted schedule and charges transactions at posted rates; the Participant Agreement's section IV charges fees as specified on PMUS's websites; the five documents of the legal set are all the terms there are; and under 17 CFR 40.1 and 40.6(a) a fee is a rule that takes effect only once certified. So at this revision a read and a subscription are charged nothing.",
+      "why": "PMUS's own terms make its fees the ones it posts or communicates: Rule 3.8(a)-(b) charges transactions at the rates posted on its website, and the Participant Agreement's section IV charges fees as specified on PMUS's websites or otherwise communicated to the participant. The fee schedule at this archived revision names two fee events, trades and deposits, and the legal agreements page says no terms apply beyond its five documents. The premise, which only the account holder can confirm: no charge beyond the posted schedule has been agreed or communicated for the account. Its evidence: the account's whole history through 5 December 2026 ties to its balance at $0.000000 with no charge outside the schedule (codec's pmus_s_account_ties_to_its_own_balance). So at this revision a read and a subscription are charged nothing. 17 CFR Part 40 is no closing passage: 40.6(e)(2)(v) lets an exchange put a fee under $1.00 a contract into effect without certification or notice.",
       "passages": [
         {
           "doc_key": "pmus_fees"
@@ -5063,16 +5063,6 @@
           "doc_key": "pmus_legal_agreements",
           "from": "## Required documents",
           "through": "(https://polymarketexchange.com/files/legal/latest/privacy-policy) |"
-        },
-        {
-          "doc_key": "cfr_17_40_1",
-          "from": "<p class=\"indent-1\" data-title=\"40.1 “Rule”\"",
-          "through": "in whatever form adopted.</p>"
-        },
-        {
-          "doc_key": "cfr_17_40_6",
-          "from": "<p class=\"indent-1\" data-title=\"40.6(a)\">",
-          "through": "with the following conditions:</p>"
         }
       ]
     },
@@ -5082,23 +5072,13 @@
         "request",
         "subscription"
       ],
-      "why": "The fee schedule names Kalshi's fee events: trades, settlement (none), membership (none), card deposits, crypto processing, and perpetual futures. Rule 3.13 charges trading, settlement and account-activity fees as reflected on Kalshi's website, and imposes no new fee before notice and its filing with the Commission; under 17 CFR 40.1 and 40.6(a) a fee is a rule that takes effect only once certified. So at this revision a read and a subscription are charged nothing.",
+      "why": "Kalshi's own rule makes its fees the ones it posts: Rule 3.13(b)-(d) charges trading, settlement and account-activity fees in amounts reflected from time to time on Kalshi's website. The fee schedule at this archived revision names Kalshi's fee events: trades, settlement (none), membership (none), card deposits, crypto processing, and perpetual futures. The premise, which only the account holder can confirm: no charge beyond the posted schedule has been agreed or communicated for the account. Its evidence: the account's lifetime history, reconstructed on 7 December 2026, ties to its balance with no difference (tests/fixtures/exchange_truth); the tie from Kalshi's own replies is next. The fee clause of Kalshi's member agreement is owed as a passage. So at this revision a read and a subscription are charged nothing. 17 CFR Part 40 is no closing passage: 40.6(e)(2)(v) lets an exchange put a fee under $1.00 a contract into effect without certification or notice.",
       "passages": [
         {
           "doc_key": "kalshi_fee_schedule_pdf"
         },
         {
           "doc_key": "kalshi_rulebook_v1_32_pdf"
-        },
-        {
-          "doc_key": "cfr_17_40_1",
-          "from": "<p class=\"indent-1\" data-title=\"40.1 “Rule”\"",
-          "through": "in whatever form adopted.</p>"
-        },
-        {
-          "doc_key": "cfr_17_40_6",
-          "from": "<p class=\"indent-1\" data-title=\"40.6(a)\">",
-          "through": "with the following conditions:</p>"
         }
       ]
     },

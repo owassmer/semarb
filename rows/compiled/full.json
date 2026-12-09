@@ -263815,28 +263815,6 @@
               "start": 1217,
               "stop": 2285
             }
-          },
-          {
-            "source": {
-              "registry": "source",
-              "code": "cfr_17_40_1"
-            },
-            "version": "7afd117d582a9705d3e24b6110cafa51b92d9a27e857342116b119c30445ba64",
-            "span": {
-              "start": 5352,
-              "stop": 5998
-            }
-          },
-          {
-            "source": {
-              "registry": "source",
-              "code": "cfr_17_40_6"
-            },
-            "version": "c06c4b34c999499b4ace007791802e0d5e9eb971db46ff4d579fca09c3c874c3",
-            "span": {
-              "start": 198,
-              "stop": 958
-            }
           }
         ]
       },
@@ -263872,28 +263850,6 @@
             "span": {
               "start": 0,
               "stop": 1890515
-            }
-          },
-          {
-            "source": {
-              "registry": "source",
-              "code": "cfr_17_40_1"
-            },
-            "version": "7afd117d582a9705d3e24b6110cafa51b92d9a27e857342116b119c30445ba64",
-            "span": {
-              "start": 5352,
-              "stop": 5998
-            }
-          },
-          {
-            "source": {
-              "registry": "source",
-              "code": "cfr_17_40_6"
-            },
-            "version": "c06c4b34c999499b4ace007791802e0d5e9eb971db46ff4d579fca09c3c874c3",
-            "span": {
-              "start": 198,
-              "stop": 958
             }
           }
         ]
