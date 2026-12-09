@@ -80,6 +80,7 @@ ORIGIN_LISTS = (
     "orders",
     "precedences",
     "payouts",
+    "termValues",
 )
 ORIGIN_MAPS = ("asked", "channelServers", "takes")
 SHARED_SECTIONS = ("schemaVersion", "dialects", "queryListsAsked")
@@ -3005,13 +3006,19 @@ def requests_and_terms(
 
     # What an interest carries from one fill to the next: a protocol's fold over its interests'
     # fills, the amounts it carries by name, each fill's charge and each amount's next value, over
-    # the fill's trade charge (input 0), its revenue (input 1), the account's balance grid (input 2)
-    # and the amounts carried into it (inputs 3, 4, ...), cited.
+    # the fill's trade charge (input 0), its revenue (input 1), the account's balance grid (input 2),
+    # the interest's amounts carried into it (inputs 3, 4, ...) and then those its price carries
+    # (`perPrice`, each price the interest fills at carrying its own, with `nextPerPrice`), cited.
     folds: list[dict[str, Any]] = []
+    # A fold states its cap, or null where its venue states none: an expression over the interest's
+    # cumulative trade charge (input 0) the terms hold its charges to, its charge then the uncapped
+    # rule.
+    fold_members = {
+        "origin", "kind", "asset", "state", "perPrice", "cap", "charge", "next", "nextPerPrice",
+        "why", "by",
+    }
     for fold in sources_cfg.get("folds", []):
-        unread = sorted(
-            set(fold) - {"origin", "kind", "asset", "state", "charge", "next", "why", "by"}
-        )
+        unread = sorted(set(fold) - fold_members)
         if unread:
             raise ValueError(f"a fold stated with members no reader reads: {unread}")
         name = f"{fold['origin']} {fold['kind']}"
@@ -3019,6 +3026,14 @@ def requests_and_terms(
             raise ValueError(f"a fold of the fills of {name!r}, which is no protocol")
         if len(fold["next"]) != len(fold["state"]):
             raise ValueError(f"{name}: a fold's next values are not one for each amount it carries")
+        if "perPrice" not in fold or "nextPerPrice" not in fold:
+            raise ValueError(f"{name}: a fold states no perPrice and nextPerPrice")
+        if "cap" not in fold:
+            raise ValueError(f"{name}: a fold states no cap, or null where its venue states none")
+        if len(fold["nextPerPrice"]) != len(fold["perPrice"]):
+            raise ValueError(
+                f"{name}: a fold's next values at a price are not one for each amount a price carries"
+            )
         if not fold.get("by"):
             raise ValueError(f"{name}: a fold cites no passage")
         folds.append(
@@ -3026,8 +3041,11 @@ def requests_and_terms(
                 "protocol": code_of("protocol", name),
                 "asset": code_of("asset", fold["asset"]),
                 "state": [code_of("term", amount) for amount in fold["state"]],
+                "perPrice": [code_of("term", amount) for amount in fold["perPrice"]],
+                "cap": copy.deepcopy(fold["cap"]),
                 "charge": copy.deepcopy(fold["charge"]),
                 "next": copy.deepcopy(fold["next"]),
+                "nextPerPrice": copy.deepcopy(fold["nextPerPrice"]),
                 "passages": [resolve_citation_spec(manifest, spec) for spec in fold["by"]],
             }
         )
@@ -3219,6 +3237,28 @@ def requests_and_terms(
             }
         )
 
+    # The values a term a charge's conditions name can hold, as the venue states them: the term, in
+    # the registry of terms; each value, a code of the registry stated; cited. Where every term a
+    # protocol's charges in one role are conditioned on has its values stated, the charges must hold
+    # each assignment of them exactly once, which exact::terms checks.
+    term_values: list[dict[str, Any]] = []
+    for stated in sources_cfg.get("termValues", []):
+        unread = sorted(set(stated) - {"origin", "term", "registry", "values", "why", "by"})
+        if unread:
+            raise ValueError(f"a term's values stated with members no reader reads: {unread}")
+        what = f"{stated['origin']}: the values of {stated['term']!r}"
+        if not stated.get("by"):
+            raise ValueError(f"{what} cite no passage")
+        if not stated.get("values"):
+            raise ValueError(f"{what} state no value")
+        term_values.append(
+            {
+                "term": code_of("term", stated["term"]),
+                "values": [code_of(stated["registry"], value) for value in stated["values"]],
+                "passages": [resolve_citation_spec(manifest, spec) for spec in stated["by"]],
+            }
+        )
+
     terms = {
         "protocols": [
             {
@@ -3238,6 +3278,7 @@ def requests_and_terms(
         "orders": orders,
         "precedences": precedences,
         "payouts": payouts,
+        "termValues": term_values,
         "schedules": schedules,
     }
     return requests, terms, notes

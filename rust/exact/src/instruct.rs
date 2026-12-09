@@ -1581,10 +1581,10 @@ mod tests {
     use crate::schema::{ByteSpan, Digest, Param, ParamValue};
     use crate::terms::{
         first_balance_precision_fault, first_draw_fault, first_fault, first_fold_fault,
-        first_least_fill_fault, first_precedence_fault, in_force, BalancePrecisionWritten,
-        DrawWritten, Fault, FillPayWritten, FoldWritten, LeastFill, LeastFillWritten, PayWritten,
-        PrecedenceWritten, ProtocolWritten, Rule, ScheduleWritten, StateWritten, StepEffect,
-        StepWritten, TermIs, Terms,
+        first_least_fill_fault, first_precedence_fault, first_term_values_fault, in_force,
+        BalancePrecisionWritten, DrawWritten, Fault, FillPayWritten, FoldWritten, LeastFill,
+        LeastFillWritten, PayWritten, PrecedenceWritten, ProtocolWritten, Rule, ScheduleWritten,
+        StateWritten, StepEffect, StepWritten, TermIs, TermValuesWritten, Terms,
     };
     use crate::text::Text;
     use crate::tree::{Member, Node};
@@ -2062,6 +2062,114 @@ mod tests {
         }
     }
 
+    /// A maker's charge in force where these terms name these codes, of this coefficient times the
+    /// contracts and the price.
+    fn maker_where(when: &[(&str, &str, &str)], coefficient: Q) -> FillPayWritten {
+        FillPayWritten {
+            protocol: code("protocol", "a venue order"),
+            role: code("role", "maker"),
+            asset: code("iso4217", "USD"),
+            when: when
+                .iter()
+                .map(|(term, registry, is)| TermIs {
+                    term: code("term", term),
+                    is: code(registry, is),
+                })
+                .collect(),
+            reads: Vec::new(),
+            amount: ScalarExpr::Mul {
+                a: Box::new(ScalarExpr::Const { value: coefficient }),
+                b: Box::new(ScalarExpr::Mul {
+                    a: Box::new(ScalarExpr::Input { name: 0 }),
+                    b: Box::new(ScalarExpr::Input { name: 1 }),
+                }),
+            },
+            passages: vec![passage()],
+        }
+    }
+
+    /// The values a term can hold, as stated.
+    fn values_of(term: &str, registry: &str, values: &[&str]) -> TermValuesWritten {
+        TermValuesWritten {
+            term: code("term", term),
+            values: values.iter().map(|value| code(registry, value)).collect(),
+            passages: vec![passage()],
+        }
+    }
+
+    /// Where every term a role's charges are conditioned on has its values stated, the charges
+    /// partition every assignment of them, as PMUS's maker charges do: a straight's by its maker
+    /// rebate tier (Tier 1 nothing, Tiers 2 to 4 a rebate), a combo's one charge at every tier. A
+    /// tier left out is an assignment no charge holds, a condition naming a tier the table lacks
+    /// names no stated value, and a term's values stated twice are said twice; a term whose values
+    /// are not stated (Kalshi's fee formula) leaves its charges unchecked.
+    #[test]
+    fn charges_partition_the_values_their_terms_state() {
+        let kind = "a venue's product kind";
+        let tier = "a venue's maker tier";
+        let maker_charges = |tiers: &[&str]| -> Vec<FillPayWritten> {
+            let mut charges: Vec<FillPayWritten> = tiers
+                .iter()
+                .map(|t| {
+                    maker_where(
+                        &[("product kind", kind, "straight"), ("maker tier", tier, t)],
+                        Q::zero(),
+                    )
+                })
+                .collect();
+            charges.push(maker_where(
+                &[("product kind", kind, "combo")],
+                ratio(Sign::Pos, 3, 100),
+            ));
+            charges
+        };
+        let stated = vec![
+            values_of("product kind", kind, &["straight", "combo"]),
+            values_of("maker tier", tier, &["1", "2", "3", "4"]),
+        ];
+        assert!(first_term_values_fault(&maker_charges(&["1", "2", "3", "4"]), &stated).is_none());
+        assert!(
+            first_term_values_fault(&maker_charges(&["1", "2", "4"]), &stated)
+                == Some(Fault::FillPay {
+                    at: 0,
+                    rule: Rule::Uncovered
+                })
+        );
+        assert!(
+            first_term_values_fault(&maker_charges(&["1", "2", "3", "4", "5"]), &stated)
+                == Some(Fault::FillPay {
+                    at: 4,
+                    rule: Rule::NotAStatedValue
+                })
+        );
+        let twice = vec![
+            values_of("product kind", kind, &["straight", "combo"]),
+            values_of("maker tier", tier, &["1", "2", "3", "4"]),
+            values_of("maker tier", tier, &["1"]),
+        ];
+        assert!(
+            first_term_values_fault(&maker_charges(&["1", "2", "3", "4"]), &twice)
+                == Some(Fault::TermValues {
+                    at: 2,
+                    rule: Rule::SaidTwice
+                })
+        );
+        let by_series = vec![fee_by_series("maker", "quadratic", Q::zero())];
+        assert!(first_term_values_fault(&by_series, &stated).is_none());
+        let terms = in_force(
+            protocols(),
+            Vec::new(),
+            Vec::new(),
+            maker_charges(&["1", "2", "3", "4"]),
+        )
+        .and_then(|terms| terms.with_term_values(stated))
+        .expect("the charges partition the stated values");
+        assert!(matches!(
+            terms.term_values(&code("term", "maker tier")),
+            Opt::Some { value } if value.len() == 4
+        ));
+    }
+
     /// A listing's terms naming its fee formula and its fee multiplier.
     fn series_terms(formula: &str, multiplier: Q) -> Vec<Param> {
         vec![
@@ -2226,8 +2334,11 @@ mod tests {
             protocol: code("protocol", "a venue order"),
             asset: code("iso4217", "USD"),
             state: vec![code("term", "rounding carried")],
+            per_price: Vec::new(),
+            cap: Opt::None,
             charge: less(fee, rebate.clone()),
             next: vec![less(carried, rebate)],
+            next_per_price: Vec::new(),
             passages: vec![passage()],
         }
     }
@@ -2235,7 +2346,7 @@ mod tests {
     /// One fill through the order protocol's fold: its charge and what it carries on.
     fn folded(terms: &Terms, pay: Q, revenue: Q, grid: &Q, state: &[Q]) -> (Q, Vec<Q>) {
         let order = Protocol::of(Scoped::of(b"protocol", b"a venue order"));
-        match terms.fold_fill(&order, &pay, &revenue, grid, state) {
+        match terms.fold_fill(&order, &pay, &revenue, grid, state, &[]) {
             Opt::Some { value } => (value.charge, value.state),
             Opt::None => panic!("the amounts carried in are the fold's"),
         }
@@ -2327,10 +2438,75 @@ mod tests {
                 &micros(Sign::Pos, 1),
                 &micros(Sign::Neg, 1),
                 &grid,
+                &[],
                 &[]
             ),
             Opt::None
         ));
+    }
+
+    /// A capped fold: each fill its own charge rounded to the cent, half to even, held by the terms
+    /// to what is left under the banker's rounding of the interest's cumulative trade charge. PMUS's
+    /// E3JGRF8G35PB of 3 December 2026: 42 contracts at 0.49 (0.7294581 exact) are charged 0.73,
+    /// then 13 at 0.48 (0.2255136 exact, 0.23 rounded alone) only the 0.22 left under 0.95.
+    #[test]
+    fn a_fold_s_cap_holds_an_interest_s_charges_together() {
+        let order = Protocol::of(Scoped::of(b"protocol", b"a venue order"));
+        let cent = PosQ::unit_fraction(PosMag::from_u64(100).expect("a hundred is more than zero"));
+        let rounded = |a: ScalarExpr<usize>| ScalarExpr::Round {
+            mode: Rounding::HalfEven,
+            quantum: cent.clone(),
+            a: Box::new(a),
+        };
+        let capped = FoldWritten {
+            protocol: code("protocol", "a venue order"),
+            asset: code("iso4217", "USD"),
+            state: Vec::new(),
+            per_price: Vec::new(),
+            cap: Opt::Some {
+                value: rounded(ScalarExpr::Input { name: 0 }),
+            },
+            charge: rounded(ScalarExpr::Input { name: 0 }),
+            next: Vec::new(),
+            next_per_price: Vec::new(),
+            passages: vec![passage()],
+        };
+        let terms = in_force(protocols(), Vec::new(), Vec::new(), Vec::new())
+            .and_then(|terms| terms.with_folds(vec![capped]))
+            .expect("the terms are a set");
+        let start = terms.fold_start(&order);
+        assert!(start == vec![Q::zero(), Q::zero()]);
+        let grid = ratio(Sign::Pos, 1, 100);
+        let fill = |pay: Q, state: &[Q]| match terms.fold_fill(
+            &order,
+            &pay,
+            &micros(Sign::Neg, 1),
+            &grid,
+            state,
+            &[],
+        ) {
+            Opt::Some { value } => (value.charge, value.state),
+            Opt::None => panic!("the amounts carried in are the fold's"),
+        };
+        let (first, after_first) = fill(ratio(Sign::Pos, 7_294_581, 10_000_000), &start);
+        assert!(first == ratio(Sign::Pos, 73, 100));
+        let (second, _) = fill(ratio(Sign::Pos, 2_255_136, 10_000_000), &after_first);
+        assert!(second == ratio(Sign::Pos, 22, 100));
+        assert!(matches!(
+            terms.fold_cap(&order, &ratio(Sign::Pos, 9_549_717, 10_000_000)),
+            Opt::Some { value } if value == ratio(Sign::Pos, 95, 100)
+        ));
+        let mut wide = kalshi_fold();
+        wide.cap = Opt::Some {
+            value: ScalarExpr::Input { name: 1 },
+        };
+        assert!(
+            first_fold_fault(&protocols(), &[wide])
+                == Some(Fault::Fold {
+                    at: 0,
+                    rule: Rule::PastItsInputs
+                })
+        );
     }
 
     /// Folds are a set: of a protocol the terms state, one per protocol, a next value for each
@@ -2359,6 +2535,15 @@ mod tests {
         unpaired.next = Vec::new();
         assert!(
             fault(vec![unpaired])
+                == Some(Fault::Fold {
+                    at: 0,
+                    rule: Rule::NotOnePerAmount
+                })
+        );
+        let mut unpaired_at_price = kalshi_fold();
+        unpaired_at_price.per_price = vec![code("term", "exact fee at the price")];
+        assert!(
+            fault(vec![unpaired_at_price])
                 == Some(Fault::Fold {
                     at: 0,
                     rule: Rule::NotOnePerAmount

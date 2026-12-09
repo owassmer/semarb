@@ -235,19 +235,30 @@ pub struct Ordered {
 }
 
 /// What an interest of a protocol carries from one of its fills to the next, as written: the
-/// amounts it carries, by name, each zero before the interest's first fill; and for each fill, in
-/// the order the origin takes them, the charge it makes and each amount's next value. Each is an
-/// expression over the fill's trade charge (input 0, what the charge on fills in force for it
-/// gives), its revenue (input 1, what the fill moves the account's balance by before any charge,
-/// negative for a buyer), the grid the account's balance is held to (input 2), and the amounts
-/// carried into it (inputs 3, 4, …, in order); and the passages that state it. A venue that rounds
-/// an order's charges together charges a fill by what came before it in its order.
+/// amounts the interest carries, by name, each zero before its first fill; the amounts each price
+/// it fills at carries, by name, each zero before its first fill at that price; and for each fill,
+/// in the order the origin takes them, the charge it makes and each amount's next value, the
+/// interest's and its price's. Each is an expression over the fill's trade charge (input 0, what
+/// the charge on fills in force for it gives), its revenue (input 1, what the fill moves the
+/// account's balance by before any charge, negative for a buyer), the grid the account's balance is
+/// held to (input 2), the interest's amounts carried into it (inputs 3, 4, …, in order), and then
+/// its price's; the cap the venue holds an interest's charges to, where it states one, an
+/// expression over the interest's cumulative trade charge (input 0); and the passages that state
+/// it. A venue that rounds an order's charges together charges a fill by what came before it in its
+/// order, and one that keeps an order's quantity filled at each price by what came before it at its
+/// price. Where a cap is stated, the fold's charge is the uncapped rule: each fill is charged the
+/// lesser of it and what is left under the cap of the interest's cumulative trade charge with the
+/// fill's, less what the interest has been charged, which two amounts the terms carry themselves
+/// before the fold's own.
 pub struct FoldWritten {
     pub protocol: Code,
     pub asset: Code,
     pub state: Vec<Code>,
+    pub per_price: Vec<Code>,
+    pub cap: Opt<ScalarExpr<usize>>,
     pub charge: ScalarExpr<usize>,
     pub next: Vec<ScalarExpr<usize>>,
+    pub next_per_price: Vec<ScalarExpr<usize>>,
     pub passages: Vec<Citation>,
 }
 
@@ -256,6 +267,7 @@ pub struct FoldWritten {
 pub struct Folded {
     pub charge: Q,
     pub state: Vec<Q>,
+    pub per_price: Vec<Q>,
 }
 
 /// A schedule as it is written: the protocols whose steps' pay terms it makes the whole of what
@@ -337,6 +349,19 @@ pub struct FixedUnder {
     pub locator: Text,
 }
 
+/// The values a term a charge's conditions name can hold, as the venue states them: the term,
+/// each code it can name, and the passages that state them. Where every term the conditions of a
+/// protocol's charges in one role name has its values stated, those charges partition every
+/// assignment of the values: each assignment is held by exactly one charge. So where a fill's
+/// parameters leave such a term unsaid, the charge is one of those the assignments consistent with
+/// what is said hold, and the most of them bounds it: PMUS's maker rebate tier, stated only through
+/// an API our key does not reach, bounds a straight's maker fill at Tier 1's nothing.
+pub struct TermValuesWritten {
+    pub term: Code,
+    pub values: Vec<Code>,
+    pub passages: Vec<Citation>,
+}
+
 /// The terms in force: protocols, schedules and pay terms of which none is said twice, each
 /// schedule of protocols there are, and each pay term of a step there is.
 pub struct Terms {
@@ -351,6 +376,7 @@ pub struct Terms {
     orders: Vec<OrderWritten>,
     precedences: Vec<PrecedenceWritten>,
     payouts: Vec<PayoutWritten>,
+    term_values: Vec<TermValuesWritten>,
 }
 
 /// A rule of what makes written terms a set.
@@ -383,6 +409,11 @@ pub enum Rule {
     /// A precedence puts an agreement over its own kind, or over one another precedence of the
     /// same term puts over it.
     BothWays,
+    /// An assignment of the values the terms state for a protocol's charges in one role is held by
+    /// none of them, or a term's values are stated as none.
+    Uncovered,
+    /// A charge's condition names a code its term's stated values do not hold.
+    NotAStatedValue,
 }
 
 /// Where written terms first break a rule: the term, by its place among them, and the rule.
@@ -420,6 +451,8 @@ pub enum Fault {
     Fold { at: usize, rule: Rule },
     /// The least fill at this place.
     LeastFill { at: usize, rule: Rule },
+    /// The statement of a term's values at this place.
+    TermValues { at: usize, rule: Rule },
     /// The balance precision at this place.
     BalancePrecision { at: usize, rule: Rule },
     /// An order a step opens, the statement at this place.
@@ -1473,7 +1506,8 @@ fn all_within(exprs: &[ScalarExpr<usize>], width: usize) -> bool {
 }
 
 /// The rule a fold breaks, from what holds of it: whether its protocol is stated, whether a fold
-/// of the protocol came before it, whether its next values are one for each amount it carries,
+/// of the protocol came before it, whether its next values are one for each amount it carries
+/// (the interest's and each price's),
 /// whether its expressions read within their inputs, and whether it cites a passage.
 fn fold_rule(
     stated: bool,
@@ -1505,11 +1539,21 @@ fn fold_fault(protocols: &[ProtocolWritten], folds: &[FoldWritten], at: usize) -
     let term = &folds[at];
     let stated = protocol_before(protocols, protocols.len(), &term.protocol);
     let twice = fold_before(folds, at, &term.protocol);
-    let per_amount = term.next.len() == term.state.len();
-    let width = 3 + term.state.len();
+    let per_interest_amount = term.next.len() == term.state.len();
+    let per_price_amount = term.next_per_price.len() == term.per_price.len();
+    let per_amount = both(per_interest_amount, per_price_amount);
+    let width = 3 + term.state.len() + term.per_price.len();
     let charge_within = reads_within(&term.charge, width);
     let next_within = all_within(&term.next, width);
-    let within = both(charge_within, next_within);
+    let next_per_price_within = all_within(&term.next_per_price, width);
+    let cap_within = match &term.cap {
+        Opt::Some { value } => reads_within(value, 1),
+        Opt::None => true,
+    };
+    let within = both(
+        both(charge_within, cap_within),
+        both(next_within, next_per_price_within),
+    );
     let cited = !term.passages.is_empty();
     match fold_rule(stated, twice, per_amount, within, cited) {
         Some(rule) => Some(Fault::Fold { at, rule }),
@@ -2193,9 +2237,9 @@ fn zeros(count: usize) -> Vec<Q> {
     out
 }
 
-/// The values a fold reads for one fill: its trade charge, its revenue, the account's grid, and
-/// the amounts carried into it.
-fn fold_values(pay: &Q, revenue: &Q, grid: &Q, state: &[Q]) -> Vec<Q> {
+/// The values a fold reads for one fill: its trade charge, its revenue, the account's grid, the
+/// interest's amounts carried into it, and its price's.
+fn fold_values(pay: &Q, revenue: &Q, grid: &Q, state: &[Q], at_price: &[Q]) -> Vec<Q> {
     let mut values = and_value(
         and_value(and_value(Vec::new(), pay.clone()), revenue.clone()),
         grid.clone(),
@@ -2204,6 +2248,11 @@ fn fold_values(pay: &Q, revenue: &Q, grid: &Q, state: &[Q]) -> Vec<Q> {
     while i < state.len() {
         values = and_value(values, state[i].clone());
         i += 1;
+    }
+    let mut j: usize = 0;
+    while j < at_price.len() {
+        values = and_value(values, at_price[j].clone());
+        j += 1;
     }
     values
 }
@@ -2219,32 +2268,126 @@ fn next_values(next: &[ScalarExpr<usize>], read: &Read) -> Vec<Q> {
     out
 }
 
-/// A fill through a fold, where the amounts carried into it are the fold's.
-fn fold_through(fold: &FoldWritten, pay: &Q, revenue: &Q, grid: &Q, state: &[Q]) -> Opt<Folded> {
-    let its_amounts = state.len() == fold.state.len();
+/// How many amounts the terms carry for an interest beside its fold's own: its cumulative trade
+/// charge and what it has been charged, where the fold states a cap, and none where it does not.
+fn capped_amounts(fold: &FoldWritten) -> usize {
+    match &fold.cap {
+        Opt::Some { .. } => 2,
+        Opt::None => 0,
+    }
+}
+
+/// These amounts from the one at `from` on.
+fn amounts_from(state: &[Q], from: usize) -> Vec<Q> {
+    let mut out: Vec<Q> = Vec::new();
+    let mut i: usize = from;
+    while i < state.len() {
+        out = and_value(out, state[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// A cap at a cumulative trade charge.
+fn cap_value(cap: &ScalarExpr<usize>, cumulative: &Q) -> Q {
+    cap.eval(&Read {
+        values: and_value(Vec::new(), cumulative.clone()),
+    })
+}
+
+/// A fill's charge and the amounts it carries on, its fold's cap applied where the fold states
+/// one: the lesser of the fold's own charge and what is left under the cap of the interest's
+/// cumulative trade charge with this fill's, less what the interest has been charged; and the two
+/// amounts carried on before the fold's own.
+fn capped_fold(
+    fold: &FoldWritten,
+    uncapped: Q,
+    pay: &Q,
+    state: &[Q],
+    next_own: Vec<Q>,
+    per_price: Vec<Q>,
+) -> Folded {
+    match &fold.cap {
+        Opt::Some { value } => {
+            let cumulative = state[0].add(pay);
+            let room = cap_value(value, &cumulative).sub(&state[1]);
+            let charge = uncapped.min(&room);
+            let charged = state[1].add(&charge);
+            let mut carried = and_value(and_value(Vec::new(), cumulative), charged);
+            let mut i: usize = 0;
+            while i < next_own.len() {
+                carried = and_value(carried, next_own[i].clone());
+                i += 1;
+            }
+            Folded {
+                charge,
+                state: carried,
+                per_price,
+            }
+        }
+        Opt::None => Folded {
+            charge: uncapped,
+            state: next_own,
+            per_price,
+        },
+    }
+}
+
+/// A fill through a fold, where the amounts carried into it, the interest's (those the terms carry
+/// for its cap first, then the fold's own) and its price's, are the fold's.
+fn fold_through(
+    fold: &FoldWritten,
+    pay: &Q,
+    revenue: &Q,
+    grid: &Q,
+    state: &[Q],
+    at_price: &[Q],
+) -> Opt<Folded> {
+    let kept = capped_amounts(fold);
+    let its_amounts = both(
+        state.len() == kept + fold.state.len(),
+        at_price.len() == fold.per_price.len(),
+    );
     if its_amounts {
+        let own = amounts_from(state, kept);
         let read = Read {
-            values: fold_values(pay, revenue, grid, state),
+            values: fold_values(pay, revenue, grid, &own, at_price),
         };
+        let uncapped = fold.charge.eval(&read);
+        let next_own = next_values(&fold.next, &read);
+        let per_price = next_values(&fold.next_per_price, &read);
         Opt::Some {
-            value: Folded {
-                charge: fold.charge.eval(&read),
-                state: next_values(&fold.next, &read),
-            },
+            value: capped_fold(fold, uncapped, pay, state, next_own, per_price),
         }
     } else {
         Opt::None
     }
 }
 
+/// The cap a protocol's fold among these holds an interest's charges to, at a cumulative trade
+/// charge, where a fold of the protocol states one. Outside `impl Terms`, as
+/// `terms_with_draws_unless` is.
+fn fold_cap_in(folds: &[FoldWritten], protocol: &Protocol, cumulative: &Q) -> Opt<Q> {
+    match fold_place(folds, protocol) {
+        Opt::Some { value } => match &folds[value].cap {
+            Opt::Some { value: cap } => Opt::Some {
+                value: cap_value(cap, cumulative),
+            },
+            Opt::None => Opt::None,
+        },
+        Opt::None => Opt::None,
+    }
+}
+
 /// A fill of a protocol no fold is stated for: its charge is its trade charge, and it carries
 /// nothing, where nothing is carried into it.
-fn unfolded(pay: &Q, state: &[Q]) -> Opt<Folded> {
-    if state.is_empty() {
+fn unfolded(pay: &Q, state: &[Q], at_price: &[Q]) -> Opt<Folded> {
+    if both(state.is_empty(), at_price.is_empty()) {
         Opt::Some {
             value: Folded {
                 charge: pay.clone(),
                 state: Vec::new(),
+                per_price: Vec::new(),
             },
         }
     } else {
@@ -2307,6 +2450,7 @@ pub fn in_force(
             orders: Vec::new(),
             precedences: Vec::new(),
             payouts: Vec::new(),
+            term_values: Vec::new(),
         }),
     }
 }
@@ -2609,6 +2753,7 @@ fn terms_with_draws_unless(
             orders: stated.orders,
             precedences: stated.precedences,
             payouts: stated.payouts,
+            term_values: stated.term_values,
         }),
     }
 }
@@ -2635,6 +2780,7 @@ fn terms_with_folds_unless(
             orders: stated.orders,
             precedences: stated.precedences,
             payouts: stated.payouts,
+            term_values: stated.term_values,
         }),
     }
 }
@@ -2660,6 +2806,7 @@ fn terms_with_least_fills_unless(
             orders: stated.orders,
             precedences: stated.precedences,
             payouts: stated.payouts,
+            term_values: stated.term_values,
         }),
     }
 }
@@ -2686,6 +2833,7 @@ fn terms_with_balance_precisions_unless(
             orders: stated.orders,
             precedences: stated.precedences,
             payouts: stated.payouts,
+            term_values: stated.term_values,
         }),
     }
 }
@@ -2712,6 +2860,7 @@ fn terms_with_orders_unless(
             orders,
             precedences: stated.precedences,
             payouts: stated.payouts,
+            term_values: stated.term_values,
         }),
     }
 }
@@ -2737,6 +2886,7 @@ fn terms_with_precedences_unless(
             orders: stated.orders,
             precedences,
             payouts: stated.payouts,
+            term_values: stated.term_values,
         }),
     }
 }
@@ -2762,8 +2912,342 @@ fn terms_with_payouts_unless(
             orders: stated.orders,
             precedences: stated.precedences,
             payouts,
+            term_values: stated.term_values,
         }),
     }
+}
+
+/// Terms with these statements of terms' values, where no fault was found in them; none where one
+/// was. Outside `impl Terms`, and naming its terms `stated`, for the reasons
+/// `terms_with_draws_unless` gives.
+fn terms_with_term_values_unless(
+    fault: Option<Fault>,
+    stated: Terms,
+    term_values: Vec<TermValuesWritten>,
+) -> Option<Terms> {
+    match fault {
+        Some(_) => None,
+        None => Some(Terms {
+            protocols: stated.protocols,
+            schedules: stated.schedules,
+            pay: stated.pay,
+            fill_pay: stated.fill_pay,
+            draws: stated.draws,
+            folds: stated.folds,
+            least_fills: stated.least_fills,
+            balance_precisions: stated.balance_precisions,
+            orders: stated.orders,
+            precedences: stated.precedences,
+            payouts: stated.payouts,
+            term_values,
+        }),
+    }
+}
+
+/// A parameter of this term naming each of these codes, in order.
+fn params_naming(term: &Code, values: &[Code]) -> Vec<Param> {
+    let mut out: Vec<Param> = Vec::new();
+    let mut i: usize = 0;
+    while i < values.len() {
+        out.push(Param {
+            quantity: Quantity::of(Scoped::of(term.registry.bytes(), term.code.bytes())),
+            value: ParamValue::Quantity {
+                quantity: Quantity::of(Scoped::of(
+                    values[i].registry.bytes(),
+                    values[i].code.bytes(),
+                )),
+            },
+        });
+        i += 1;
+    }
+    out
+}
+
+/// The place of the statement of this term's values among these, where one states it.
+fn values_place(term_values: &[TermValuesWritten], term: &Code) -> Opt<usize> {
+    let mut found: Opt<usize> = Opt::None;
+    let mut i: usize = 0;
+    while i < term_values.len() {
+        if same_code(&term_values[i].term, term) {
+            found = Opt::Some { value: i };
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Whether one of these codes is this one.
+fn holds_code(codes: &[Code], code: &Code) -> bool {
+    let mut found = false;
+    let mut i: usize = 0;
+    while i < codes.len() {
+        let here = same_code(&codes[i], code);
+        found = either(found, here);
+        i += 1;
+    }
+    found
+}
+
+/// Whether a code comes twice among these.
+fn a_code_twice(codes: &[Code]) -> bool {
+    let mut twice = false;
+    let mut i: usize = 0;
+    while i < codes.len() {
+        let mut j: usize = 0;
+        while j < i {
+            let same = same_code(&codes[i], &codes[j]);
+            twice = either(twice, same);
+            j += 1;
+        }
+        i += 1;
+    }
+    twice
+}
+
+/// The fault of the statement of a term's values at `at`, where it breaks a rule: an earlier one
+/// states the same term, or it states a value twice; it states no value; or it cites no passage.
+fn term_values_own_fault(term_values: &[TermValuesWritten], at: usize) -> Option<Fault> {
+    let it = &term_values[at];
+    let mut earlier = false;
+    let mut j: usize = 0;
+    while j < at {
+        let same = same_code(&term_values[j].term, &it.term);
+        earlier = either(earlier, same);
+        j += 1;
+    }
+    let twice = either(earlier, a_code_twice(&it.values));
+    let rule = if twice {
+        Some(Rule::SaidTwice)
+    } else if it.values.is_empty() {
+        Some(Rule::Uncovered)
+    } else if it.passages.is_empty() {
+        Some(Rule::Uncited)
+    } else {
+        None
+    };
+    match rule {
+        Some(rule) => Some(Fault::TermValues { at, rule }),
+        None => None,
+    }
+}
+
+/// Whether two charges on fills are of one protocol and role.
+fn of_one_group(left: &FillPayWritten, right: &FillPayWritten) -> bool {
+    let of_protocol = same_code(&left.protocol, &right.protocol);
+    let of_role = same_code(&left.role, &right.role);
+    both(of_protocol, of_role)
+}
+
+/// Whether a charge before this place is of its protocol and role, so this one heads no group.
+fn group_seen(fill_pay: &[FillPayWritten], at: usize) -> bool {
+    let mut seen = false;
+    let mut j: usize = 0;
+    while j < at {
+        let same = of_one_group(&fill_pay[j], &fill_pay[at]);
+        seen = either(seen, same);
+        j += 1;
+    }
+    seen
+}
+
+/// The places of the statements of the values of every term the conditions of the group headed at
+/// `head` name, each once; none where a term they name has no values stated.
+fn group_terms(
+    fill_pay: &[FillPayWritten],
+    term_values: &[TermValuesWritten],
+    head: usize,
+) -> Opt<Vec<usize>> {
+    let mut places: Vec<usize> = Vec::new();
+    let mut all_stated = true;
+    let mut k: usize = head;
+    while k < fill_pay.len() {
+        if of_one_group(&fill_pay[k], &fill_pay[head]) {
+            let mut w: usize = 0;
+            while w < fill_pay[k].when.len() {
+                match values_place(term_values, &fill_pay[k].when[w].term) {
+                    Opt::Some { value } => {
+                        let mut listed = false;
+                        let mut p: usize = 0;
+                        while p < places.len() {
+                            listed = either(listed, places[p] == value);
+                            p += 1;
+                        }
+                        if !listed {
+                            places.push(value);
+                        }
+                    }
+                    Opt::None => all_stated = false,
+                }
+                w += 1;
+            }
+        }
+        k += 1;
+    }
+    if all_stated {
+        Opt::Some { value: places }
+    } else {
+        Opt::None
+    }
+}
+
+/// The first charge of the group headed at `head` whose condition names a code its term's stated
+/// values do not hold.
+fn unstated_value(
+    fill_pay: &[FillPayWritten],
+    term_values: &[TermValuesWritten],
+    head: usize,
+) -> Option<Fault> {
+    let mut found: Option<Fault> = None;
+    let mut k: usize = head;
+    while k < fill_pay.len() {
+        if of_one_group(&fill_pay[k], &fill_pay[head]) {
+            let mut w: usize = 0;
+            while w < fill_pay[k].when.len() {
+                let condition = &fill_pay[k].when[w];
+                let stated = match values_place(term_values, &condition.term) {
+                    Opt::Some { value } => holds_code(&term_values[value].values, &condition.is),
+                    Opt::None => true,
+                };
+                if !stated {
+                    found = or_first(
+                        found,
+                        Some(Fault::FillPay {
+                            at: k,
+                            rule: Rule::NotAStatedValue,
+                        }),
+                    );
+                }
+                w += 1;
+            }
+        }
+        k += 1;
+    }
+    found
+}
+
+/// The value the assignment numbered `number` gives the term at `slot` among these, counting the
+/// assignments with the first term's values changing fastest.
+fn assigned<'a>(
+    term_values: &'a [TermValuesWritten],
+    places: &[usize],
+    number: usize,
+    slot: usize,
+) -> &'a Code {
+    let mut rest = number;
+    let mut t: usize = 0;
+    while t < slot {
+        rest /= term_values[places[t]].values.len();
+        t += 1;
+    }
+    let values = &term_values[places[slot]].values;
+    &values[rest % values.len()]
+}
+
+/// Whether a charge's conditions hold under the assignment numbered `number` of the values of the
+/// terms at these places.
+fn holds_under(
+    when: &[TermIs],
+    term_values: &[TermValuesWritten],
+    places: &[usize],
+    number: usize,
+) -> bool {
+    let mut all = true;
+    let mut w: usize = 0;
+    while w < when.len() {
+        let mut slot: usize = 0;
+        while slot < places.len() {
+            if same_code(&term_values[places[slot]].term, &when[w].term) {
+                let value = assigned(term_values, places, number, slot);
+                all = both(all, same_code(value, &when[w].is));
+            }
+            slot += 1;
+        }
+        w += 1;
+    }
+    all
+}
+
+/// Whether some charge of the group headed at `head` holds under the assignment numbered `number`.
+fn assignment_held(
+    fill_pay: &[FillPayWritten],
+    term_values: &[TermValuesWritten],
+    places: &[usize],
+    head: usize,
+    number: usize,
+) -> bool {
+    let mut held = false;
+    let mut k: usize = head;
+    while k < fill_pay.len() {
+        if of_one_group(&fill_pay[k], &fill_pay[head]) {
+            let here = holds_under(&fill_pay[k].when, term_values, places, number);
+            held = either(held, here);
+        }
+        k += 1;
+    }
+    held
+}
+
+/// The fault of the group of charges headed at `head`, where every term its conditions name has
+/// its values stated: a condition names a value not stated, or an assignment of the stated values
+/// is held by no charge of the group. Two charges holding one assignment at once is refused already,
+/// as a charge said twice.
+fn group_fault(
+    fill_pay: &[FillPayWritten],
+    term_values: &[TermValuesWritten],
+    head: usize,
+) -> Option<Fault> {
+    match group_terms(fill_pay, term_values, head) {
+        Opt::None => None,
+        Opt::Some { value: places } => match unstated_value(fill_pay, term_values, head) {
+            Some(fault) => Some(fault),
+            None => {
+                let mut total: usize = 1;
+                let mut t: usize = 0;
+                while t < places.len() {
+                    total *= term_values[places[t]].values.len();
+                    t += 1;
+                }
+                let mut uncovered = false;
+                let mut number: usize = 0;
+                while number < total {
+                    let held = assignment_held(fill_pay, term_values, &places, head, number);
+                    uncovered = either(uncovered, !held);
+                    number += 1;
+                }
+                if uncovered {
+                    Some(Fault::FillPay {
+                        at: head,
+                        rule: Rule::Uncovered,
+                    })
+                } else {
+                    None
+                }
+            }
+        },
+    }
+}
+
+/// The first statement of a term's values, or group of charges on fills, that breaks a rule: a
+/// statement's own, then each group whose conditions name only terms with stated values. None
+/// where the charges partition every assignment of the values stated for them.
+pub fn first_term_values_fault(
+    fill_pay: &[FillPayWritten],
+    term_values: &[TermValuesWritten],
+) -> Option<Fault> {
+    let mut found: Option<Fault> = None;
+    let mut v: usize = 0;
+    while v < term_values.len() {
+        found = or_first(found, term_values_own_fault(term_values, v));
+        v += 1;
+    }
+    let mut head: usize = 0;
+    while head < fill_pay.len() {
+        if !group_seen(fill_pay, head) {
+            found = or_first(found, group_fault(fill_pay, term_values, head));
+        }
+        head += 1;
+    }
+    found
 }
 
 /// Whether a precedence says that agreements of this registry stand over those of that registry
@@ -2798,7 +3282,17 @@ fn stands_over_in(
 /// Terms`, as `terms_with_draws_unless` is.
 fn fold_start_in(folds: &[FoldWritten], protocol: &Protocol) -> Vec<Q> {
     match fold_place(folds, protocol) {
-        Opt::Some { value } => zeros(folds[value].state.len()),
+        Opt::Some { value } => zeros(capped_amounts(&folds[value]) + folds[value].state.len()),
+        Opt::None => Vec::new(),
+    }
+}
+
+/// The amounts each price an interest of a protocol fills at starts with: zero for each its
+/// protocol's fold carries per price, and none where no fold of the protocol is stated. Outside
+/// `impl Terms`, as `terms_with_draws_unless` is.
+fn fold_start_at_price_in(folds: &[FoldWritten], protocol: &Protocol) -> Vec<Q> {
+    match fold_place(folds, protocol) {
+        Opt::Some { value } => zeros(folds[value].per_price.len()),
         Opt::None => Vec::new(),
     }
 }
@@ -2812,10 +3306,11 @@ fn fold_fill_in(
     revenue: &Q,
     grid: &Q,
     state: &[Q],
+    at_price: &[Q],
 ) -> Opt<Folded> {
     match fold_place(folds, protocol) {
-        Opt::Some { value } => fold_through(&folds[value], pay, revenue, grid, state),
-        Opt::None => unfolded(pay, state),
+        Opt::Some { value } => fold_through(&folds[value], pay, revenue, grid, state, at_price),
+        Opt::None => unfolded(pay, state, at_price),
     }
 }
 
@@ -2834,6 +3329,7 @@ impl Terms {
             orders: Vec::new(),
             precedences: Vec::new(),
             payouts: Vec::new(),
+            term_values: Vec::new(),
         }
     }
 
@@ -2870,6 +3366,37 @@ impl Terms {
     pub fn with_precedences(self, precedences: Vec<PrecedenceWritten>) -> Option<Terms> {
         let fault = first_precedence_fault(&precedences);
         terms_with_precedences_unless(fault, self, precedences)
+    }
+
+    /// These terms with the values the terms of charges' conditions can hold, where the statements
+    /// are a set and the charges partition every assignment of them (`first_term_values_fault`).
+    pub fn with_term_values(self, term_values: Vec<TermValuesWritten>) -> Option<Terms> {
+        let fault = first_term_values_fault(&self.fill_pay, &term_values);
+        terms_with_term_values_unless(fault, self, term_values)
+    }
+
+    /// The values the terms state a term of charges' conditions can hold, where they state them:
+    /// where a fill's parameters leave the term unsaid, its charge is one an assignment of these
+    /// holds, and the most of those bounds it.
+    pub fn term_values(&self, term: &Code) -> Opt<Vec<Code>> {
+        match values_place(&self.term_values, term) {
+            Opt::Some { value } => Opt::Some {
+                value: self.term_values[value].values.clone(),
+            },
+            Opt::None => Opt::None,
+        }
+    }
+
+    /// Each parameter naming one of the values the terms state for a term, in the order stated:
+    /// the parameters a fill's terms can hold for it, where its values are stated. The worst over
+    /// a term left unsaid ranges over them, and a value an entry establishes is one of them.
+    pub fn term_value_params(&self, term: &Code) -> Opt<Vec<Param>> {
+        match values_place(&self.term_values, term) {
+            Opt::Some { value } => Opt::Some {
+                value: params_naming(term, &self.term_values[value].values),
+            },
+            Opt::None => Opt::None,
+        }
     }
 
     /// Whether the terms say that, for this term, the statement of an agreement of the registry
@@ -3006,12 +3533,26 @@ impl Terms {
         fold_start_in(&self.folds, protocol)
     }
 
+    /// The amounts each price an interest of a protocol fills at starts with: zero for each its
+    /// protocol's fold carries per price, and none where no fold of the protocol is stated.
+    pub fn fold_start_at_price(&self, protocol: &Protocol) -> Vec<Q> {
+        fold_start_at_price_in(&self.folds, protocol)
+    }
+
+    /// The cap a protocol's fold holds an interest's charges to, at a cumulative trade charge (the
+    /// interest's trade charges summed, before any rounding), where the terms state a fold of the
+    /// protocol with a cap: every interest's charges together are at most it.
+    pub fn fold_cap(&self, protocol: &Protocol, cumulative: &Q) -> Opt<Q> {
+        fold_cap_in(&self.folds, protocol, cumulative)
+    }
+
     /// A fill of an interest of a protocol through the protocol's fold, from its trade charge (what
     /// `fill_charge` gives), its revenue (what it moves the balance by before any charge, negative
-    /// for a buyer), the grid the account's balance is held to, and the amounts carried into it:
-    /// what the fill is charged and the amounts carried on. Where no fold of the protocol is
-    /// stated, its charge is its trade charge and it carries nothing. Unshown where the amounts
-    /// carried in are not the fold's.
+    /// for a buyer), the grid the account's balance is held to, the interest's amounts carried into
+    /// it, and those its price carries into it: what the fill is charged and the amounts carried
+    /// on, the interest's and its price's. Where no fold of the protocol is stated, its charge is
+    /// its trade charge and it carries nothing. Unshown where the amounts carried in are not the
+    /// fold's.
     pub fn fold_fill(
         &self,
         protocol: &Protocol,
@@ -3019,8 +3560,9 @@ impl Terms {
         revenue: &Q,
         grid: &Q,
         state: &[Q],
+        at_price: &[Q],
     ) -> Opt<Folded> {
-        fold_fill_in(&self.folds, protocol, pay, revenue, grid, state)
+        fold_fill_in(&self.folds, protocol, pay, revenue, grid, state, at_price)
     }
 
     /// What a fill of an order of this protocol, on this side of its listing's book, opening a
