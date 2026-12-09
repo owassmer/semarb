@@ -223,63 +223,99 @@ fn written(name: &Text) -> Result<String, String> {
 /// How long after the desk instructs an act the custodian may commit it, on its run's clock.
 const COMMIT_WITHIN_NS: u64 = 120_000_000_000;
 
-/// The custodian's live run, and every scope it has stated it carries: an origin, and the public
-/// identifier of a key or none.
+/// The custodian's live run: its name (the place of its beginning), the run it is, and every scope
+/// it has stated it carries, an origin and the public identifier of a key or none.
 struct Live {
+    name: u64,
     run: Run,
     scopes: Vec<(String, Option<String>)>,
 }
 
-/// The custodian's live run on the tape. None where no run is live, or the live run has stated no
-/// scope yet.
-fn live_run(tape: &Path) -> Result<Option<Live>, String> {
-    let mut fold = Fold::of_catalog(CATALOG, view).map_err(|error| error.to_string())?;
-    let mut reader = Reader::open(tape);
-    let mut live: Option<Live> = None;
-    loop {
-        let delivered = match reader.next_delivered().map_err(|error| error.to_string())? {
-            Delivery::Record(delivered) => delivered,
-            Delivery::Marked { .. } => continue,
-            Delivery::End(_) => break,
-        };
-        match &delivered.record.what {
-            What::Began(run) => {
-                live = Some(Live {
-                    run: run.clone(),
-                    scopes: Vec::new(),
-                });
-            }
-            What::Stopped { .. } => live = None,
-            What::Opened(_)
-            | What::Received { .. }
-            | What::Sent { .. }
-            | What::Ended { .. }
-            | What::Stated { .. } => {}
-        }
-        let took = fold.take(&delivered).map_err(|error| error.to_string())?;
-        if let (
-            Some(Live { scopes, .. }),
-            Took::Gave {
-                gave: Gave::Holding { holding },
-                ..
-            },
-        ) = (&mut live, &took)
-        {
-            let credential = match &holding.credential {
-                Opt::Some { value } => Some(written(value)?),
-                Opt::None => None,
-            };
-            scopes.push((written(&holding.origin)?, credential));
-        }
+/// A reading of the tape that follows it as it is written, for the custodian's live run: one reader
+/// and one fold, each record taken once.
+struct Following {
+    reader: Reader,
+    fold: Fold,
+    live: Option<Live>,
+}
+
+impl Following {
+    fn of(tape: &Path) -> Result<Following, String> {
+        Ok(Following {
+            reader: Reader::open(tape),
+            fold: Fold::of_catalog(CATALOG, view).map_err(|error| error.to_string())?,
+            live: None,
+        })
     }
-    Ok(live.filter(|live| !live.scopes.is_empty()))
+
+    /// Read on to where the tape stands now: whether a run is live there and has stated a scope.
+    fn read_on(&mut self) -> Result<bool, String> {
+        loop {
+            let delivered = match self
+                .reader
+                .next_delivered()
+                .map_err(|error| error.to_string())?
+            {
+                Delivery::Record(delivered) => delivered,
+                Delivery::Marked { .. } => continue,
+                Delivery::End(_) => break,
+            };
+            match &delivered.record.what {
+                What::Began(run) => {
+                    self.live = Some(Live {
+                        name: delivered.record.seq.0,
+                        run: run.clone(),
+                        scopes: Vec::new(),
+                    });
+                }
+                // A stop ends the live run only where it is that run's: a run's beginning states
+                // the stop of each earlier run that did not say it stopped.
+                What::Stopped { run, .. } => {
+                    if self.live.as_ref().is_some_and(|live| live.name == run.0 .0) {
+                        self.live = None;
+                    }
+                }
+                What::Opened(_)
+                | What::Received { .. }
+                | What::Sent { .. }
+                | What::Ended { .. }
+                | What::Stated { .. } => {}
+            }
+            let took = self
+                .fold
+                .take(&delivered)
+                .map_err(|error| error.to_string())?;
+            if let (
+                Some(Live { scopes, .. }),
+                Took::Gave {
+                    gave: Gave::Holding { holding },
+                    ..
+                },
+            ) = (&mut self.live, &took)
+            {
+                let credential = match &holding.credential {
+                    Opt::Some { value } => Some(written(value)?),
+                    Opt::None => None,
+                };
+                scopes.push((written(&holding.origin)?, credential));
+            }
+        }
+        Ok(self
+            .live
+            .as_ref()
+            .is_some_and(|live| !live.scopes.is_empty()))
+    }
 }
 
 /// Instruct the acts the desk records the markets by, within the live run's scopes: how many.
 fn instructed(tape: &Path) -> Result<usize, String> {
-    let Live { run, scopes } = loop {
-        if let Some(live) = live_run(tape)? {
-            break live;
+    let mut following = Following::of(tape)?;
+    let Live { run, scopes, .. } = loop {
+        if following.read_on()? {
+            break following
+                .live
+                .take()
+                .expect("a live run with scopes was found");
         }
         thread::sleep(WAIT);
     };

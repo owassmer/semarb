@@ -4,9 +4,10 @@
 //!
 //! A scope is an origin and a key or none. Under a key the desk takes what the origin's documents
 //! say must be authenticated, and under none what they say need not be, since a read signed with no
-//! need draws, at some venues, on the account's own budget. Of a subscription's protocol only the
-//! step that subscribes is taken (never one that unsubscribes or changes a subscription); every step
-//! of a request's protocol reads.
+//! need draws, at some venues, on the account's own budget. Of each protocol only the steps that
+//! begin an exchange are taken, those its statement gives no state to start from: a request asked,
+//! a subscription opened. A step from a state (one that cancels, ends or changes a subscription)
+//! is never taken.
 //!
 //! A read's frame is built from its row: every member the row says is always there; a member with
 //! one value in its table, that value; a member with several, each in turn, one act for each, so a
@@ -206,19 +207,14 @@ fn values(shape: &Node, telling: Option<(&str, &Node)>) -> Option<Vec<Node>> {
     }
 }
 
-/// Whether a request's step is one the desk records by: every step of a request's protocol, which
-/// reads, and of a subscription's only the step that subscribes.
-fn recorded_step(request: &Node) -> bool {
+/// Whether a request's step begins an exchange: its protocol's statement names it among the steps
+/// it gives no state to start from.
+fn begins(request: &Node, beginning: &BTreeSet<(&str, &str)>) -> bool {
     let protocol = member(request, "protocol").and_then(|named| text(named, "code"));
     let step = member(request, "step").and_then(|named| text(named, "code"));
-    match (protocol, step) {
-        (Some(protocol), Some(step)) => match protocol.rsplit_once(' ') {
-            Some((_, "subscription")) => step == "subscribe",
-            Some((_, "request")) => true,
-            Some(_) | None => false,
-        },
-        _ => false,
-    }
+    protocol
+        .zip(step)
+        .is_some_and(|stated| beginning.contains(&stated))
 }
 
 /// The recording set of one scope: the acts on `origin`, under a key where `keyed`, that the
@@ -227,8 +223,10 @@ pub fn of(catalog: &[u8], origin: &str, keyed: bool) -> Result<Recording, NotACa
     let root = parse_json_node(catalog).map_err(|refusal| NotACatalog {
         detail: format!("{refusal:?}"),
     })?;
-    // The protocols the catalog's schedules close; a catalog that states no terms closes none.
+    // The protocols the catalog's schedules close, and each protocol's steps that begin an
+    // exchange (stated from no state); a catalog that states no terms closes none and begins none.
     let mut closed: BTreeSet<&str> = BTreeSet::new();
+    let mut beginning: BTreeSet<(&str, &str)> = BTreeSet::new();
     if let Some(terms) = member(&root, "terms") {
         for schedule in items(terms, "schedules") {
             closed.extend(
@@ -236,6 +234,20 @@ pub fn of(catalog: &[u8], origin: &str, keyed: bool) -> Result<Recording, NotACa
                     .iter()
                     .filter_map(|protocol| text(protocol, "code")),
             );
+        }
+        for protocol in items(terms, "protocols") {
+            let Some(code) = member(protocol, "protocol").and_then(|named| text(named, "code"))
+            else {
+                continue;
+            };
+            for step in items(protocol, "steps") {
+                if !matches!(member(step, "from"), Some(Node::Null)) {
+                    continue;
+                }
+                if let Some(stepped) = member(step, "step").and_then(|named| text(named, "code")) {
+                    beginning.insert((code, stepped));
+                }
+            }
         }
     }
     let rows: BTreeMap<&str, &Node> = items(&root, "rows")
@@ -281,7 +293,7 @@ pub fn of(catalog: &[u8], origin: &str, keyed: bool) -> Result<Recording, NotACa
                 continue;
             };
             let Some(request) = member(row, "request")
-                .filter(|request| !matches!(request, Node::Null) && recorded_step(request))
+                .filter(|request| !matches!(request, Node::Null) && begins(request, &beginning))
             else {
                 continue;
             };

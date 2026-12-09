@@ -116,3 +116,31 @@ fn each_scope_records_what_the_catalog_states_every_value_of() {
         .iter()
         .any(|act| act.channel == balances.channel));
 }
+
+/// IBKR's gateway names its subscribing steps for what they ask, its account's summary and its
+/// positions, and its protocol states them as beginning from no state: so under no key (the gateway
+/// holds the login) the desk asks for both, and never cancels either.
+#[test]
+fn a_protocol_s_beginning_steps_are_taken_whatever_they_are_named() {
+    let ibkr = recording::of(&catalog(), "ibkr", false).unwrap();
+    let positions = object(vec![(
+        "canonicalMsgId",
+        Node::Number {
+            bytes: Text::from_bytes(b"61"),
+        },
+    )]);
+    assert!(ibkr.acts.contains(&Act {
+        channel: "ibkr/tws-api".to_owned(),
+        frame: positions,
+    }));
+    let cancels = |act: &Act| {
+        let Node::Object { members } = &act.frame else {
+            return false;
+        };
+        members.iter().any(|member| {
+            member.key.bytes() == b"canonicalMsgId"
+                && matches!(&member.value, Node::Number { bytes } if bytes.bytes() == b"63" || bytes.bytes() == b"64")
+        })
+    };
+    assert!(!ibkr.acts.iter().any(cancels));
+}
