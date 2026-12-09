@@ -185,23 +185,57 @@ impl InstrumentBook {
         }
     }
 
-    /// Convex conjugate `C_B^*(p) = sup_w (p * w - C_B(w))` at shadow price `p`:
-    /// `max(0, sum_l q_l^ask * max(0, p - c_l^+) + sum_l q_l^bid * max(0, r_l^- - p) - flat_ticket_fee)`.
-    pub fn conjugate_at(&self, p: &Q) -> Q {
+    /// Convex conjugate of the cost on this instrument at shadow price `p`, with a budget's
+    /// multiplier `lambda` charging each level the most it can lose (`cap` is the most the
+    /// instrument can pay): a buy can lose what it costs, `c_l^+`, and a sell can lose `cap - r_l^-`.
+    /// `max(0, sum_l q_l^ask * max(0, p - c_l^+ - lambda c_l^+)
+    ///        + sum_l q_l^bid * max(0, r_l^- - p - lambda (cap - r_l^-)) - flat_ticket_fee)`.
+    /// With `lambda` zero it is `C_B^*(p) = sup_w (p * w - C_B(w))`, whatever `cap` is.
+    pub fn conjugate_at(&self, p: &Q, lambda: &Q, cap: &Q) -> Q {
         let mut acc = Q::zero();
         for ask in &self.asks {
-            let margin = p.sub(&ask.effective_buy_cost());
+            let cost = ask.effective_buy_cost();
+            let margin = p.sub(&cost).sub(&lambda.mul(&cost));
             if margin.is_positive() {
                 acc = acc.add(&ask.qty.mul(&margin));
             }
         }
         for bid in &self.bids {
-            let margin = bid.effective_sell_receipt().sub(p);
+            let receipt = bid.effective_sell_receipt();
+            let margin = receipt.sub(p).sub(&lambda.mul(&cap.sub(&receipt)));
             if margin.is_positive() {
                 acc = acc.add(&bid.qty.mul(&margin));
             }
         }
         Q::zero().max(&acc.sub(&self.flat_ticket_fee))
+    }
+}
+
+/// The most a plan may lose in the worst world the terms allow, where each instrument pays anything
+/// from nothing up to its cap (`payout_caps`, one per instrument): a review that sets payouts, or a
+/// void, as much as an ordinary settlement. A buy can lose what it costs, its price and fee; a sell
+/// can lose its instrument's cap less what it receives. `loss` is the room a plan is sized to.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Budget {
+    pub loss: Q,
+    pub payout_caps: Vec<Q>,
+}
+
+impl Budget {
+    /// The most a plan's fills can lose, by the levels they take.
+    pub fn risk_of(&self, books: &[InstrumentBook], fills: &[CanonicalLegFill]) -> Q {
+        let mut risk = Q::zero();
+        for fill in fills {
+            let book = &books[fill.instrument];
+            let per = if fill.is_buy {
+                book.asks[fill.level_index].effective_buy_cost()
+            } else {
+                self.payout_caps[fill.instrument]
+                    .sub(&book.bids[fill.level_index].effective_sell_receipt())
+            };
+            risk = risk.add(&fill.qty.mul(&per));
+        }
+        risk
     }
 }
 
@@ -227,13 +261,15 @@ pub struct PrimalFillPlan {
 
 /// Dual upper-bound side of a Tier-1 bracket: sparse admissible world-mixture `{(world_idx, weight)}`
 /// (`weight > 0`, `sum weights = 1`) plus optional conic tail-slope multipliers `{(tail_idx, eta)}`
-/// (`eta > 0`), inducing shadow price `p = sum_j alpha_j y_j + sum_r eta_r s_r` and exact upper
-/// bound `U(p) = C_B^*(p)`.
+/// (`eta > 0`), inducing shadow price `p = sum_j alpha_j y_j + sum_r eta_r s_r`, and the budget's
+/// multiplier `lambda >= 0` (zero where no budget is given), with exact upper bound
+/// `U = lambda * loss + sum_k C_k^*(p_k; lambda)`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DualWorldMixture {
     pub support: Vec<(usize, Q)>,
     pub tail_multipliers: Vec<(usize, Q)>,
     pub shadow_prices: Vec<Q>,
+    pub budget_multiplier: Q,
     pub upper_bound: Q,
 }
 
@@ -261,11 +297,13 @@ impl Tier1Bracket {
 
 /// Solve the exact finite-depth Tier-1 primal-dual bracket over `books` and non-empty admissible
 /// world payoff rows `world_payoffs` (`W x N`, plus optional asymptotic ray constraints `tail_slopes`
-/// enforcing `w^T s >= 0` for continuous piecewise-linear right-tail protection!).
+/// enforcing `w^T s >= 0` for continuous piecewise-linear right-tail protection!), with the plan's
+/// worst loss held within `budget` where one is given.
 pub fn solve_tier1_bracket(
     books: &[InstrumentBook],
     world_payoffs: &[Vec<Q>],
     tail_slope_constraints: &[Vec<Q>],
+    budget: Option<&Budget>,
 ) -> Result<Tier1Bracket, ProposerError> {
     let n = books.len();
     let w_count = world_payoffs.len();
@@ -291,6 +329,19 @@ pub fn solve_tier1_bracket(
                 expected: n,
                 actual: row.len(),
             });
+        }
+    }
+    if let Some(budget) = budget {
+        if budget.payout_caps.len() != n {
+            return Err(ProposerError::DimensionMismatch {
+                expected: n,
+                actual: budget.payout_caps.len(),
+            });
+        }
+        if !q_is_nonneg(&budget.loss) || !budget.payout_caps.iter().all(q_is_nonneg) {
+            return Err(ProposerError::InvalidInput(
+                "a budget's loss and every payout cap must be non-negative".to_owned(),
+            ));
         }
     }
 
@@ -330,6 +381,7 @@ pub fn solve_tier1_bracket(
     //   t_pos_col, t_neg_col           : free floor variable t = t^+ - t^-
     //   u_start .. u_start + w_count   : world surplus slacks u_w >= 0
     //   v_start .. v_start + n_tail    : tail slope slacks v_r >= 0
+    //   z_col                          : the budget's slack z >= 0, where a budget is given
     let bid_start = n_ask;
     let s_ask_start = bid_start + n_bid;
     let s_bid_start = s_ask_start + n_ask;
@@ -337,9 +389,11 @@ pub fn solve_tier1_bracket(
     let t_neg_col = t_pos_col + 1;
     let u_start = t_neg_col + 1;
     let v_start = u_start + w_count;
-    let total_cols = v_start + n_tail;
+    let z_col = v_start + n_tail;
+    let budget_rows: usize = if budget.is_some() { 1 } else { 0 };
+    let total_cols = z_col + budget_rows;
 
-    let total_rows = n_ask + n_bid + w_count + n_tail;
+    let total_rows = n_ask + n_bid + w_count + n_tail + budget_rows;
     let mut a: Vec<Vec<Q>> = Vec::with_capacity(total_rows);
     let mut b: Vec<Q> = Vec::with_capacity(total_rows);
 
@@ -406,6 +460,19 @@ pub fn solve_tier1_bracket(
         a.push(row);
         b.push(Q::zero());
         ti += 1;
+    }
+    // The budget row: sum c^+ x^+ + sum (cap - r^-) x^- + z = loss, the worst loss within it.
+    if let Some(budget) = budget {
+        let mut row = vec![Q::zero(); total_cols];
+        for (ai5, var) in ask_vars.iter().enumerate() {
+            row[ai5] = var.3.clone();
+        }
+        for (bi5, var) in bid_vars.iter().enumerate() {
+            row[bid_start + bi5] = budget.payout_caps[var.0].sub(&var.3);
+        }
+        row[z_col] = Q::one();
+        a.push(row);
+        b.push(budget.loss.clone());
     }
 
     // Objective: minimize `sum c^+ x^+ - sum r^- x^- - t^+ + t^-` (= -surplus).
@@ -543,10 +610,24 @@ pub fn solve_tier1_bracket(
         ti2 += 1;
     }
 
-    let mut upper_bound = Q::zero();
+    // The budget row's dual `y_B` is at most zero, since its slack costs nothing (`A^T y <= c`), so
+    // its multiplier is `-y_B`.
+    let budget_multiplier = match budget {
+        Some(_) => dual_vec[tail_row_start + n_tail].neg(),
+        None => Q::zero(),
+    };
+    let mut upper_bound = match budget {
+        Some(budget) => budget_multiplier.mul(&budget.loss),
+        None => Q::zero(),
+    };
     let mut k3: usize = 0;
     while k3 < n {
-        upper_bound = upper_bound.add(&books[k3].conjugate_at(&shadow_prices[k3]));
+        let cap = match budget {
+            Some(budget) => budget.payout_caps[k3].clone(),
+            None => Q::zero(),
+        };
+        upper_bound =
+            upper_bound.add(&books[k3].conjugate_at(&shadow_prices[k3], &budget_multiplier, &cap));
         k3 += 1;
     }
 
@@ -562,11 +643,18 @@ pub fn solve_tier1_bracket(
             support,
             tail_multipliers,
             shadow_prices,
+            budget_multiplier,
             upper_bound,
         },
         simplex_pivots: pivots,
     };
-    verify_tier1_bracket(books, world_payoffs, tail_slope_constraints, &bracket)?;
+    verify_tier1_bracket(
+        books,
+        world_payoffs,
+        tail_slope_constraints,
+        budget,
+        &bracket,
+    )?;
     Ok(bracket)
 }
 
@@ -577,11 +665,14 @@ pub fn solve_tier1_bracket(
 /// 3. `worst_world_payoff <= w^T Y_w` for every world `w` and `w^T s >= 0` for every tail slope;
 /// 4. `lower_bound == worst_world_payoff - execution_cost`;
 /// 5. Dual support weights are strictly positive, sum to `1`, and `upper_bound >= lower_bound`
-///    equals `sum_k C_B^*(shadow_prices[k])`.
+///    equals `lambda * loss + sum_k C_k^*(shadow_prices[k]; lambda)`;
+/// 6. Where a budget is given, the fills' worst loss is within it and `lambda >= 0`; where none is,
+///    `lambda` is zero.
 pub fn verify_tier1_bracket(
     books: &[InstrumentBook],
     world_payoffs: &[Vec<Q>],
     tail_slope_constraints: &[Vec<Q>],
+    budget: Option<&Budget>,
     bracket: &Tier1Bracket,
 ) -> Result<(), ProposerError> {
     let n = books.len();
@@ -746,15 +837,49 @@ pub fn verify_tier1_bracket(
                 .to_owned(),
         ));
     }
-    let mut conj_sum = Q::zero();
+    let lambda = &bracket.dual.budget_multiplier;
+    let mut conj_sum = match budget {
+        Some(budget) => {
+            if budget.payout_caps.len() != n {
+                return Err(ProposerError::DimensionMismatch {
+                    expected: n,
+                    actual: budget.payout_caps.len(),
+                });
+            }
+            if !q_is_nonneg(lambda) {
+                return Err(ProposerError::VerificationFailed(
+                    "the budget's multiplier is negative".to_owned(),
+                ));
+            }
+            if q_gt(&budget.risk_of(books, &bracket.primal.fills), &budget.loss) {
+                return Err(ProposerError::VerificationFailed(
+                    "the fills can lose more than the budget".to_owned(),
+                ));
+            }
+            lambda.mul(&budget.loss)
+        }
+        None => {
+            if !lambda.is_zero() {
+                return Err(ProposerError::VerificationFailed(
+                    "a budget multiplier where no budget was given".to_owned(),
+                ));
+            }
+            Q::zero()
+        }
+    };
     let mut k: usize = 0;
     while k < n {
-        conj_sum = conj_sum.add(&books[k].conjugate_at(&bracket.dual.shadow_prices[k]));
+        let cap = match budget {
+            Some(budget) => budget.payout_caps[k].clone(),
+            None => Q::zero(),
+        };
+        conj_sum =
+            conj_sum.add(&books[k].conjugate_at(&bracket.dual.shadow_prices[k], lambda, &cap));
         k += 1;
     }
     if conj_sum != bracket.dual.upper_bound {
         return Err(ProposerError::VerificationFailed(
-            "dual upper_bound != sum C_B^*(p)".to_owned(),
+            "dual upper_bound != lambda * loss + sum C_k^*(p; lambda)".to_owned(),
         ));
     }
     if !q_le(&bracket.primal.lower_bound, &bracket.dual.upper_bound) {
@@ -791,6 +916,7 @@ pub fn run_cegis_bracket<F>(
     books: &[InstrumentBook],
     initial_worlds: Vec<Vec<Q>>,
     tail_slope_constraints: &[Vec<Q>],
+    budget: Option<&Budget>,
     max_iterations: usize,
     mut oracle: F,
 ) -> Result<CegisOutcome, ProposerError>
@@ -804,7 +930,7 @@ where
     let mut iter: usize = 0;
     loop {
         iter += 1;
-        let bracket = solve_tier1_bracket(books, &working, tail_slope_constraints)?;
+        let bracket = solve_tier1_bracket(books, &working, tail_slope_constraints, budget)?;
         if bracket.is_provably_dead() {
             return Ok(CegisOutcome::PrunedNoArb {
                 bracket,
@@ -832,7 +958,7 @@ where
                 working.push(ce_world);
                 if iter >= max_iterations {
                     let final_bracket =
-                        solve_tier1_bracket(books, &working, tail_slope_constraints)?;
+                        solve_tier1_bracket(books, &working, tail_slope_constraints, budget)?;
                     return Ok(CegisOutcome::MaxIterationsReached {
                         last_bracket: final_bracket,
                         iterations: iter,

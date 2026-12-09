@@ -234,7 +234,7 @@ fn pillar1_simplex_l2_expr_fees_dual_forgery_cegis_calendar_and_put_strip() {
         ),
     ];
     let exhaustive_worlds = vec![vec![Q::one(), Q::zero()], vec![Q::zero(), Q::one()]];
-    let bracket = solve_tier1_bracket(&books, &exhaustive_worlds, &[]).expect("bracket");
+    let bracket = solve_tier1_bracket(&books, &exhaustive_worlds, &[], None).expect("bracket");
     assert!(bracket.is_certified_surplus());
     assert!(bracket.primal.lower_bound == qu(18, 100));
     assert!(bracket.gap().is_zero());
@@ -243,7 +243,7 @@ fn pillar1_simplex_l2_expr_fees_dual_forgery_cegis_calendar_and_put_strip() {
     let mut forged = bracket.clone();
     forged.dual.shadow_prices = vec![qu(45, 100), qu(50, 100)];
     forged.dual.upper_bound = Q::zero();
-    assert!(verify_tier1_bracket(&books, &exhaustive_worlds, &[], &forged).is_err());
+    assert!(verify_tier1_bracket(&books, &exhaustive_worlds, &[], None, &forged).is_err());
 
     // Non-convex flat ticket fee control: $2.00 brokerage ticket minimum kills a $0.18 gross spread!
     let books_with_ticket = vec![
@@ -255,8 +255,8 @@ fn pillar1_simplex_l2_expr_fees_dual_forgery_cegis_calendar_and_put_strip() {
         .expect("ticket book"),
         books[1].clone(),
     ];
-    let ticket_bracket =
-        solve_tier1_bracket(&books_with_ticket, &exhaustive_worlds, &[]).expect("ticket solved");
+    let ticket_bracket = solve_tier1_bracket(&books_with_ticket, &exhaustive_worlds, &[], None)
+        .expect("ticket solved");
     assert!(
         !ticket_bracket.is_certified_surplus() && ticket_bracket.primal.lower_bound.is_zero(),
         "non-convex $2.00 ticket fee must suppress $0.18 gross spread"
@@ -264,7 +264,7 @@ fn pillar1_simplex_l2_expr_fees_dual_forgery_cegis_calendar_and_put_strip() {
 
     // CEGIS control: injecting non-exhaustive all-NO world collapses surplus to 0!
     let mut injected = false;
-    let outcome = run_cegis_bracket(&books, exhaustive_worlds, &[], 5, |weights| {
+    let outcome = run_cegis_bracket(&books, exhaustive_worlds, &[], None, 5, |weights| {
         if !injected && weights.iter().any(Q::is_positive) {
             injected = true;
             Ok(Some(vec![Q::zero(), Q::zero()]))

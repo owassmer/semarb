@@ -821,10 +821,16 @@ pub fn evaluate_semantic_scope(
         ));
     }
     let compiled = compile_semantic_scope(books.len(), clauses, max_worlds)?;
-    let tier1_certified = solve_tier1_bracket(books, &compiled.certified_worlds, &[])?;
-    verify_tier1_bracket(books, &compiled.certified_worlds, &[], &tier1_certified)?;
+    let tier1_certified = solve_tier1_bracket(books, &compiled.certified_worlds, &[], None)?;
+    verify_tier1_bracket(
+        books,
+        &compiled.certified_worlds,
+        &[],
+        None,
+        &tier1_certified,
+    )?;
 
-    let hyp_bracket = solve_tier1_bracket(books, &compiled.hypothesized_worlds, &[])?;
+    let hyp_bracket = solve_tier1_bracket(books, &compiled.hypothesized_worlds, &[], None)?;
     let hypothesized_upper_bound = hyp_bracket.dual.upper_bound.clone();
 
     let mut tier2_candidate = None;
@@ -944,7 +950,7 @@ pub fn propose_semantic_reading_voi(
         ));
     }
     let open = compile_semantic_scope(books.len(), &req.current_clauses, req.max_worlds)?;
-    let open_bracket = solve_tier1_bracket(books, &open.certified_worlds, &[])?;
+    let open_bracket = solve_tier1_bracket(books, &open.certified_worlds, &[], None)?;
 
     let mut hyp_clauses = req.current_clauses;
     for c in req.candidate_constraints {
@@ -954,7 +960,7 @@ pub fn propose_semantic_reading_voi(
         });
     }
     let hyp = compile_semantic_scope(books.len(), &hyp_clauses, req.max_worlds)?;
-    let hyp_bracket = solve_tier1_bracket(books, &hyp.certified_worlds, &[])?;
+    let hyp_bracket = solve_tier1_bracket(books, &hyp.certified_worlds, &[], None)?;
 
     let l_open = if open_bracket.primal.lower_bound.is_positive() {
         open_bracket.primal.lower_bound

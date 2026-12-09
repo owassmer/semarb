@@ -1227,7 +1227,7 @@ pub fn propose_piecewise_replication_bracket(
     } else {
         Vec::new()
     };
-    let bracket = solve_tier1_bracket(books, &quotient.world_payoffs, &tail_constraints)?;
+    let bracket = solve_tier1_bracket(books, &quotient.world_payoffs, &tail_constraints, None)?;
 
     // Independent algebraic cross-check across ALL uncountably many `S in Q_{>= 0}`!
     let mut combined = PiecewiseAffinePayoff::constant(Q::zero());
