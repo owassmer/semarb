@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T22:29:27.963094+00:00",
-  "channel": "api.elections.kalshi.com/trade-api/v2/markets",
+  "channel": "external-api.kalshi.com/trade-api/v2/markets",
   "coordinate_basis": "Kalshi REST GET /trade-api/v2/markets live wire response (binary strike KXBTC15M)",
   "encoding": "json",
   "fixture_id": "kalshi/catalog/rest_market_binary_strike",

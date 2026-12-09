@@ -287,14 +287,109 @@ fn every_channel_is_served_where_its_publisher_places_it() {
     );
 }
 
+/// Kalshi's two production hosts are one exchange instance, each serving the same operations, so
+/// each operation is one channel, named by the host its documents state first and served at both:
+/// the desk asks each read once, at the host the run names.
+#[test]
+fn each_kalshi_operation_is_one_channel_served_at_both_of_its_hosts() {
+    let catalog = catalog();
+    let mut flows = 0;
+    for meta in &catalog.channels {
+        let http = meta.servers.iter().any(|server| server.scheme == "https");
+        if meta.origin.as_deref() != Some("kalshi") || !http {
+            continue;
+        }
+        flows += 1;
+        let hosts: Vec<&str> = meta
+            .servers
+            .iter()
+            .map(|server| server.host.as_str())
+            .collect();
+        assert_eq!(
+            hosts,
+            vec!["external-api.kalshi.com", "api.elections.kalshi.com"],
+            "{}",
+            meta.channel
+        );
+        assert_eq!(
+            meta.channel.split('/').next(),
+            Some("external-api.kalshi.com"),
+            "{}",
+            meta.channel
+        );
+    }
+    // Fourteen operations, each a channel the desk reads and one it sends on.
+    assert_eq!(flows, 28);
+}
+
+/// Kalshi's default-scale sockets carry the messages its yes-scale ones do, the order book's
+/// no-side levels on the no scale: each is stated as the yes-scale one in another representation,
+/// so a reader of both (two connections, each covering the other's missed deliveries) pairs them
+/// and reads each in its own scale. A representation names a channel of its origin that is no
+/// representation itself, and a catalog that chains two is refused where the chain is.
+#[test]
+fn a_channel_in_another_representation_names_the_channel_it_represents() {
+    let catalog = full_catalog();
+    let mut stated: Vec<(String, String)> = Vec::new();
+    for meta in &catalog.channels {
+        if let Some(rep) = &meta.representation_of {
+            assert!(!rep.by.is_empty(), "{}", meta.channel);
+            stated.push((meta.channel.clone(), rep.channel.clone()));
+        }
+    }
+    stated.sort();
+    stated.dedup();
+    let yes = |channel: &str| (channel.to_owned(), format!("{channel};use_yes_price=true"));
+    assert_eq!(
+        stated,
+        vec![
+            yes("kalshi.predictions.sbe.v1"),
+            yes("kalshi/trade-api/ws/v2")
+        ]
+    );
+
+    // The control: the yes-scale socket stated in its turn as the default-scale one's
+    // representation, a chain. The catalog written again unchanged is in force first, so the
+    // refusal is the chain's.
+    let bytes = fs::read(root().join("rows/compiled/full.json")).expect("full.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&bytes).expect("full.json is JSON");
+    let rewritten = serde_json::to_vec(&json).expect("the catalog is written");
+    assert!(
+        LoadedCatalog::from_json_bytes(&rewritten).is_ok(),
+        "the catalog written again is in force"
+    );
+    let channels = json["channels"].as_array_mut().expect("channels");
+    let default = channels
+        .iter()
+        .find(|ch| ch["flow"]["channel"] == "kalshi/trade-api/ws/v2")
+        .map(|ch| ch["representationOf"].clone())
+        .expect("the default-scale socket");
+    for ch in channels.iter_mut() {
+        if ch["flow"]["channel"] == "kalshi/trade-api/ws/v2;use_yes_price=true" {
+            let mut chained = default.clone();
+            chained["channel"] = serde_json::Value::from("kalshi/trade-api/ws/v2");
+            ch["representationOf"] = chained;
+        }
+    }
+    let chained = serde_json::to_vec(&json).expect("the chained catalog is written");
+    match LoadedCatalog::from_json_bytes(&chained) {
+        Ok(_) => panic!("a catalog whose representations chain is in force"),
+        Err(refusal) => assert_eq!(
+            refusal.path.rsplit('.').next(),
+            Some("representationOf"),
+            "{refusal}"
+        ),
+    }
+}
+
 #[test]
 fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     let catalog = catalog();
     // The counts are of the tree as committed, so that a catalog that lost a channel or a row
-    // is seen: what 167 channels' origins send; what the desk sends on 163 of them (each
+    // is seen: what 137 channels' origins send; what the desk sends on 134 of them (each
     // request as its operation states it, every operation of the archived API documents at
-    // every server they state, and every stream's commands and subscriptions, Coinbase's
-    // subscribe and unsubscribe each its own row); and 442 rows.
+    // every exchange instance they state, and every stream's commands and subscriptions,
+    // Coinbase's subscribe and unsubscribe each its own row); and 456 rows.
     let flows = |kind: &str| {
         catalog
             .channels
@@ -303,11 +398,11 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
             .count()
     };
     // Kalshi's demo is another exchange instance, so none of its 24 places is a channel of
-    // Kalshi's.
-    // TWS's requests are a sent flow of its own: the account read's four. Kalshi's deposits and
-    // withdrawals are read at both of its production hosts.
-    assert_eq!((flows("received"), flows("sent")), (151, 148));
-    assert_eq!(catalog.channels.len(), 299);
+    // Kalshi's, and its two production hosts are one instance, so each of its fourteen
+    // operations is one channel served at both.
+    // TWS's requests are a sent flow of its own: the account read's four.
+    assert_eq!((flows("received"), flows("sent")), (137, 134));
+    assert_eq!(catalog.channels.len(), 271);
     assert_eq!(catalog.rows.len(), 456);
     // The channels whose sent side is not yet described, by name: no stream on them can be
     // read, and that is stated here so that it is seen when it changes.
@@ -461,7 +556,7 @@ fn the_compiler_slices_what_the_codec_slices() {
 #[test]
 fn a_request_is_as_its_operation_states_it_and_no_more() {
     let catalog = catalog();
-    let channel = "api.elections.kalshi.com/trade-api/v2/markets";
+    let channel = "external-api.kalshi.com/trade-api/v2/markets";
     let stated = sent(
         &catalog,
         "kalshi",
@@ -518,7 +613,7 @@ fn an_exchange_tree_is_as_its_endpoint_s_row_describes() {
         })
         .collect();
     let target = ex["target"].as_str().expect("target");
-    let channel = "api.elections.kalshi.com/trade-api/v2/markets";
+    let channel = "external-api.kalshi.com/trade-api/v2/markets";
     let body = || body_of(&catalog, "kalshi", channel, &payload);
     let fits = reply(&catalog, "kalshi", channel, target, &headers, body(), true);
     assert!(matches!(fits, Establishes::What { .. }), "{}", said(&fits));
@@ -1056,7 +1151,7 @@ fn kalshi_capture() -> Vec<Captured> {
             };
             replies.push(Captured {
                 file: format!("{capture}/{file}"),
-                channel: format!("api.elections.kalshi.com{path}"),
+                channel: format!("external-api.kalshi.com{path}"),
                 target,
                 bytes: fs::read(dir.join(file)).expect("a reply's body"),
             });
@@ -1379,10 +1474,10 @@ fn kalshi_states_where_each_order_stands() {
         let segments: Vec<&str> = path.split('/').collect();
         let channel = match segments.as_slice() {
             ["", "trade-api", "v2", "portfolio", "orders"] => {
-                format!("api.elections.kalshi.com{path}")
+                format!("external-api.kalshi.com{path}")
             }
             ["", "trade-api", "v2", "portfolio", "orders", _] => {
-                "api.elections.kalshi.com/trade-api/v2/portfolio/orders/{order_id}".to_owned()
+                "external-api.kalshi.com/trade-api/v2/portfolio/orders/{order_id}".to_owned()
             }
             _ => continue,
         };

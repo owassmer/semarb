@@ -1600,6 +1600,17 @@ def rows_told(telling: dict[str, Any]) -> list[str]:
     return found
 
 
+def told_kinds(telling: dict[str, Any]) -> set[tuple[str, str]]:
+    """The kinds of message a telling tells apart at its first step: each token's kind and value
+    where it tells by a token, each key where it tells by a key, and the one row it tells every
+    message to where it tells none apart."""
+    if telling["kind"] == "byToken":
+        return {(entry["token"]["kind"], str(entry["token"]["value"])) for entry in telling["kinds"]}
+    if telling["kind"] == "byKey":
+        return {("key", entry["key"]) for entry in telling["kinds"]}
+    return {("row", telling["row"])}
+
+
 def sent_flow(origin: str, channel: str, grammar: str, telling: dict[str, Any]) -> dict[str, Any]:
     """A channel's sent flow: what the desk sends the origin on it, spoken by the desk."""
     return {
@@ -1911,8 +1922,9 @@ def generated_apis(
     sources_cfg: dict[str, Any], store: SchemaStore
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     """Every operation each API's documents state (`schema_sources.json`'s `apis`), in both
-    directions. A channel is a place a request goes: the host and path of one of a document's
-    servers and one path template. Its sent flow is the request each of its methods' operation
+    directions. A channel is one path template at one exchange instance: named by the first server
+    a document states for it and the template, and served at every server of that instance the
+    document states, each a place the same operations are served (OpenAPI 3, section 4.8.5). Its sent flow is the request each of its methods' operation
     states, told by method where it has several; its received flow is every response those
     operations document, told by the request's method and then by status. An operation two
     documents state at one place is generated once, from the first, and only where the two admit
@@ -1976,7 +1988,9 @@ def generated_apis(
             for spec in other["by"]:
                 resolve_citation_spec(store.manifest, spec)
             elsewhere.update(other["hosts"])
-        server_spec: dict[str, dict[str, Any]] = {}
+        server_spec: dict[str, list[dict[str, Any]]] = {}
+        # (host, base path, template) -> the channel that place serves the template as
+        served_as: dict[tuple[str, tuple[str, ...], str], str] = {}
         # channel -> method -> the operation stated there
         stated: dict[str, dict[str, dict[str, Any]]] = {}
         for dk in api["documents"]:
@@ -2018,13 +2032,28 @@ def generated_apis(
                         "request": request,
                         "replies": replies,
                     }
-                    for host, base in places + also.get((dk, method, path_tpl), []):
-                        if urllib.parse.urlsplit("//" + host).hostname in elsewhere:
-                            continue
-                        name = channel_name(host, base, path_tpl)
-                        if (host, tuple(base)) not in stated_at:
-                            raise ValueError(f"{where}: served at {host}, which no document of its API states")
-                        server_spec.setdefault(name, stated_at[(host, tuple(base))])
+                    # The places the document states, less the hosts the publisher's own words make
+                    # another instance, are one instance's servers: one channel, named by the first,
+                    # served at every one. A place the venue serves the operation at beyond its
+                    # document is a channel of its own.
+                    own = [p for p in places if urllib.parse.urlsplit("//" + p[0]).hostname not in elsewhere]
+                    beyond = [
+                        [p]
+                        for p in also.get((dk, method, path_tpl), [])
+                        if urllib.parse.urlsplit("//" + p[0]).hostname not in elsewhere
+                    ]
+                    for group in ([own] if own else []) + beyond:
+                        name = channel_name(group[0][0], group[0][1], path_tpl)
+                        specs = []
+                        for host, base in group:
+                            if (host, tuple(base)) not in stated_at:
+                                raise ValueError(f"{where}: served at {host}, which no document of its API states")
+                            claimed = served_as.setdefault((host, tuple(base), path_tpl), name)
+                            if claimed != name:
+                                raise ValueError(f"{where}: {host} serves it both as {claimed} and as {name}")
+                            specs.append(stated_at[(host, tuple(base))])
+                        if server_spec.setdefault(name, specs) != specs:
+                            raise ValueError(f"{where}: another operation of {name} is served at other places")
                         by_method = stated.setdefault(name, {})
                         first = by_method.get(method)
                         if first is None:
@@ -2108,11 +2137,11 @@ def generated_apis(
                     "grammar": grammar,
                     "httpExchange": True,
                     "telling": received_telling,
-                    "servers": [server_spec[name]],
+                    "servers": server_spec[name],
                 }
             )
             sent = sent_flow(origin, name, grammar, sent_telling)
-            sent["servers"] = [server_spec[name]]
+            sent["servers"] = server_spec[name]
             channels.append(sent)
     return channels, list(rows.values()), undescribed
 
@@ -2586,13 +2615,18 @@ def compile_catalog(
         flow = copy.deepcopy(ch["flow"])
         party = copy.deepcopy(ch["party"])
         specs = servers_by_channel.get((flow["origin"], flow["channel"]), [])
-        for spec in specs:
-            if "url" not in spec:
-                continue
-            parts = urllib.parse.urlsplit(spec["url"])
-            place = parts.netloc + "".join("/" + seg for seg in segments_of(parts.path))
-            if ch["httpExchange"] and not (flow["channel"] == place or flow["channel"].startswith(place + "/")):
-                raise ValueError(f"{flow['channel']}: its name is not its server {spec['url']} and a path")
+        # An HTTP channel is named by the first server it is served at and a path, and every server
+        # of it is at that one's base path: the places of one exchange instance.
+        urls = [urllib.parse.urlsplit(spec["url"]) for spec in specs if "url" in spec]
+        if ch["httpExchange"] and urls:
+            place = urls[0].netloc + "".join("/" + seg for seg in segments_of(urls[0].path))
+            if not (flow["channel"] == place or flow["channel"].startswith(place + "/")):
+                raise ValueError(f"{flow['channel']}: its name is not its first server {urls[0].geturl()} and a path")
+            for parts in urls[1:]:
+                if segments_of(parts.path) != segments_of(urls[0].path):
+                    raise ValueError(
+                        f"{flow['channel']}: served at {parts.geturl()}, at another base path than {urls[0].geturl()}"
+                    )
         channels_out.append(
             {
                 "flow": flow,
@@ -2608,6 +2642,39 @@ def compile_catalog(
                 ],
             }
         )
+
+    # A channel that carries another's messages in another representation, as the venue states it
+    # (`representations`): the two carry the same facts, each in its own scale, so a reader of
+    # both can match one's frames to the other's, and the representation tells no kind of message
+    # the other does not. A representation of itself, of no channel, or of another representation
+    # is refused.
+    flows_of: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for out in channels_out:
+        flows_of.setdefault((out["flow"]["origin"], out["flow"]["channel"]), []).append(out)
+    represented: dict[tuple[str, str], dict[str, Any]] = {}
+    for spec in sources_cfg.get("representations", []):
+        key, of = (spec["origin"], spec["channel"]), (spec["origin"], spec["of"])
+        if key not in flows_of or of not in flows_of:
+            raise ValueError(f"representations: {spec['channel']!r} or {spec['of']!r} is no channel of {spec['origin']}")
+        if key == of or key in represented:
+            raise ValueError(f"representations: {spec['channel']!r} is stated twice, or as its own")
+        if not spec.get("by"):
+            raise ValueError(f"representations: {spec['channel']!r} rests on no passage")
+        represented[key] = {"channel": spec["of"], "by": [resolve_citation_spec(manifest, each) for each in spec["by"]]}
+    for key, rep in represented.items():
+        if (key[0], rep["channel"]) in represented:
+            raise ValueError(f"{key[1]}: a representation of {rep['channel']}, which is itself a representation")
+        for out in flows_of[key]:
+            there: set[tuple[str, str]] = set()
+            for other in flows_of[(key[0], rep["channel"])]:
+                if other["flow"]["kind"] == out["flow"]["kind"]:
+                    there |= told_kinds(other["telling"])
+            beyond = told_kinds(out["telling"]) - there
+            if beyond:
+                raise ValueError(f"{key[1]}: tells {sorted(beyond)}, which {rep['channel']} does not")
+    for out in channels_out:
+        rep = represented.get((out["flow"]["origin"], out["flow"]["channel"]))
+        out["representationOf"] = copy.deepcopy(rep) if rep else None
 
     telling_paths_by_row, telling_keys_by_row = collect_telling_paths_by_row(channels_out)
 

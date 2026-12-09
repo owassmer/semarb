@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-07T17:10:00.341863+00:00",
-  "channel": "api.elections.kalshi.com/trade-api/v2/portfolio/fills",
+  "channel": "external-api.kalshi.com/trade-api/v2/portfolio/fills",
   "coordinate_basis": "Live Kalshi paginated portfolio fills ledger read-back",
   "encoding": "json",
   "fixture_id": "kalshi/account/rest_portfolio_fills",

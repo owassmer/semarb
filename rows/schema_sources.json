@@ -5225,6 +5225,10 @@
     "why": "A list in an HTTP request's query is part of that one request's target URI: its elements are asked together.",
     "by": [{"doc_key": "ietf_rfc9110_http", "from": "https-URI = \"https\" \"://\" authority path-abempty [ \"?\" query ]", "through": "https-URI = \"https\" \"://\" authority path-abempty [ \"?\" query ]"}]
   },
+  "representations": [
+    {"origin": "kalshi", "channel": "kalshi/trade-api/ws/v2", "of": "kalshi/trade-api/ws/v2;use_yes_price=true", "why": "use_yes_price changes only how the order book channels price their no-side levels, the complementary yes price in place of the no price; Kalshi encourages new integrations to set it, and states it will become the default and then the only behavior. The default-scale socket carries the same messages, its no-side levels on the other scale.", "by": [{"doc_key": "kalshi_order_direction", "from": "## Orderbook pricing convention", "through": "flip."}]},
+    {"origin": "kalshi", "channel": "kalshi.predictions.sbe.v1", "of": "kalshi.predictions.sbe.v1;use_yes_price=true", "why": "The binary feed's order book prices a no-side level by its no price by default and by the complementary yes price under use_yes_price, as the JSON feed does.", "by": [{"doc_key": "kalshi_order_direction", "from": "## Orderbook pricing convention", "through": "flip."}, {"doc_key": "kalshi_sbe_v1_schema_xml", "from": "description=\"NO price by default;", "through": "when use_yes_price is true.\" />"}]}
+  ],
   "channelServers": {
     "kalshi|kalshi/trade-api/ws/v2": [
       {"url": "wss://external-api-ws.kalshi.com/trade-api/ws/v2", "by": [{"doc_key": "kalshi_api_environments", "from": "## WebSocket API", "through": "| Production | `wss://external-api-ws.kalshi.com/trade-api/ws/v2` | `wss://api.elections.kalshi.com/trade-api/ws/v2` |"}]},
