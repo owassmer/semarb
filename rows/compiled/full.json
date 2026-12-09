@@ -34713,6 +34713,17 @@
             {
               "source": {
                 "registry": "source",
+                "code": "kalshi_ws_orderbook"
+              },
+              "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+              "span": {
+                "start": 12167,
+                "stop": 12276
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
                 "code": "kalshi_order_direction"
               },
               "version": "596c8beb4eb6ccf67199762ea92cd6d471bb7b593ebcf427810e9b70cc66ba63",
@@ -34795,6 +34806,10 @@
                     "binding": "ask_qty"
                   }
                 }
+              },
+              "extent": {
+                "kind": "stated",
+                "extent": "whole"
               }
             }
           }
@@ -35653,6 +35668,17 @@
             {
               "source": {
                 "registry": "source",
+                "code": "kalshi_ws_orderbook"
+              },
+              "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+              "span": {
+                "start": 12167,
+                "stop": 12276
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
                 "code": "kalshi_order_direction"
               },
               "version": "596c8beb4eb6ccf67199762ea92cd6d471bb7b593ebcf427810e9b70cc66ba63",
@@ -35735,6 +35761,10 @@
                     "binding": "ask_qty"
                   }
                 }
+              },
+              "extent": {
+                "kind": "stated",
+                "extent": "whole"
               }
             }
           }

@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use codec::rows_description::LoadedCatalog;
 use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading, Stamp, Writer};
-use exact::history::{BookLevel, Occurrence, ReportEntry, Reported, Side, VenueEntry, Written};
+use exact::history::{
+    BookExtent, BookLevel, Occurrence, ReportEntry, Reported, Side, VenueEntry, Written,
+};
 use exact::num::{Int, Mag, PosMag, Sign, Q};
 use exact::opt::Opt;
 use exact::text::Text;
@@ -432,12 +434,17 @@ fn the_book<'a>(found: &[&'a Occurrence]) -> Book<'a> {
                 protocol,
                 bids,
                 asks,
+                extent,
             },
     } = &found[0].written
     else {
         panic!("the entry is not a venue's book");
     };
     assert_eq!(listing.id().registry(), b"kalshi market");
+    assert!(
+        *extent == BookExtent::Whole,
+        "Kalshi's snapshot is the complete view of the order book's aggregated price levels"
+    );
     Book {
         listing: listing.id().code(),
         protocol: protocol.id().code(),

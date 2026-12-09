@@ -25,16 +25,17 @@ use alloc::vec::Vec;
 use crate::amount::Inputs;
 use crate::description::{
     BasisAt, BasisSlot, CodeSlot, Condition, CountAt, CountSlot, DigestAt, DirectionAt,
-    ExerciseTemplate, FlagAt, FlagSlot, InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt,
-    KeyPart, Legs, Levels, NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, Output, ParamSlot,
-    PartiesTemplate, Place, ProvisionSlot, ReportTemplate, SequenceSlot, SideAt, SideSlot,
-    StatedDimension, TargetSlot, Template, TextAt, TextSlot, UnitSlot, ValueSlot, VenueTemplate,
-    VersionSlot,
+    ExerciseTemplate, ExtentSlot, FlagAt, FlagSlot, InstantAt, IssuerTemplate, KeeperTemplate, Key,
+    KeyAt, KeyPart, Legs, Levels, NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, Output,
+    ParamSlot, PartiesTemplate, Place, ProvisionSlot, ReportTemplate, SequenceSlot, SideAt,
+    SideSlot, StatedDimension, TargetSlot, Template, TextAt, TextSlot, UnitSlot, ValueSlot,
+    VenueTemplate, VersionSlot,
 };
 use crate::fit::{group_at, within, Scope, Values};
 use crate::history::{
-    BookLevel, DeskEntry, EntryKey, ExerciseEntry, FixBasis, IssuerEntry, KeeperEntry, LegDelivery,
-    NamedNumber, Occurrence, PartiesEntry, ReportEntry, Reported, Side, VenueEntry, Written,
+    BookExtent, BookLevel, DeskEntry, EntryKey, ExerciseEntry, FixBasis, IssuerEntry, KeeperEntry,
+    LegDelivery, NamedNumber, Occurrence, PartiesEntry, ReportEntry, Reported, Side, VenueEntry,
+    Written,
 };
 use crate::instant::UtcInstant;
 use crate::name::{
@@ -823,6 +824,13 @@ fn optional_flag_of(slot: &Opt<FlagSlot>, env: &[Values]) -> Opt<bool> {
     }
 }
 
+/// How far a book's statement reaches, as its row states.
+fn extent_of(slot: &ExtentSlot) -> BookExtent {
+    match slot {
+        ExtentSlot::Stated { extent } => *extent,
+    }
+}
+
 fn basis_of(slot: &BasisSlot, env: &[Values]) -> Option<FixBasis> {
     match slot {
         BasisSlot::At { basis } => basis_at(env, *basis),
@@ -1328,15 +1336,15 @@ mod tests {
     use crate::decimal::Exponents;
     use crate::description::{
         Additional, BasisAt, BasisSlot, Binding, Choice, Citation, Code, CodeSlot, Condition,
-        Description, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant, InstantAt, KeeperTemplate,
-        Key, KeyAt, KeyPart, LegSlots, Legs, LevelSlots, Levels, Made, Measure, NamePart, NameSlot,
-        NamedSlot, NumberAt, NumberSlot, Output, ParamSlot, Part, Place, Presence, ProvisionSlot,
-        ReportTemplate, Shape, SideAt, SideSlot, StatedDimension, Template, TextAt, TextSlot,
-        Token, UnitSlot, ValueSlot, VenueTemplate, Written,
+        Description, ExerciseTemplate, ExtentSlot, FlagAt, FlagSlot, Group, Instant, InstantAt,
+        KeeperTemplate, Key, KeyAt, KeyPart, LegSlots, Legs, LevelSlots, Levels, Made, Measure,
+        NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, Output, ParamSlot, Part, Place,
+        Presence, ProvisionSlot, ReportTemplate, Shape, SideAt, SideSlot, StatedDimension,
+        Template, TextAt, TextSlot, Token, UnitSlot, ValueSlot, VenueTemplate, Written,
     };
     use crate::fit::{fit, Fitted};
     use crate::history::{
-        BookLevel, ExerciseEntry, FixBasis, KeeperEntry, Reported, Side, VenueEntry,
+        BookExtent, BookLevel, ExerciseEntry, FixBasis, KeeperEntry, Reported, Side, VenueEntry,
         Written as Entry,
     };
     use crate::instant::Precision;
@@ -1590,6 +1598,9 @@ mod tests {
                         protocol: stated("protocol", "kalshi.clob"),
                         bids: side_of_book(0),
                         asks: side_of_book(1),
+                        extent: ExtentSlot::Stated {
+                            extent: BookExtent::Whole,
+                        },
                     },
                 },
             }],
@@ -1629,6 +1640,7 @@ mod tests {
             ],
             // The side its source left out has no levels.
             asks: Vec::new(),
+            extent: BookExtent::Whole,
         };
         assert!(*entry == expected);
         // The key: each part after its length, so no two lists of parts make one identifier.
@@ -1946,7 +1958,9 @@ mod tests {
             | VenueEntry::Refusal { .. }
             | VenueEntry::ListingTerms { .. }
             | VenueEntry::Attestation { .. }
-            | VenueEntry::InterestState { .. } => panic!("the first entry is the trade"),
+            | VenueEntry::InterestState { .. }
+            | VenueEntry::BookHidden { .. }
+            | VenueEntry::RowsReset { .. } => panic!("the first entry is the trade"),
         }
         // Kalshi's own example of a change: fifty-four fewer, entered as that.
         let change = VenueEntry::LevelChange {
@@ -2237,7 +2251,9 @@ mod tests {
             | VenueEntry::Refusal { .. }
             | VenueEntry::ListingTerms { .. }
             | VenueEntry::Attestation { .. }
-            | VenueEntry::InterestState { .. } => panic!("the fourth entry is a step"),
+            | VenueEntry::InterestState { .. }
+            | VenueEntry::BookHidden { .. }
+            | VenueEntry::RowsReset { .. } => panic!("the fourth entry is a step"),
         }
     }
 
@@ -2570,7 +2586,9 @@ mod tests {
                 | VenueEntry::InterestStep { .. }
                 | VenueEntry::Refusal { .. }
                 | VenueEntry::Attestation { .. }
-                | VenueEntry::InterestState { .. } => panic!("the entry is the listing's terms"),
+                | VenueEntry::InterestState { .. }
+                | VenueEntry::BookHidden { .. }
+                | VenueEntry::RowsReset { .. } => panic!("the entry is the listing's terms"),
             }
         };
         let (params, legs, trading_state) = terms_of(&product_frame(None));

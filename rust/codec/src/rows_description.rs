@@ -22,15 +22,16 @@ use exact::decimal::{read as read_decimal, Exponents};
 use exact::description::{
     Additional, BasisAt, BasisSlot, Binding, Choice, Citation, Code, CodeSlot, Condition,
     Coordinate, CountAt, CountSlot, Description, DigestAt, Direction, DirectionAt,
-    ExerciseTemplate, FlagAt, FlagSlot, Form, Group, Instant, InstantAt, IssuerTemplate,
-    KeeperTemplate, Key, KeyAt, KeyForm, KeyPart, LegSlots, Legs, LevelSlots, Levels, Made,
-    Measure, NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot,
-    Part, PartiesTemplate, Place, Presence, ProvisionSlot, ReportTemplate, Request, SequenceSlot,
-    Shape, SideAt, SideSlot, StatedDimension, TargetSlot, Telling, Template, TextAt, TextSlot,
-    Token, Told, ToldByKey, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot, Written,
+    ExerciseTemplate, ExtentSlot, FlagAt, FlagSlot, Form, Group, Instant, InstantAt,
+    IssuerTemplate, KeeperTemplate, Key, KeyAt, KeyForm, KeyPart, LegSlots, Legs, LevelSlots,
+    Levels, Made, Measure, NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output,
+    ParamSlot, Part, PartiesTemplate, Place, Presence, ProvisionSlot, ReportTemplate, Request,
+    SequenceSlot, Shape, SideAt, SideSlot, StatedDimension, TargetSlot, Telling, Template, TextAt,
+    TextSlot, Token, Told, ToldByKey, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot,
+    Written,
 };
 use exact::evidence::{establishes, in_force, Arrived, Channel, Descriptions, Establishes, Flow};
-use exact::history::{FixBasis, Side};
+use exact::history::{BookExtent, FixBasis, Side};
 use exact::instant::{Offset, Precision};
 use exact::num::{Mag, PosMag, PosQ, Q};
 use exact::opt::Opt;
@@ -2944,6 +2945,35 @@ fn parse_flag_slot(
     }
 }
 
+/// How far a book's statement reaches on each side, as a row states it from the venue's document:
+/// `{"kind": "stated", "extent": "whole" | "top"}`.
+fn parse_extent_slot(
+    node: &Node,
+    _env: &[&GroupLabels],
+    path: &str,
+) -> Result<ExtentSlot, DescriptionError> {
+    let m = expect_object(node, path)?;
+    match req_str(m, "kind", path)? {
+        "stated" => {
+            let extent = match req_str(m, "extent", path)? {
+                "whole" => BookExtent::Whole,
+                "top" => BookExtent::Top,
+                other => {
+                    return Err(DescriptionError::new(
+                        format!("{path}.extent"),
+                        format!("unknown extent {other:?}: a book's side is whole or top"),
+                    ))
+                }
+            };
+            Ok(ExtentSlot::Stated { extent })
+        }
+        other => Err(DescriptionError::new(
+            format!("{path}.kind"),
+            format!("unknown ExtentSlot kind {other:?}"),
+        )),
+    }
+}
+
 fn parse_basis_slot(
     node: &Node,
     env: &[&GroupLabels],
@@ -3344,6 +3374,9 @@ macro_rules! slot_read {
     };
     (params, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
         slot_read!(@req parse_param_slots, $m, $key, $env, $path)
+    };
+    (extent, $m:ident, $key:ident, $env:ident, $cur:ident, $path:ident) => {
+        slot_read!(@req parse_extent_slot, $m, $key, $env, $path)
     };
 }
 

@@ -154,11 +154,13 @@ fn note(state: &mut LatentState, record: &Record, key: &[u8]) {
                 trading_state: _,
             } => state.state_params(key, params),
             VenueEntry::BookSnapshot { .. }
+            | VenueEntry::BookHidden { .. }
             | VenueEntry::LevelNow { .. }
             | VenueEntry::LevelChange { .. }
             | VenueEntry::RowInserted { .. }
             | VenueEntry::RowUpdated { .. }
             | VenueEntry::RowDeleted { .. }
+            | VenueEntry::RowsReset { .. }
             | VenueEntry::Trade { .. }
             | VenueEntry::Fill { .. }
             | VenueEntry::InterestStep { .. }

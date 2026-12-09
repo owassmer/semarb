@@ -39,6 +39,7 @@
 //! | `levels` | the elements of a list at which a condition holds | a side's levels |
 //! | `opt_legs` | the elements of a list | what each leg delivered |
 //! | `named` | a fixed list of names, each with a number | those of them that are said |
+//! | `extent` | a stated extent | how far a book's statement reaches on each side |
 //! | `params` | a fixed list of names, each with what it holds | those of them that are said |
 //!
 //! A number's kind is the dimension its part of the entry takes. Each is filled by an
@@ -69,8 +70,9 @@ macro_rules! venue_entries {
         $with! {
             VenueTemplate => VenueEntry, venue_entry_is_placed, venue_entry_of,
                 venue_entry_is_measured;
-            BookSnapshot { protocol: name(Protocol), bids: levels, asks: levels }
-                => VenueEntry::BookSnapshot { protocol, bids, asks };
+            BookSnapshot { protocol: name(Protocol), bids: levels, asks: levels, extent: extent }
+                => VenueEntry::BookSnapshot { protocol, bids, asks, extent };
+            BookHidden { protocol: name(Protocol) } => VenueEntry::BookHidden { protocol };
             LevelNow { protocol: name(Protocol), side: side, price: price, qty: qty }
                 => VenueEntry::LevelNow { protocol, side, price, qty };
             LevelChange { protocol: name(Protocol), side: side, price: price, by: qty }
@@ -83,6 +85,7 @@ macro_rules! venue_entries {
             } => VenueEntry::RowUpdated { protocol, side, position, price, qty };
             RowDeleted { protocol: name(Protocol), side: side, position: count }
                 => VenueEntry::RowDeleted { protocol, side, position };
+            RowsReset { protocol: name(Protocol) } => VenueEntry::RowsReset { protocol };
             Trade {
                 protocol: name(Protocol), trade_id: code, aggressor_side: side, price: price,
                 qty: qty, legs: opt_legs
@@ -244,6 +247,7 @@ macro_rules! slot_type {
     (named) => { Vec<NamedSlot> };
     (params) => { Vec<ParamSlot> };
     (opt_state) => { Opt<NameSlot> };
+    (extent) => { ExtentSlot };
 }
 
 /// A table's template: one variant a line, each slot of the type its kind is filled by.
@@ -360,6 +364,9 @@ macro_rules! slot_is_placed {
     };
     (opt_state, $slot:ident, $here:ident, $env:ident) => {
         optional_name_is_placed($slot, $env)
+    };
+    (extent, $slot:ident, $here:ident, $env:ident) => {
+        true
     };
 }
 
@@ -485,6 +492,9 @@ macro_rules! slot_is_measured {
         true
     };
     (version, $slot:ident, $root:ident, $path:ident) => {
+        true
+    };
+    (extent, $slot:ident, $root:ident, $path:ident) => {
         true
     };
 }
@@ -681,6 +691,10 @@ macro_rules! said_all {
     }};
     ( $env:ident, $own:ident ; $done:expr ; $field:ident : opt_state , $($rest:tt)* ) => {{
         let $field = optional_state_of($field, $env);
+        said_all!($env, $own ; $done ; $($rest)*)
+    }};
+    ( $env:ident, $own:ident ; $done:expr ; $field:ident : extent , $($rest:tt)* ) => {{
+        let $field = extent_of($field);
         said_all!($env, $own ; $done ; $($rest)*)
     }};
 }

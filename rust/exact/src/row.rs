@@ -2043,13 +2043,13 @@ mod tests {
     use crate::decimal::Exponents;
     use crate::description::{
         Additional, Binding, Choice, Citation, Code, CodeSlot, Condition, CountAt, Description,
-        Group, Instant, KeeperTemplate, Key, KeyAt, LegSlots, Legs, LevelSlots, Levels, Made,
-        Measure, NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part,
-        Presence, ProvisionSlot, ReportTemplate, Shape, SideSlot, StatedDimension, TargetSlot,
-        Template, TextSlot, Token, UnitSlot, Unsaid, ValueSlot, VenueTemplate, Written,
+        ExtentSlot, Group, Instant, KeeperTemplate, Key, KeyAt, LegSlots, Legs, LevelSlots, Levels,
+        Made, Measure, NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot,
+        Part, Presence, ProvisionSlot, ReportTemplate, Shape, SideSlot, StatedDimension,
+        TargetSlot, Template, TextSlot, Token, UnitSlot, Unsaid, ValueSlot, VenueTemplate, Written,
     };
     use crate::fit::{fit, Fitted};
-    use crate::history::Side;
+    use crate::history::{BookExtent, Side};
     use crate::instant::{Offset, Precision};
     use crate::num::{Mag, PosMag, PosQ, Q};
     use crate::opt::Opt;
@@ -2454,6 +2454,9 @@ mod tests {
                     protocol: stated("a book"),
                     bids: side(price, qty),
                     asks: side(the_number(0, 0), the_number(0, 1)),
+                    extent: ExtentSlot::Stated {
+                        extent: BookExtent::Whole,
+                    },
                 },
             })],
         )

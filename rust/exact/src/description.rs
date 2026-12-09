@@ -61,7 +61,7 @@ use alloc::vec::Vec;
 
 use crate::amount::ScalarExpr;
 use crate::decimal::Exponents;
-use crate::history::{FixBasis, Side};
+use crate::history::{BookExtent, FixBasis, Side};
 use crate::instant::{Offset, Precision};
 use crate::num::{Mag, PosQ, Q};
 use crate::opt::Opt;
@@ -404,6 +404,12 @@ pub struct Legs {
 pub enum FlagSlot {
     At { flag: FlagAt },
     Stated { flag: bool },
+}
+
+/// How far a book's statement reaches on each side, as the row states it from the venue's
+/// document: every level, or the venue's top levels.
+pub enum ExtentSlot {
+    Stated { extent: BookExtent },
 }
 
 pub enum BasisSlot {

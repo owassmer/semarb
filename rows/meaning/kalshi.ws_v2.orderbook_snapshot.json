@@ -97,6 +97,11 @@
           "through": "and none above it."
         },
         {
+          "doc_key": "kalshi_ws_orderbook",
+          "from": "- name: Orderbook Snapshot",
+          "through": "Complete view of the order book's aggregated price levels"
+        },
+        {
           "doc_key": "kalshi_order_direction",
           "from": "* **`book_side`**",
           "through": "always."
@@ -133,7 +138,8 @@
               "price": {"kind": "input", "binding": "ask_price"},
               "qty": {"kind": "input", "binding": "ask_qty"}
             }
-          }
+          },
+          "extent": {"kind": "stated", "extent": "whole"}
         }
       }
     }

@@ -143,7 +143,7 @@ use crate::evidence::{
     Projected, Reading, Sequenced, Unframed, Writer,
 };
 use crate::history::{
-    BookLevel, DeskEntry, EntryKey, Mechanism, Occurrence, Side, VenueEntry, Written,
+    BookExtent, BookLevel, DeskEntry, EntryKey, Mechanism, Occurrence, Side, VenueEntry, Written,
 };
 use crate::instant::UtcInstant;
 use crate::instruct::{
@@ -672,7 +672,9 @@ fn venue_obligation(entry: &VenueEntry) -> bool {
             protocol: _,
             bids: _,
             asks: _,
+            extent: _,
         }
+        | VenueEntry::BookHidden { protocol: _ }
         | VenueEntry::LevelNow {
             protocol: _,
             side: _,
@@ -704,6 +706,7 @@ fn venue_obligation(entry: &VenueEntry) -> bool {
             side: _,
             position: _,
         }
+        | VenueEntry::RowsReset { protocol: _ }
         | VenueEntry::Trade {
             protocol: _,
             trade_id: _,
@@ -787,15 +790,35 @@ fn with_obligations(kept: Map<Entered>, held: &[Held]) -> Map<Entered> {
 // stream ending, or its writer's run stopping, ends what it can say. A book is read fixed where a
 // run covers it, and where two runs cover it and disagree the venue's read-back fixes it.
 
-/// One listing's book under one protocol, as one run folds it: each side's levels by price, and
+/// One listing's book under one protocol, as one run folds it: what the venue shows of it, and
 /// the sequence number of the last entry folded, as its key states it (for Kalshi, the exchange's
 /// own clock for the book), where the key states one.
 struct Folded {
     listing: Agreement,
     protocol: Protocol,
+    shown: Shown,
+    through: Opt<Mag>,
+}
+
+/// A book's two sides, each by price.
+struct BookSides {
     bids: Map<BookLevel>,
     asks: Map<BookLevel>,
-    through: Opt<Mag>,
+}
+
+/// What the venue shows of a book: its sides as far as the extent it states, or that it hides it.
+/// A hidden book is the venue's statement, a fact of the world, and not a book of no levels.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one of these is kept for each book a run folds, and boxing the sides would add an \
+              allocation to every one"
+)]
+enum Shown {
+    Levels {
+        sides: BookSides,
+        extent: BookExtent,
+    },
+    Hidden,
 }
 
 /// One run of a writer's sequence of deliveries: the tape's stream it comes on, the writer's run
@@ -921,32 +944,71 @@ fn changed_book(
     let Folded {
         listing,
         protocol,
-        bids,
-        asks,
+        shown,
         through: _,
     } = book;
     let through = key.seq.clone();
+    match shown {
+        Shown::Levels { sides, extent } => {
+            let whole = extent == BookExtent::Whole;
+            let changed = sides_if_whole(sides, side, price, qty, whole);
+            folded_with(listing, protocol, changed, through)
+        }
+        Shown::Hidden => None,
+    }
+}
+
+/// A book's sides after a statement of a level, where the venue's statement of them is whole. On
+/// a book the venue gives only the top of, a level may lie beyond the last one stated, so what it
+/// changes is not known.
+fn sides_if_whole(
+    sides: BookSides,
+    side: Side,
+    price: &Q,
+    qty: LevelIs,
+    whole: bool,
+) -> Option<BookSides> {
+    if whole {
+        sides_after(sides, side, price, qty)
+    } else {
+        None
+    }
+}
+
+/// A book's sides after a statement of a level on one of them: none where what would rest is below
+/// zero.
+fn sides_after(sides: BookSides, side: Side, price: &Q, qty: LevelIs) -> Option<BookSides> {
+    let BookSides { bids, asks } = sides;
     match side {
         Side::Buy => {
             let now = level_after(resting(&bids, price), qty);
-            with_bids(
-                listing,
-                protocol,
-                with_level(bids, price, now),
-                asks,
-                through,
-            )
+            with_bids(with_level(bids, price, now), asks)
         }
         Side::Sell => {
             let now = level_after(resting(&asks, price), qty);
-            with_asks(
-                listing,
-                protocol,
-                bids,
-                with_level(asks, price, now),
-                through,
-            )
+            with_asks(bids, with_level(asks, price, now))
         }
+    }
+}
+
+/// A run's fold of a book, whole, where its sides are known.
+fn folded_with(
+    listing: Agreement,
+    protocol: Protocol,
+    sides: Option<BookSides>,
+    through: Opt<Mag>,
+) -> Option<Folded> {
+    match sides {
+        Some(sides) => Some(Folded {
+            listing,
+            protocol,
+            shown: Shown::Levels {
+                sides,
+                extent: BookExtent::Whole,
+            },
+            through,
+        }),
+        None => None,
     }
 }
 
@@ -959,42 +1021,18 @@ fn level_after(rested: Q, qty: LevelIs) -> Q {
     }
 }
 
-/// A book with its bids as a statement left them, where they are known.
-fn with_bids(
-    listing: Agreement,
-    protocol: Protocol,
-    bids: Option<Map<BookLevel>>,
-    asks: Map<BookLevel>,
-    through: Opt<Mag>,
-) -> Option<Folded> {
+/// A book's sides with its bids as a statement left them, where they are known.
+fn with_bids(bids: Option<Map<BookLevel>>, asks: Map<BookLevel>) -> Option<BookSides> {
     match bids {
-        Some(bids) => Some(Folded {
-            listing,
-            protocol,
-            bids,
-            asks,
-            through,
-        }),
+        Some(bids) => Some(BookSides { bids, asks }),
         None => None,
     }
 }
 
-/// A book with its asks as a statement left them, where they are known.
-fn with_asks(
-    listing: Agreement,
-    protocol: Protocol,
-    bids: Map<BookLevel>,
-    asks: Option<Map<BookLevel>>,
-    through: Opt<Mag>,
-) -> Option<Folded> {
+/// A book's sides with its asks as a statement left them, where they are known.
+fn with_asks(bids: Map<BookLevel>, asks: Option<Map<BookLevel>>) -> Option<BookSides> {
     match asks {
-        Some(asks) => Some(Folded {
-            listing,
-            protocol,
-            bids,
-            asks,
-            through,
-        }),
+        Some(asks) => Some(BookSides { bids, asks }),
         None => None,
     }
 }
@@ -1060,14 +1098,30 @@ fn with_venue_entry(
             protocol,
             bids,
             asks,
+            extent,
         } => put(
             books,
             book_place(listing, protocol),
             Folded {
                 listing: listing.clone(),
                 protocol: protocol.clone(),
-                bids: side_of(bids),
-                asks: side_of(asks),
+                shown: Shown::Levels {
+                    sides: BookSides {
+                        bids: side_of(bids),
+                        asks: side_of(asks),
+                    },
+                    extent: *extent,
+                },
+                through: key.seq.clone(),
+            },
+        ),
+        VenueEntry::BookHidden { protocol } => put(
+            books,
+            book_place(listing, protocol),
+            Folded {
+                listing: listing.clone(),
+                protocol: protocol.clone(),
+                shown: Shown::Hidden,
                 through: key.seq.clone(),
             },
         ),
@@ -1102,6 +1156,7 @@ fn with_venue_entry(
         VenueEntry::RowInserted { .. }
         | VenueEntry::RowUpdated { .. }
         | VenueEntry::RowDeleted { .. }
+        | VenueEntry::RowsReset { .. }
         | VenueEntry::Trade { .. }
         | VenueEntry::Fill { .. }
         | VenueEntry::InterestStep { .. }
@@ -1326,50 +1381,65 @@ fn ended(sequences: Map<Sequence>, ends: &Ends) -> Map<Sequence> {
     out
 }
 
-/// A book's two sides, each its levels in the order of their places.
-struct Sides {
-    bids: Vec<BookLevel>,
-    asks: Vec<BookLevel>,
+/// What a run's fold shows of a book, in the form two folds are compared in: each side's levels in
+/// the order of their places, with the extent they reach, or that the venue hides it.
+enum Showing {
+    Levels {
+        bids: Vec<BookLevel>,
+        asks: Vec<BookLevel>,
+        extent: BookExtent,
+    },
+    Hidden,
 }
 
-fn sides_of(book: &Folded) -> Sides {
-    Sides {
-        bids: levels_in(&book.bids, Vec::new()),
-        asks: levels_in(&book.asks, Vec::new()),
+fn showing_of(book: &Folded) -> Showing {
+    match &book.shown {
+        Shown::Levels { sides, extent } => Showing::Levels {
+            bids: levels_in(&sides.bids, Vec::new()),
+            asks: levels_in(&sides.asks, Vec::new()),
+            extent: *extent,
+        },
+        Shown::Hidden => Showing::Hidden,
     }
 }
 
-/// What the runs say of one book so far: no run folds it; every run that folds it rests the same
-/// as the first, whose fold is this entry; or two rest differently.
+/// What the runs say of one book so far: no run folds it; every run that folds it shows the same
+/// as the first, whose fold is this entry; or two show differently.
 #[allow(
     clippy::large_enum_variant,
     reason = "one of these is carried through one walk of the runs and taken apart at once"
 )]
 enum Covered {
     NoRun,
-    Agreed { book: Occurrence, sides: Sides },
+    Agreed { book: Occurrence, showing: Showing },
     Disagreed,
 }
 
 /// What the runs say of a book, with one more run's fold of it.
 fn covered_fold(so_far: Covered, fold: &Folded) -> Covered {
-    let sides = sides_of(fold);
+    let showing = showing_of(fold);
     match so_far {
         Covered::NoRun => Covered::Agreed {
             book: book_occurrence(fold),
-            sides,
+            showing,
         },
-        Covered::Agreed { book, sides: first } => agreed_if(book, first, &sides),
+        Covered::Agreed {
+            book,
+            showing: first,
+        } => agreed_if(book, first, &showing),
         Covered::Disagreed => Covered::Disagreed,
     }
 }
 
-/// The first fold of a book, where a later fold rests the same, and two that disagree where it
+/// The first fold of a book, where a later fold shows the same, and two that disagree where it
 /// does not.
-fn agreed_if(book: Occurrence, first: Sides, later: &Sides) -> Covered {
-    let same = same_sides(&first, later);
+fn agreed_if(book: Occurrence, first: Showing, later: &Showing) -> Covered {
+    let same = same_showing(&first, later);
     if same {
-        Covered::Agreed { book, sides: first }
+        Covered::Agreed {
+            book,
+            showing: first,
+        }
     } else {
         Covered::Disagreed
     }
@@ -1437,11 +1507,41 @@ fn same_level(one: &BookLevel, other: &BookLevel) -> bool {
     both(price, qty)
 }
 
-/// Two books rest the same on both sides.
-fn same_sides(one: &Sides, other: &Sides) -> bool {
-    let bids = same_levels(&one.bids, &other.bids);
-    let asks = same_levels(&one.asks, &other.asks);
-    both(bids, asks)
+/// Two folds show the same: both that the venue hides the book, or the same levels on both sides
+/// to the same extent.
+fn same_showing(one: &Showing, other: &Showing) -> bool {
+    match one {
+        Showing::Levels { bids, asks, extent } => same_levels_as(bids, asks, *extent, other),
+        Showing::Hidden => is_hidden(other),
+    }
+}
+
+fn same_levels_as(
+    bids: &[BookLevel],
+    asks: &[BookLevel],
+    extent: BookExtent,
+    other: &Showing,
+) -> bool {
+    match other {
+        Showing::Levels {
+            bids: their_bids,
+            asks: their_asks,
+            extent: theirs,
+        } => {
+            let same_bids = same_levels(bids, their_bids);
+            let same_asks = same_levels(asks, their_asks);
+            let same_extent = extent == *theirs;
+            both(both(same_bids, same_asks), same_extent)
+        }
+        Showing::Hidden => false,
+    }
+}
+
+fn is_hidden(showing: &Showing) -> bool {
+    match showing {
+        Showing::Levels { .. } => false,
+        Showing::Hidden => true,
+    }
 }
 
 /// The place among levels of the least price not yet taken; the first place, where every level
@@ -1520,17 +1620,29 @@ fn book_key(protocol: &Protocol, through: &Opt<Mag>) -> EntryKey {
     }
 }
 
-/// A book a run folded, as the entry it is: a snapshot of it, each side by price.
+/// A book a run folded, as the entry it is: a snapshot of it, each side by price to the extent the
+/// venue states, or the venue's statement that it hides the book.
 fn book_occurrence(book: &Folded) -> Occurrence {
     Occurrence {
         key: book_key(&book.protocol, &book.through),
         written: Written::Venue {
             listing: book.listing.clone(),
-            entry: VenueEntry::BookSnapshot {
-                protocol: book.protocol.clone(),
-                bids: by_price(levels_in(&book.bids, Vec::new())),
-                asks: by_price(levels_in(&book.asks, Vec::new())),
-            },
+            entry: shown_entry(&book.protocol, &book.shown),
+        },
+    }
+}
+
+/// What a fold shows, as the venue's own entry of it.
+fn shown_entry(protocol: &Protocol, shown: &Shown) -> VenueEntry {
+    match shown {
+        Shown::Levels { sides, extent } => VenueEntry::BookSnapshot {
+            protocol: protocol.clone(),
+            bids: by_price(levels_in(&sides.bids, Vec::new())),
+            asks: by_price(levels_in(&sides.asks, Vec::new())),
+            extent: *extent,
+        },
+        Shown::Hidden => VenueEntry::BookHidden {
+            protocol: protocol.clone(),
         },
     }
 }
@@ -1542,7 +1654,7 @@ fn book_reply(covered: Covered, read: &Read, listing: &Agreement, protocol: &Pro
         Covered::NoRun => Reply::NotFixed {
             wants: Wanted::Coverage { of: read.clone() },
         },
-        Covered::Agreed { book, sides: _ } => Reply::Fixed {
+        Covered::Agreed { book, showing: _ } => Reply::Fixed {
             entries: with_entry(Vec::new(), book),
         },
         Covered::Disagreed => Reply::NotFixed {
@@ -3197,20 +3309,23 @@ mod tests {
     use crate::amount::ScalarExpr;
     use crate::decimal::Exponents;
     use crate::description::{
-        Additional, Binding, Citation, Code, CodeSlot, Condition, Coordinate, Description, Form,
-        Group, Key, KeyAt, Measure, NameSlot, NumberAt, NumberSlot, Output, Part, Presence,
-        Request, Shape, SideSlot, Telling, Template, TextAt, TextSlot, VenueTemplate, Written,
+        Additional, Binding, Citation, Code, CodeSlot, Condition, Coordinate, CountAt, Description,
+        ExtentSlot, Form, Group, Key, KeyAt, LevelSlots, Levels, Measure, NameSlot, NumberAt,
+        NumberSlot, Output, Part, Presence, Request, SequenceSlot, Shape, SideSlot, Telling,
+        Template, TextAt, TextSlot, VenueTemplate, Written,
     };
     use crate::evidence::{
         in_force, Arrived, BootClock, Channel, Descriptions, Ends, Flow, Projected, Reading, Stamp,
         Unframed, Writer,
     };
-    use crate::history::{EntryKey, Mechanism, Occurrence, Side, VenueEntry, Written as Entry};
+    use crate::history::{
+        BookExtent, EntryKey, Mechanism, Occurrence, Side, VenueEntry, Written as Entry,
+    };
     use crate::instruct::{
         custody_to, instruction_to, Attempt, Claim, Custody, Deadline, Holding, Instruction,
         Intent, Returned, Standing, Tie, Why, Withhold,
     };
-    use crate::name::{Agreement, Scoped};
+    use crate::name::{Agreement, Protocol, Scoped};
     use crate::num::{Mag, PosQ, Q};
     use crate::opt::Opt;
     use crate::ordered::{height_of, Map};
@@ -3814,7 +3929,9 @@ mod tests {
                         | VenueEntry::InterestStep { .. }
                         | VenueEntry::ListingTerms { .. }
                         | VenueEntry::Attestation { .. }
-                        | VenueEntry::InterestState { .. } => panic!("the entry is a refusal"),
+                        | VenueEntry::InterestState { .. }
+                        | VenueEntry::BookHidden { .. }
+                        | VenueEntry::RowsReset { .. } => panic!("the entry is a refusal"),
                     },
                     Entry::Publisher { .. }
                     | Entry::Power { .. }
@@ -4099,6 +4216,310 @@ mod tests {
         assert!(one != other);
         let same = place_of(&venue(b"A"), &key(b"refusalsX", b"1"));
         assert!(place_of(&venue(b"A"), &key(b"refusalsX", b"1")) == same);
+    }
+
+    // A book's extent, and a hidden book.
+
+    /// A list of a book's levels, each element a price and a quantity.
+    fn levels_list() -> Shape {
+        Shape::List {
+            element: Box::new(Group {
+                shape: Shape::Tuple {
+                    parts: vec![
+                        number(Measure::SubjectPrice),
+                        number(Measure::SubjectQuantity),
+                    ],
+                },
+                instants: Vec::new(),
+            }),
+        }
+    }
+
+    /// The levels of a side: the elements of one of the root's lists.
+    fn side_from(list: usize) -> Levels {
+        Levels {
+            list,
+            when: Condition::Always,
+            each: LevelSlots {
+                price: the_number(0),
+                qty: the_number(1),
+            },
+        }
+    }
+
+    /// A row of a venue's book feed: the listing, and the frame's number in the venue's sequence of
+    /// deliveries, with the members given, establishing the entry given.
+    fn a_book_row(members: Vec<Part>, entry: VenueTemplate) -> Description {
+        let seq = token(Binding::Count {
+            written: Written::Text,
+            exponents: Exponents::None,
+        });
+        let mut all = vec![always("id", key_of("listing")), always("seq", seq)];
+        all.extend(members);
+        Description {
+            message: Group {
+                shape: Shape::Object {
+                    members: all,
+                    additional: Additional::Absent,
+                },
+                instants: Vec::new(),
+            },
+            outputs: vec![Output {
+                sequence: Opt::Some {
+                    value: SequenceSlot {
+                        subscription: Opt::None,
+                        number: CountAt { out: 0, at: 0 },
+                    },
+                },
+                by: vec![passage()],
+                scope: Vec::new(),
+                condition: Condition::Always,
+                key: Key {
+                    registry: held("books"),
+                    first: KeyAt { out: 0, at: 0 },
+                    more: Vec::new(),
+                    at: Opt::None,
+                    seq: Opt::None,
+                },
+                valid: Opt::None,
+                written: Template::Venue {
+                    listing: NameSlot::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    },
+                    entry,
+                },
+            }],
+            request: Opt::None,
+        }
+    }
+
+    /// A venue's three feeds of its books: its snapshots, stated to this extent; its statements of
+    /// one level as it now rests; and its statements that it hides a book. Every frame is numbered
+    /// in one sequence, on one stream.
+    fn book_feeds(extent: BookExtent) -> Descriptions {
+        let channel = |name: &str, row: usize| Channel {
+            flow: received(name),
+            party: code("party", "the venue"),
+            telling: Telling::Row { row },
+        };
+        let protocol = || NameSlot::Stated {
+            code: code("protocol", "a book"),
+        };
+        in_force(
+            vec![
+                channel("the venue's books", 0),
+                channel("the venue's levels", 1),
+                channel("the venue's hidden books", 2),
+            ],
+            vec![
+                a_book_row(
+                    vec![always("bids", levels_list()), always("asks", levels_list())],
+                    VenueTemplate::BookSnapshot {
+                        protocol: protocol(),
+                        bids: side_from(0),
+                        asks: side_from(1),
+                        extent: ExtentSlot::Stated { extent },
+                    },
+                ),
+                a_book_row(
+                    vec![
+                        always("price", number(Measure::SubjectPrice)),
+                        always("qty", number(Measure::SubjectQuantity)),
+                    ],
+                    VenueTemplate::LevelNow {
+                        protocol: protocol(),
+                        side: SideSlot::Stated { side: Side::Buy },
+                        price: the_number(0),
+                        qty: the_number(1),
+                    },
+                ),
+                a_book_row(
+                    Vec::new(),
+                    VenueTemplate::BookHidden {
+                        protocol: protocol(),
+                    },
+                ),
+            ],
+        )
+        .expect("the descriptions are in force")
+    }
+
+    /// A frame of a listing's book feed, numbered so, with the members given.
+    fn numbered(id: &str, seq: &str, more: Vec<Member>) -> Projected {
+        let mut members = vec![
+            Member {
+                key: held("id"),
+                value: text(id),
+            },
+            Member {
+                key: held("seq"),
+                value: text(seq),
+            },
+        ];
+        members.extend(more);
+        Projected::Tree {
+            root: Node::Object { members },
+        }
+    }
+
+    fn a_level_pair(price: &str, qty: &str) -> Node {
+        Node::Array {
+            items: vec![text(price), text(qty)],
+        }
+    }
+
+    /// A snapshot: 5 bid at 0.40, 7 offered at 0.45.
+    fn a_book(id: &str, seq: &str) -> Projected {
+        numbered(
+            id,
+            seq,
+            vec![
+                Member {
+                    key: held("bids"),
+                    value: Node::Array {
+                        items: vec![a_level_pair("0.40", "5")],
+                    },
+                },
+                Member {
+                    key: held("asks"),
+                    value: Node::Array {
+                        items: vec![a_level_pair("0.45", "7")],
+                    },
+                },
+            ],
+        )
+    }
+
+    /// The bid at 0.40 as it now rests: 9.
+    fn nine_bid_at_forty(id: &str, seq: &str) -> Projected {
+        numbered(
+            id,
+            seq,
+            vec![
+                Member {
+                    key: held("price"),
+                    value: text("0.40"),
+                },
+                Member {
+                    key: held("qty"),
+                    value: text("9"),
+                },
+            ],
+        )
+    }
+
+    fn the_book(id: &str) -> Read {
+        Read::Book {
+            listing: Agreement::of(Scoped::of(b"listing", id.as_bytes())),
+            protocol: Protocol::of(Scoped::of(b"protocol", b"a book")),
+        }
+    }
+
+    /// The venue's entry a read of a book is fixed by, where it is fixed.
+    fn shown(reply: &Reply) -> Option<VenueEntry> {
+        match reply {
+            Reply::Fixed { entries } => match &entries[0].written {
+                Entry::Venue { listing: _, entry } => Some(entry.clone()),
+                Entry::Publisher { .. }
+                | Entry::Power { .. }
+                | Entry::Rail { .. }
+                | Entry::Keeper { .. }
+                | Entry::Issuer { .. }
+                | Entry::Parties { .. } => None,
+            },
+            Reply::NotFixed { .. } => None,
+        }
+    }
+
+    /// What rests at the best bid of a book a read is fixed by.
+    fn best_bid_qty(entry: &Option<VenueEntry>) -> Option<Q> {
+        if let Some(VenueEntry::BookSnapshot { bids, .. }) = entry {
+            bids.first().map(|level| level.qty.clone())
+        } else {
+            None
+        }
+    }
+
+    /// A venue that gives only the top of its book states each side through its last level, and a
+    /// statement of one level cannot be placed on such a book: the level may lie beyond the last
+    /// one stated. So the book is not known from that statement until the venue states it again.
+    /// On a book the venue states whole, the same records fold.
+    #[test]
+    fn a_level_cannot_be_folded_into_a_book_given_only_to_its_top() {
+        let run = |extent: BookExtent| {
+            let seen = View::under(
+                book_feeds(extent),
+                the_venue_writes_its_books(),
+                Terms::none(),
+            );
+            let seen = after(seen, arrived(0, "the venue's books", a_book("KXBTC", "1")));
+            let before = shown(&seen.reply(&the_book("KXBTC")));
+            let level = nine_bid_at_forty("KXBTC", "2");
+            let seen = after(seen, arrived(1, "the venue's levels", level));
+            (before, seen.reply(&the_book("KXBTC")))
+        };
+        let (before, after_level) = run(BookExtent::Top);
+        assert!(
+            matches!(
+                before,
+                Some(VenueEntry::BookSnapshot {
+                    extent: BookExtent::Top,
+                    ..
+                })
+            ),
+            "the top of a book was not read as the venue stated it"
+        );
+        assert!(
+            wants_coverage(&after_level),
+            "a level was folded into a book the venue gives only the top of"
+        );
+        let (_, whole) = run(BookExtent::Whole);
+        let folded = shown(&whole);
+        assert!(matches!(
+            folded,
+            Some(VenueEntry::BookSnapshot {
+                extent: BookExtent::Whole,
+                ..
+            })
+        ));
+        assert!(
+            best_bid_qty(&folded) == Some(Q::from_u64(9)),
+            "the level was not folded into the book the venue states whole"
+        );
+    }
+
+    /// A venue's statement that it hides a book is a fact the view holds: a read of the book is fixed
+    /// by that statement, apart from a book of no levels and from a book no run covers, until the
+    /// venue states the book again.
+    #[test]
+    fn a_hidden_book_is_the_venue_s_statement_until_it_shows_the_book_again() {
+        let seen = View::under(
+            book_feeds(BookExtent::Whole),
+            the_venue_writes_its_books(),
+            Terms::none(),
+        );
+        let seen = after(seen, arrived(0, "the venue's books", a_book("KXBTC", "1")));
+        assert!(matches!(
+            shown(&seen.reply(&the_book("KXBTC"))),
+            Some(VenueEntry::BookSnapshot { .. })
+        ));
+        let hidden = numbered("KXBTC", "2", Vec::new());
+        let seen = after(seen, arrived(1, "the venue's hidden books", hidden));
+        assert!(
+            matches!(
+                shown(&seen.reply(&the_book("KXBTC"))),
+                Some(VenueEntry::BookHidden { .. })
+            ),
+            "a hidden book was read as other than the venue's statement that it hides it"
+        );
+        let seen = after(seen, arrived(2, "the venue's books", a_book("KXBTC", "3")));
+        assert!(
+            matches!(
+                shown(&seen.reply(&the_book("KXBTC"))),
+                Some(VenueEntry::BookSnapshot { .. })
+            ),
+            "the book the venue stated again was not read"
+        );
     }
 
     // The desk's acts.

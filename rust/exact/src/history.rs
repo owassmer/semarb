@@ -32,6 +32,11 @@
 //!   quantity as it now stands, a change to a level's quantity, or an operation on a ranked row.
 //!   The Lean has the first alone, so a venue that writes a change ("-54.00") could only be
 //!   entered as a level of that size.
+//! - **A statement of a book says how far it reaches, and a venue may hide its book or reset its
+//!   rows.** Kalshi states its whole book, PMUS's markets socket its top levels, TWS the rows a
+//!   request asks for; PMUS can state that it hides a book, and TWS that a client empties its rows
+//!   and takes them again. The Lean's snapshot is the whole book, so a top could only be entered as
+//!   a whole book nobody stated, and a hidden book or a reset as a book of no levels.
 //! - **A fill has no route.** No venue states one. The route is the interest's, said when the
 //!   desk opened it.
 //! - **A report's value is a number in a unit, a code, or an instant.** A status a publisher
@@ -109,6 +114,16 @@ pub enum Side {
 pub struct BookLevel {
     pub price: Q,
     pub qty: Q,
+}
+
+/// How far a venue's statement of a book reaches on each side: every level it rests there, or
+/// its best levels through the last one stated, where the venue gives only the top of its book
+/// (a depth it fixes, or one the desk's request asks for). Beyond the last level of a top, what
+/// rests is not said.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BookExtent {
+    Whole,
+    Top,
 }
 
 /// What one leg of a trade or a fill delivered.
@@ -199,12 +214,16 @@ pub enum ExerciseEntry {
 /// What a venue writes for a listing.
 #[derive(Clone, PartialEq, Eq)]
 pub enum VenueEntry {
-    /// The whole resting book.
+    /// The resting book: each side's levels, as far as the extent the venue states.
     BookSnapshot {
         protocol: Protocol,
         bids: Vec<BookLevel>,
         asks: Vec<BookLevel>,
+        extent: BookExtent,
     },
+    /// The venue's statement that it hides the book: what rests is not shown, which is not a book
+    /// of no levels and not a book the desk failed to read.
+    BookHidden { protocol: Protocol },
     /// One level's quantity as it now stands, of which zero removes the level.
     LevelNow {
         protocol: Protocol,
@@ -243,6 +262,10 @@ pub enum VenueEntry {
         side: Side,
         position: Mag,
     },
+    /// Every ranked row stated before this is void, and the rows stated after it build the book
+    /// again from none: the venue's statement that a client empties its copy and takes what
+    /// follows. Not a statement that the book rests nothing.
+    RowsReset { protocol: Protocol },
     /// A trade printed.
     Trade {
         protocol: Protocol,

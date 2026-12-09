@@ -62,17 +62,17 @@ fn every_entry_moves_the_subject_its_log_is_about() {
         .advance(&mut state, &records(&items, &received("ws"), &party))
         .expect("the entries step");
     assert_eq!(done.what, What::World);
-    assert_eq!(done.taken, 26);
+    assert_eq!(done.taken, 28);
     // Three quantities, each as its publisher reports it; the market, which the holder of a power
     // and the venue both write of; the account; the source; the agreement its parties constitute.
     assert_eq!(state.len(), 7);
     assert_eq!(done.moved.len(), 7);
     let market = subject_of(&items[3]);
-    assert_eq!(state.subject(&market).expect("kept").records(), 5 + 12);
+    assert_eq!(state.subject(&market).expect("kept").records(), 5 + 14);
     let total: u64 = state.subjects().map(|kept| kept.records()).sum();
-    assert_eq!(total, 26);
+    assert_eq!(total, 28);
     assert!(
-        state.now() == Some(&items[25].stamp.wall_ns),
+        state.now() == Some(&items[27].stamp.wall_ns),
         "the state's now is not its last record's stamp"
     );
 }

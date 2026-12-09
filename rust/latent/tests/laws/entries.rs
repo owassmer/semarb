@@ -23,15 +23,16 @@ use exact::amount::ScalarExpr;
 use exact::decimal::Exponents;
 use exact::description::{
     Additional, BasisSlot, Binding, Citation, Code, CodeSlot, Condition, CountAt, CountSlot,
-    Description, DigestAt, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant, InstantAt,
-    IssuerTemplate, KeeperTemplate, Key, KeyAt, LegSlots, Legs, LevelSlots, Levels, Made, Measure,
-    NameSlot, NamedSlot, NumberAt, NumberSlot, Output, ParamSlot, Part, PartiesTemplate, Presence,
-    ProvisionSlot, ReportTemplate, Shape, SideSlot, StatedDimension, TargetSlot, Template, TextAt,
-    TextSlot, UnitSlot, ValueSlot, VenueTemplate, VersionSlot, Written,
+    Description, DigestAt, ExerciseTemplate, ExtentSlot, FlagAt, FlagSlot, Group, Instant,
+    InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt, LegSlots, Legs, LevelSlots, Levels,
+    Made, Measure, NameSlot, NamedSlot, NumberAt, NumberSlot, Output, ParamSlot, Part,
+    PartiesTemplate, Presence, ProvisionSlot, ReportTemplate, Shape, SideSlot, StatedDimension,
+    TargetSlot, Template, TextAt, TextSlot, UnitSlot, ValueSlot, VenueTemplate, VersionSlot,
+    Written,
 };
 use exact::establish::{establish, Given};
 use exact::fit::{fit, Fitted};
-use exact::history::{FixBasis, Side};
+use exact::history::{BookExtent, FixBasis, Side};
 use exact::instant::Precision;
 use exact::num::{Mag, PosMag, PosQ};
 use exact::opt::Opt;
@@ -594,7 +595,15 @@ fn venue_with(market: &str, trade: &str) -> (Description, Node) {
                     protocol: book(),
                     bids: side_of(0),
                     asks: side_of(1),
+                    extent: ExtentSlot::Stated {
+                        extent: BookExtent::Whole,
+                    },
                 },
+            ),
+            listed(
+                "v.hidden",
+                0,
+                VenueTemplate::BookHidden { protocol: book() },
             ),
             listed(
                 "v.level",
@@ -646,6 +655,11 @@ fn venue_with(market: &str, trade: &str) -> (Description, Node) {
                     side: buy(),
                     position: row_at(),
                 },
+            ),
+            listed(
+                "v.reset",
+                0,
+                VenueTemplate::RowsReset { protocol: ranked() },
             ),
             listed(
                 "v.trade",

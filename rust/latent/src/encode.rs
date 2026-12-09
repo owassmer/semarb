@@ -35,9 +35,9 @@
 
 use exact::evidence::{BootClock, Flow, Reading, Stamp};
 use exact::history::{
-    BookLevel, DeskEntry, EntryKey, ExerciseEntry, FixBasis, IssuerEntry, KeeperEntry, LegDelivery,
-    NamedNumber, Occurrence, PartiesEntry, RailEntry, ReportEntry, Reported, Side, VenueEntry,
-    Written,
+    BookExtent, BookLevel, DeskEntry, EntryKey, ExerciseEntry, FixBasis, IssuerEntry, KeeperEntry,
+    LegDelivery, NamedNumber, Occurrence, PartiesEntry, RailEntry, ReportEntry, Reported, Side,
+    VenueEntry, Written,
 };
 use exact::instant::UtcInstant;
 use exact::instruct::{Attempt, Deadline, Holding, Instructed as Kept, Returned, Standing, Why};
@@ -56,7 +56,7 @@ use crate::number::{count, count_of, integer, offset, positive, rational, since,
 use crate::subject::Subject;
 
 /// How many kinds of entry the model reads, each with its own weights.
-pub(crate) const KINDS: usize = 38;
+pub(crate) const KINDS: usize = 40;
 /// How many coordinates a record's row has.
 pub(crate) const WIDTH: usize = 64;
 /// How many kinds of set there are.
@@ -106,6 +106,8 @@ pub(crate) enum Kind {
     Withheld,
     Holding,
     InterestState,
+    BookHidden,
+    RowsReset,
 }
 
 impl Kind {
@@ -149,6 +151,8 @@ impl Kind {
             Kind::Withheld => 35,
             Kind::Holding => 36,
             Kind::InterestState => 37,
+            Kind::BookHidden => 38,
+            Kind::RowsReset => 39,
         }
     }
 }
@@ -1121,11 +1125,15 @@ fn venue(b: &mut Builder, entry: &VenueEntry) -> Kind {
             protocol: _,
             bids,
             asks,
+            extent,
         } => {
             b.levels(Set::Bids, bids);
             b.levels(Set::Asks, asks);
+            b.flag(*extent == BookExtent::Whole);
             Kind::BookSnapshot
         }
+        VenueEntry::BookHidden { protocol: _ } => Kind::BookHidden,
+        VenueEntry::RowsReset { protocol: _ } => Kind::RowsReset,
         VenueEntry::LevelNow {
             protocol: _,
             side,
