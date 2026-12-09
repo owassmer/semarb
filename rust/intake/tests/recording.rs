@@ -63,19 +63,23 @@ fn find<'a>(recording: &'a Recording, channel: &str, frame: &Node) -> Option<&'a
         .find(|act| act.channel == channel && act.frame == *frame)
 }
 
-/// Kalshi's command, as its row states it, to subscribe its socket to one channel of messages.
+/// Kalshi's command, as its row states it, to subscribe its default-scale socket to one channel of
+/// messages: the scale stated, use_yes_price false, since Kalshi's default is to flip.
 fn subscribe(channel: &str) -> Node {
     object(vec![
         ("id", number("1")),
         ("cmd", token("subscribe")),
         (
             "params",
-            object(vec![(
-                "channels",
-                Node::Array {
-                    items: vec![token(channel)],
-                },
-            )]),
+            object(vec![
+                (
+                    "channels",
+                    Node::Array {
+                        items: vec![token(channel)],
+                    },
+                ),
+                ("use_yes_price", Node::Flag { value: false }),
+            ]),
         ),
     ])
 }

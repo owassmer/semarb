@@ -403,7 +403,9 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     // TWS's requests are a sent flow of its own: the account read's four.
     assert_eq!((flows("received"), flows("sent")), (137, 134));
     assert_eq!(catalog.channels.len(), 271);
-    assert_eq!(catalog.rows.len(), 456);
+    // Kalshi's socket commands are rows of their own on its yes-scale channels, whose subscribe
+    // states use_yes_price true where the default-scale one states false: four more rows.
+    assert_eq!(catalog.rows.len(), 460);
     // The channels whose sent side is not yet described, by name: no stream on them can be
     // read, and that is stated here so that it is seen when it changes.
     let mut unsent: Vec<&str> = catalog
@@ -494,6 +496,57 @@ fn a_stream_s_subscription_is_as_its_documents_state_it() {
         "{}",
         said(&result)
     );
+}
+
+/// Kalshi's two sockets are told apart by the scale their subscribe asks for: on the yes-scale
+/// channel it states use_yes_price true, and on the default-scale channel false, each always
+/// (Kalshi states its default will flip to the yes scale, so a subscribe that leaves the flag out
+/// names no scale). A subscribe on either that states the other's scale, or leaves the flag out,
+/// is not as described there.
+#[test]
+fn each_kalshi_socket_subscribes_in_its_own_scale() {
+    let catalog = full_catalog();
+    let subscribe = |flag: &str| -> Vec<u8> {
+        let act = format!(
+            r#"{{"id":1,"cmd":"subscribe","params":{{"channels":["orderbook_delta"],"market_tickers":["KXBTC15M-TEST"]{flag}}}}}"#
+        );
+        let tree = codec::tree::parse_json_node(act.as_bytes()).expect("an act's tree");
+        match codec::encode::unit(
+            codec::transport::ws::TRANSPORT,
+            codec::kalshi_ws_v2::GRAMMAR,
+            &tree,
+        ) {
+            Ok(codec::encode::Unit::Text(text)) => text.into_bytes(),
+            other => panic!("a subscribe is written as a text message: {other:?}"),
+        }
+    };
+    let yes = ",\"use_yes_price\":true";
+    let no = ",\"use_yes_price\":false";
+    for (channel, holds, fails) in [
+        ("kalshi/trade-api/ws/v2;use_yes_price=true", yes, [no, ""]),
+        ("kalshi/trade-api/ws/v2", no, [yes, ""]),
+    ] {
+        let result = sent_frame(&catalog, "kalshi", channel, &subscribe(holds));
+        assert!(
+            matches!(result, Establishes::What { .. }),
+            "{channel}: {}",
+            said(&result)
+        );
+        for flag in fails {
+            let result = sent_frame(&catalog, "kalshi", channel, &subscribe(flag));
+            assert!(
+                matches!(
+                    result,
+                    Establishes::NotAsDescribed {
+                        of: Reading::Row { .. },
+                        ..
+                    }
+                ),
+                "{channel} {flag:?}: {}",
+                said(&result)
+            );
+        }
+    }
 }
 
 /// The date-time strings a grammar's projection slices are stated once, in `codec`, and the row
@@ -751,13 +804,13 @@ fn every_request_states_whether_it_is_authenticated() {
         };
         stated.insert(code, authenticated);
     }
-    assert_eq!(stated.len(), 109, "requests");
+    assert_eq!(stated.len(), 113, "requests");
     assert_eq!(
         stated
             .values()
             .filter(|authenticated| **authenticated)
             .count(),
-        52,
+        56,
         "authenticated requests"
     );
     for (row, expected) in [
@@ -1039,6 +1092,11 @@ fn every_list_the_desk_sends_states_how_its_elements_are_asked() {
             Asked::Apart,
         ),
         (
+            "kalshi.ws_v2.yes_scale.command.subscribe",
+            "params.channels",
+            Asked::Apart,
+        ),
+        (
             "ibkr.tws_proto.req_account_summary",
             "tags",
             Asked::Together,
@@ -1068,7 +1126,7 @@ fn every_list_the_desk_sends_states_how_its_elements_are_asked() {
     }
     let stated: usize = catalog.rows.iter().map(|row| row.asked.len()).sum();
     assert_eq!(
-        stated, 6,
+        stated, 7,
         "every list of table values the desk sends, and no other"
     );
 }

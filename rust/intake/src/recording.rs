@@ -152,10 +152,17 @@ fn flag(node: &Node, key: &str) -> Option<bool> {
 
 /// A token as a catalog states it, `{kind, value}`, as the node a frame holds.
 fn token(stated: &Node) -> Option<Node> {
-    let bytes = Text::from_bytes(text(stated, "value")?.as_bytes());
+    let written = || Some(Text::from_bytes(text(stated, "value")?.as_bytes()));
     match text(stated, "kind")? {
-        "text" => Some(Node::Text { bytes }),
-        "number" => Some(Node::Number { bytes }),
+        "text" => Some(Node::Text { bytes: written()? }),
+        "number" => Some(Node::Number { bytes: written()? }),
+        "flag" => {
+            if let Node::Flag { value } = member(stated, "value")? {
+                Some(Node::Flag { value: *value })
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }

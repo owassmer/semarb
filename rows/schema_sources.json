@@ -4817,8 +4817,56 @@
       "origin": "kalshi",
       "channels": [
         "kalshi/trade-api/ws/v2",
+        "kalshi.predictions.sbe.v1"
+      ],
+      "grammar": "kalshi/trade-api/ws/v2",
+      "asyncapi": {
+        "documents": [
+          "kalshi_ws_connection"
+        ],
+        "tellBy": [
+          "cmd"
+        ]
+      },
+      "states": [
+        {
+          "code": "subscribed",
+          "terminal": false
+        },
+        {
+          "code": "unsubscribed",
+          "terminal": true
+        }
+      ],
+      "steps": {
+        "subscribe": {
+          "protocol": "subscription",
+          "from": null,
+          "to": "subscribed"
+        },
+        "update_subscription": {
+          "protocol": "subscription",
+          "from": "subscribed",
+          "to": "subscribed"
+        },
+        "unsubscribe": {
+          "protocol": "subscription",
+          "from": "subscribed",
+          "to": "unsubscribed"
+        },
+        "list_subscriptions": {
+          "protocol": "request",
+          "from": null,
+          "to": "answered"
+        }
+      }
+    },
+    {
+      "rowPrefix": "kalshi.ws_v2.yes_scale.command",
+      "authenticated": {"value": true, "by": [{"doc_key": "kalshi_ws_connection", "from": "Authentication is required to establish the connection; include API key headers during the WebSocket handshake.", "through": "the connection itself still requires authentication."}]},
+      "origin": "kalshi",
+      "channels": [
         "kalshi/trade-api/ws/v2;use_yes_price=true",
-        "kalshi.predictions.sbe.v1",
         "kalshi.predictions.sbe.v1;use_yes_price=true"
       ],
       "grammar": "kalshi/trade-api/ws/v2",
@@ -5215,6 +5263,9 @@
   ],
   "asked": {
     "kalshi.ws_v2.command.subscribe": [
+      {"place": "params.channels", "elements": "apart", "why": "Kalshi holds one subscription per channel on a connection, each identified by its own sid: subscribing to each channel alone opens no more subscriptions than naming them all in one command.", "by": [{"doc_key": "kalshi_ws_connection", "from": "**One subscription per channel:** a connection holds at most one subscription to each channel.", "through": "It is applied to the existing `sid`:"}]}
+    ],
+    "kalshi.ws_v2.yes_scale.command.subscribe": [
       {"place": "params.channels", "elements": "apart", "why": "Kalshi holds one subscription per channel on a connection, each identified by its own sid: subscribing to each channel alone opens no more subscriptions than naming them all in one command.", "by": [{"doc_key": "kalshi_ws_connection", "from": "**One subscription per channel:** a connection holds at most one subscription to each channel.", "through": "It is applied to the existing `sid`:"}]}
     ],
     "ibkr.tws_proto.req_account_summary": [

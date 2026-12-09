@@ -1,0 +1,15 @@
+{
+  "fields": {
+    "params.use_yes_price": {
+      "kind": "token",
+      "read": {
+        "label": "use_yes_price",
+        "kind": "flagOf",
+        "table": [{"token": {"kind": "flag", "value": true}, "symbol": true}]
+      },
+      "presence": "always"
+    }
+  },
+  "instants": {},
+  "outputs": []
+}

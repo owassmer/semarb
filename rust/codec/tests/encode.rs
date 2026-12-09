@@ -126,10 +126,13 @@ fn rows_of(telling: &Value, found: &mut Vec<String>) {
 }
 
 fn token_node(token: &Value) -> Node {
-    let value = token["value"].as_str().expect("a token's value");
+    let written = || token["value"].as_str().expect("a token's value");
     match token["kind"].as_str() {
-        Some("text") => node_text(value.as_bytes()),
-        Some("number") => node_number_bytes(value.as_bytes()),
+        Some("text") => node_text(written().as_bytes()),
+        Some("number") => node_number_bytes(written().as_bytes()),
+        Some("flag") => Node::Flag {
+            value: token["value"].as_bool().expect("a flag token's value"),
+        },
         other => panic!("a token of kind {other:?}"),
     }
 }
