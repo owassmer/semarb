@@ -8176,6 +8176,48 @@ impl View {
         collect_attestations(&self.kept, &pushed(Vec::new(), 4), Vec::new())
     }
 
+    /// The keeper's attested buying power less the reserves of the desk's outstanding acts.
+    pub fn free_buying_power(&self, account: &Agreement, on: &DrawnOn) -> Opt<Q> {
+        match attested(&self.kept, account, on) {
+            Opt::None => Opt::None,
+            Opt::Some { value } => Opt::Some {
+                value: value.value.sub(&self.reserved_buying_power(account)),
+            },
+        }
+    }
+
+    fn reserved_buying_power(&self, account: &Agreement) -> Q {
+        match &self.own {
+            Opt::Some { value } => reserved_in(
+                &value.acts,
+                &Opt::Some { value: account.clone() },
+                &self.kept,
+                &self.terms_in_force,
+                nothing_held(),
+            )
+            .funding,
+            Opt::None => Q::zero(),
+        }
+    }
+
+    /// How much of the recorded word's loss bound remains after unsettled and realized acts.
+    pub fn loss_room(&self) -> Opt<Q> {
+        let Opt::Some { value: own } = &self.own else {
+            return Opt::None;
+        };
+        let Opt::Some { value: word } = &own.scope.word else {
+            return Opt::None;
+        };
+        let spent = reserved_in(
+            &own.acts,
+            &Opt::None,
+            &self.kept,
+            &self.terms_in_force,
+            nothing_held(),
+        );
+        Opt::Some { value: word.bound.loss.to_q().sub(&spent.bound) }
+    }
+
     /// Every listing its venue has declared by this cut, including those that have no book.
     pub fn listings(&self) -> Vec<Listing> {
         let declared = listings_in(&self.kept, &venue_prefix(Vec::new()), Vec::new());

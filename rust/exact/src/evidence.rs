@@ -1443,6 +1443,18 @@ fn count_items(length: usize) -> Mag {
     count
 }
 
+fn is_digit(byte: u8) -> bool {
+    both(byte >= b'0', byte <= b'9')
+}
+
+fn in_one_form(bytes: &[u8], from: usize) -> bool {
+    if from == 1 {
+        bytes[0] != b'0'
+    } else {
+        true
+    }
+}
+
 /// A natural number written in decimal digits, from byte `from` on, given the value of those
 /// before: none where a byte is no digit, or where it is written with no digit or with a zero
 /// before others, so each number has one written form.
