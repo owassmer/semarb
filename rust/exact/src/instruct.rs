@@ -2226,8 +2226,10 @@ mod tests {
             protocol: code("protocol", "a venue order"),
             asset: code("iso4217", "USD"),
             state: vec![code("term", "rounding carried")],
+            per_price: Vec::new(),
             charge: less(fee, rebate.clone()),
             next: vec![less(carried, rebate)],
+            next_per_price: Vec::new(),
             passages: vec![passage()],
         }
     }
@@ -2235,7 +2237,7 @@ mod tests {
     /// One fill through the order protocol's fold: its charge and what it carries on.
     fn folded(terms: &Terms, pay: Q, revenue: Q, grid: &Q, state: &[Q]) -> (Q, Vec<Q>) {
         let order = Protocol::of(Scoped::of(b"protocol", b"a venue order"));
-        match terms.fold_fill(&order, &pay, &revenue, grid, state) {
+        match terms.fold_fill(&order, &pay, &revenue, grid, state, &[]) {
             Opt::Some { value } => (value.charge, value.state),
             Opt::None => panic!("the amounts carried in are the fold's"),
         }
@@ -2327,6 +2329,7 @@ mod tests {
                 &micros(Sign::Pos, 1),
                 &micros(Sign::Neg, 1),
                 &grid,
+                &[],
                 &[]
             ),
             Opt::None
@@ -2359,6 +2362,15 @@ mod tests {
         unpaired.next = Vec::new();
         assert!(
             fault(vec![unpaired])
+                == Some(Fault::Fold {
+                    at: 0,
+                    rule: Rule::NotOnePerAmount
+                })
+        );
+        let mut unpaired_at_price = kalshi_fold();
+        unpaired_at_price.per_price = vec![code("term", "exact fee at the price")];
+        assert!(
+            fault(vec![unpaired_at_price])
                 == Some(Fault::Fold {
                     at: 0,
                     rule: Rule::NotOnePerAmount

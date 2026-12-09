@@ -235,19 +235,24 @@ pub struct Ordered {
 }
 
 /// What an interest of a protocol carries from one of its fills to the next, as written: the
-/// amounts it carries, by name, each zero before the interest's first fill; and for each fill, in
-/// the order the origin takes them, the charge it makes and each amount's next value. Each is an
-/// expression over the fill's trade charge (input 0, what the charge on fills in force for it
-/// gives), its revenue (input 1, what the fill moves the account's balance by before any charge,
-/// negative for a buyer), the grid the account's balance is held to (input 2), and the amounts
-/// carried into it (inputs 3, 4, …, in order); and the passages that state it. A venue that rounds
-/// an order's charges together charges a fill by what came before it in its order.
+/// amounts the interest carries, by name, each zero before its first fill; the amounts each price
+/// it fills at carries, by name, each zero before its first fill at that price; and for each fill,
+/// in the order the origin takes them, the charge it makes and each amount's next value, the
+/// interest's and its price's. Each is an expression over the fill's trade charge (input 0, what
+/// the charge on fills in force for it gives), its revenue (input 1, what the fill moves the
+/// account's balance by before any charge, negative for a buyer), the grid the account's balance is
+/// held to (input 2), the interest's amounts carried into it (inputs 3, 4, …, in order), and then
+/// its price's; and the passages that state it. A venue that rounds an order's charges together
+/// charges a fill by what came before it in its order, and one that keeps an order's quantity
+/// filled at each price by what came before it at its price.
 pub struct FoldWritten {
     pub protocol: Code,
     pub asset: Code,
     pub state: Vec<Code>,
+    pub per_price: Vec<Code>,
     pub charge: ScalarExpr<usize>,
     pub next: Vec<ScalarExpr<usize>>,
+    pub next_per_price: Vec<ScalarExpr<usize>>,
     pub passages: Vec<Citation>,
 }
 
@@ -256,6 +261,7 @@ pub struct FoldWritten {
 pub struct Folded {
     pub charge: Q,
     pub state: Vec<Q>,
+    pub per_price: Vec<Q>,
 }
 
 /// A schedule as it is written: the protocols whose steps' pay terms it makes the whole of what
@@ -1473,7 +1479,8 @@ fn all_within(exprs: &[ScalarExpr<usize>], width: usize) -> bool {
 }
 
 /// The rule a fold breaks, from what holds of it: whether its protocol is stated, whether a fold
-/// of the protocol came before it, whether its next values are one for each amount it carries,
+/// of the protocol came before it, whether its next values are one for each amount it carries
+/// (the interest's and each price's),
 /// whether its expressions read within their inputs, and whether it cites a passage.
 fn fold_rule(
     stated: bool,
@@ -1505,11 +1512,14 @@ fn fold_fault(protocols: &[ProtocolWritten], folds: &[FoldWritten], at: usize) -
     let term = &folds[at];
     let stated = protocol_before(protocols, protocols.len(), &term.protocol);
     let twice = fold_before(folds, at, &term.protocol);
-    let per_amount = term.next.len() == term.state.len();
-    let width = 3 + term.state.len();
+    let per_interest_amount = term.next.len() == term.state.len();
+    let per_price_amount = term.next_per_price.len() == term.per_price.len();
+    let per_amount = both(per_interest_amount, per_price_amount);
+    let width = 3 + term.state.len() + term.per_price.len();
     let charge_within = reads_within(&term.charge, width);
     let next_within = all_within(&term.next, width);
-    let within = both(charge_within, next_within);
+    let next_per_price_within = all_within(&term.next_per_price, width);
+    let within = both(charge_within, both(next_within, next_per_price_within));
     let cited = !term.passages.is_empty();
     match fold_rule(stated, twice, per_amount, within, cited) {
         Some(rule) => Some(Fault::Fold { at, rule }),
@@ -2193,9 +2203,9 @@ fn zeros(count: usize) -> Vec<Q> {
     out
 }
 
-/// The values a fold reads for one fill: its trade charge, its revenue, the account's grid, and
-/// the amounts carried into it.
-fn fold_values(pay: &Q, revenue: &Q, grid: &Q, state: &[Q]) -> Vec<Q> {
+/// The values a fold reads for one fill: its trade charge, its revenue, the account's grid, the
+/// interest's amounts carried into it, and its price's.
+fn fold_values(pay: &Q, revenue: &Q, grid: &Q, state: &[Q], at_price: &[Q]) -> Vec<Q> {
     let mut values = and_value(
         and_value(and_value(Vec::new(), pay.clone()), revenue.clone()),
         grid.clone(),
@@ -2204,6 +2214,11 @@ fn fold_values(pay: &Q, revenue: &Q, grid: &Q, state: &[Q]) -> Vec<Q> {
     while i < state.len() {
         values = and_value(values, state[i].clone());
         i += 1;
+    }
+    let mut j: usize = 0;
+    while j < at_price.len() {
+        values = and_value(values, at_price[j].clone());
+        j += 1;
     }
     values
 }
@@ -2219,17 +2234,29 @@ fn next_values(next: &[ScalarExpr<usize>], read: &Read) -> Vec<Q> {
     out
 }
 
-/// A fill through a fold, where the amounts carried into it are the fold's.
-fn fold_through(fold: &FoldWritten, pay: &Q, revenue: &Q, grid: &Q, state: &[Q]) -> Opt<Folded> {
-    let its_amounts = state.len() == fold.state.len();
+/// A fill through a fold, where the amounts carried into it, the interest's and its price's, are
+/// the fold's.
+fn fold_through(
+    fold: &FoldWritten,
+    pay: &Q,
+    revenue: &Q,
+    grid: &Q,
+    state: &[Q],
+    at_price: &[Q],
+) -> Opt<Folded> {
+    let its_amounts = both(
+        state.len() == fold.state.len(),
+        at_price.len() == fold.per_price.len(),
+    );
     if its_amounts {
         let read = Read {
-            values: fold_values(pay, revenue, grid, state),
+            values: fold_values(pay, revenue, grid, state, at_price),
         };
         Opt::Some {
             value: Folded {
                 charge: fold.charge.eval(&read),
                 state: next_values(&fold.next, &read),
+                per_price: next_values(&fold.next_per_price, &read),
             },
         }
     } else {
@@ -2239,12 +2266,13 @@ fn fold_through(fold: &FoldWritten, pay: &Q, revenue: &Q, grid: &Q, state: &[Q])
 
 /// A fill of a protocol no fold is stated for: its charge is its trade charge, and it carries
 /// nothing, where nothing is carried into it.
-fn unfolded(pay: &Q, state: &[Q]) -> Opt<Folded> {
-    if state.is_empty() {
+fn unfolded(pay: &Q, state: &[Q], at_price: &[Q]) -> Opt<Folded> {
+    if both(state.is_empty(), at_price.is_empty()) {
         Opt::Some {
             value: Folded {
                 charge: pay.clone(),
                 state: Vec::new(),
+                per_price: Vec::new(),
             },
         }
     } else {
@@ -2803,6 +2831,16 @@ fn fold_start_in(folds: &[FoldWritten], protocol: &Protocol) -> Vec<Q> {
     }
 }
 
+/// The amounts each price an interest of a protocol fills at starts with: zero for each its
+/// protocol's fold carries per price, and none where no fold of the protocol is stated. Outside
+/// `impl Terms`, as `terms_with_draws_unless` is.
+fn fold_start_at_price_in(folds: &[FoldWritten], protocol: &Protocol) -> Vec<Q> {
+    match fold_place(folds, protocol) {
+        Opt::Some { value } => zeros(folds[value].per_price.len()),
+        Opt::None => Vec::new(),
+    }
+}
+
 /// A fill of an interest of a protocol through the protocol's fold among these. Outside `impl
 /// Terms`, as `terms_with_draws_unless` is.
 fn fold_fill_in(
@@ -2812,10 +2850,11 @@ fn fold_fill_in(
     revenue: &Q,
     grid: &Q,
     state: &[Q],
+    at_price: &[Q],
 ) -> Opt<Folded> {
     match fold_place(folds, protocol) {
-        Opt::Some { value } => fold_through(&folds[value], pay, revenue, grid, state),
-        Opt::None => unfolded(pay, state),
+        Opt::Some { value } => fold_through(&folds[value], pay, revenue, grid, state, at_price),
+        Opt::None => unfolded(pay, state, at_price),
     }
 }
 
@@ -3006,12 +3045,19 @@ impl Terms {
         fold_start_in(&self.folds, protocol)
     }
 
+    /// The amounts each price an interest of a protocol fills at starts with: zero for each its
+    /// protocol's fold carries per price, and none where no fold of the protocol is stated.
+    pub fn fold_start_at_price(&self, protocol: &Protocol) -> Vec<Q> {
+        fold_start_at_price_in(&self.folds, protocol)
+    }
+
     /// A fill of an interest of a protocol through the protocol's fold, from its trade charge (what
     /// `fill_charge` gives), its revenue (what it moves the balance by before any charge, negative
-    /// for a buyer), the grid the account's balance is held to, and the amounts carried into it:
-    /// what the fill is charged and the amounts carried on. Where no fold of the protocol is
-    /// stated, its charge is its trade charge and it carries nothing. Unshown where the amounts
-    /// carried in are not the fold's.
+    /// for a buyer), the grid the account's balance is held to, the interest's amounts carried into
+    /// it, and those its price carries into it: what the fill is charged and the amounts carried
+    /// on, the interest's and its price's. Where no fold of the protocol is stated, its charge is
+    /// its trade charge and it carries nothing. Unshown where the amounts carried in are not the
+    /// fold's.
     pub fn fold_fill(
         &self,
         protocol: &Protocol,
@@ -3019,8 +3065,9 @@ impl Terms {
         revenue: &Q,
         grid: &Q,
         state: &[Q],
+        at_price: &[Q],
     ) -> Opt<Folded> {
-        fold_fill_in(&self.folds, protocol, pay, revenue, grid, state)
+        fold_fill_in(&self.folds, protocol, pay, revenue, grid, state, at_price)
     }
 
     /// What a fill of an order of this protocol, on this side of its listing's book, opening a

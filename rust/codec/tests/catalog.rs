@@ -1774,13 +1774,14 @@ fn pmus_s_account_ties_to_its_own_balance() {
 /// the order it filled, its role (taker where the account was the aggressor), its price on the
 /// YES book and its quantity, under the order protocol PMUS's own book statement names. A fill's
 /// charge is its exact fee by the term in force (0.0695 x C x p x (1 - p) for an API taker,
-/// nothing for a maker below Tier 2) through the order's fold: rounded to the cent half to even,
-/// the order's total held to the rounding of its cumulative exact fee (PMUS's Standard Fee Rules).
-/// All 1,258 fills of 650 orders, 244 taker, each of an order the API entered: no order was charged
-/// more than the rounding of its cumulative exact fee, the bound funding reads; the fold gives every
-/// fill of 647 orders its charge, in a sequence its timestamps allow, the four fills PMUS cut below
-/// their own rounding to hold an order to its cap among them; and in each of the other three PMUS
-/// charged one fill a cent above its own rounding, which its page says the adjustment never does.
+/// nothing for a maker below Tier 2) through the order's fold: a buy rounds to the cent, half to
+/// even, the exact fee each price has gathered in the order, a sale each fill's own, and either is
+/// cut to what is left under the banker's rounding of the order's cumulative exact fee. All 1,258
+/// fills of 650 orders, 244 taker, each of an order the API entered: no order was charged more
+/// than the rounding of its cumulative exact fee, the bound funding reads; the fold gives every fill
+/// its charge, in a sequence its timestamps allow; and against each fill's own rounding, PMUS cut
+/// four (each to hold an order to its cap) and raised three (each a buy's second fill at a price,
+/// rounded with the first), which its page's "only reduce" leaves unsaid.
 #[test]
 fn pmus_s_fills_are_charged_through_the_order_s_fold() {
     let catalog = full_catalog();
@@ -1818,7 +1819,7 @@ fn pmus_s_fills_are_charged_through_the_order_s_fold() {
     let replies = pmus_capture();
     let mut stated: BTreeMap<String, (Q, String, String)> = BTreeMap::new();
     for captured in &replies {
-        if !captured.file.contains("portfolio_activities") {
+        if captured.channel != "api.polymarket.us/v1/portfolio/activities" {
             continue;
         }
         let page: serde_json::Value =
@@ -1850,7 +1851,12 @@ fn pmus_s_fills_are_charged_through_the_order_s_fold() {
     let mut found: Vec<(String, String, Role, Q, Q)> = Vec::new();
     let mut revenue_of: BTreeMap<String, Q> = BTreeMap::new();
     for captured in &replies {
-        let body = body_of(&catalog, "polymarket-us", &captured.channel, &captured.bytes);
+        let body = body_of(
+            &catalog,
+            "polymarket-us",
+            &captured.channel,
+            &captured.bytes,
+        );
         let got = received(
             &catalog,
             "polymarket-us",
@@ -1896,7 +1902,13 @@ fn pmus_s_fills_are_charged_through_the_order_s_fold() {
                         price.clone(),
                     ));
                 }
-                _ => {}
+                Written::Publisher { .. }
+                | Written::Power { .. }
+                | Written::Venue { .. }
+                | Written::Rail { .. }
+                | Written::Keeper { .. }
+                | Written::Issuer { .. }
+                | Written::Parties { .. } => {}
             }
         }
     }
@@ -1970,12 +1982,8 @@ fn pmus_s_fills_are_charged_through_the_order_s_fold() {
     }
     assert_eq!(at_cap, 645, "orders charged exactly that rounding");
 
-    // The fold, PMUS's rule as its page states it, gives every fill its charge but the fills of
-    // three orders.
-    assert_eq!(
-        fills_reproduced(terms, &protocol, &orders, &[], &cent),
-        1248
-    );
+    // The fold gives every fill its charge.
+    let reproduced = fills_reproduced(terms, &protocol, &orders, &[], &cent);
     let unreproduced: Vec<&str> = orders
         .iter()
         .filter(|(_, order_fills)| {
@@ -1986,14 +1994,15 @@ fn pmus_s_fills_are_charged_through_the_order_s_fold() {
         })
         .map(|(order, _)| order.as_str())
         .collect();
-    assert_eq!(
-        unreproduced,
-        ["E3HJ6Z3G15P9", "E3KDFGY015P1", "E3Q9FS8015P6"]
+    assert!(
+        unreproduced.is_empty(),
+        "orders the fold misses: {unreproduced:?}"
     );
+    assert_eq!(reproduced, 1258);
 
     // Each fill against its own rounded exact fee: PMUS cut four below it, each to hold its order to
-    // the cap, which the fold reproduces; and charged three above it, one in each of those three
-    // orders, which PMUS's page says its adjustment never does.
+    // the cap, and raised three above it, each a buy's fill rounded with an earlier one at its price;
+    // the fold gives all seven.
     let (mut cut, mut above) = (0, 0);
     for fill in orders.values().flatten() {
         match Rounding::HalfEven
@@ -2022,8 +2031,10 @@ fn pmus_s_fills_are_charged_through_the_order_s_fold() {
 fn a_pmus_book_read_is_its_market_s_whole_book_at_its_last_update() {
     let catalog = full_catalog();
     let fixture: serde_json::Value = serde_json::from_slice(
-        &fs::read(root().join("rows/evidence/fixtures/polymarket-us/catalog/rest_market_book.json"))
-            .expect("a fixture"),
+        &fs::read(
+            root().join("rows/evidence/fixtures/polymarket-us/catalog/rest_market_book.json"),
+        )
+        .expect("a fixture"),
     )
     .expect("JSON");
     let channel = "gateway.polymarket.us/v1/markets/{slug}/book";
@@ -2063,12 +2074,18 @@ fn a_pmus_book_read_is_its_market_s_whole_book_at_its_last_update() {
         b"cpc-btc-pricerange-yr-12-31-2026-47500"
     );
     assert_eq!(protocol.id().code(), b"polymarket-us order");
-    assert!(*extent == BookExtent::Whole, "PMUS states its book read whole");
+    assert!(
+        *extent == BookExtent::Whole,
+        "PMUS states its book read whole"
+    );
     assert_eq!((bids.len(), asks.len()), (8, 14));
     assert!(bids[0].price == decimal("0.19") && bids[0].qty == decimal("792.1"));
     assert!(asks[0].price == decimal("0.2") && asks[0].qty == decimal("0.1"));
     assert_eq!(occurrence.key.id.registry(), b"polymarket-us book read");
-    assert!(matches!(occurrence.key.seq, Opt::None), "a read numbers no deliveries");
+    assert!(
+        matches!(occurrence.key.seq, Opt::None),
+        "a read numbers no deliveries"
+    );
     assert!(
         matches!(&occurrence.key.at_utc, Opt::Some { value } if *value.ticks_ns() == Int::of(Sign::Pos, Mag::from_u64(1_796_835_441_705_825_970))),
         "the read is filed at the instant of the book's last update"
@@ -3387,7 +3404,8 @@ fn sequences(fills: &[FillSeen]) -> Vec<Vec<FillSeen>> {
 }
 
 /// The charge on each fill of one sequence of an order's fills under the catalog's terms: its
-/// trade charge on a listing of these terms, through the order protocol's fold on this grid.
+/// trade charge on a listing of these terms, through the order protocol's fold on this grid, the
+/// order's amounts carried from fill to fill and each price's from fill to fill at that price.
 fn charged_through(
     terms: &Terms,
     protocol: &Protocol,
@@ -3396,16 +3414,26 @@ fn charged_through(
     grid: &Q,
 ) -> Vec<Q> {
     let mut state = terms.fold_start(protocol);
+    let mut at_prices: Vec<(Q, Vec<Q>)> = Vec::new();
     let mut charges = Vec::new();
     for fill in sequence {
         let pay = match terms.fill_charge(protocol, &fill.role, &fill.qty, &fill.price, listing) {
             Opt::Some { value } => value,
             Opt::None => panic!("the terms fix a charge on the fill"),
         };
-        match terms.fold_fill(protocol, &pay, &fill.revenue, grid, &state) {
+        let place = at_prices.iter().position(|(price, _)| *price == fill.price);
+        let at_price = match place {
+            Some(i) => at_prices[i].1.clone(),
+            None => terms.fold_start_at_price(protocol),
+        };
+        match terms.fold_fill(protocol, &pay, &fill.revenue, grid, &state, &at_price) {
             Opt::Some { value } => {
                 charges.push(value.charge);
                 state = value.state;
+                match place {
+                    Some(i) => at_prices[i].1 = value.per_price,
+                    None => at_prices.push((fill.price.clone(), value.per_price)),
+                }
             }
             Opt::None => panic!("the amounts carried are the fold's"),
         }

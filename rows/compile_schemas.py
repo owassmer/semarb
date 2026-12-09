@@ -2963,13 +2963,16 @@ def requests_and_terms(
 
     # What an interest carries from one fill to the next: a protocol's fold over its interests'
     # fills, the amounts it carries by name, each fill's charge and each amount's next value, over
-    # the fill's trade charge (input 0), its revenue (input 1), the account's balance grid (input 2)
-    # and the amounts carried into it (inputs 3, 4, ...), cited.
+    # the fill's trade charge (input 0), its revenue (input 1), the account's balance grid (input 2),
+    # the interest's amounts carried into it (inputs 3, 4, ...) and then those its price carries
+    # (`perPrice`, each price the interest fills at carrying its own, with `nextPerPrice`), cited.
     folds: list[dict[str, Any]] = []
+    fold_members = {
+        "origin", "kind", "asset", "state", "perPrice", "charge", "next", "nextPerPrice", "why",
+        "by",
+    }
     for fold in sources_cfg.get("folds", []):
-        unread = sorted(
-            set(fold) - {"origin", "kind", "asset", "state", "charge", "next", "why", "by"}
-        )
+        unread = sorted(set(fold) - fold_members)
         if unread:
             raise ValueError(f"a fold stated with members no reader reads: {unread}")
         name = f"{fold['origin']} {fold['kind']}"
@@ -2977,6 +2980,12 @@ def requests_and_terms(
             raise ValueError(f"a fold of the fills of {name!r}, which is no protocol")
         if len(fold["next"]) != len(fold["state"]):
             raise ValueError(f"{name}: a fold's next values are not one for each amount it carries")
+        if "perPrice" not in fold or "nextPerPrice" not in fold:
+            raise ValueError(f"{name}: a fold states no perPrice and nextPerPrice")
+        if len(fold["nextPerPrice"]) != len(fold["perPrice"]):
+            raise ValueError(
+                f"{name}: a fold's next values at a price are not one for each amount a price carries"
+            )
         if not fold.get("by"):
             raise ValueError(f"{name}: a fold cites no passage")
         folds.append(
@@ -2984,8 +2993,10 @@ def requests_and_terms(
                 "protocol": code_of("protocol", name),
                 "asset": code_of("asset", fold["asset"]),
                 "state": [code_of("term", amount) for amount in fold["state"]],
+                "perPrice": [code_of("term", amount) for amount in fold["perPrice"]],
                 "charge": copy.deepcopy(fold["charge"]),
                 "next": copy.deepcopy(fold["next"]),
+                "nextPerPrice": copy.deepcopy(fold["nextPerPrice"]),
                 "passages": [resolve_citation_spec(manifest, spec) for spec in fold["by"]],
             }
         )

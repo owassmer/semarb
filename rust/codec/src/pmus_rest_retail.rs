@@ -239,7 +239,10 @@ pub const DATE_TIME_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
         DateTimeGrammar::Rfc3339,
     ),
     (
-        &[SliceStep::Key(b"marketData"), SliceStep::Key(b"transactTime")],
+        &[
+            SliceStep::Key(b"marketData"),
+            SliceStep::Key(b"transactTime"),
+        ],
         DateTimeGrammar::Rfc3339,
     ),
 ];

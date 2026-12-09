@@ -4183,6 +4183,11 @@ fn parse_fold(node: &Node, path: &str) -> Result<FoldWritten, DescriptionError> 
     for (i, amount) in state_arr.iter().enumerate() {
         state.push(parse_code(amount, &format!("{path}.state[{i}]"))?);
     }
+    let per_price_arr = req_array(m, "perPrice", path)?;
+    let mut per_price = Vec::with_capacity(per_price_arr.len());
+    for (i, amount) in per_price_arr.iter().enumerate() {
+        per_price.push(parse_code(amount, &format!("{path}.perPrice[{i}]"))?);
+    }
     let charge = parse_scalar_expr(
         req_member(m, "charge", path)?,
         &mut |at_m: &[Member], at: &str| req_usize(at_m, "input", at),
@@ -4197,13 +4202,24 @@ fn parse_fold(node: &Node, path: &str) -> Result<FoldWritten, DescriptionError> 
             &format!("{path}.next[{i}]"),
         )?);
     }
+    let next_per_price_arr = req_array(m, "nextPerPrice", path)?;
+    let mut next_per_price = Vec::with_capacity(next_per_price_arr.len());
+    for (i, expr) in next_per_price_arr.iter().enumerate() {
+        next_per_price.push(parse_scalar_expr(
+            expr,
+            &mut |at_m: &[Member], at: &str| req_usize(at_m, "input", at),
+            &format!("{path}.nextPerPrice[{i}]"),
+        )?);
+    }
     let passages = parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?;
     Ok(FoldWritten {
         protocol,
         asset,
         state,
+        per_price,
         charge,
         next,
+        next_per_price,
         passages,
     })
 }

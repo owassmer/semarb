@@ -693310,6 +693310,7 @@
             "code": "rounding carried"
           }
         ],
+        "perPrice": [],
         "charge": {
           "kind": "add",
           "a": {
@@ -693784,6 +693785,7 @@
             }
           }
         ],
+        "nextPerPrice": [],
         "passages": [
           {
             "source": {
@@ -693828,18 +693830,72 @@
             "code": "charged"
           }
         ],
+        "perPrice": [
+          {
+            "registry": "term",
+            "code": "exact fee at the price"
+          }
+        ],
         "charge": {
           "kind": "least",
           "a": {
-            "kind": "round",
-            "mode": "halfEven",
-            "quantum": {
-              "num": "1",
-              "den": "100"
-            },
+            "kind": "ifLe",
             "a": {
               "kind": "input",
-              "input": 0
+              "input": 1
+            },
+            "b": {
+              "kind": "const",
+              "value": "0"
+            },
+            "whenLe": {
+              "kind": "add",
+              "a": {
+                "kind": "round",
+                "mode": "halfEven",
+                "quantum": {
+                  "num": "1",
+                  "den": "100"
+                },
+                "a": {
+                  "kind": "add",
+                  "a": {
+                    "kind": "input",
+                    "input": 5
+                  },
+                  "b": {
+                    "kind": "input",
+                    "input": 0
+                  }
+                }
+              },
+              "b": {
+                "kind": "neg",
+                "a": {
+                  "kind": "round",
+                  "mode": "halfEven",
+                  "quantum": {
+                    "num": "1",
+                    "den": "100"
+                  },
+                  "a": {
+                    "kind": "input",
+                    "input": 5
+                  }
+                }
+              }
+            },
+            "otherwise": {
+              "kind": "round",
+              "mode": "halfEven",
+              "quantum": {
+                "num": "1",
+                "den": "100"
+              },
+              "a": {
+                "kind": "input",
+                "input": 0
+              }
             }
           },
           "b": {
@@ -693893,15 +693949,63 @@
             "b": {
               "kind": "least",
               "a": {
-                "kind": "round",
-                "mode": "halfEven",
-                "quantum": {
-                  "num": "1",
-                  "den": "100"
-                },
+                "kind": "ifLe",
                 "a": {
                   "kind": "input",
-                  "input": 0
+                  "input": 1
+                },
+                "b": {
+                  "kind": "const",
+                  "value": "0"
+                },
+                "whenLe": {
+                  "kind": "add",
+                  "a": {
+                    "kind": "round",
+                    "mode": "halfEven",
+                    "quantum": {
+                      "num": "1",
+                      "den": "100"
+                    },
+                    "a": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "input",
+                        "input": 5
+                      },
+                      "b": {
+                        "kind": "input",
+                        "input": 0
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "neg",
+                    "a": {
+                      "kind": "round",
+                      "mode": "halfEven",
+                      "quantum": {
+                        "num": "1",
+                        "den": "100"
+                      },
+                      "a": {
+                        "kind": "input",
+                        "input": 5
+                      }
+                    }
+                  }
+                },
+                "otherwise": {
+                  "kind": "round",
+                  "mode": "halfEven",
+                  "quantum": {
+                    "num": "1",
+                    "den": "100"
+                  },
+                  "a": {
+                    "kind": "input",
+                    "input": 0
+                  }
                 }
               },
               "b": {
@@ -693936,6 +694040,19 @@
             }
           }
         ],
+        "nextPerPrice": [
+          {
+            "kind": "add",
+            "a": {
+              "kind": "input",
+              "input": 5
+            },
+            "b": {
+              "kind": "input",
+              "input": 0
+            }
+          }
+        ],
         "passages": [
           {
             "source": {
@@ -693945,7 +694062,29 @@
             "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
             "span": {
               "start": 12223,
-              "stop": 12643
+              "stop": 12695
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_changelog"
+            },
+            "version": "528a393cbe0ae7a42e4299dc34a70d01086f4b5b853b75acc798746a6cff595f",
+            "span": {
+              "start": 87826,
+              "stop": 88022
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_orders_data_model"
+            },
+            "version": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+            "span": {
+              "start": 9246,
+              "stop": 9489
             }
           }
         ]

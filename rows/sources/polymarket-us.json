@@ -875,22 +875,36 @@
       "kind": "order",
       "asset": "USD",
       "state": ["cumulative exact fee", "charged"],
+      "perPrice": ["exact fee at the price"],
       "charge": {"kind": "least",
-        "a": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "input", "input": 0}},
+        "a": {"kind": "ifLe", "a": {"kind": "input", "input": 1}, "b": {"kind": "const", "value": "0"},
+          "whenLe": {"kind": "add",
+            "a": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "add", "a": {"kind": "input", "input": 5}, "b": {"kind": "input", "input": 0}}},
+            "b": {"kind": "neg", "a": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "input", "input": 5}}}},
+          "otherwise": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "input", "input": 0}}},
         "b": {"kind": "add",
           "a": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "add", "a": {"kind": "input", "input": 3}, "b": {"kind": "input", "input": 0}}},
           "b": {"kind": "neg", "a": {"kind": "input", "input": 4}}}},
       "next": [
         {"kind": "add", "a": {"kind": "input", "input": 3}, "b": {"kind": "input", "input": 0}},
         {"kind": "add", "a": {"kind": "input", "input": 4}, "b": {"kind": "least",
-          "a": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "input", "input": 0}},
+          "a": {"kind": "ifLe", "a": {"kind": "input", "input": 1}, "b": {"kind": "const", "value": "0"},
+            "whenLe": {"kind": "add",
+              "a": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "add", "a": {"kind": "input", "input": 5}, "b": {"kind": "input", "input": 0}}},
+              "b": {"kind": "neg", "a": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "input", "input": 5}}}},
+            "otherwise": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "input", "input": 0}}},
           "b": {"kind": "add",
             "a": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "add", "a": {"kind": "input", "input": 3}, "b": {"kind": "input", "input": 0}}},
             "b": {"kind": "neg", "a": {"kind": "input", "input": 4}}}}}
       ],
-      "why": "PMUS's order-level cap, per order across all its fills: each fill is charged its exact fee rounded to the cent half to even, unless that would take the order's total past the rounding of its cumulative exact fee, when it is charged what is left under that rounding. So a fill is charged the lesser of its own rounded fee and the rounded cumulative exact fee less what the order has been charged, and both amounts carry on. Input 0 the fill's exact fee (the charge on fills in force: 0.0695 x C x p x (1 - p) for an API taker, nothing for a maker below Tier 2), 1 its revenue, 2 the account's balance grid, 3 the cumulative exact fee carried, 4 the order's charge so far. The charge is never negative: what the order has been charged never exceeds the rounding of its cumulative exact fee, which only grows. On the 1,258 fills of 650 orders retained in rows/evidence/captures/20261205T073848Z (codec's pmus_s_fills_are_charged_through_the_order_s_fold), every fill of 647 orders is charged what PMUS charged it, in a sequence its order's timestamps allow; in each of the other three PMUS charged one fill a cent above its own rounding, which its page says the adjustment never does; and no order was charged more than the rounding of its cumulative exact fee.",
+      "nextPerPrice": [
+        {"kind": "add", "a": {"kind": "input", "input": 5}, "b": {"kind": "input", "input": 0}}
+      ],
+      "why": "PMUS rounds an order's fees to the cent by banker's rounding and holds the order's total to the banker's rounding of its cumulative exact fee, and its engine keeps each order's quantity filled at each price over the order's life (price_to_quantity_filled). A buy is charged by price: each fill the banker's rounding of the exact fee its price has gathered in the order less that of what the price had gathered before it, so fills at one price are rounded together. A sale is charged each fill its own exact fee's banker's rounding. Either is cut to what is left under the order's cap: the banker's rounding of the order's cumulative exact fee less what the order has been charged. Input 0 the fill's exact fee (the charge on fills in force), 1 its revenue (at most zero for a buy), 2 the account's balance grid, 3 the order's cumulative exact fee, 4 what the order has been charged, 5 the exact fee the fill's price has gathered in the order. On the 1,258 fills of 650 orders retained in rows/evidence/captures/20261205T073848Z (codec's pmus_s_fills_are_charged_through_the_order_s_fold), every fill is charged what PMUS charged it, in a sequence its order's timestamps allow. PMUS's page says the adjustment only reduces a fill's charge; on a buy, rounding by price raises one (E3KDFGY015P1: two fills of 5 at 0.61, 0.0827 exact each, charged 0.08 and 0.09), which the page leaves unsaid.",
       "by": [
-        {"doc_key": "pmus_fees", "from": "* All fees and rebates are rounded to the nearest", "through": "The adjustment can only reduce a fill's charge, never increase it."}
+        {"doc_key": "pmus_fees", "from": "* All fees and rebates are rounded to the nearest", "through": "Maker rebates are computed per fill, independently."},
+        {"doc_key": "pmus_changelog", "from": "`price_to_quantity_filled` (field 41", "through": "the value is the quantity filled at that price."},
+        {"doc_key": "pmus_orders_data_model", "from": "For standard trades, the dollar amount reconciles with the", "through": "is the **decimal** price"}
       ]
     }
   ],
