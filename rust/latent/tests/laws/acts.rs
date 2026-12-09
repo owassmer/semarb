@@ -185,6 +185,7 @@ fn the_terms() -> Terms {
             free("a venue request", "GetBalances"),
             free("a venue order", "CreateOrder"),
         ],
+        Vec::new(),
     )
     .expect("the terms are a set")
 }

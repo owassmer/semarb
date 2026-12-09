@@ -2390,6 +2390,28 @@ def requests_and_terms(
                     cited.append(copy.deepcopy(passage))
         return cited
 
+    # Charges on fills: each a protocol's fills in one liquidity role, charged an amount over the
+    # fill's quantity (input 0) and price (input 1), cited.
+    fill_pay: list[dict[str, Any]] = []
+    for charge in sources_cfg.get("fillPay", []):
+        unread = sorted(set(charge) - {"origin", "kind", "role", "asset", "amount", "why", "by"})
+        if unread:
+            raise ValueError(f"a charge on fills stated with members no reader reads: {unread}")
+        name = f"{charge['origin']} {charge['kind']}"
+        if name not in protocols:
+            raise ValueError(f"a charge on the fills of {name!r}, which is no protocol")
+        if not charge.get("by"):
+            raise ValueError(f"{name}: a charge on {charge['role']} fills cites no passage")
+        fill_pay.append(
+            {
+                "protocol": code_of("protocol", name),
+                "role": code_of("role", charge["role"]),
+                "asset": code_of("asset", charge["asset"]),
+                "amount": copy.deepcopy(charge["amount"]),
+                "passages": [resolve_citation_spec(manifest, spec) for spec in charge["by"]],
+            }
+        )
+
     terms = {
         "protocols": [
             {
@@ -2401,6 +2423,7 @@ def requests_and_terms(
             for name, found in protocols.items()
         ],
         "pay": [],
+        "fillPay": fill_pay,
         "schedules": schedules,
     }
     return requests, terms, notes

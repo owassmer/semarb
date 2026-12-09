@@ -1126,16 +1126,19 @@ mod tests {
         Claim, Custody, Deadline, Holding, Instruction, Intent, Returned, Tie, Why, Withhold,
     };
     use crate::amount::ScalarExpr;
+    use crate::amount::Rounding;
     use crate::description::{Citation, Code};
     use crate::evidence::BootClock;
     use crate::history::{DeskEntry, NamedNumber};
+    use crate::name::Role;
     use crate::name::{Protocol, Quantity, Scoped, Step};
     use crate::num::{Mag, Q};
+    use crate::num::{PosMag, PosQ, Sign};
     use crate::opt::Opt;
     use crate::schema::{ByteSpan, Digest};
     use crate::terms::{
-        first_fault, in_force, Fault, PayWritten, ProtocolWritten, Rule, ScheduleWritten,
-        StateWritten, StepEffect, StepWritten, Terms,
+        first_fault, in_force, Fault, FillPayWritten, PayWritten, ProtocolWritten, Rule,
+        ScheduleWritten, StateWritten, StepEffect, StepWritten, Terms,
     };
     use crate::text::Text;
     use crate::tree::{Member, Node};
@@ -1229,7 +1232,7 @@ mod tests {
     }
 
     fn terms(schedules: Vec<ScheduleWritten>, pay: Vec<PayWritten>) -> Terms {
-        in_force(protocols(), schedules, pay).expect("the terms are a set")
+        in_force(protocols(), schedules, pay, Vec::new()).expect("the terms are a set")
     }
 
     /// The venue's terms with both its protocols under its schedule.
@@ -1323,6 +1326,124 @@ mod tests {
         assert!(lasts(&unknown, &in_hand));
     }
 
+    /// A rational of a whole numerator over a positive denominator.
+    fn ratio(sign: Sign, numer: u64, denom: u64) -> Q {
+        Q::from_u64_ratio(sign, numer, PosMag::from_u64(denom).expect("positive"))
+    }
+
+    /// A charge on the order protocol's taker fills: Kalshi's standard trading fee, round up
+    /// (0.07 x C x P x (1 - P)) to a centicent, over the fill's quantity C (input 0) and price P
+    /// (input 1).
+    fn taker_fee() -> FillPayWritten {
+        let input = |name: usize| ScalarExpr::Input { name };
+        let value = |v: Q| ScalarExpr::Const { value: v };
+        let times = |a: ScalarExpr<usize>, b: ScalarExpr<usize>| ScalarExpr::Mul {
+            a: Box::new(a),
+            b: Box::new(b),
+        };
+        let one_less_price = ScalarExpr::Add {
+            a: Box::new(value(Q::from_u64(1))),
+            b: Box::new(ScalarExpr::Neg {
+                a: Box::new(input(1)),
+            }),
+        };
+        FillPayWritten {
+            protocol: code("protocol", "a venue order"),
+            role: code("role", "taker"),
+            asset: code("iso4217", "USD"),
+            amount: ScalarExpr::Round {
+                mode: Rounding::Up,
+                quantum: PosQ::of(
+                    PosMag::from_u64(1).expect("positive"),
+                    PosMag::from_u64(10_000).expect("positive"),
+                ),
+                a: Box::new(times(
+                    times(value(ratio(Sign::Pos, 7, 100)), input(0)),
+                    times(input(1), one_less_price),
+                )),
+            },
+            passages: vec![passage()],
+        }
+    }
+
+    /// A venue that charges by the fill charges each fill by its own quantity, price and role.
+    /// Kalshi's standard taker fee, as a charge on fills, gives each of three of Kalshi's own
+    /// taker fills of 3 December 2026 exactly the fee Kalshi charged it: 19 at 0.12 is 0.1405, 15
+    /// at 0.16 is 0.1412, 16 at 0.11 is 0.1097. A maker's fill, which no charge names, is charged
+    /// nothing where a schedule covers the protocol, and no charge is fixed where none does. And
+    /// charges on fills are a set: of a protocol the terms state, one per role, reading only the
+    /// fill's two numbers, and cited.
+    #[test]
+    fn a_fill_is_charged_by_its_own_numbers_and_role() {
+        let order = Protocol::of(Scoped::of(b"protocol", b"a venue order"));
+        let taker = Role::of(Scoped::of(b"role", b"taker"));
+        let maker = Role::of(Scoped::of(b"role", b"maker"));
+        let covered = vec![ScheduleWritten {
+            protocols: vec![code("protocol", "a venue order")],
+            passages: vec![passage()],
+        }];
+        let terms = in_force(protocols(), covered, Vec::new(), vec![taker_fee()])
+            .expect("the terms are a set");
+        for (count, price, fee) in [(19, 12, 1405), (15, 16, 1412), (16, 11, 1097)] {
+            let charged = terms.fill_charge(
+                &order,
+                &taker,
+                &Q::from_u64(count),
+                &ratio(Sign::Pos, price, 100),
+            );
+            assert!(
+                charged
+                    == Opt::Some {
+                        value: ratio(Sign::Pos, fee, 10_000)
+                    },
+                "{count} at 0.{price}"
+            );
+        }
+        let resting =
+            terms.fill_charge(&order, &maker, &Q::from_u64(10), &ratio(Sign::Pos, 52, 100));
+        assert!(resting == Opt::Some { value: Q::zero() });
+        let uncovered = in_force(protocols(), Vec::new(), Vec::new(), vec![taker_fee()])
+            .expect("the terms are a set");
+        let unfixed =
+            uncovered.fill_charge(&order, &maker, &Q::from_u64(10), &ratio(Sign::Pos, 52, 100));
+        assert!(unfixed == Opt::None);
+        let fault = |fill_pay: Vec<FillPayWritten>| first_fault(&protocols(), &[], &[], &fill_pay);
+        let mut stray = taker_fee();
+        stray.protocol = code("protocol", "a venue's transfers");
+        assert!(
+            fault(vec![stray])
+                == Some(Fault::FillPay {
+                    at: 0,
+                    rule: Rule::NoSuchProtocol
+                })
+        );
+        assert!(
+            fault(vec![taker_fee(), taker_fee()])
+                == Some(Fault::FillPay {
+                    at: 1,
+                    rule: Rule::SaidTwice
+                })
+        );
+        let mut past = taker_fee();
+        past.amount = ScalarExpr::Input { name: 2 };
+        assert!(
+            fault(vec![past])
+                == Some(Fault::FillPay {
+                    at: 0,
+                    rule: Rule::PastItsInputs
+                })
+        );
+        let mut uncited = taker_fee();
+        uncited.passages = Vec::new();
+        assert!(
+            fault(vec![uncited])
+                == Some(Fault::FillPay {
+                    at: 0,
+                    rule: Rule::Uncited
+                })
+        );
+    }
+
     /// The first fault of written terms, where they have one; and `in_force` refuses them exactly
     /// where they have one.
     fn fault_of(
@@ -1330,8 +1451,8 @@ mod tests {
         schedules: Vec<ScheduleWritten>,
         pay: Vec<PayWritten>,
     ) -> Option<Fault> {
-        let fault = first_fault(&protocols, &schedules, &pay);
-        let made = in_force(protocols, schedules, pay);
+        let fault = first_fault(&protocols, &schedules, &pay, &[]);
+        let made = in_force(protocols, schedules, pay, Vec::new());
         assert!(made.is_some() == fault.is_none());
         fault
     }

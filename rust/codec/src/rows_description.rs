@@ -36,8 +36,8 @@ use exact::num::{Mag, PosMag, PosQ, Q};
 use exact::opt::Opt;
 use exact::schema::{ByteSpan, Digest};
 use exact::terms::{
-    Fault, PayWritten, ProtocolWritten, Rule, ScheduleWritten, StateWritten, StepEffect,
-    StepWritten, Terms,
+    Fault, FillPayWritten, PayWritten, ProtocolWritten, Rule, ScheduleWritten, StateWritten,
+    StepEffect, StepWritten, Terms,
 };
 use exact::text::Text;
 use exact::tree::{held_under, Held, Member, Node, Segment};
@@ -3379,10 +3379,17 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
     for (i, term) in pay_arr.iter().enumerate() {
         pay.push(parse_pay(term, &format!("{path}.pay[{i}]"))?);
     }
-    if let Some(fault) = exact::terms::first_fault(&protocols, &schedules, &pay) {
-        return Err(terms_fault(path, fault, &protocols, &schedules, &pay));
+    let fill_pay_arr = req_array(m, "fillPay", path)?;
+    let mut fill_pay = Vec::with_capacity(fill_pay_arr.len());
+    for (i, term) in fill_pay_arr.iter().enumerate() {
+        fill_pay.push(parse_fill_pay(term, &format!("{path}.fillPay[{i}]"))?);
     }
-    exact::terms::in_force(protocols, schedules, pay).ok_or_else(|| {
+    if let Some(fault) = exact::terms::first_fault(&protocols, &schedules, &pay, &fill_pay) {
+        return Err(terms_fault(
+            path, fault, &protocols, &schedules, &pay, &fill_pay,
+        ));
+    }
+    exact::terms::in_force(protocols, schedules, pay, fill_pay).ok_or_else(|| {
         DescriptionError::new(
             path,
             "exact::terms::in_force refused terms in which exact::terms::first_fault found no fault",
@@ -3398,6 +3405,7 @@ fn terms_fault(
     protocols: &[ProtocolWritten],
     schedules: &[ScheduleWritten],
     pay: &[PayWritten],
+    fill_pay: &[FillPayWritten],
 ) -> DescriptionError {
     let named = |code: &Code| String::from_utf8_lossy(code.code.bytes()).into_owned();
     let (at, term, rule) = match fault {
@@ -3443,6 +3451,15 @@ fn terms_fault(
                 "pay term on step `{}` of protocol `{}`",
                 named(&pay[at].step),
                 named(&pay[at].protocol)
+            ),
+            rule,
+        ),
+        Fault::FillPay { at, rule } => (
+            format!("{path}.fillPay[{at}]"),
+            format!(
+                "charge on the {} fills of protocol `{}`",
+                named(&fill_pay[at].role),
+                named(&fill_pay[at].protocol)
             ),
             rule,
         ),
@@ -3554,6 +3571,32 @@ fn parse_step(node: &Node, path: &str) -> Result<StepWritten, DescriptionError> 
     })
 }
 
+/// A charge on fills: the protocol whose interests' fills it charges, the liquidity role it
+/// charges, the asset it is paid in, and its amount, an expression over the fill's quantity
+/// (input 0) and price (input 1).
+fn parse_fill_pay(node: &Node, path: &str) -> Result<FillPayWritten, DescriptionError> {
+    let m = expect_object(node, path)?;
+    let protocol = parse_code(
+        req_member(m, "protocol", path)?,
+        &format!("{path}.protocol"),
+    )?;
+    let role = parse_code(req_member(m, "role", path)?, &format!("{path}.role"))?;
+    let asset = parse_code(req_member(m, "asset", path)?, &format!("{path}.asset"))?;
+    let amount = parse_scalar_expr(
+        req_member(m, "amount", path)?,
+        &mut |at_m: &[Member], at: &str| req_usize(at_m, "input", at),
+        &format!("{path}.amount"),
+    )?;
+    let passages = parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?;
+    Ok(FillPayWritten {
+        protocol,
+        role,
+        asset,
+        amount,
+        passages,
+    })
+}
+
 /// A pay term: the step whose cause it is on, the asset it is paid in, and its amount, an
 /// expression over the quantities it names as its inputs, each read by its place among them.
 fn parse_pay(node: &Node, path: &str) -> Result<PayWritten, DescriptionError> {
@@ -3618,7 +3661,7 @@ mod tests {
                 r#"{{"protocols": [{{"protocol": {{"registry": "protocol", "code": "a venue request"}},
                     "states": [{{"code": "answered", "terminal": true}}],
                     "steps": [{}], "passages": {protocol_passages}}}],
-                  "schedules": [], "pay": []}}"#,
+                  "schedules": [], "pay": [], "fillPay": []}}"#,
                 step(step_passages)
             );
             let node = parse_json_node(written.as_bytes()).expect("the terms are JSON");

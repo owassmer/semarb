@@ -65,7 +65,7 @@ use alloc::vec::Vec;
 use crate::amount::{Inputs, ScalarExpr};
 use crate::description::{Citation, Code};
 use crate::history::NamedNumber;
-use crate::name::{Protocol, Step};
+use crate::name::{Protocol, Role, Step};
 use crate::num::Q;
 use crate::opt::Opt;
 use crate::text::{same_bytes, Text};
@@ -124,6 +124,20 @@ pub struct PayWritten {
     pub passages: Vec<Citation>,
 }
 
+/// A charge on each fill of an interest of a protocol in one liquidity role, as it is written:
+/// the protocol, the role (a taker's fill or a maker's), the asset it is paid in, its amount as an
+/// expression over the fill's quantity (input 0) and its price (input 1), and the passages that
+/// state it. A venue that charges by the fill charges each fill by its own numbers and role, which
+/// no step of the desk's says: a taker's fill happens inside the step that crossed, at prices that
+/// step does not state, and a maker's is the origin's own move.
+pub struct FillPayWritten {
+    pub protocol: Code,
+    pub role: Code,
+    pub asset: Code,
+    pub amount: ScalarExpr<usize>,
+    pub passages: Vec<Citation>,
+}
+
 /// A schedule as it is written: the protocols whose steps' pay terms it makes the whole of what
 /// the origin charges for them, under one agreement, and the passages that make it so.
 pub struct ScheduleWritten {
@@ -137,6 +151,7 @@ pub struct Terms {
     protocols: Vec<ProtocolWritten>,
     schedules: Vec<ScheduleWritten>,
     pay: Vec<PayWritten>,
+    fill_pay: Vec<FillPayWritten>,
 }
 
 /// A rule of what makes written terms a set.
@@ -191,6 +206,8 @@ pub enum Fault {
     },
     /// The pay term at this place.
     Pay { at: usize, rule: Rule },
+    /// The charge on fills at this place.
+    FillPay { at: usize, rule: Rule },
 }
 
 fn both(left: bool, right: bool) -> bool {
@@ -604,13 +621,64 @@ fn pay_fault(protocols: &[ProtocolWritten], pay: &[PayWritten], at: usize) -> Op
     }
 }
 
+/// Whether a charge on fills before this place is of this protocol and role.
+fn fill_pay_before(
+    fill_pay: &[FillPayWritten],
+    before: usize,
+    protocol: &Code,
+    role: &Code,
+) -> bool {
+    let mut found = false;
+    let mut j: usize = 0;
+    while j < before {
+        let same = both(
+            same_code(&fill_pay[j].protocol, protocol),
+            same_code(&fill_pay[j].role, role),
+        );
+        found = either(found, same);
+        j += 1;
+    }
+    found
+}
+
+/// The fault of the charge on fills at `at`, where it breaks a rule: its protocol is none the terms
+/// state; a charge on the same protocol's fills in the same role came before it; its amount reads
+/// past the fill's two numbers; or it cites no passage.
+fn fill_pay_fault(
+    protocols: &[ProtocolWritten],
+    fill_pay: &[FillPayWritten],
+    at: usize,
+) -> Option<Fault> {
+    let term = &fill_pay[at];
+    let stated = protocol_before(protocols, protocols.len(), &term.protocol);
+    let twice = fill_pay_before(fill_pay, at, &term.protocol, &term.role);
+    let within = reads_within(&term.amount, 2);
+    let cited = !term.passages.is_empty();
+    let rule = if !stated {
+        Some(Rule::NoSuchProtocol)
+    } else if twice {
+        Some(Rule::SaidTwice)
+    } else if !within {
+        Some(Rule::PastItsInputs)
+    } else if cited {
+        None
+    } else {
+        Some(Rule::Uncited)
+    };
+    match rule {
+        Some(rule) => Some(Fault::FillPay { at, rule }),
+        None => None,
+    }
+}
+
 /// The first term of written terms that breaks a rule of what makes them a set, in their order:
-/// the protocols, each with its states and steps, then the schedules, then the pay terms. None
-/// where they are a set.
+/// the protocols, each with its states and steps, then the schedules, then the pay terms, then
+/// the charges on fills. None where they are a set.
 pub fn first_fault(
     protocols: &[ProtocolWritten],
     schedules: &[ScheduleWritten],
     pay: &[PayWritten],
+    fill_pay: &[FillPayWritten],
 ) -> Option<Fault> {
     let mut found: Option<Fault> = None;
     let mut i: usize = 0;
@@ -628,22 +696,29 @@ pub fn first_fault(
         found = or_first(found, pay_fault(protocols, pay, j));
         j += 1;
     }
+    let mut f: usize = 0;
+    while f < fill_pay.len() {
+        found = or_first(found, fill_pay_fault(protocols, fill_pay, f));
+        f += 1;
+    }
     found
 }
 
-/// These protocols, schedules and pay terms as the terms in force, where they are a set: where no
-/// term of them breaks a rule (`first_fault`).
+/// These protocols, schedules, pay terms and charges on fills as the terms in force, where they
+/// are a set: where no term of them breaks a rule (`first_fault`).
 pub fn in_force(
     protocols: Vec<ProtocolWritten>,
     schedules: Vec<ScheduleWritten>,
     pay: Vec<PayWritten>,
+    fill_pay: Vec<FillPayWritten>,
 ) -> Option<Terms> {
-    match first_fault(&protocols, &schedules, &pay) {
+    match first_fault(&protocols, &schedules, &pay, &fill_pay) {
         Some(_) => None,
         None => Some(Terms {
             protocols,
             schedules,
             pay,
+            fill_pay,
         }),
     }
 }
@@ -842,6 +917,42 @@ impl Terms {
             protocols: Vec::new(),
             schedules: Vec::new(),
             pay: Vec::new(),
+            fill_pay: Vec::new(),
+        }
+    }
+
+    /// What the terms in hand charge a fill of an interest of a protocol, in its liquidity role,
+    /// of this quantity at this price: the charge on fills of that protocol and role, where one
+    /// is stated; nothing, where none is and a schedule covers the protocol, since its charges
+    /// are then the whole of what the origin charges; and no charge the terms fix otherwise.
+    pub fn fill_charge(&self, protocol: &Protocol, role: &Role, qty: &Q, price: &Q) -> Opt<Q> {
+        let mut charged: Opt<Q> = Opt::None;
+        let mut i: usize = 0;
+        while i < self.fill_pay.len() {
+            let term = &self.fill_pay[i];
+            let of_protocol = names(
+                &term.protocol,
+                protocol.id().registry(),
+                protocol.id().code(),
+            );
+            let of_role = names(&term.role, role.id().registry(), role.id().code());
+            if both(of_protocol, of_role) {
+                let values: Vec<Q> = alloc::vec![qty.clone(), price.clone()];
+                charged = Opt::Some {
+                    value: term.amount.eval(&Read { values }),
+                };
+            }
+            i += 1;
+        }
+        match charged {
+            Opt::Some { value } => Opt::Some { value },
+            Opt::None => {
+                if covered(&self.schedules, protocol) {
+                    Opt::Some { value: Q::zero() }
+                } else {
+                    Opt::None
+                }
+            }
         }
     }
 

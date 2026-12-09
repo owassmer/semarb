@@ -2746,6 +2746,7 @@ mod tests {
                 pay("a venue request", "GetPortfolio", 0),
                 pay("a venue order", "CreateOrder", 0),
             ],
+            Vec::new(),
         )
         .expect("the terms are a set")
     }
