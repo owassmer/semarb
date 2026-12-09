@@ -1,6 +1,7 @@
 {
   "fields": {
     "body.orders.*.order_id": {"kind": "token", "read": {"label": "order", "kind": "key", "registry": "kalshi order", "written": "text"}},
+    "body.orders.*.client_order_id": {"kind": "token", "read": {"label": "client_order", "kind": "key", "registry": "kalshi client order", "written": "text"}},
     "body.orders.*.ticker": {"kind": "token", "read": {"label": "market", "kind": "key", "registry": "kalshi market", "written": "text"}},
     "body.orders.*.status": {"kind": "token", "read": {"label": "order_state", "kind": "keyOf", "registry": "kalshi order", "table": [
       {"token": {"kind": "text", "value": "resting"}, "symbol": "resting"},
@@ -36,6 +37,28 @@
         {"quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "fill cost"}}, "value": {"kind": "add", "a": {"kind": "input", "binding": "taker_fill_cost"}, "b": {"kind": "input", "binding": "maker_fill_cost"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "fees"}}, "value": {"kind": "add", "a": {"kind": "input", "binding": "taker_fees"}, "b": {"kind": "input", "binding": "maker_fees"}}}
       ]}}
+    },
+    {
+      "by": [
+        {"doc_key": "kalshi_rest_get_orders"},
+        {"doc_key": "kalshi_openapi", "from": "Optional client-assigned ID, up to 64 characters", "through": "while the order is open."}
+      ],
+      "scope": [0],
+      "condition": {"kind": "said", "place": "client_order"},
+      "key": {"registry": "kalshi order alias", "first": "order", "more": [], "at": null, "seq": null},
+      "valid": null,
+      "written": {"kind": "venue", "listing": {"kind": "at", "key": "market"}, "entry": {"kind": "alias", "interest": {"kind": "at", "key": "client_order"}, "alias": {"kind": "at", "key": "order"}}}
+    },
+    {
+      "by": [
+        {"doc_key": "kalshi_rest_get_orders"},
+        {"doc_key": "kalshi_openapi", "from": "Optional client-assigned ID, up to 64 characters", "through": "while the order is open."}
+      ],
+      "scope": [0],
+      "condition": {"kind": "said", "place": "client_order"},
+      "key": {"registry": "kalshi client order alias", "first": "client_order", "more": [], "at": null, "seq": null},
+      "valid": null,
+      "written": {"kind": "venue", "listing": {"kind": "at", "key": "market"}, "entry": {"kind": "alias", "interest": {"kind": "at", "key": "client_order"}, "alias": {"kind": "at", "key": "order"}}}
     }
   ]
 }

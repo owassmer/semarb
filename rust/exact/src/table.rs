@@ -110,6 +110,8 @@ macro_rules! venue_entries {
                 interest: name(Interest), protocol: name(Protocol), state: name(State),
                 account: opt_agreement, fields: named
             } => VenueEntry::InterestState { interest, protocol, state, account, fields };
+            Alias { interest: name(Interest), alias: name(Interest) }
+                => VenueEntry::Alias { interest, alias };
             Refusal { causing_act: code, code: text, reason: text }
                 => VenueEntry::Refusal { causing_act, code, reason };
             // No slot reads legs yet: no row has a listing's legs to read. So the legs are not

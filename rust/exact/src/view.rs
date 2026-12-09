@@ -658,6 +658,10 @@ fn venue_obligation(entry: &VenueEntry) -> bool {
             account: _,
             fields: _,
         }
+        | VenueEntry::Alias {
+            interest: _,
+            alias: _,
+        }
         | VenueEntry::Refusal {
             causing_act: _,
             code: _,
@@ -1249,6 +1253,7 @@ fn with_venue_entry(
         | VenueEntry::Fill { .. }
         | VenueEntry::InterestStep { .. }
         | VenueEntry::InterestState { .. }
+        | VenueEntry::Alias { .. }
         | VenueEntry::Refusal { .. }
         | VenueEntry::ListingTerms { .. }
         | VenueEntry::Attestation { .. } => books,
@@ -1637,6 +1642,7 @@ fn with_whole_entry(
         | VenueEntry::Fill { .. }
         | VenueEntry::InterestStep { .. }
         | VenueEntry::InterestState { .. }
+        | VenueEntry::Alias { .. }
         | VenueEntry::Refusal { .. }
         | VenueEntry::ListingTerms { .. }
         | VenueEntry::Attestation { .. } => stated,
@@ -4962,6 +4968,7 @@ mod tests {
                         | VenueEntry::ListingTerms { .. }
                         | VenueEntry::Attestation { .. }
                         | VenueEntry::InterestState { .. }
+                        | VenueEntry::Alias { .. }
                         | VenueEntry::BookHidden { .. }
                         | VenueEntry::RowsReset { .. } => panic!("the entry is a refusal"),
                     },

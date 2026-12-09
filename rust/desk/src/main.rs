@@ -316,6 +316,7 @@ fn books(tape: &Path) -> ExitCode {
                                 | VenueEntry::Fill { .. }
                                 | VenueEntry::InterestStep { .. }
                                 | VenueEntry::InterestState { .. }
+                                | VenueEntry::Alias { .. }
                                 | VenueEntry::Refusal { .. }
                                 | VenueEntry::ListingTerms { .. }
                                 | VenueEntry::Attestation { .. } => continue,

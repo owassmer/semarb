@@ -1857,6 +1857,183 @@ fn kalshi_attests_a_balance_at_the_instant_it_was_last_updated() {
     );
 }
 
+/// The desk's own order goes by two names, the one the desk gave it at its act and the one Kalshi
+/// gave it, and Kalshi states both: its reply to a create pairs its order id with the client order
+/// id the create asked under, and every order its orders reads state carries both. Each pair is
+/// filed under each name, so a fill, which names only Kalshi's order id, is found under the act's
+/// name, and two names on one side for one on the other disagree under that name's key. On the
+/// capture of 5 December 2026 the orders reads it holds name the orders of 198 of its 208 fills,
+/// each by a client order id that is not empty. The other ten fills' orders are on pages of the
+/// lists the capture did not take: no list or single read of it states them. The executed orders
+/// alone name 196, since the order whose two fills came to 10.37 of 11 was canceled.
+#[test]
+fn the_desk_s_order_goes_by_its_own_name_and_by_kalshi_s() {
+    let catalog = full_catalog();
+    let signed = || Opt::Some {
+        value: Text::from_bytes(KALSHI_KEY.as_bytes()),
+    };
+    // Each alias established: its key's registry, its listing, the desk's name, Kalshi's name.
+    let aliases_of = |got: Establishes| -> Vec<(String, String, String, String)> {
+        let Establishes::What { assertions } = got else {
+            panic!("{}", said(&got));
+        };
+        let mut out = Vec::new();
+        for assertion in &assertions {
+            let occurrence = assertion.occurrence();
+            if let Written::Venue {
+                listing,
+                entry: VenueEntry::Alias { interest, alias },
+            } = &occurrence.written
+            {
+                out.push((
+                    utf8(occurrence.key.id.registry()),
+                    utf8(listing.id().code()),
+                    utf8(interest.id().code()),
+                    utf8(alias.id().code()),
+                ));
+            }
+        }
+        out
+    };
+
+    let channel = "external-api.kalshi.com/trade-api/v2/portfolio/events/orders";
+    let grammar = match catalog.sent_channel("kalshi", channel) {
+        Some(meta) => meta.grammar.clone(),
+        None => panic!("the catalog describes nothing the desk sends on kalshi | {channel}"),
+    };
+    let market = "KXBTC15M-26DEC090315-15";
+    let client = "5f0c8a7e2b1d4c6f9a3e0b7d1c2f4a6e8b0d2c4f6a8e0b2d4c6f8a0e2b4d6c8f";
+    let order = "3b23c1c7-f4ef-4f0d-8b9a-9e53c61f1a0d";
+    let asked = serde_json::json!({
+        "ticker": market,
+        "client_order_id": client,
+        "side": "ask",
+        "count": "3.00",
+        "price": "0.4100",
+        "time_in_force": "immediate_or_cancel",
+        "self_trade_prevention_type": "taker_at_cross",
+        "post_only": false,
+        "cancel_order_on_pause": false,
+        "reduce_only": false,
+        "subaccount": 0
+    });
+    let request_body =
+        match codec::project_grammar_node(&grammar, &serde_json::to_vec(&asked).expect("a body")) {
+            Ok(node) => node,
+            Err(err) => panic!("not of the grammar {grammar}: {err}"),
+        };
+    let replied = serde_json::json!({
+        "order_id": order,
+        "client_order_id": client,
+        "fill_count": "3.00",
+        "remaining_count": "0.00",
+        "average_fill_price": "0.4100",
+        "average_fee_paid": "0.0170",
+        "ts_ms": 1_796_900_000_123_u64
+    });
+    let reply_body = body_of(
+        &catalog,
+        "kalshi",
+        channel,
+        &serde_json::to_vec(&replied).expect("a body"),
+    );
+    let node = codec::tree::http_exchange_node(
+        46,
+        "POST",
+        "/trade-api/v2/portfolio/events/orders",
+        Some(request_body),
+        201,
+        &[],
+        Some(reply_body),
+    )
+    .expect("an exchange");
+    let pair = |registry: &str| {
+        (
+            registry.to_owned(),
+            market.to_owned(),
+            client.to_owned(),
+            order.to_owned(),
+        )
+    };
+    assert_eq!(
+        aliases_of(received(&catalog, "kalshi", channel, node, signed())),
+        vec![
+            pair("kalshi order alias"),
+            pair("kalshi client order alias")
+        ]
+    );
+
+    let dir = root().join("rows/evidence/captures/20261205T0700Z");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("manifest.json")).expect("manifest"))
+            .expect("the manifest is JSON");
+    // Kalshi's order id to the desk's name, as the orders reads among these files state them.
+    let named_by = |files: &[&str]| -> BTreeMap<String, String> {
+        let mut named = BTreeMap::new();
+        for entry in manifest["entries"].as_array().expect("entries") {
+            let file = entry["file"].as_str().expect("file");
+            if !files.contains(&file) {
+                continue;
+            }
+            let path = entry["path"].as_str().expect("path");
+            let channel = format!("external-api.kalshi.com{path}");
+            let bytes = fs::read(dir.join(file)).expect("an orders read");
+            let target = captured_target(path, entry["params"].as_object().expect("params"));
+            let body = body_of(&catalog, "kalshi", &channel, &bytes);
+            let node = exchange(&target, &[], body);
+            for (registry, _, interest, alias) in
+                aliases_of(received(&catalog, "kalshi", &channel, node, signed()))
+            {
+                if registry == "kalshi order alias" {
+                    named.insert(alias, interest);
+                }
+            }
+        }
+        named
+    };
+    let mut fills: BTreeMap<String, String> = BTreeMap::new();
+    for captured in &kalshi_capture() {
+        if captured.channel != "external-api.kalshi.com/trade-api/v2/portfolio/fills" {
+            continue;
+        }
+        let body = body_of(&catalog, "kalshi", &captured.channel, &captured.bytes);
+        let node = exchange(&captured.target, &[], body);
+        let got = received(&catalog, "kalshi", &captured.channel, node, signed());
+        let Establishes::What { assertions } = got else {
+            panic!("{}: {}", captured.file, said(&got));
+        };
+        for assertion in &assertions {
+            if let Written::Venue {
+                entry:
+                    VenueEntry::Fill {
+                        interest, trade_id, ..
+                    },
+                ..
+            } = &assertion.occurrence().written
+            {
+                fills.insert(utf8(trade_id.code()), utf8(interest.id().code()));
+            }
+        }
+    }
+    let reached = |named: &BTreeMap<String, String>| {
+        fills
+            .values()
+            .filter(|order| named.contains_key(*order))
+            .count()
+    };
+    let every = named_by(&[
+        "kalshi/portfolio_orders_executed_p1.json",
+        "kalshi/portfolio_orders_canceled_p1.json",
+        "kalshi/portfolio_orders_canceled_p2.json",
+        "kalshi/portfolio_orders_resting_p1.json",
+    ]);
+    assert_eq!(fills.len(), 208);
+    assert_eq!(reached(&every), 198);
+    assert!(every.values().all(|desk_s| !desk_s.is_empty()));
+    let executed = named_by(&["kalshi/portfolio_orders_executed_p1.json"]);
+    assert_eq!(reached(&executed), 196);
+}
+
 /// Every reply of Kalshi's own record of the account in the two captures of 5 December 2026:
 /// the india capture's balance, fills and settlements (`20261205T0700Z`), and the later capture's
 /// balance and deposits (`20261205T073848Z`), each beside the request its manifest records.

@@ -311,6 +311,13 @@ pub enum VenueEntry {
         account: Opt<Agreement>,
         fields: Vec<NamedNumber>,
     },
+    /// The venue's statement that two names are one interest's: the name the desk gave it (a
+    /// client order id, known at the act) and the name the venue gave it (its order id), filed
+    /// where a statement carries both. A fill or a read that names only the venue's name is the
+    /// interest's under the desk's through it. The same pair stated again is the same entry; two
+    /// names of the venue's for one of the desk's, or the reverse, disagree. Not a field of the
+    /// interest's state: a state is where the interest stands, and this is what it is called.
+    Alias { interest: Interest, alias: Interest },
     /// An act refused.
     Refusal {
         causing_act: Scoped,

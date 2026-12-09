@@ -2019,6 +2019,7 @@ mod tests {
             | VenueEntry::ListingTerms { .. }
             | VenueEntry::Attestation { .. }
             | VenueEntry::InterestState { .. }
+            | VenueEntry::Alias { .. }
             | VenueEntry::BookHidden { .. }
             | VenueEntry::RowsReset { .. } => panic!("the first entry is the trade"),
         }
@@ -2312,6 +2313,7 @@ mod tests {
             | VenueEntry::ListingTerms { .. }
             | VenueEntry::Attestation { .. }
             | VenueEntry::InterestState { .. }
+            | VenueEntry::Alias { .. }
             | VenueEntry::BookHidden { .. }
             | VenueEntry::RowsReset { .. } => panic!("the fourth entry is a step"),
         }
@@ -2646,6 +2648,7 @@ mod tests {
                 | VenueEntry::Refusal { .. }
                 | VenueEntry::Attestation { .. }
                 | VenueEntry::InterestState { .. }
+                | VenueEntry::Alias { .. }
                 | VenueEntry::BookHidden { .. }
                 | VenueEntry::RowsReset { .. } => panic!("the entry is the listing's terms"),
             }

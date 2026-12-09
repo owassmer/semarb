@@ -100223,10 +100223,15 @@
                               "key": "client_order_id",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "client_order",
+                                  "kind": "key",
+                                  "registry": "kalshi client order",
+                                  "written": "text"
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -101207,6 +101212,124 @@
                   }
                 }
               ]
+            }
+          }
+        },
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_orders"
+              },
+              "version": "bc261ab283cd5a4da91ee447667d5c4c12f61a1dac67b42e1ab0c80fa80354ba",
+              "span": {
+                "start": 0,
+                "stop": 15803
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 455865,
+                "stop": 456043
+              }
+            }
+          ],
+          "scope": [
+            0
+          ],
+          "condition": {
+            "kind": "said",
+            "place": "client_order"
+          },
+          "key": {
+            "registry": "kalshi order alias",
+            "first": "order",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "market"
+            },
+            "entry": {
+              "kind": "alias",
+              "interest": {
+                "kind": "at",
+                "key": "client_order"
+              },
+              "alias": {
+                "kind": "at",
+                "key": "order"
+              }
+            }
+          }
+        },
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_orders"
+              },
+              "version": "bc261ab283cd5a4da91ee447667d5c4c12f61a1dac67b42e1ab0c80fa80354ba",
+              "span": {
+                "start": 0,
+                "stop": 15803
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 455865,
+                "stop": 456043
+              }
+            }
+          ],
+          "scope": [
+            0
+          ],
+          "condition": {
+            "kind": "said",
+            "place": "client_order"
+          },
+          "key": {
+            "registry": "kalshi client order alias",
+            "first": "client_order",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "market"
+            },
+            "entry": {
+              "kind": "alias",
+              "interest": {
+                "kind": "at",
+                "key": "client_order"
+              },
+              "alias": {
+                "kind": "at",
+                "key": "order"
+              }
             }
           }
         }
@@ -102953,10 +103076,15 @@
                           "key": "client_order_id",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "client_order",
+                              "kind": "key",
+                              "registry": "kalshi client order",
+                              "written": "text"
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -103921,6 +104049,120 @@
                   }
                 }
               ]
+            }
+          }
+        },
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_order"
+              },
+              "version": "2c694c4d999f642190a2e2e41171433a77451595baeb764611940b52e783dc88",
+              "span": {
+                "start": 0,
+                "stop": 13241
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 455865,
+                "stop": 456043
+              }
+            }
+          ],
+          "scope": [],
+          "condition": {
+            "kind": "said",
+            "place": "client_order"
+          },
+          "key": {
+            "registry": "kalshi order alias",
+            "first": "order",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "market"
+            },
+            "entry": {
+              "kind": "alias",
+              "interest": {
+                "kind": "at",
+                "key": "client_order"
+              },
+              "alias": {
+                "kind": "at",
+                "key": "order"
+              }
+            }
+          }
+        },
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_order"
+              },
+              "version": "2c694c4d999f642190a2e2e41171433a77451595baeb764611940b52e783dc88",
+              "span": {
+                "start": 0,
+                "stop": 13241
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 455865,
+                "stop": 456043
+              }
+            }
+          ],
+          "scope": [],
+          "condition": {
+            "kind": "said",
+            "place": "client_order"
+          },
+          "key": {
+            "registry": "kalshi client order alias",
+            "first": "client_order",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "market"
+            },
+            "entry": {
+              "kind": "alias",
+              "interest": {
+                "kind": "at",
+                "key": "client_order"
+              },
+              "alias": {
+                "kind": "at",
+                "key": "order"
+              }
             }
           }
         }
@@ -117214,10 +117456,15 @@
                           "key": "ticker",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "market",
+                              "kind": "key",
+                              "registry": "kalshi market",
+                              "written": "text"
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -117225,10 +117472,15 @@
                           "key": "client_order_id",
                           "presence": "mayBeLeftOut",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "client_order",
+                              "kind": "key",
+                              "registry": "kalshi client order",
+                              "written": "text"
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -117497,10 +117749,15 @@
                     "key": "order_id",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "text"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "order",
+                        "kind": "key",
+                        "registry": "kalshi order",
+                        "written": "text"
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -117597,7 +117854,122 @@
         },
         "instants": []
       },
-      "outputs": []
+      "outputs": [
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 459670,
+                "stop": 461106
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 455865,
+                "stop": 456043
+              }
+            }
+          ],
+          "scope": [],
+          "condition": {
+            "kind": "said",
+            "place": "client_order"
+          },
+          "key": {
+            "registry": "kalshi order alias",
+            "first": "order",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "market"
+            },
+            "entry": {
+              "kind": "alias",
+              "interest": {
+                "kind": "at",
+                "key": "client_order"
+              },
+              "alias": {
+                "kind": "at",
+                "key": "order"
+              }
+            }
+          }
+        },
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 459670,
+                "stop": 461106
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 455865,
+                "stop": 456043
+              }
+            }
+          ],
+          "scope": [],
+          "condition": {
+            "kind": "said",
+            "place": "client_order"
+          },
+          "key": {
+            "registry": "kalshi client order alias",
+            "first": "client_order",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "market"
+            },
+            "entry": {
+              "kind": "alias",
+              "interest": {
+                "kind": "at",
+                "key": "client_order"
+              },
+              "alias": {
+                "kind": "at",
+                "key": "order"
+              }
+            }
+          }
+        }
+      ]
     },
     {
       "rowId": {
