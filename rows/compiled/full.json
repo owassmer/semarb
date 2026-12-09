@@ -334509,6 +334509,60 @@
         ]
       }
     ],
+    "leastFills": [
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "quantum": {
+          "num": "1",
+          "den": "100"
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 276461,
+              "stop": 276759
+            }
+          }
+        ]
+      }
+    ],
+    "balancePrecisions": [
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "quantum": {
+          "num": "1",
+          "den": "10000"
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_fee_rounding"
+            },
+            "version": "de3dc0453cfe2ff17b4694211464fa98b7d1f00ec64e4f1797c3ee05f0ea87ce",
+            "span": {
+              "start": 251,
+              "stop": 870
+            }
+          }
+        ]
+      }
+    ],
     "schedules": [
       {
         "protocols": [

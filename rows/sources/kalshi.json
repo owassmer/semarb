@@ -3935,5 +3935,42 @@
         }
       ]
     }
+  ],
+  "leastFills": [
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "quantum": {
+        "num": "1",
+        "den": "100"
+      },
+      "why": "Kalshi fills an order in hundredths of a contract: every count it takes or states has at most two decimals, and fractional counts are supported down to 0.01 contracts. On the 208 fills of 3 December 2026 retained in rows/evidence/captures/20261205T0700Z, every count is a whole number of 0.01 contracts; 188 are whole numbers of 0.1 and 181 of one contract (0.37, 4.57 and 18.59 among the rest).",
+      "by": [
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "Fixed-point contract count string (2 decimals",
+          "through": "the minimum granularity is 0.01 contracts."
+        }
+      ]
+    }
+  ],
+  "balancePrecisions": [
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "asset": "USD",
+      "quantum": {
+        "num": "1",
+        "den": "10000"
+      },
+      "why": "A direct member's balance is aligned to $0.0001 before and after every fill (a non-direct member's to $0.01), including when it trades through the API, and an API key made at kalshi.com/account while signed in to an account opened directly on Kalshi is tied to that direct membership. This account is a direct member, as its fills show: on the 208 fills of 179 orders of 3 December 2026 retained in rows/evidence/captures/20261205T0700Z, every fill's fee_cost is reproduced through the order's fold at $0.0001, and 67 at $0.01. An account under the non-direct membership trades under another agreement, which is another protocol with its own precision.",
+      "by": [
+        {
+          "doc_key": "kalshi_fee_rounding",
+          "from": "User balances have a target precision before and after every fill:",
+          "through": "the key is tied to your direct membership."
+        }
+      ]
+    }
   ]
 }

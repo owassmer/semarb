@@ -65,6 +65,13 @@
 //! what came before it: Kalshi's fee accumulator, which rebates an order's rounding in steps of the
 //! grid, and Polymarket US's cap on an order's rounded total are folds.
 //!
+//! An order protocol also states the least quantity its interests fill in, every fill a whole
+//! number of it, and the precision an account's balance in an asset is held to under the agreement
+//! the protocol is of, the balance a whole number of it after every fill. Kalshi fills in
+//! hundredths of a contract and holds a direct member's dollars to $0.0001. With the charges, they
+//! bound what a take can debit: its fills are whole numbers of the least fill, and each fill's
+//! debit is aligned to the balance's precision.
+//!
 //! Where these differ from `Schema.lean`: a step holds only what the laws here read, its states
 //! and what it asks. Its sender's role, its fields' specifications, its validity and what it
 //! spawns come with the laws that read them.
@@ -74,8 +81,8 @@ use alloc::vec::Vec;
 use crate::amount::{Inputs, ScalarExpr};
 use crate::description::{Citation, Code};
 use crate::history::{NamedNumber, Side};
-use crate::name::{Protocol, Role, State, Step};
-use crate::num::Q;
+use crate::name::{Asset, Protocol, Role, State, Step};
+use crate::num::{PosQ, Q};
 use crate::opt::Opt;
 use crate::schema::{Param, ParamValue};
 use crate::text::{same_bytes, Text};
@@ -208,6 +215,27 @@ pub struct ScheduleWritten {
     pub passages: Vec<Citation>,
 }
 
+/// The least quantity an interest of a protocol fills in, as written: every fill of an interest
+/// of the protocol is a whole number of it; and the passages that state it. Kalshi fills an order
+/// in hundredths of a contract.
+pub struct LeastFillWritten {
+    pub protocol: Code,
+    pub quantum: PosQ,
+    pub passages: Vec<Citation>,
+}
+
+/// The precision an account's balance in an asset is held to under the agreement a protocol is
+/// of, as written: after every fill of an interest of the protocol, the balance is a whole number
+/// of it; and the passages that state it. Kalshi holds a direct member's dollars to $0.0001 and a
+/// non-direct member's to $0.01, so the two memberships are two agreements, and their orders two
+/// protocols.
+pub struct BalancePrecisionWritten {
+    pub protocol: Code,
+    pub asset: Code,
+    pub quantum: PosQ,
+    pub passages: Vec<Citation>,
+}
+
 /// The terms in force: protocols, schedules and pay terms of which none is said twice, each
 /// schedule of protocols there are, and each pay term of a step there is.
 pub struct Terms {
@@ -217,6 +245,8 @@ pub struct Terms {
     fill_pay: Vec<FillPayWritten>,
     draws: Vec<DrawWritten>,
     folds: Vec<FoldWritten>,
+    least_fills: Vec<LeastFillWritten>,
+    balance_precisions: Vec<BalancePrecisionWritten>,
 }
 
 /// A rule of what makes written terms a set.
@@ -281,6 +311,10 @@ pub enum Fault {
     Draw { at: usize, rule: Rule },
     /// What an interest carries from one fill to the next, the fold at this place.
     Fold { at: usize, rule: Rule },
+    /// The least fill at this place.
+    LeastFill { at: usize, rule: Rule },
+    /// The balance precision at this place.
+    BalancePrecision { at: usize, rule: Rule },
 }
 
 fn both(left: bool, right: bool) -> bool {
@@ -1229,6 +1263,186 @@ pub fn first_fold_fault(protocols: &[ProtocolWritten], folds: &[FoldWritten]) ->
     found
 }
 
+/// The rule a least fill or a balance precision breaks, from what holds of it: whether its
+/// protocol is stated, whether one of the same protocol (and, for a precision, the same asset)
+/// came before it, and whether it cites a passage. That it is more than zero its type holds.
+fn quantum_rule(stated: bool, twice: bool, cited: bool) -> Option<Rule> {
+    if !stated {
+        Some(Rule::NoSuchProtocol)
+    } else if twice {
+        Some(Rule::SaidTwice)
+    } else if cited {
+        None
+    } else {
+        Some(Rule::Uncited)
+    }
+}
+
+/// Whether a least fill before this place is of this protocol.
+fn least_fill_before(least_fills: &[LeastFillWritten], before: usize, protocol: &Code) -> bool {
+    let mut found = false;
+    let mut j: usize = 0;
+    while j < before {
+        let same = same_code(&least_fills[j].protocol, protocol);
+        found = either(found, same);
+        j += 1;
+    }
+    found
+}
+
+/// The fault of the least fill at `at`, where it breaks a rule: its protocol is none the terms
+/// state; a least fill of the same protocol came before it; or it cites no passage.
+fn least_fill_fault(
+    protocols: &[ProtocolWritten],
+    least_fills: &[LeastFillWritten],
+    at: usize,
+) -> Option<Fault> {
+    let term = &least_fills[at];
+    let stated = protocol_before(protocols, protocols.len(), &term.protocol);
+    let twice = least_fill_before(least_fills, at, &term.protocol);
+    let cited = !term.passages.is_empty();
+    match quantum_rule(stated, twice, cited) {
+        Some(rule) => Some(Fault::LeastFill { at, rule }),
+        None => None,
+    }
+}
+
+/// The first least fill that breaks a rule over these protocols, in their order. None where they
+/// are a set.
+pub fn first_least_fill_fault(
+    protocols: &[ProtocolWritten],
+    least_fills: &[LeastFillWritten],
+) -> Option<Fault> {
+    let mut found: Option<Fault> = None;
+    let mut l: usize = 0;
+    while l < least_fills.len() {
+        found = or_first(found, least_fill_fault(protocols, least_fills, l));
+        l += 1;
+    }
+    found
+}
+
+/// Whether a balance precision is of this protocol and asset.
+fn precision_is_of(term: &BalancePrecisionWritten, protocol: &Code, asset: &Code) -> bool {
+    let of_protocol = same_code(&term.protocol, protocol);
+    let of_asset = same_code(&term.asset, asset);
+    both(of_protocol, of_asset)
+}
+
+/// Whether a balance precision before this place is of this protocol and asset.
+fn precision_before(
+    precisions: &[BalancePrecisionWritten],
+    before: usize,
+    protocol: &Code,
+    asset: &Code,
+) -> bool {
+    let mut found = false;
+    let mut j: usize = 0;
+    while j < before {
+        let same = precision_is_of(&precisions[j], protocol, asset);
+        found = either(found, same);
+        j += 1;
+    }
+    found
+}
+
+/// The fault of the balance precision at `at`, where it breaks a rule: its protocol is none the
+/// terms state; a precision of the same protocol and asset came before it; or it cites no passage.
+fn precision_fault(
+    protocols: &[ProtocolWritten],
+    precisions: &[BalancePrecisionWritten],
+    at: usize,
+) -> Option<Fault> {
+    let term = &precisions[at];
+    let stated = protocol_before(protocols, protocols.len(), &term.protocol);
+    let twice = precision_before(precisions, at, &term.protocol, &term.asset);
+    let cited = !term.passages.is_empty();
+    match quantum_rule(stated, twice, cited) {
+        Some(rule) => Some(Fault::BalancePrecision { at, rule }),
+        None => None,
+    }
+}
+
+/// The first balance precision that breaks a rule over these protocols, in their order. None where
+/// they are a set.
+pub fn first_balance_precision_fault(
+    protocols: &[ProtocolWritten],
+    precisions: &[BalancePrecisionWritten],
+) -> Option<Fault> {
+    let mut found: Option<Fault> = None;
+    let mut b: usize = 0;
+    while b < precisions.len() {
+        found = or_first(found, precision_fault(protocols, precisions, b));
+        b += 1;
+    }
+    found
+}
+
+/// The least fill of this protocol, where this one is of it; or what was found so far.
+fn least_fill_if(term: &LeastFillWritten, protocol: &Protocol, so_far: Opt<PosQ>) -> Opt<PosQ> {
+    let of_it = names(
+        &term.protocol,
+        protocol.id().registry(),
+        protocol.id().code(),
+    );
+    if of_it {
+        Opt::Some {
+            value: term.quantum.clone(),
+        }
+    } else {
+        so_far
+    }
+}
+
+/// The least fill of a protocol among these, where one is stated.
+fn least_fill_in(least_fills: &[LeastFillWritten], protocol: &Protocol) -> Opt<PosQ> {
+    let mut found: Opt<PosQ> = Opt::None;
+    let mut i: usize = 0;
+    while i < least_fills.len() {
+        found = least_fill_if(&least_fills[i], protocol, found);
+        i += 1;
+    }
+    found
+}
+
+/// The balance precision of this protocol and asset, where this one is of them; or what was found
+/// so far.
+fn precision_if(
+    term: &BalancePrecisionWritten,
+    protocol: &Protocol,
+    asset: &Asset,
+    so_far: Opt<PosQ>,
+) -> Opt<PosQ> {
+    let of_protocol = names(
+        &term.protocol,
+        protocol.id().registry(),
+        protocol.id().code(),
+    );
+    let of_asset = names(&term.asset, asset.id().registry(), asset.id().code());
+    if both(of_protocol, of_asset) {
+        Opt::Some {
+            value: term.quantum.clone(),
+        }
+    } else {
+        so_far
+    }
+}
+
+/// The balance precision of a protocol and an asset among these, where one is stated.
+fn precision_in(
+    precisions: &[BalancePrecisionWritten],
+    protocol: &Protocol,
+    asset: &Asset,
+) -> Opt<PosQ> {
+    let mut found: Opt<PosQ> = Opt::None;
+    let mut i: usize = 0;
+    while i < precisions.len() {
+        found = precision_if(&precisions[i], protocol, asset, found);
+        i += 1;
+    }
+    found
+}
+
 /// Whether a fold is of this protocol, by the protocol's name.
 fn fold_names(term: &FoldWritten, protocol: &Protocol) -> bool {
     names(
@@ -1383,6 +1597,8 @@ pub fn in_force(
             fill_pay,
             draws: Vec::new(),
             folds: Vec::new(),
+            least_fills: Vec::new(),
+            balance_precisions: Vec::new(),
         }),
     }
 }
@@ -1646,6 +1862,8 @@ fn terms_with_draws_unless(
             fill_pay: stated.fill_pay,
             draws,
             folds: stated.folds,
+            least_fills: stated.least_fills,
+            balance_precisions: stated.balance_precisions,
         }),
     }
 }
@@ -1667,6 +1885,53 @@ fn terms_with_folds_unless(
             fill_pay: stated.fill_pay,
             draws: stated.draws,
             folds,
+            least_fills: stated.least_fills,
+            balance_precisions: stated.balance_precisions,
+        }),
+    }
+}
+
+/// Terms with these least fills, where no fault was found in them; none where one was. Outside
+/// `impl Terms`, and naming its terms `stated`, for the reasons `terms_with_draws_unless` gives.
+fn terms_with_least_fills_unless(
+    fault: Option<Fault>,
+    stated: Terms,
+    least_fills: Vec<LeastFillWritten>,
+) -> Option<Terms> {
+    match fault {
+        Some(_) => None,
+        None => Some(Terms {
+            protocols: stated.protocols,
+            schedules: stated.schedules,
+            pay: stated.pay,
+            fill_pay: stated.fill_pay,
+            draws: stated.draws,
+            folds: stated.folds,
+            least_fills,
+            balance_precisions: stated.balance_precisions,
+        }),
+    }
+}
+
+/// Terms with these balance precisions, where no fault was found in them; none where one was.
+/// Outside `impl Terms`, and naming its terms `stated`, for the reasons `terms_with_draws_unless`
+/// gives.
+fn terms_with_balance_precisions_unless(
+    fault: Option<Fault>,
+    stated: Terms,
+    balance_precisions: Vec<BalancePrecisionWritten>,
+) -> Option<Terms> {
+    match fault {
+        Some(_) => None,
+        None => Some(Terms {
+            protocols: stated.protocols,
+            schedules: stated.schedules,
+            pay: stated.pay,
+            fill_pay: stated.fill_pay,
+            draws: stated.draws,
+            folds: stated.folds,
+            least_fills: stated.least_fills,
+            balance_precisions,
         }),
     }
 }
@@ -1707,6 +1972,8 @@ impl Terms {
             fill_pay: Vec::new(),
             draws: Vec::new(),
             folds: Vec::new(),
+            least_fills: Vec::new(),
+            balance_precisions: Vec::new(),
         }
     }
 
@@ -1722,6 +1989,37 @@ impl Terms {
     pub fn with_folds(self, folds: Vec<FoldWritten>) -> Option<Terms> {
         let fault = first_fold_fault(&self.protocols, &folds);
         terms_with_folds_unless(fault, self, folds)
+    }
+
+    /// These terms with the least quantity each protocol's interests fill in, where the least fills
+    /// are a set over these terms' protocols (`first_least_fill_fault`).
+    pub fn with_least_fills(self, least_fills: Vec<LeastFillWritten>) -> Option<Terms> {
+        let fault = first_least_fill_fault(&self.protocols, &least_fills);
+        terms_with_least_fills_unless(fault, self, least_fills)
+    }
+
+    /// These terms with the precision an account's balance is held to under each protocol's
+    /// agreement, where the precisions are a set over these terms' protocols
+    /// (`first_balance_precision_fault`).
+    pub fn with_balance_precisions(
+        self,
+        balance_precisions: Vec<BalancePrecisionWritten>,
+    ) -> Option<Terms> {
+        let fault = first_balance_precision_fault(&self.protocols, &balance_precisions);
+        terms_with_balance_precisions_unless(fault, self, balance_precisions)
+    }
+
+    /// The least quantity an interest of a protocol fills in, where the terms state it: every
+    /// fill of the interest is a whole number of it.
+    pub fn least_fill(&self, protocol: &Protocol) -> Opt<PosQ> {
+        least_fill_in(&self.least_fills, protocol)
+    }
+
+    /// The precision an account's balance in an asset is held to under the agreement a protocol
+    /// is of, where the terms state it: after every fill of an interest of the protocol, the
+    /// balance is a whole number of it. It is the grid a protocol's fold aligns a fill's debit to.
+    pub fn balance_precision(&self, protocol: &Protocol, asset: &Asset) -> Opt<PosQ> {
+        precision_in(&self.balance_precisions, protocol, asset)
     }
 
     /// The amounts an interest of a protocol starts with: zero for each its protocol's fold

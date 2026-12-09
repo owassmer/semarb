@@ -40,8 +40,9 @@ use exact::num::{Mag, PosMag, PosQ, Q};
 use exact::opt::Opt;
 use exact::schema::{ByteSpan, Digest};
 use exact::terms::{
-    DrawWritten, Fault, FillPayWritten, FoldWritten, PayWritten, ProtocolWritten, Rule,
-    ScheduleWritten, StateWritten, StepEffect, StepWritten, TermIs, Terms,
+    BalancePrecisionWritten, DrawWritten, Fault, FillPayWritten, FoldWritten, LeastFillWritten,
+    PayWritten, ProtocolWritten, Rule, ScheduleWritten, StateWritten, StepEffect, StepWritten,
+    TermIs, Terms,
 };
 use exact::text::Text;
 use exact::tree::{held_under, Held, Member, Node, Segment};
@@ -3835,13 +3836,24 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
     for (i, term) in folds_arr.iter().enumerate() {
         folds.push(parse_fold(term, &format!("{path}.folds[{i}]"))?);
     }
-    let fault = match exact::terms::first_fault(&protocols, &schedules, &pay, &fill_pay) {
-        Some(fault) => Some(fault),
-        None => match exact::terms::first_draw_fault(&protocols, &draws) {
-            Some(fault) => Some(fault),
-            None => exact::terms::first_fold_fault(&protocols, &folds),
-        },
-    };
+    let least_fills_arr = req_array(m, "leastFills", path)?;
+    let mut least_fills = Vec::with_capacity(least_fills_arr.len());
+    for (i, term) in least_fills_arr.iter().enumerate() {
+        least_fills.push(parse_least_fill(term, &format!("{path}.leastFills[{i}]"))?);
+    }
+    let precisions_arr = req_array(m, "balancePrecisions", path)?;
+    let mut balance_precisions = Vec::with_capacity(precisions_arr.len());
+    for (i, term) in precisions_arr.iter().enumerate() {
+        balance_precisions.push(parse_balance_precision(
+            term,
+            &format!("{path}.balancePrecisions[{i}]"),
+        )?);
+    }
+    let fault = exact::terms::first_fault(&protocols, &schedules, &pay, &fill_pay)
+        .or_else(|| exact::terms::first_draw_fault(&protocols, &draws))
+        .or_else(|| exact::terms::first_fold_fault(&protocols, &folds))
+        .or_else(|| exact::terms::first_least_fill_fault(&protocols, &least_fills))
+        .or_else(|| exact::terms::first_balance_precision_fault(&protocols, &balance_precisions));
     if let Some(fault) = fault {
         let written = TermsWritten {
             protocols: &protocols,
@@ -3850,18 +3862,55 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
             fill_pay: &fill_pay,
             draws: &draws,
             folds: &folds,
+            least_fills: &least_fills,
+            balance_precisions: &balance_precisions,
         };
         return Err(terms_fault(path, fault, &written));
     }
     exact::terms::in_force(protocols, schedules, pay, fill_pay)
         .and_then(|terms| terms.with_draws(draws))
         .and_then(|terms| terms.with_folds(folds))
+        .and_then(|terms| terms.with_least_fills(least_fills))
+        .and_then(|terms| terms.with_balance_precisions(balance_precisions))
         .ok_or_else(|| {
             DescriptionError::new(
                 path,
-                "exact::terms refused terms in which first_fault, first_draw_fault and first_fold_fault found no fault",
+                "exact::terms refused terms in which none of its first faults found a fault",
             )
         })
+}
+
+/// The least quantity an interest of a protocol fills in: the protocol, the quantum, a positive
+/// rational every fill of its interests is a whole number of, and the passages that state it.
+fn parse_least_fill(node: &Node, path: &str) -> Result<LeastFillWritten, DescriptionError> {
+    let m = expect_object(node, path)?;
+    Ok(LeastFillWritten {
+        protocol: parse_code(
+            req_member(m, "protocol", path)?,
+            &format!("{path}.protocol"),
+        )?,
+        quantum: parse_pos_q(req_member(m, "quantum", path)?, &format!("{path}.quantum"))?,
+        passages: parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?,
+    })
+}
+
+/// The precision an account's balance in an asset is held to under the agreement a protocol is of:
+/// the protocol, the asset, the quantum, a positive rational the balance is a whole number of
+/// after every fill, and the passages that state it.
+fn parse_balance_precision(
+    node: &Node,
+    path: &str,
+) -> Result<BalancePrecisionWritten, DescriptionError> {
+    let m = expect_object(node, path)?;
+    Ok(BalancePrecisionWritten {
+        protocol: parse_code(
+            req_member(m, "protocol", path)?,
+            &format!("{path}.protocol"),
+        )?,
+        asset: parse_code(req_member(m, "asset", path)?, &format!("{path}.asset"))?,
+        quantum: parse_pos_q(req_member(m, "quantum", path)?, &format!("{path}.quantum"))?,
+        passages: parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?,
+    })
 }
 
 /// What an interest carries from one fill to the next: the protocol of its interests, the asset of
@@ -3914,6 +3963,8 @@ struct TermsWritten<'a> {
     fill_pay: &'a [FillPayWritten],
     draws: &'a [DrawWritten],
     folds: &'a [FoldWritten],
+    least_fills: &'a [LeastFillWritten],
+    balance_precisions: &'a [BalancePrecisionWritten],
 }
 
 /// What a fill draws on buying power: the protocol of its order, the side of its listing's book,
@@ -3963,6 +4014,8 @@ fn terms_fault(path: &str, fault: Fault, written: &TermsWritten) -> DescriptionE
         fill_pay,
         draws,
         folds,
+        least_fills,
+        balance_precisions,
     } = written;
     let named = |code: &Code| String::from_utf8_lossy(code.code.bytes()).into_owned();
     let (at, term, rule) = match fault {
@@ -4038,6 +4091,23 @@ fn terms_fault(path: &str, fault: Fault, written: &TermsWritten) -> DescriptionE
             format!(
                 "fold of the fills of protocol `{}`",
                 named(&folds[at].protocol)
+            ),
+            rule,
+        ),
+        Fault::LeastFill { at, rule } => (
+            format!("{path}.leastFills[{at}]"),
+            format!(
+                "least fill of protocol `{}`",
+                named(&least_fills[at].protocol)
+            ),
+            rule,
+        ),
+        Fault::BalancePrecision { at, rule } => (
+            format!("{path}.balancePrecisions[{at}]"),
+            format!(
+                "{} balance precision of protocol `{}`",
+                named(&balance_precisions[at].asset),
+                named(&balance_precisions[at].protocol)
             ),
             rule,
         ),
@@ -4259,7 +4329,8 @@ mod tests {
                 r#"{{"protocols": [{{"protocol": {{"registry": "protocol", "code": "a venue request"}},
                     "states": [{{"code": "answered", "terminal": true}}],
                     "steps": [{}], "passages": {protocol_passages}}}],
-                  "schedules": [], "pay": [], "fillPay": [], "draws": [], "folds": []}}"#,
+                  "schedules": [], "pay": [], "fillPay": [], "draws": [], "folds": [],
+                  "leastFills": [], "balancePrecisions": []}}"#,
                 step(step_passages)
             );
             let node = parse_json_node(written.as_bytes()).expect("the terms are JSON");

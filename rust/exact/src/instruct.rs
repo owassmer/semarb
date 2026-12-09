@@ -1445,15 +1445,16 @@ mod tests {
     use crate::evidence::BootClock;
     use crate::history::{DeskEntry, NamedNumber, Side};
     use crate::name::Role;
-    use crate::name::{Protocol, Quantity, Scoped, Step};
+    use crate::name::{Asset, Protocol, Quantity, Scoped, Step};
     use crate::num::{Mag, Q};
     use crate::num::{PosMag, PosQ, Sign};
     use crate::opt::Opt;
     use crate::schema::{ByteSpan, Digest, Param, ParamValue};
     use crate::terms::{
-        first_draw_fault, first_fault, first_fold_fault, in_force, DrawWritten, Fault,
-        FillPayWritten, FoldWritten, PayWritten, ProtocolWritten, Rule, ScheduleWritten,
-        StateWritten, StepEffect, StepWritten, TermIs, Terms,
+        first_balance_precision_fault, first_draw_fault, first_fault, first_fold_fault,
+        first_least_fill_fault, in_force, BalancePrecisionWritten, DrawWritten, Fault,
+        FillPayWritten, FoldWritten, LeastFillWritten, PayWritten, ProtocolWritten, Rule,
+        ScheduleWritten, StateWritten, StepEffect, StepWritten, TermIs, Terms,
     };
     use crate::text::Text;
     use crate::tree::{Member, Node};
@@ -2246,6 +2247,125 @@ mod tests {
         assert!(
             fault(vec![uncited])
                 == Some(Fault::Fold {
+                    at: 0,
+                    rule: Rule::Uncited
+                })
+        );
+    }
+
+    /// A hundredth: the least fill of Kalshi's order, in contracts.
+    fn hundredth() -> PosQ {
+        PosQ::unit_fraction(PosMag::from_u64(100).expect("a hundred is more than zero"))
+    }
+
+    /// A ten-thousandth: a direct member's balance precision on Kalshi, in dollars.
+    fn ten_thousandth() -> PosQ {
+        PosQ::unit_fraction(PosMag::from_u64(10_000).expect("ten thousand is more than zero"))
+    }
+
+    fn least_fill() -> LeastFillWritten {
+        LeastFillWritten {
+            protocol: code("protocol", "a venue order"),
+            quantum: hundredth(),
+            passages: vec![passage()],
+        }
+    }
+
+    fn dollar_precision() -> BalancePrecisionWritten {
+        BalancePrecisionWritten {
+            protocol: code("protocol", "a venue order"),
+            asset: code("asset", "USD"),
+            quantum: ten_thousandth(),
+            passages: vec![passage()],
+        }
+    }
+
+    /// An order protocol states the least quantity its interests fill in and the precision an
+    /// account's dollars are held to under its agreement, each read back by the protocol (and the
+    /// asset): a hundredth of a contract and $0.0001, as Kalshi states them for a direct member.
+    /// Neither is shown for a protocol or an asset the terms state none for. They are a set: of a
+    /// protocol the terms state, one per protocol (one per protocol and asset for a precision, so
+    /// a protocol may hold its dollars and its euros to two), and cited.
+    #[test]
+    fn an_order_protocol_states_its_least_fill_and_its_balance_precision() {
+        let order = Protocol::of(Scoped::of(b"protocol", b"a venue order"));
+        let transfers = Protocol::of(Scoped::of(b"protocol", b"a venue's transfers"));
+        let usd = Asset::of(Scoped::of(b"asset", b"USD"));
+        let eur = Asset::of(Scoped::of(b"asset", b"EUR"));
+        let terms = in_force(protocols(), Vec::new(), Vec::new(), Vec::new())
+            .and_then(|terms| terms.with_least_fills(vec![least_fill()]))
+            .and_then(|terms| terms.with_balance_precisions(vec![dollar_precision()]))
+            .expect("the terms are a set");
+        assert!(terms.least_fill(&order) == Opt::Some { value: hundredth() });
+        assert!(
+            terms.balance_precision(&order, &usd)
+                == Opt::Some {
+                    value: ten_thousandth()
+                }
+        );
+        assert!(terms.least_fill(&transfers) == Opt::None);
+        assert!(terms.balance_precision(&order, &eur) == Opt::None);
+        assert!(terms.balance_precision(&transfers, &usd) == Opt::None);
+
+        let least =
+            |least_fills: Vec<LeastFillWritten>| first_least_fill_fault(&protocols(), &least_fills);
+        assert!(least(vec![least_fill()]).is_none());
+        let mut stray = least_fill();
+        stray.protocol = code("protocol", "a venue's transfers");
+        assert!(
+            least(vec![stray])
+                == Some(Fault::LeastFill {
+                    at: 0,
+                    rule: Rule::NoSuchProtocol
+                })
+        );
+        assert!(
+            least(vec![least_fill(), least_fill()])
+                == Some(Fault::LeastFill {
+                    at: 1,
+                    rule: Rule::SaidTwice
+                })
+        );
+        let mut uncited = least_fill();
+        uncited.passages = Vec::new();
+        assert!(
+            least(vec![uncited])
+                == Some(Fault::LeastFill {
+                    at: 0,
+                    rule: Rule::Uncited
+                })
+        );
+        let refused = in_force(protocols(), Vec::new(), Vec::new(), Vec::new())
+            .and_then(|terms| terms.with_least_fills(vec![least_fill(), least_fill()]));
+        assert!(refused.is_none());
+
+        let precision = |precisions: Vec<BalancePrecisionWritten>| {
+            first_balance_precision_fault(&protocols(), &precisions)
+        };
+        let mut euros = dollar_precision();
+        euros.asset = code("asset", "EUR");
+        assert!(precision(vec![dollar_precision(), euros]).is_none());
+        assert!(
+            precision(vec![dollar_precision(), dollar_precision()])
+                == Some(Fault::BalancePrecision {
+                    at: 1,
+                    rule: Rule::SaidTwice
+                })
+        );
+        let mut stray = dollar_precision();
+        stray.protocol = code("protocol", "a venue's transfers");
+        assert!(
+            precision(vec![stray])
+                == Some(Fault::BalancePrecision {
+                    at: 0,
+                    rule: Rule::NoSuchProtocol
+                })
+        );
+        let mut uncited = dollar_precision();
+        uncited.passages = Vec::new();
+        assert!(
+            precision(vec![uncited])
+                == Some(Fault::BalancePrecision {
                     at: 0,
                     rule: Rule::Uncited
                 })

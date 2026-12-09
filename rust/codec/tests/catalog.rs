@@ -17,8 +17,8 @@ use codec::rows_description::{Asked, LoadedCatalog};
 use exact::cumulative::{cumulative, Cumulative};
 use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading, Stamp, Writer};
 use exact::history::{DeskEntry, KeeperEntry, Side, VenueEntry, Written};
-use exact::name::{Protocol, Role};
-use exact::num::{Mag, PosMag, Sign, Q};
+use exact::name::{Asset, Protocol, Role};
+use exact::num::{Mag, Part, PosMag, PosQ, Sign, Q};
 use exact::opt::Opt;
 use exact::schema::{Param, ParamValue, PostingTarget};
 use exact::terms::Terms;
@@ -2727,7 +2727,9 @@ fn fills_reproduced(
 /// each order in a sequence its timestamps allow: 13 orders have fills sharing a timestamp, whose
 /// sequence Kalshi's reply does not state. That their series were of fee formula quadratic at
 /// multiplier 1 that day is what the fills' own charges show. The control: on a non-direct
-/// member's $0.01 grid, 67 of the 208 are.
+/// member's $0.01 grid, 67 of the 208 are. The grid is the one the order terms state for the
+/// account's dollars, and every fill's count is a whole number of the least fill they state, a
+/// hundredth of a contract; of a tenth, 188 are.
 #[test]
 fn kalshi_s_fills_are_charged_by_their_series_fee_through_the_order_s_fold() {
     let catalog = full_catalog();
@@ -2824,6 +2826,7 @@ fn kalshi_s_fills_are_charged_by_their_series_fee_through_the_order_s_fold() {
             replies.insert(id, fill.clone());
         }
     }
+    let mut usd: Option<Asset> = None;
     let mut seen: BTreeMap<String, (String, FillSeen)> = BTreeMap::new();
     for captured in &kalshi_capture() {
         let body = body_of(&catalog, "kalshi", &captured.channel, &captured.bytes);
@@ -2833,6 +2836,15 @@ fn kalshi_s_fills_are_charged_by_their_series_fee_through_the_order_s_fold() {
             panic!("{}: {}", captured.file, said(&got));
         };
         for assertion in &assertions {
+            if let Written::Keeper {
+                entry: KeeperEntry::Posting { asset, .. },
+                ..
+            } = &assertion.occurrence().written
+            {
+                if asset.id().code() == b"USD" {
+                    usd = Some(asset.clone());
+                }
+            }
             if let Written::Venue {
                 entry:
                     VenueEntry::Fill {
@@ -2879,11 +2891,31 @@ fn kalshi_s_fills_are_charged_by_their_series_fee_through_the_order_s_fold() {
         orders.entry(order.clone()).or_default().push(fill.clone());
     }
     assert_eq!((seen.len(), takers, orders.len()), (208, 120, 179));
-    let direct = decimal("0.0001");
+    let usd = usd.expect("the account's postings are in dollars");
+    let direct = match terms.balance_precision(&protocol, &usd) {
+        Opt::Some { value } => value.to_q(),
+        Opt::None => panic!("the order terms state the precision of the account's dollars"),
+    };
+    assert!(direct == decimal("0.0001"));
     assert_eq!(
         fills_reproduced(terms, &protocol, &orders, &series, &direct),
         208
     );
+    let least = match terms.least_fill(&protocol) {
+        Opt::Some { value } => value,
+        Opt::None => panic!("the order terms state the least fill"),
+    };
+    assert!(least.to_q() == decimal("0.01"));
+    let whole_numbers_of = |quantum: &PosQ| {
+        orders
+            .values()
+            .flatten()
+            .filter(|fill| fill.qty.over(Sign::Pos, quantum).floored().part == Part::Whole)
+            .count()
+    };
+    assert_eq!(whole_numbers_of(&least), 208);
+    let tenth = PosQ::unit_fraction(PosMag::from_u64(10).expect("ten is more than zero"));
+    assert_eq!(whole_numbers_of(&tenth), 188);
     let non_direct = decimal("0.01");
     assert_eq!(
         fills_reproduced(terms, &protocol, &orders, &series, &non_direct),

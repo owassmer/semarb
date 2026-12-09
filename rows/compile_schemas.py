@@ -69,6 +69,8 @@ ORIGIN_LISTS = (
     "fillPay",
     "draws",
     "folds",
+    "leastFills",
+    "balancePrecisions",
 )
 ORIGIN_MAPS = ("asked", "channelServers", "takes")
 SHARED_SECTIONS = ("schemaVersion", "dialects", "queryListsAsked")
@@ -2613,6 +2615,45 @@ def requests_and_terms(
             }
         )
 
+    # The least quantity an order protocol's interests fill in, every fill a whole number of it;
+    # and the precision an account's balance in an asset is held to under the agreement a protocol
+    # is of, the balance a whole number of it after every fill. Each is a positive rational, cited.
+    least_fills: list[dict[str, Any]] = []
+    for least in sources_cfg.get("leastFills", []):
+        unread = sorted(set(least) - {"origin", "kind", "quantum", "why", "by"})
+        if unread:
+            raise ValueError(f"a least fill stated with members no reader reads: {unread}")
+        name = f"{least['origin']} {least['kind']}"
+        if name not in protocols:
+            raise ValueError(f"a least fill of the interests of {name!r}, which is no protocol")
+        if not least.get("by"):
+            raise ValueError(f"{name}: a least fill cites no passage")
+        least_fills.append(
+            {
+                "protocol": code_of("protocol", name),
+                "quantum": positive_ratio(least["quantum"], f"{name}: a least fill"),
+                "passages": [resolve_citation_spec(manifest, spec) for spec in least["by"]],
+            }
+        )
+    balance_precisions: list[dict[str, Any]] = []
+    for precision in sources_cfg.get("balancePrecisions", []):
+        unread = sorted(set(precision) - {"origin", "kind", "asset", "quantum", "why", "by"})
+        if unread:
+            raise ValueError(f"a balance precision stated with members no reader reads: {unread}")
+        name = f"{precision['origin']} {precision['kind']}"
+        if name not in protocols:
+            raise ValueError(f"a balance precision under the agreement of {name!r}, which is no protocol")
+        if not precision.get("by"):
+            raise ValueError(f"{name}: a balance precision in {precision['asset']} cites no passage")
+        balance_precisions.append(
+            {
+                "protocol": code_of("protocol", name),
+                "asset": code_of("asset", precision["asset"]),
+                "quantum": positive_ratio(precision["quantum"], f"{name}: a balance precision"),
+                "passages": [resolve_citation_spec(manifest, spec) for spec in precision["by"]],
+            }
+        )
+
     terms = {
         "protocols": [
             {
@@ -2627,9 +2668,23 @@ def requests_and_terms(
         "fillPay": fill_pay,
         "draws": draws,
         "folds": folds,
+        "leastFills": least_fills,
+        "balancePrecisions": balance_precisions,
         "schedules": schedules,
     }
     return requests, terms, notes
+
+
+def positive_ratio(value: Any, what: str) -> dict[str, str]:
+    """A positive rational as the catalog writes one, `{num, den}`, each a whole number more than
+    zero in decimal digits; anything else is refused, by what it is of."""
+    if not isinstance(value, dict) or set(value) != {"num", "den"}:
+        raise ValueError(f"{what}: a quantum is {{num, den}}, not {value!r}")
+    for part in ("num", "den"):
+        digits = value[part]
+        if not isinstance(digits, str) or not digits.isdigit() or int(digits) == 0:
+            raise ValueError(f"{what}: a quantum's {part} is a whole number more than zero, not {digits!r}")
+    return {"num": value["num"], "den": value["den"]}
 
 
 def licensed_outputs(
