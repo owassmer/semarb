@@ -5126,6 +5126,12 @@
       ]
     },
     {
+      "origin": "ibkr",
+      "protocols": ["subscription"],
+      "why": "IBKR's customer agreement makes the commissions and fees a client pays those the IBKR website specifies, unless otherwise agreed in writing, with changes effective on posting or written notice (paragraph 33.A); IBKR's posted Commissions & Fees schedule charges executions and the fees it lists, and lists none for the account and position reads of the TWS API, so under this schedule those reads cost nothing. Market data is charged by subscription and needs its own pay term before reqMktData is stated. Premise, the account holder's to confirm: no commission or fee schedule other than the posted one has been agreed in writing or communicated for the account.",
+      "passages": [{"doc_key": "ibkr_customer_agreement_3203"}, {"doc_key": "ibkr_commissions_fees"}]
+    },
+    {
       "origin": "nws",
       "protocols": [
         "request"

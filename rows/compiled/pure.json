@@ -273330,6 +273330,38 @@
         "protocols": [
           {
             "registry": "protocol",
+            "code": "ibkr subscription"
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "ibkr_customer_agreement_3203"
+            },
+            "version": "d757520b88c107bf5d6d32aab2ca845d209d8bad2e88d08e48051a004783b69d",
+            "span": {
+              "start": 0,
+              "stop": 360622
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "ibkr_commissions_fees"
+            },
+            "version": "ac0c23fd0bf22afb45535d70be9f1257a573e19863bbf8355527665839677bc3",
+            "span": {
+              "start": 0,
+              "stop": 261440
+            }
+          }
+        ]
+      },
+      {
+        "protocols": [
+          {
+            "registry": "protocol",
             "code": "nws request"
           }
         ],

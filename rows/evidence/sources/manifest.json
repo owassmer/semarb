@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 133,
-  "total_bytes": 15358795,
+  "document_count": 135,
+  "total_bytes": 15980857,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -1600,6 +1600,30 @@
       "http_or_ftp_status": 200,
       "content_type": "text/markdown; charset=utf-8",
       "bytes": 2182
+    },
+    {
+      "doc_key": "ibkr_customer_agreement_3203",
+      "sha256": "d757520b88c107bf5d6d32aab2ca845d209d8bad2e88d08e48051a004783b69d",
+      "file": "d757520b88c107bf5d6d32aab2ca845d209d8bad2e88d08e48051a004783b69d.pdf",
+      "origin": "ibkr",
+      "issuer": "Interactive Brokers LLC",
+      "url": "https://gdcdyn.interactivebrokers.com/Universal/servlet/Registration_v2.formSampleView?formdb=3203",
+      "fetched_utc": "2026-12-09T02:43:41.925837+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/pdf",
+      "bytes": 360622
+    },
+    {
+      "doc_key": "ibkr_commissions_fees",
+      "sha256": "ac0c23fd0bf22afb45535d70be9f1257a573e19863bbf8355527665839677bc3",
+      "file": "ac0c23fd0bf22afb45535d70be9f1257a573e19863bbf8355527665839677bc3.html",
+      "origin": "ibkr",
+      "issuer": "Interactive Brokers LLC",
+      "url": "https://www.interactivebrokers.com/en/pricing/commissions-home.php",
+      "fetched_utc": "2026-12-09T02:44:03.712193+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html; charset=UTF-8",
+      "bytes": 261440
     }
   ]
 }
