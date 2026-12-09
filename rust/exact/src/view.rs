@@ -6145,9 +6145,10 @@ pub struct View {
     pages: Vec<Page>,
 }
 
-/// A list read whole: for a reply row and a selection, a chain of pages from a first that asked
-/// no cursor, each later one asking the cursor the one before returned, to a page at which the
-/// list ended as it states its end. The list is as of its first page's record, since a list is
+/// A list read whole: for a reply row and a selection, a chain of pages from its first (one that
+/// asked no cursor, or skipped no item), each later one asking the value the one before gives
+/// the next (the cursor it returned, or the offset past its items), to a page at which the list
+/// ended as it states its end. The list is as of its first page's record, since a list is
 /// read in the order it states from where it stood then, and whole at its last page's.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Coverage {
@@ -6166,12 +6167,63 @@ fn filed(pages: Vec<Page>, page: Option<Page>) -> Vec<Page> {
     out
 }
 
-/// Where the pages of a list stand for a row and a selection: the chain in hand, as its first
-/// page's record and the cursor its latest page returned, where a first page has been seen since
-/// the latest chain found whole; and the latest chain found whole.
+/// A list's chain of pages in hand: its first page's record, and the value its latest page gives
+/// the next (the cursor it returned, or the offset past its items), where it gives one.
+#[derive(Clone, PartialEq, Eq)]
+struct InHand {
+    first: Mag,
+    next: Opt<Text>,
+}
+
+/// Where the pages of a list stand for a row and a selection: the chain in hand, where a first
+/// page has been seen since the latest chain found whole; and the latest chain found whole.
 struct Chained {
-    chain: Option<(Mag, Opt<Text>)>,
+    chain: Opt<InHand>,
     found: Option<Coverage>,
+}
+
+/// Whether two written values are one: each said, with the same bytes.
+fn same_written(asked: &Opt<Text>, expected: &Opt<Text>) -> bool {
+    match asked {
+        Opt::Some { value } => match expected {
+            Opt::Some { value: other } => value.is(other.bytes()),
+            Opt::None => false,
+        },
+        Opt::None => false,
+    }
+}
+
+/// A chain's first page's record, where a page goes on it.
+fn first_where(goes: bool, first: &Mag) -> Opt<Mag> {
+    if goes {
+        Opt::Some {
+            value: first.clone(),
+        }
+    } else {
+        Opt::None
+    }
+}
+
+/// The first page's record of the chain in hand a later page goes on, where it asks the value that
+/// chain's latest page gives the next.
+fn goes_on_hand(page: &Page, chain: &Opt<InHand>) -> Opt<Mag> {
+    match chain {
+        Opt::Some { value } => first_where(same_written(&page.asked, &value.next), &value.first),
+        Opt::None => Opt::None,
+    }
+}
+
+/// The first page's record of the chain a page goes on: its own, where it is its list's first; the
+/// chain in hand's, where it asks the value that chain's latest page gives the next; none where
+/// it goes on no chain.
+fn goes_on(page: &Page, chain: &Opt<InHand>) -> Opt<Mag> {
+    if page.first {
+        Opt::Some {
+            value: page.at.clone(),
+        }
+    } else {
+        goes_on_hand(page, chain)
+    }
 }
 
 /// Where the pages of a list stand among these pages for a row and a selection, from `from` on,
@@ -6181,7 +6233,7 @@ fn chained(
     row: usize,
     selection: &Node,
     from: usize,
-    chain: Option<(Mag, Opt<Text>)>,
+    chain: Opt<InHand>,
     found: Option<Coverage>,
 ) -> Chained {
     if from < pages.len() {
@@ -6189,19 +6241,8 @@ fn chained(
         if page.row != row || page.selection != *selection {
             return chained(pages, row, selection, from + 1, chain, found);
         }
-        let continued = match (&page.asked, &chain) {
-            (Opt::None, _) => Some(page.at.clone()),
-            (Opt::Some { value }, Some((first, Opt::Some { value: expected }))) => {
-                if value.is(expected.bytes()) {
-                    Some(first.clone())
-                } else {
-                    None
-                }
-            }
-            (Opt::Some { value: _ }, Some((_, Opt::None)) | None) => None,
-        };
-        match continued {
-            Some(first) => {
+        match goes_on(page, &chain) {
+            Opt::Some { value: first } => {
                 if page.ended {
                     let whole = Coverage {
                         row,
@@ -6209,13 +6250,18 @@ fn chained(
                         as_of: first,
                         at: page.at.clone(),
                     };
-                    chained(pages, row, selection, from + 1, None, Some(whole))
+                    chained(pages, row, selection, from + 1, Opt::None, Some(whole))
                 } else {
-                    let next = Some((first, page.returned.clone()));
+                    let next = Opt::Some {
+                        value: InHand {
+                            first,
+                            next: page.returned.clone(),
+                        },
+                    };
                     chained(pages, row, selection, from + 1, next, found)
                 }
             }
-            None => chained(pages, row, selection, from + 1, chain, found),
+            Opt::None => chained(pages, row, selection, from + 1, chain, found),
         }
     } else {
         Chained { chain, found }
@@ -6370,7 +6416,7 @@ fn year_of_two_digits(two_digits: &Mag, now: &Mag) -> Option<Mag> {
 fn year_named(members: &[Member], written: &Mag) -> Option<Mag> {
     match number_under(members, b"year") {
         Some(year) => Some(year),
-        None => match number_under(members, b"yy") {
+        None => match number_under(members, "yy".as_bytes()) {
             Some(two_digits) => match year_of(written) {
                 Some(now) => year_of_two_digits(&two_digits, &now),
                 None => None,
@@ -6496,10 +6542,9 @@ fn origin_of(flow: &Flow) -> Text {
     }
 }
 
-/// The answer a reply's exchange states: its HTTP status, and the wait its Retry-After states;
-/// none where the frame holds no status.
-fn answer_of(root: &Node, arrived: &Arrived) -> Option<Answered> {
-    let status = match member_named(root, b"status") {
+/// The HTTP status a member holds: a number of decimal digits.
+fn status_held(held: Option<&Node>) -> Option<Mag> {
+    match held {
         Some(Node::Number { bytes }) => natural_of(bytes.bytes()),
         Some(
             Node::Object { members: _ }
@@ -6509,19 +6554,35 @@ fn answer_of(root: &Node, arrived: &Arrived) -> Option<Answered> {
             | Node::Null,
         )
         | None => None,
-    };
-    match status {
-        Some(status) => {
-            let field = match member_named(root, b"headers") {
-                Some(headers) => member_named(headers, b"retry-after"),
-                None => None,
-            };
-            Some(Answered {
-                status,
-                wait: wait_of(field, &origin_of(arrived.flow()), &arrived.stamp().wall_ns),
-                record: arrived.position().clone(),
-            })
-        }
+    }
+}
+
+/// The Retry-After field an exchange's headers hold, where they hold one.
+fn retry_after(root: &Node) -> Option<&Node> {
+    match member_named(root, b"headers") {
+        Some(headers) => member_named(headers, b"retry-after"),
+        None => None,
+    }
+}
+
+/// The answer of a status, with the wait the exchange's Retry-After states.
+fn answered_with(status: Mag, root: &Node, arrived: &Arrived) -> Answered {
+    Answered {
+        status,
+        wait: wait_of(
+            retry_after(root),
+            &origin_of(arrived.flow()),
+            &arrived.stamp().wall_ns,
+        ),
+        record: arrived.position().clone(),
+    }
+}
+
+/// The answer a reply's exchange states: its HTTP status, and the wait its Retry-After states;
+/// none where the frame holds no status.
+fn answer_of(root: &Node, arrived: &Arrived) -> Option<Answered> {
+    match status_held(member_named(root, b"status")) {
+        Some(status) => Some(answered_with(status, root, arrived)),
         None => None,
     }
 }
@@ -6549,13 +6610,56 @@ fn awaiting_at(entry: &Instructed, stream: &Mag) -> Option<Mag> {
     }
 }
 
+/// An act written on a stream, nothing having come back to it: its key and the record of its use.
+struct Earliest {
+    key: Vec<u8>,
+    at: Mag,
+}
+
+/// Of an act used at `at` and the earliest so far, the earlier.
+fn keep_earlier(key: &[u8], at: Mag, held: Earliest) -> Earliest {
+    if mag_under(&at, &held.at) {
+        Earliest {
+            key: key.to_vec(),
+            at,
+        }
+    } else {
+        held
+    }
+}
+
+/// Of an act used at `at` and the earliest so far, where there is one, the earlier.
+fn earlier_of(key: &[u8], at: Mag, best: Opt<Earliest>) -> Opt<Earliest> {
+    match best {
+        Opt::Some { value } => Opt::Some {
+            value: keep_earlier(key, at, value),
+        },
+        Opt::None => Opt::Some {
+            value: Earliest {
+                key: key.to_vec(),
+                at,
+            },
+        },
+    }
+}
+
+/// The earliest so far, with an act where it was written on the stream and nothing has come back
+/// to it.
+fn with_earliest(
+    key: &[u8],
+    entry: &Instructed,
+    stream: &Mag,
+    best: Opt<Earliest>,
+) -> Opt<Earliest> {
+    match awaiting_at(entry, stream) {
+        Some(at) => earlier_of(key, at, best),
+        None => best,
+    }
+}
+
 /// The act written on a stream earliest, of those nothing has come back to: its key and the
 /// record of its use.
-fn earliest_awaiting(
-    acts: &Map<Instructed>,
-    stream: &Mag,
-    best: Option<(Vec<u8>, Mag)>,
-) -> Option<(Vec<u8>, Mag)> {
+fn earliest_awaiting(acts: &Map<Instructed>, stream: &Mag, best: Opt<Earliest>) -> Opt<Earliest> {
     match acts {
         Map::Empty => best,
         Map::Node {
@@ -6566,19 +6670,7 @@ fn earliest_awaiting(
             higher,
         } => {
             let best = earliest_awaiting(lower, stream, best);
-            let best = match awaiting_at(value, stream) {
-                Some(at) => match best {
-                    Some((held, held_at)) => {
-                        if mag_under(&at, &held_at) {
-                            Some((key.clone(), at))
-                        } else {
-                            Some((held, held_at))
-                        }
-                    }
-                    None => Some((key.clone(), at)),
-                },
-                None => best,
-            };
+            let best = with_earliest(key, value, stream, best);
             earliest_awaiting(higher, stream, best)
         }
     }
@@ -6604,15 +6696,16 @@ fn answered_on(
         Projected::NotOfItsGrammar => None,
     };
     match answered {
-        Some(answered) => match earliest_awaiting(&acts, &stream, None) {
-            Some((key, _)) => {
+        Some(answered) => match earliest_awaiting(&acts, &stream, Opt::None) {
+            Opt::Some { value } => {
+                let key = value.key;
                 let Taken { rest, value } = take(acts, &key);
                 match value {
                     Some(entry) => put(rest, key, entry.answered_so(Came::Given { answered })),
                     None => rest,
                 }
             }
-            None => acts,
+            Opt::None => acts,
         },
         None => acts,
     }
@@ -6644,6 +6737,17 @@ fn ends_its_write(entry: &Instructed, ends: &Ends) -> bool {
     }
 }
 
+/// The keys so far, with one more where `ends`.
+fn with_key_where(so_far: Vec<Vec<u8>>, key: &[u8], ends: bool) -> Vec<Vec<u8>> {
+    if ends {
+        let mut out = so_far;
+        out.push(key.to_vec());
+        out
+    } else {
+        so_far
+    }
+}
+
 /// The keys of the acts whose write's stream a record ends, nothing having come back to them.
 fn ended_keys(acts: &Map<Instructed>, ends: &Ends, so_far: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     match acts {
@@ -6656,13 +6760,7 @@ fn ended_keys(acts: &Map<Instructed>, ends: &Ends, so_far: Vec<Vec<u8>>) -> Vec<
             higher,
         } => {
             let so_far = ended_keys(lower, ends, so_far);
-            let so_far = if ends_its_write(value, ends) {
-                let mut out = so_far;
-                out.push(key.clone());
-                out
-            } else {
-                so_far
-            };
+            let so_far = with_key_where(so_far, key, ends_its_write(value, ends));
             ended_keys(higher, ends, so_far)
         }
     }
@@ -7205,20 +7303,20 @@ impl View {
     /// The latest list read whole for reply row `row` (by its place among the descriptions) and
     /// `selection` (its members ordered by key, as a page files it), where its pages chain whole.
     pub fn coverage(&self, row: usize, selection: &Node) -> Opt<Coverage> {
-        match chained(&self.pages, row, selection, 0, None, None).found {
+        match chained(&self.pages, row, selection, 0, Opt::None, None).found {
             Some(value) => Opt::Some { value },
             None => Opt::None,
         }
     }
 
-    /// The cursor the next page of a list asks, for reply row `row` and `selection` as
-    /// [`View::coverage`] takes them: the cursor the latest page of its chain in hand returned.
-    /// None where no chain is in hand (no first page seen, or the latest chain ended) or its latest
-    /// page returned no cursor.
+    /// The value the next page of a list asks, for reply row `row` and `selection` as
+    /// [`View::coverage`] takes them: the cursor the latest page of its chain in hand returned, or
+    /// the offset past its items. None where no chain is in hand (no first page seen, or the
+    /// latest chain ended) or its latest page gives the next none.
     pub fn going_on(&self, row: usize, selection: &Node) -> Opt<Text> {
-        match chained(&self.pages, row, selection, 0, None, None).chain {
-            Some((_, Opt::Some { value })) => Opt::Some { value },
-            Some((_, Opt::None)) | None => Opt::None,
+        match chained(&self.pages, row, selection, 0, Opt::None, None).chain {
+            Opt::Some { value } => value.next,
+            Opt::None => Opt::None,
         }
     }
 
@@ -7931,6 +8029,7 @@ mod tests {
         let page = |status: &str, asked: Opt<Text>, returned: &str, ended: bool, at: u64| Page {
             row: 7,
             selection: selection(status),
+            first: matches!(asked, Opt::None),
             asked,
             returned: cursor(returned),
             ended,
@@ -7943,23 +8042,29 @@ mod tests {
             page("open", cursor("a"), "b", false, 13),
             page("open", cursor("b"), "", true, 14),
         ];
-        let open = super::chained(&pages, 7, &selection("open"), 0, None, None);
+        let open = super::chained(&pages, 7, &selection("open"), 0, Opt::None, None);
         let whole = open.found.expect("the open list is whole");
         assert!(whole.as_of == Mag::from_u64(10), "as of its first page");
         assert!(whole.at == Mag::from_u64(14), "whole at its last");
         assert!(
-            open.chain.is_none(),
+            matches!(open.chain, Opt::None),
             "a list that ended has no chain in hand"
         );
-        let settled = super::chained(&pages, 7, &selection("settled"), 0, None, None);
+        let settled = super::chained(&pages, 7, &selection("settled"), 0, Opt::None, None);
         assert!(settled.found.is_none(), "the settled list has not ended");
         assert!(
-            settled.chain == Some((Mag::from_u64(11), cursor("x"))),
+            settled.chain
+                == Opt::Some {
+                    value: super::InHand {
+                        first: Mag::from_u64(11),
+                        next: cursor("x"),
+                    }
+                },
             "the settled list goes on from the cursor its first page returned"
         );
-        let other = super::chained(&pages, 8, &selection("open"), 0, None, None);
+        let other = super::chained(&pages, 8, &selection("open"), 0, Opt::None, None);
         assert!(
-            other.found.is_none() && other.chain.is_none(),
+            other.found.is_none() && matches!(other.chain, Opt::None),
             "another row's list"
         );
     }

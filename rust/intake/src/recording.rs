@@ -55,13 +55,23 @@ pub enum Opens {
 }
 
 /// How the list an act asks is paged, as its row states it (`takes`): the path of keys, in the
-/// act's frame, to the place its request asks the cursor at, and the reply row its pages are filed
-/// under, by its place among the catalog's rows, which is its place among the descriptions the
-/// view reads by.
+/// act's frame, to the place its request asks the cursor or the offset at, by which of the two,
+/// and the reply row its pages are filed under, by its place among the catalog's rows, which is
+/// its place among the descriptions the view reads by.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paged {
-    pub cursor: Vec<String>,
+    pub place: Vec<String>,
+    pub by: PagedBy,
     pub reply: usize,
+}
+
+/// What a list's request asks at its paging's place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagedBy {
+    /// A cursor, left out of the first request.
+    Cursor,
+    /// An offset, the first request's the one value its table states.
+    Offset,
 }
 
 /// One act the desk records by: the row that describes it, the channel it goes on, its frame, what
@@ -83,11 +93,22 @@ pub struct LeftOut {
     pub why: String,
 }
 
-/// The recording set of one scope: the acts, and each row left out on a channel, with why.
+/// A row whose frame waits on names a record of the tape gives: every place its meaning reads as
+/// a key of a registry, by registry, so that with a name in each its acts are derived.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    pub row: String,
+    pub registries: BTreeSet<String>,
+    pub opens: Opens,
+}
+
+/// The recording set of one scope: the acts, each row left out on a channel, with why, and each
+/// row that waits on names, once.
 #[derive(Default)]
 pub struct Recording {
     pub acts: Vec<Act>,
     pub left_out: Vec<LeftOut>,
+    pub waiting: Vec<Waiting>,
 }
 
 impl Recording {
@@ -109,6 +130,8 @@ enum Unstated {
     Asking(String),
     /// Its members' values make more acts in their combinations than a machine word counts.
     Uncountable,
+    /// A name in this registry, which a record of the tape gives.
+    Name(String),
 }
 
 impl fmt::Display for Unstated {
@@ -122,6 +145,10 @@ impl fmt::Display for Unstated {
             Unstated::Uncountable => write!(
                 f,
                 "its members' values make more acts in their combinations than a machine word counts"
+            ),
+            Unstated::Name(registry) => write!(
+                f,
+                "it waits for a name in registry {registry:?} that a record gives"
             ),
         }
     }
@@ -367,18 +394,77 @@ fn under(place: &str, key: &str) -> String {
     }
 }
 
+/// The names given for the places a row's meaning reads as keys, by registry: each name its code's
+/// bytes.
+pub type Given<'a> = BTreeMap<&'a str, &'a [Vec<u8>]>;
+
+/// A name given for a key place, written as the place's read says its keys are written: as text,
+/// or as a number.
+fn written_as(read: &Node, name: &[u8]) -> Result<Node, Unstated> {
+    match text(read, "written") {
+        Some("text") => Ok(Node::Text {
+            bytes: Text::from_bytes(name),
+        }),
+        Some("number") => Ok(Node::Number {
+            bytes: Text::from_bytes(name),
+        }),
+        Some(_) | None => Err(Unstated::Value),
+    }
+}
+
+/// The registries of every place a shape's meaning reads as a key, among the members always
+/// there, the parts of a tuple and the element of a list.
+fn key_registries(shape: &Node, out: &mut BTreeSet<String>) {
+    match text(shape, "kind") {
+        Some("object") => {
+            for stated in items(shape, "members") {
+                if text(stated, "kind") == Some("of") && text(stated, "presence") == Some("always")
+                {
+                    if let Some(inner) = member(stated, "shape") {
+                        key_registries(inner, out);
+                    }
+                }
+            }
+        }
+        Some("tuple") => {
+            for part in items(shape, "parts") {
+                key_registries(part, out);
+            }
+        }
+        Some("list") => {
+            if let Some(inner) =
+                member(shape, "element").and_then(|element| member(element, "shape"))
+            {
+                key_registries(inner, out);
+            }
+        }
+        Some("token") => {
+            if let Some(read) = member(shape, "read") {
+                if text(read, "kind") == Some("key") {
+                    if let Some(registry) = text(read, "registry") {
+                        out.insert(registry.to_owned());
+                    }
+                }
+            }
+        }
+        Some(_) | None => {}
+    }
+}
+
 /// The values a shape at a place of the frame is given, each one act's: refused where the catalog
 /// does not state one. `place` names the place as a row's `asked` does, and `at` reaches it as a
 /// channel's telling does, by keys and positions; a shape there that is the channel's telling is
 /// given the tokens that `ways`, the ways the telling leads to the row, put at that path. `asked`
-/// says how each list of table values is asked.
+/// says how each list of table values is asked. A place the row's meaning reads as a key of a
+/// registry is given the names `given` holds in that registry, and waits for one where it holds
+/// none.
 fn values(
     shape: &Node,
     place: &str,
     at: &[Segment],
     ways: &[Vec<Mark>],
     asked: &BTreeMap<&str, &str>,
-    given: &BTreeMap<&str, &[Node]>,
+    given: &Given<'_>,
 ) -> Result<Vec<Node>, Unstated> {
     match text(shape, "kind") {
         Some("object") => {
@@ -424,11 +510,17 @@ fn values(
                 .collect())
         }
         Some("token") => {
-            // The values a record of the tape gave for this place, where the caller gives them.
-            if let Some(stated) = given.get(place) {
-                return Ok(stated.to_vec());
-            }
             let read = member(shape, "read").ok_or(Unstated::Value)?;
+            // A key of a registry: the names a record of the tape gave in it, where given.
+            if text(read, "kind") == Some("key") {
+                let registry = text(read, "registry").ok_or(Unstated::Value)?;
+                return match given.get(registry) {
+                    Some(names) if !names.is_empty() => {
+                        names.iter().map(|name| written_as(read, name)).collect()
+                    }
+                    Some(_) | None => Err(Unstated::Name(registry.to_owned())),
+                };
+            }
             items(read, "table")
                 .iter()
                 .map(|entry| {
@@ -514,15 +606,17 @@ fn values(
 /// row the catalog does not hold.
 fn paged_of(row: &Node, places: &BTreeMap<&str, usize>) -> Option<Paged> {
     items(row, "takes").iter().find_map(|takes| {
-        if text(takes, "kind") != Some("cursor") {
-            return None;
-        }
-        let cursor = items(takes, "path")
+        let by = match text(takes, "kind")? {
+            "cursor" => PagedBy::Cursor,
+            "offset" => PagedBy::Offset,
+            _ => return None,
+        };
+        let place = items(takes, "path")
             .iter()
             .map(|step| text(step, "key").map(str::to_owned))
             .collect::<Option<Vec<String>>>()?;
         let reply = *places.get(text(member(takes, "from")?, "row")?)?;
-        Some(Paged { cursor, reply })
+        Some(Paged { place, by, reply })
     })
 }
 
@@ -577,48 +671,60 @@ fn beginning_steps(terms: &Node) -> BTreeMap<(&str, &str), Opens> {
 /// catalog describes, the origin's terms close, its channels are served at, and the catalog states
 /// every value of.
 pub fn of(catalog: &[u8], origin: &str, keyed: bool) -> Result<Recording, NotACatalog> {
-    derived(catalog, origin, keyed, None)
+    derived(&Catalog::of(catalog)?, origin, keyed, None)
 }
 
-/// The acts of one row in one scope, with values a record of the tape gave for places the catalog
-/// leaves to the tape (a market's ticker, a key the view's listings name): each place by its
-/// dotted name, as a row's `asked` names places, with its values. Every other value, and how each
-/// list is asked, is the catalog's, as in the recording set.
+/// A compiled catalog, read once, for deriving acts from it many times.
+pub struct Catalog {
+    root: Node,
+}
+
+impl Catalog {
+    pub fn of(catalog: &[u8]) -> Result<Catalog, NotACatalog> {
+        Ok(Catalog {
+            root: parse_json_node(catalog).map_err(|refusal| NotACatalog {
+                detail: format!("{refusal:?}"),
+            })?,
+        })
+    }
+}
+
+/// The acts of one row in one scope, with names a record of the tape gave for the places its
+/// meaning reads as keys of registries, by registry: each name its code's bytes. Every other
+/// value, and how each list is asked, is the catalog's, as in the recording set.
 pub fn of_row_given(
-    catalog: &[u8],
+    catalog: &Catalog,
     origin: &str,
     keyed: bool,
     row: &str,
-    given: &[(&str, Vec<Node>)],
+    given: &[(&str, Vec<Vec<u8>>)],
 ) -> Result<Recording, NotACatalog> {
-    let given: BTreeMap<&str, &[Node]> = given
+    let given: Given<'_> = given
         .iter()
-        .map(|(place, values)| (*place, values.as_slice()))
+        .map(|(registry, names)| (*registry, names.as_slice()))
         .collect();
     derived(catalog, origin, keyed, Some((row, &given)))
 }
 
-/// The acts of a scope, of every row or of one row with values given for places the catalog leaves
-/// to the tape.
+/// The acts of a scope, of every row or of one row with names given for the places its meaning
+/// reads as keys.
 fn derived(
-    catalog: &[u8],
+    catalog: &Catalog,
     origin: &str,
     keyed: bool,
-    only: Option<(&str, &BTreeMap<&str, &[Node]>)>,
+    only: Option<(&str, &Given<'_>)>,
 ) -> Result<Recording, NotACatalog> {
-    let none: BTreeMap<&str, &[Node]> = BTreeMap::new();
+    let none: Given<'_> = BTreeMap::new();
     let given = match only {
         Some((_, given)) => given,
         None => &none,
     };
-    let root = parse_json_node(catalog).map_err(|refusal| NotACatalog {
-        detail: format!("{refusal:?}"),
-    })?;
+    let root = &catalog.root;
     // The protocols the catalog's schedules close, and each protocol's steps that begin an
     // exchange and only inform; a catalog that states no terms closes none and begins none.
     let mut closed: BTreeSet<&str> = BTreeSet::new();
     let mut beginning: BTreeMap<(&str, &str), Opens> = BTreeMap::new();
-    if let Some(terms) = member(&root, "terms") {
+    if let Some(terms) = member(root, "terms") {
         for schedule in items(terms, "schedules") {
             closed.extend(
                 items(schedule, "protocols")
@@ -628,19 +734,19 @@ fn derived(
         }
         beginning = beginning_steps(terms);
     }
-    let rows: BTreeMap<&str, &Node> = items(&root, "rows")
+    let rows: BTreeMap<&str, &Node> = items(root, "rows")
         .iter()
         .filter_map(|row| Some((text(member(row, "rowId")?, "code")?, row)))
         .collect();
     // Each row's place among the catalog's rows, which is its place among the descriptions the
     // view reads by: the place the pages of a list are filed under.
-    let places: BTreeMap<&str, usize> = items(&root, "rows")
+    let places: BTreeMap<&str, usize> = items(root, "rows")
         .iter()
         .enumerate()
         .filter_map(|(place, row)| Some((text(member(row, "rowId")?, "code")?, place)))
         .collect();
     let mut recording = Recording::default();
-    for channel in items(&root, "channels") {
+    for channel in items(root, "channels") {
         let Some(flow) = member(channel, "flow") else {
             continue;
         };
@@ -722,6 +828,24 @@ fn derived(
                         opens,
                         paged: paged.clone(),
                     }));
+                }
+                Err(Unstated::Name(registry)) => {
+                    // A row that waits on names: every registry its key places read, once.
+                    let mut registries = BTreeSet::new();
+                    if let Some(shape) =
+                        member(row, "group").and_then(|group| member(group, "shape"))
+                    {
+                        key_registries(shape, &mut registries);
+                    }
+                    registries.insert(registry.clone());
+                    if !recording.waiting.iter().any(|waiting| waiting.row == code) {
+                        recording.waiting.push(Waiting {
+                            row: code.to_owned(),
+                            registries,
+                            opens,
+                        });
+                    }
+                    recording.leave(code, name, Unstated::Name(registry).to_string());
                 }
                 Err(unstated) => recording.leave(code, name, unstated.to_string()),
             }

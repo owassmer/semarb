@@ -31,8 +31,8 @@ use exact::description::{
     Written,
 };
 use exact::evidence::{
-    establishes, in_force, Arrived, Channel, Descriptions, Establishes, Flow, ListEnds, PagedRow,
-    Pages,
+    establishes, in_force, Arrived, Channel, Descriptions, Establishes, Flow, ListEnds, PagedBy,
+    PagedRow, Pages,
 };
 use exact::history::{BookExtent, FixBasis, Side};
 use exact::instant::{Offset, Precision};
@@ -191,6 +191,11 @@ pub enum TakesFrom {
         path: Vec<String>,
         ends: Ends,
     },
+    /// An offset, the count of the list's items a request skips: the first request asks the one
+    /// value its table states, none skipped, and each later one the offset before and the items
+    /// the previous reply, of row `row`, held in its list at the path of keys `list`; the list
+    /// ends at a reply whose list holds none.
+    Offset { row: String, list: Vec<String> },
 }
 
 /// How a list paged by a cursor states its end.
@@ -376,11 +381,9 @@ impl LoadedCatalog {
         let mut paged: Vec<PagedRow> = Vec::new();
         for row in &rows {
             for takes in &row.takes {
-                let TakesFrom::Cursor {
-                    row: reply,
-                    path,
-                    ends,
-                } = &takes.from;
+                let reply = match &takes.from {
+                    TakesFrom::Cursor { row, .. } | TakesFrom::Offset { row, .. } => row,
+                };
                 let Some(at) = row_index_by_id.get(reply) else {
                     return Err(DescriptionError::new(
                         format!("$.rows[{}].takes", row.row_id),
@@ -400,11 +403,8 @@ impl LoadedCatalog {
                 };
                 let mut asked = vec![Text::from_bytes(b"request")];
                 asked.extend(texts(&takes.path));
-                paged.push(PagedRow {
-                    row: *at,
-                    asked_by: *asked_by,
-                    pages: Pages {
-                        asked,
+                let by = match &takes.from {
+                    TakesFrom::Cursor { path, ends, .. } => PagedBy::Cursor {
                         returned: texts(path),
                         ends: match ends {
                             Ends::Empty => ListEnds::Empty,
@@ -416,6 +416,12 @@ impl LoadedCatalog {
                             },
                         },
                     },
+                    TakesFrom::Offset { list, .. } => PagedBy::Offset { list: texts(list) },
+                };
+                paged.push(PagedRow {
+                    row: *at,
+                    asked_by: *asked_by,
+                    pages: Pages { asked, by },
                 });
             }
         }
@@ -1091,24 +1097,59 @@ fn parse_takes(node: &Node, path: &str) -> Result<Vec<Takes>, DescriptionError> 
                 "two entries state where the value at one place comes from",
             ));
         }
-        match req_str(tm, "first", &tp)? {
-            "leftOut" => {}
-            other => {
-                return Err(DescriptionError::new(
-                    format!("{tp}.first"),
-                    format!("a cursor's first request leaves it out, not {other:?}"),
-                ))
-            }
-        }
+        let kind = req_str(tm, "kind", &tp)?;
+        let first = req_str(tm, "first", &tp)?;
         let source = req_member(tm, "from", &tp)?;
         let sm = expect_object(source, &format!("{tp}.from"))?;
         let row = req_str(sm, "row", &format!("{tp}.from"))?.to_owned();
+        let em = expect_object(req_member(tm, "ends", &tp)?, &format!("{tp}.ends"))?;
+        let end = req_str(em, "kind", &format!("{tp}.ends"))?;
+        if kind == "offset" {
+            if first != "stated" {
+                return Err(DescriptionError::new(
+                    format!("{tp}.first"),
+                    format!(
+                        "an offset's first request asks the value its table states, not {first:?}"
+                    ),
+                ));
+            }
+            if end != "emptyPage" {
+                return Err(DescriptionError::new(
+                    format!("{tp}.ends.kind"),
+                    format!(
+                        "a list paged by an offset ends at a page that holds none, not {end:?}"
+                    ),
+                ));
+            }
+            let list = parse_key_path(
+                req_member(sm, "list", &format!("{tp}.from"))?,
+                &format!("{tp}.from.list"),
+            )?;
+            let by = req_array(tm, "by", &tp)?;
+            if by.is_empty() {
+                return Err(DescriptionError::new(
+                    format!("{tp}.by"),
+                    "where a value comes from cites the passage that states it",
+                ));
+            }
+            parse_citations(by, &format!("{tp}.by"))?;
+            out.push(Takes {
+                path: place,
+                from: TakesFrom::Offset { row, list },
+            });
+            continue;
+        }
+        if first != "leftOut" {
+            return Err(DescriptionError::new(
+                format!("{tp}.first"),
+                format!("a cursor's first request leaves it out, not {first:?}"),
+            ));
+        }
         let from_path = parse_key_path(
             req_member(sm, "path", &format!("{tp}.from"))?,
             &format!("{tp}.from.path"),
         )?;
-        let em = expect_object(req_member(tm, "ends", &tp)?, &format!("{tp}.ends"))?;
-        let ends = match req_str(em, "kind", &format!("{tp}.ends"))? {
+        let ends = match end {
             "empty" => Ends::Empty,
             "absent" => Ends::Absent,
             "emptyOrAbsent" => Ends::EmptyOrAbsent,
@@ -1138,7 +1179,7 @@ fn parse_takes(node: &Node, path: &str) -> Result<Vec<Takes>, DescriptionError> 
                 ))
             }
         };
-        let from = match req_str(tm, "kind", &tp)? {
+        let from = match kind {
             "cursor" => TakesFrom::Cursor {
                 row,
                 path: from_path,
@@ -4432,8 +4473,45 @@ fn parse_pay(node: &Node, path: &str) -> Result<PayWritten, DescriptionError> {
 mod tests {
     //! The reader's own claims, where no catalog in the tree reaches them.
 
-    use super::{parse_group, parse_terms, BindingType, GroupBindingSlot};
+    use super::{parse_group, parse_takes, parse_terms, BindingType, GroupBindingSlot, TakesFrom};
     use crate::tree::parse_json_node;
+
+    /// An offset is taken as its statement says: the first request asks the value its table
+    /// states, each later one the offset past the items the reply's list held, and the list ends at
+    /// a page that holds none. An offset stated to be left out of the first request, or to end
+    /// otherwise, is refused.
+    #[test]
+    fn an_offset_is_taken_past_the_items_of_the_reply_before() {
+        let cited = r#"[{"source": {"registry": "sources", "code": "a venue's API"},
+            "version": "0303030303030303030303030303030303030303030303030303030303030303",
+            "span": {"start": 0, "stop": 10}}]"#;
+        let takes = |first: &str, ends: &str| {
+            let written = format!(
+                r#"[{{"path": [{{"key": "query"}}, {{"key": "offset"}}], "kind": "offset",
+                    "from": {{"row": "markets.200", "list": [{{"key": "body"}}, {{"key": "markets"}}]}},
+                    "first": "{first}", "ends": {{"kind": "{ends}"}}, "by": {cited}}}]"#
+            );
+            parse_takes(&parse_json_node(written.as_bytes()).unwrap(), "$.takes")
+        };
+        let read = takes("stated", "emptyPage").expect("an offset as its statement says");
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].path, vec!["query".to_owned(), "offset".to_owned()]);
+        assert_eq!(
+            read[0].from,
+            TakesFrom::Offset {
+                row: "markets.200".to_owned(),
+                list: vec!["body".to_owned(), "markets".to_owned()],
+            }
+        );
+        assert!(
+            takes("leftOut", "emptyPage").is_err(),
+            "an offset's first is stated"
+        );
+        assert!(
+            takes("stated", "empty").is_err(),
+            "a list paged by an offset ends at a page of none"
+        );
+    }
 
     /// Terms that are no set are refused at the first term that breaks a rule, named by its path
     /// in the catalog and its own name, with the rule: a protocol that cites no passage, and in a

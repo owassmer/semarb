@@ -60,7 +60,7 @@ use crate::fit::{fit, kind_of, Fitted, Kinded};
 use crate::history::{DeskEntry, Occurrence};
 use crate::instant::{Precision, UtcInstant};
 use crate::name::{Party, Scoped};
-use crate::num::Mag;
+use crate::num::{Mag, PosMag};
 use crate::opt::Opt;
 use crate::row::{compile, same_token, Row};
 use crate::schema::Digest;
@@ -98,13 +98,24 @@ pub struct Descriptions {
 }
 
 /// How the list a reply row belongs to is paged, as the catalog states it for the request that
-/// asks it (`takes`): where in the reply's exchange the cursor its request asked sits, where the
-/// cursor it returns sits, and how the list states its end. Each place is a path of members'
-/// keys from the exchange's root.
+/// asks it (`takes`): where in the reply's exchange the value its request asked sits (a cursor or
+/// an offset), and how the next value and the list's end follow from the reply. Each place is a
+/// path of members' keys from the exchange's root.
 pub struct Pages {
     pub asked: Vec<Text>,
-    pub returned: Vec<Text>,
-    pub ends: ListEnds,
+    pub by: PagedBy,
+}
+
+/// How a list's next page follows from a page's reply.
+pub enum PagedBy {
+    /// By a cursor: left out of the list's first request, each later request asking the cursor
+    /// the reply before returned, at `returned`; the list ends as `ends` says.
+    Cursor { returned: Vec<Text>, ends: ListEnds },
+    /// By an offset, the count of the list's items its request skips: the first request asks
+    /// none skipped, each later one the offset before and the items its page's list held, at
+    /// `list`; and the list ends at a page whose list holds none, since a page that holds fewer
+    /// than its request allowed says nothing where the venue states no most it returns.
+    Offset { list: Vec<Text> },
 }
 
 /// How a list paged by a cursor states its end.
@@ -129,16 +140,19 @@ pub struct PagedRow {
 
 /// One page of a paged list, as its reply states it: the reply row, by its place among the
 /// descriptions; the selection its request asked, which is the members of the object that holds
-/// its cursor with the cursor left out, ordered by key and each key's values kept in their order,
-/// so one selection asked in two orders is one; the cursor its request asked, where it asked one;
-/// the cursor its reply returned, where it returned one; whether the list ended at it, as the list
-/// states its end; and the record that states it.
+/// its cursor or offset with that left out, ordered by key and each key's values kept in their
+/// order, so one selection asked in two orders is one; the value its request asked, where it
+/// asked one; the value the next page asks, where there is one (the cursor its reply returned, or
+/// the offset past its items, written in decimal); whether it is its list's first page (it asked
+/// no cursor, or no item skipped); whether the list ended at it, as the list states its end; and
+/// the record that states it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Page {
     pub row: usize,
     pub selection: Node,
     pub asked: Opt<Text>,
     pub returned: Opt<Text>,
+    pub first: bool,
     pub ended: bool,
     pub at: Mag,
 }
@@ -1302,27 +1316,67 @@ impl Descriptions {
     }
 }
 
-/// The page a reply of a paged row states, where the object holding its asked cursor is an
-/// object and its cursors are each absent or text.
+/// The page a reply of a paged row states, where the object holding its asked value is an
+/// object and the values it asks and returns are each of their form.
 fn page_at(row: usize, pages: &Pages, root: &Node, at: &Mag) -> Option<Page> {
     match pages.asked.split_last() {
         None => None,
         Some((last, holder)) => match at_path(root, holder, 0) {
             Some(Node::Object { members }) => match cursor_of(at_path(root, &pages.asked, 0)) {
                 None => None,
-                Some(asked) => match cursor_of(at_path(root, &pages.returned, 0)) {
-                    None => None,
-                    Some(returned) => {
-                        let ended = list_ended(&pages.ends, &returned, root);
-                        Some(Page {
-                            row,
-                            selection: selection_of(members, last),
-                            asked,
-                            returned,
-                            ended,
-                            at: at.clone(),
-                        })
+                Some(asked) => match &pages.by {
+                    PagedBy::Cursor { returned, ends } => {
+                        match cursor_of(at_path(root, returned, 0)) {
+                            None => None,
+                            Some(returned) => {
+                                let ended = list_ended(ends, &returned, root);
+                                let first = matches!(asked, Opt::None);
+                                Some(Page {
+                                    row,
+                                    selection: selection_of(members, last),
+                                    asked,
+                                    returned,
+                                    first,
+                                    ended,
+                                    at: at.clone(),
+                                })
+                            }
+                        }
                     }
+                    PagedBy::Offset { list } => match &asked {
+                        Opt::None => None,
+                        Opt::Some { value } => match decimal_of(value.bytes(), 0, Mag::zero()) {
+                            None => None,
+                            Some(skipped) => match at_path(root, list, 0) {
+                                Some(Node::Array { items }) => {
+                                    let held = match u64::try_from(items.len()) {
+                                        Ok(held) => Mag::from_u64(held),
+                                        Err(_) => return None,
+                                    };
+                                    let next = skipped.add(&held);
+                                    Some(Page {
+                                        row,
+                                        selection: selection_of(members, last),
+                                        first: skipped.is_zero(),
+                                        ended: held.is_zero(),
+                                        asked: asked.clone(),
+                                        returned: Opt::Some {
+                                            value: Text::from_bytes(&decimal(&next)),
+                                        },
+                                        at: at.clone(),
+                                    })
+                                }
+                                Some(
+                                    Node::Object { members: _ }
+                                    | Node::Text { bytes: _ }
+                                    | Node::Number { bytes: _ }
+                                    | Node::Flag { value: _ }
+                                    | Node::Null,
+                                )
+                                | None => None,
+                            },
+                        },
+                    },
                 },
             },
             Some(
@@ -1335,6 +1389,47 @@ fn page_at(row: usize, pages: &Pages, root: &Node, at: &Mag) -> Option<Page> {
             | None => None,
         },
     }
+}
+
+/// A natural number written in decimal digits, from byte `from` on, given the value of those
+/// before: none where a byte is no digit, or where it is written with no digit or with a zero
+/// before others, so each number has one written form.
+fn decimal_of(bytes: &[u8], from: usize, before: Mag) -> Option<Mag> {
+    if from < bytes.len() {
+        let byte = bytes[from];
+        if byte.is_ascii_digit() && !(from == 1 && bytes[0] == b'0') {
+            let ten = Mag::from_u64(10);
+            let digit = Mag::from_u64(u64::from(byte - b'0'));
+            decimal_of(bytes, from + 1, before.mul(&ten).add(&digit))
+        } else {
+            None
+        }
+    } else if bytes.is_empty() {
+        None
+    } else {
+        Some(before)
+    }
+}
+
+/// A natural number in its one decimal form: its digits, the most significant first, with no
+/// zero before others.
+fn decimal(number: &Mag) -> Vec<u8> {
+    let ten = match PosMag::from_u64(10) {
+        Some(ten) => ten,
+        None => unreachable!("ten is positive"),
+    };
+    let parts = number.div_rem(&ten);
+    let digit = match u8::try_from(parts.rem.limb_at(0)) {
+        Ok(digit) => digit,
+        Err(_) => unreachable!("a remainder of ten is a digit"),
+    };
+    let mut out = if parts.quot.is_zero() {
+        Vec::new()
+    } else {
+        decimal(&parts.quot)
+    };
+    out.push(b'0' + digit);
+    out
 }
 
 /// Whether a row is among those paged, from `from` on.
@@ -1399,23 +1494,23 @@ fn at_path<'a>(node: &'a Node, path: &[Text], from: usize) -> Option<&'a Node> {
     }
 }
 
-/// A cursor as a frame holds it: absent where nothing is held; its text, held alone or as the one
-/// part of a request's query member; and none where what is held is no cursor.
+/// A cursor or an offset as a frame holds it: absent where nothing is held; its written form, text
+/// or a number, held alone or as the one part of a request's query member; and none where what is
+/// held is neither.
 fn cursor_of(held: Option<&Node>) -> Option<Opt<Text>> {
     match held {
         None => Some(Opt::None),
-        Some(Node::Text { bytes }) => Some(Opt::Some {
+        Some(Node::Text { bytes } | Node::Number { bytes }) => Some(Opt::Some {
             value: bytes.clone(),
         }),
         Some(Node::Array { items }) => {
             if items.len() == 1 {
                 match &items[0] {
-                    Node::Text { bytes } => Some(Opt::Some {
+                    Node::Text { bytes } | Node::Number { bytes } => Some(Opt::Some {
                         value: bytes.clone(),
                     }),
                     Node::Object { members: _ }
                     | Node::Array { items: _ }
-                    | Node::Number { bytes: _ }
                     | Node::Flag { value: _ }
                     | Node::Null => None,
                 }
@@ -1423,12 +1518,7 @@ fn cursor_of(held: Option<&Node>) -> Option<Opt<Text>> {
                 None
             }
         }
-        Some(
-            Node::Object { members: _ }
-            | Node::Number { bytes: _ }
-            | Node::Flag { value: _ }
-            | Node::Null,
-        ) => None,
+        Some(Node::Object { members: _ } | Node::Flag { value: _ } | Node::Null) => None,
     }
 }
 
@@ -1667,6 +1757,119 @@ fn of_frame(descriptions: &Descriptions, channel: &Channel, arrived: &Arrived) -
             of: Reading::Codec,
             place: nowhere(),
         },
+    }
+}
+
+#[cfg(test)]
+mod offset_tests {
+    //! Claims about a list paged by an offset.
+
+    use super::{decimal, decimal_of, page_at, PagedBy, Pages};
+    use crate::num::Mag;
+    use crate::opt::Opt;
+    use crate::text::Text;
+    use crate::tree::{Member, Node};
+
+    fn held(text: &str) -> Text {
+        Text::from_bytes(text.as_bytes())
+    }
+
+    fn object(members: Vec<(&str, Node)>) -> Node {
+        Node::Object {
+            members: members
+                .into_iter()
+                .map(|(key, value)| Member {
+                    key: held(key),
+                    value,
+                })
+                .collect(),
+        }
+    }
+
+    /// An exchange of a list paged by an offset: its request's query skipping `offset` items,
+    /// written as a number in a list of one part, and its reply's list of `count` markets.
+    fn exchange(offset: &str, count: usize) -> Node {
+        object(vec![
+            (
+                "request",
+                object(vec![(
+                    "query",
+                    object(vec![
+                        (
+                            "offset",
+                            Node::Array {
+                                items: vec![Node::Number {
+                                    bytes: held(offset),
+                                }],
+                            },
+                        ),
+                        (
+                            "closed",
+                            Node::Array {
+                                items: vec![Node::Text {
+                                    bytes: held("false"),
+                                }],
+                            },
+                        ),
+                    ]),
+                )]),
+            ),
+            (
+                "body",
+                object(vec![(
+                    "markets",
+                    Node::Array {
+                        items: vec![Node::Null; count],
+                    },
+                )]),
+            ),
+        ])
+    }
+
+    fn pages() -> Pages {
+        Pages {
+            asked: vec![held("request"), held("query"), held("offset")],
+            by: PagedBy::Offset {
+                list: vec![held("body"), held("markets")],
+            },
+        }
+    }
+
+    /// A natural number has one decimal form, read and written back as itself.
+    #[test]
+    fn a_number_has_one_decimal_form() {
+        for written in ["0", "7", "10", "1000", "18446744073709551616"] {
+            let read = decimal_of(written.as_bytes(), 0, Mag::zero()).expect("a decimal");
+            assert_eq!(decimal(&read), written.as_bytes());
+        }
+        for not in ["", "07", "1a", "-1"] {
+            assert!(
+                decimal_of(not.as_bytes(), 0, Mag::zero()).is_none(),
+                "{not:?}"
+            );
+        }
+    }
+
+    /// The first page skips none; the next page asks the offset past the items a page held; and
+    /// the list ends only at a page that holds none, whatever a page held short of its request.
+    #[test]
+    fn a_list_paged_by_an_offset_goes_on_past_the_items_each_page_held() {
+        let first = page_at(3, &pages(), &exchange("0", 100), &Mag::from_u64(1)).expect("a page");
+        assert!(first.first, "a page that skips none is its list's first");
+        assert!(!first.ended);
+        assert!(first.returned == Opt::Some { value: held("100") });
+        assert!(first.asked == Opt::Some { value: held("0") });
+        let short = page_at(3, &pages(), &exchange("100", 37), &Mag::from_u64(2)).expect("a page");
+        assert!(!short.first);
+        assert!(!short.ended, "a short page is no end");
+        assert!(short.returned == Opt::Some { value: held("137") });
+        assert!(
+            short.selection == first.selection,
+            "one selection, the offset left out"
+        );
+        let last = page_at(3, &pages(), &exchange("137", 0), &Mag::from_u64(3)).expect("a page");
+        assert!(last.ended, "a page that holds none ends the list");
+        assert!(page_at(3, &pages(), &exchange("007", 1), &Mag::from_u64(4)).is_none());
     }
 }
 

@@ -3220,7 +3220,7 @@ def stated_asking(
 # The kinds of place a request's value is taken for, as the sources state them; each kind joins
 # once its reader exists (a selector of a registry's key, a universe token, a time bound, a value
 # from a prior reply of another kind than a cursor).
-TAKES_KINDS = ("cursor",)
+TAKES_KINDS = ("cursor", "offset")
 # How a list paged by a cursor states its end: by the returned cursor being empty, being absent,
 # or either.
 TAKES_ENDS = ("empty", "absent", "emptyOrAbsent")
@@ -3243,6 +3243,58 @@ def shape_member_at(shape: dict[str, Any], keys: list[str]) -> dict[str, Any] | 
     return member
 
 
+def stated_offset(
+    rid: str,
+    place: str,
+    keys: list[str],
+    member: dict[str, Any] | None,
+    entry: dict[str, Any],
+    manifest: dict[str, Any],
+    requests: dict[str, Any],
+    row_objs: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """An offset's entry, compiled: refused where its place is not always there holding one value
+    its table states (a query member is a list of one part), where its reply row is no reply on
+    the request's channel or holds no list at the place named, where its first request is not
+    the stated value or its list ends otherwise than at a page that holds none, and where it
+    cites nothing."""
+    if member is None or member.get("presence") != "always":
+        raise ValueError(f"{rid}: {place}: an offset's place is always asked, its first value stated")
+    shape = member["shape"]
+    if shape.get("kind") == "tuple" and len(shape.get("parts", [])) == 1:
+        shape = shape["parts"][0]
+    table = (shape.get("read") or {}).get("table", []) if shape.get("kind") == "token" else []
+    if len(table) != 1:
+        raise ValueError(f"{rid}: {place}: an offset's first value is the one value its table states")
+    if entry["first"] != "stated":
+        raise ValueError(f"{rid}: {place}: an offset's first request asks its stated value, not {entry['first']!r}")
+    source = entry["from"]
+    unread = sorted(set(source) - {"row", "list"})
+    if unread:
+        raise ValueError(f"{rid}: {place}: its source has members no reader reads: {unread}")
+    reply = source["row"]
+    if reply not in row_objs or reply in requests:
+        raise ValueError(f"{rid}: {place}: {reply!r} is no reply row")
+    if not set(row_objs[reply]["channels"]) & set(row_objs[rid]["channels"]):
+        raise ValueError(f"{rid}: {place}: {reply!r} is on none of the request's channels")
+    list_keys = source["list"].split(".")
+    held = shape_member_at(row_objs[reply]["group"]["shape"], list_keys)
+    if held is None or held["shape"].get("kind") != "list":
+        raise ValueError(f"{rid}: {place}: {reply!r} holds no list at {source['list']}")
+    if entry["ends"] != "emptyPage":
+        raise ValueError(f"{rid}: {place}: a list paged by an offset ends at a page that holds none, not {entry['ends']!r}")
+    if not entry.get("by"):
+        raise ValueError(f"{rid}: {place}: where its value comes from cites no passage")
+    return {
+        "path": [{"key": key} for key in keys],
+        "kind": "offset",
+        "from": {"row": reply, "list": [{"key": key} for key in list_keys]},
+        "first": "stated",
+        "ends": {"kind": "emptyPage"},
+        "by": [resolve_citation_spec(manifest, spec) for spec in entry["by"]],
+    }
+
+
 def stated_takes(
     sources_cfg: dict[str, Any],
     manifest: dict[str, Any],
@@ -3257,8 +3309,15 @@ def stated_takes(
     reply). Each entry cites its passages. Refused: a row the desk does not send, a place its shape
     does not hold as a member that may be left out, two entries at one place, a kind with no
     reader, a reply row that is not on the request's channel or is a request, a reply place its
-    shape does not hold, and an entry that cites nothing. Each place is compiled as the path of
-    keys the row's shape resolves."""
+    shape does not hold, and an entry that cites nothing. An offset (`kind: offset`), the count of
+    the list's items a request skips, is asked by the first request as the one value its table
+    states (`first: stated`), none skipped; each later request asks the offset before plus the
+    items the previous reply held in its list (`from`: a reply row on the request's own channel,
+    and the place of the list its shape holds); and the list ends only at a reply whose list
+    holds none (`ends: emptyPage`), since a short page says nothing where the venue states no most
+    it returns. Refused besides: an offset's place that is not always there with one stated value,
+    and a reply place that holds no list. Each place is compiled as the path of keys the row's
+    shape resolves."""
     stated = sources_cfg.get("takes", {})
     unknown = sorted(set(stated) - set(requests))
     if unknown:
@@ -3282,6 +3341,9 @@ def stated_takes(
                 raise ValueError(f"{rid}: {place}: no reader takes a value of kind {entry['kind']!r}")
             keys = place.split(".")
             member = shape_member_at(row_objs[rid]["group"]["shape"], keys)
+            if entry["kind"] == "offset":
+                compiled.append(stated_offset(rid, place, keys, member, entry, manifest, requests, row_objs))
+                continue
             if member is None or member.get("presence") != "mayBeLeftOut":
                 raise ValueError(f"{rid}: {place} is no member of its shape that may be left out")
             source = entry["from"]
