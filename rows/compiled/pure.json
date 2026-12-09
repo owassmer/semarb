@@ -333282,7 +333282,260 @@
         ]
       }
     ],
-    "draws": [],
+    "draws": [
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "side": "buy",
+        "opens": true,
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "projection": {
+          "registry": "quantity",
+          "code": "balance"
+        },
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "input",
+            "input": 0
+          },
+          "b": {
+            "kind": "input",
+            "input": 1
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_rest_create_order_v2"
+            },
+            "version": "5971c797b0ffaf00ac4a9e3d678d2bb19d1b8202e89a8050b99ab9e8c461f514",
+            "span": {
+              "start": 10371,
+              "stop": 10654
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_rest_get_balance"
+            },
+            "version": "fa02669178986e2d3769c0c597db2ccb8dc497cc70b82b92952ab63f6b3ed9bb",
+            "span": {
+              "start": 4192,
+              "stop": 4248
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "side": "sell",
+        "opens": true,
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "projection": {
+          "registry": "quantity",
+          "code": "balance"
+        },
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "input",
+            "input": 0
+          },
+          "b": {
+            "kind": "add",
+            "a": {
+              "kind": "const",
+              "value": "1"
+            },
+            "b": {
+              "kind": "neg",
+              "a": {
+                "kind": "input",
+                "input": 1
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_rest_create_order_v2"
+            },
+            "version": "5971c797b0ffaf00ac4a9e3d678d2bb19d1b8202e89a8050b99ab9e8c461f514",
+            "span": {
+              "start": 10371,
+              "stop": 10654
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_order_direction"
+            },
+            "version": "596c8beb4eb6ccf67199762ea92cd6d471bb7b593ebcf427810e9b70cc66ba63",
+            "span": {
+              "start": 1454,
+              "stop": 1565
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_rest_get_balance"
+            },
+            "version": "fa02669178986e2d3769c0c597db2ccb8dc497cc70b82b92952ab63f6b3ed9bb",
+            "span": {
+              "start": 4192,
+              "stop": 4248
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "side": "sell",
+        "opens": false,
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "projection": {
+          "registry": "quantity",
+          "code": "balance"
+        },
+        "amount": {
+          "kind": "neg",
+          "a": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 0
+            },
+            "b": {
+              "kind": "input",
+              "input": 1
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_rest_create_order_v2"
+            },
+            "version": "5971c797b0ffaf00ac4a9e3d678d2bb19d1b8202e89a8050b99ab9e8c461f514",
+            "span": {
+              "start": 10371,
+              "stop": 10654
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_rest_get_balance"
+            },
+            "version": "fa02669178986e2d3769c0c597db2ccb8dc497cc70b82b92952ab63f6b3ed9bb",
+            "span": {
+              "start": 4192,
+              "stop": 4248
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "side": "buy",
+        "opens": false,
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "projection": {
+          "registry": "quantity",
+          "code": "balance"
+        },
+        "amount": {
+          "kind": "neg",
+          "a": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 0
+            },
+            "b": {
+              "kind": "add",
+              "a": {
+                "kind": "const",
+                "value": "1"
+              },
+              "b": {
+                "kind": "neg",
+                "a": {
+                  "kind": "input",
+                  "input": 1
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_rest_create_order_v2"
+            },
+            "version": "5971c797b0ffaf00ac4a9e3d678d2bb19d1b8202e89a8050b99ab9e8c461f514",
+            "span": {
+              "start": 10371,
+              "stop": 10654
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_order_direction"
+            },
+            "version": "596c8beb4eb6ccf67199762ea92cd6d471bb7b593ebcf427810e9b70cc66ba63",
+            "span": {
+              "start": 1454,
+              "stop": 1565
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_rest_get_balance"
+            },
+            "version": "fa02669178986e2d3769c0c597db2ccb8dc497cc70b82b92952ab63f6b3ed9bb",
+            "span": {
+              "start": 4192,
+              "stop": 4248
+            }
+          }
+        ]
+      }
+    ],
     "folds": [
       {
         "protocol": {
@@ -333805,9 +334058,12 @@
           "registry": "protocol",
           "code": "kalshi order"
         },
-        "quantum": {
-          "num": "1",
-          "den": "100"
+        "least": {
+          "kind": "quantum",
+          "quantum": {
+            "num": "1",
+            "den": "100"
+          }
         },
         "passages": [
           {
@@ -333848,6 +334104,131 @@
             "span": {
               "start": 251,
               "stop": 870
+            }
+          }
+        ]
+      }
+    ],
+    "orders": [
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "step": {
+          "registry": "kalshi order",
+          "code": "create"
+        },
+        "quantity": {
+          "registry": "quantity",
+          "code": "count"
+        },
+        "limit": {
+          "registry": "quantity",
+          "code": "price"
+        },
+        "filled": {
+          "registry": "quantity",
+          "code": "filled"
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_rest_create_order_v2"
+            },
+            "version": "5971c797b0ffaf00ac4a9e3d678d2bb19d1b8202e89a8050b99ab9e8c461f514",
+            "span": {
+              "start": 5640,
+              "stop": 5697
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_rest_create_order_v2"
+            },
+            "version": "5971c797b0ffaf00ac4a9e3d678d2bb19d1b8202e89a8050b99ab9e8c461f514",
+            "span": {
+              "start": 5793,
+              "stop": 5836
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 349268,
+              "stop": 349338
+            }
+          }
+        ]
+      }
+    ],
+    "precedences": [
+      {
+        "term": {
+          "registry": "term",
+          "code": "fee formula"
+        },
+        "over": "kalshi event",
+        "under": "kalshi series",
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 520988,
+              "stop": 521104
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 512568,
+              "stop": 512703
+            }
+          }
+        ]
+      },
+      {
+        "term": {
+          "registry": "term",
+          "code": "fee multiplier"
+        },
+        "over": "kalshi event",
+        "under": "kalshi series",
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 521262,
+              "stop": 521332
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 512833,
+              "stop": 512975
             }
           }
         ]

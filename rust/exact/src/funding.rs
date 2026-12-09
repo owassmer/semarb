@@ -12,10 +12,23 @@
 //! The law admits an act only where the attested balance covers every reserve and the act's own.
 //! It assumes nothing it is not given: a balance not attested, or a reserve or the act's debit not
 //! shown, and it shows nothing.
+//!
+//! An order's debit is read from the venue's terms (`order_debit`): what one least fill draws on
+//! the pool's buying power at the order's limit, as the venue states the draw of a fill that opens a
+//! position on its side (a fill that closes one frees buying power, so the opening draw is the most
+//! a fill on its side can take), and the most the terms charge a fill of it in any liquidity role,
+//! the venue's and not the desk's to fix. At the limit is the worst: a buy filled at a better price
+//! posts no more (`buy_fillAlignedDebit_mono_on_grid`); a sell's draw is one less the price, and
+//! with a charge that rises no faster than the price falls it posts no more either, the same
+//! argument, not yet stated in Lean.
 
 use crate::amount::Rounding;
+use crate::history::Side;
+use crate::name::Protocol;
 use crate::num::{Part, PosQ, Sign, Q};
 use crate::opt::Opt;
+use crate::schema::Param;
+use crate::terms::{Ordered, Terms};
 
 /// Whether an account can fund an act.
 #[derive(Clone, PartialEq, Eq)]
@@ -77,6 +90,56 @@ pub fn worst_debit(qty: &Q, least_fill: &PosQ, least_fill_debit: &Q) -> Opt<Q> {
         Opt::Some { value } => Opt::Some {
             value: value.mul(least_fill_debit),
         },
+    }
+}
+
+/// What one least fill posts: what its venue states it draws on the pool's buying power, and the
+/// charge its terms put on it, rounded up to the account's balance grid. Lean's `fillAlignedDebit`,
+/// the draw standing for the fill's quantity at its unit outlay.
+pub fn least_fill_debit(drawn: &Q, charge: &Q, grid: &PosQ) -> Q {
+    Rounding::Up.apply(grid, &drawn.add(charge))
+}
+
+/// The debit of an order from its draw and charge at one least fill, where both are shown.
+fn debit_from(drawn: Opt<Q>, charge: Opt<Q>, ordered: &Ordered, grid: &PosQ) -> Opt<Q> {
+    match drawn {
+        Opt::None => Opt::None,
+        Opt::Some { value: drawn } => match charge {
+            Opt::None => Opt::None,
+            Opt::Some { value: charge } => worst_debit(
+                &ordered.quantity,
+                &ordered.least,
+                &least_fill_debit(&drawn, &charge, grid),
+            ),
+        },
+    }
+}
+
+/// The most an order of a protocol, on a side of its listing's book, can take from the buying power
+/// of its pool however it fills: its least fills times what one least fill posts at its limit, the
+/// draw of a fill that opens a position on its side with the most the terms charge a fill in any
+/// role on its listing (whose terms in force are `listing`), rounded up to the account's balance
+/// grid. Lean's `worstPartitionDebit`. Shown where the terms state the draw, fix the charge in every
+/// role, every charge on the protocol's fills rounds only up (which the bound needs, as Lean's
+/// `partition_debit_sum_le` does: a charge rounded to the nearest cent can sum above it), and the
+/// order is a whole number of least fills. The desk's program and admission both call it, so they
+/// cannot price one order two ways.
+pub fn order_debit(
+    stated: &Terms,
+    protocol: &Protocol,
+    side: Side,
+    ordered: &Ordered,
+    listing: &[Param],
+    grid: &PosQ,
+) -> Opt<Q> {
+    let least = ordered.least.to_q();
+    let bounded = stated.charges_round_up(protocol);
+    let drawn = stated.draw(protocol, side, true, &least, &ordered.limit);
+    let charge = stated.most_fill_charge(protocol, &least, &ordered.limit, listing);
+    if bounded {
+        debit_from(drawn, charge, ordered, grid)
+    } else {
+        Opt::None
     }
 }
 
@@ -233,6 +296,229 @@ mod tests {
             got == Funded::Short { by: Q::from_u64(1) },
             "10 - 3 - 8 is 1 short"
         );
+    }
+
+    fn held(text: &str) -> crate::text::Text {
+        crate::text::Text::from_bytes(text.as_bytes())
+    }
+
+    fn code(registry: &str, code: &str) -> crate::description::Code {
+        crate::description::Code {
+            registry: held(registry),
+            code: held(code),
+        }
+    }
+
+    fn passage() -> crate::description::Citation {
+        crate::description::Citation {
+            source: code("source", "a venue's API"),
+            version: crate::schema::Digest::from_bytes(&[3u8; 32]).expect("32 bytes are a digest"),
+            span: crate::schema::ByteSpan::of(
+                crate::num::Mag::from_u64(0),
+                crate::num::Mag::from_u64(10),
+            )
+            .expect("a span"),
+        }
+    }
+
+    /// A venue's order protocol whose create opens an order for its named `count` at its `price`,
+    /// filling in hundredths of a contract; a fill that opens a position draws the price a contract
+    /// on a buy and one less the price on a sell, from the balance its keeper attests; a taker's fill
+    /// is charged Kalshi's standard fee, rounded up to a millionth, and a maker's nothing.
+    fn order_terms(roles: &[&str], mode: Rounding) -> crate::terms::Terms {
+        use crate::amount::ScalarExpr;
+        use crate::history::Side;
+        use crate::terms::{
+            in_force, DrawWritten, FillPayWritten, LeastFill, LeastFillWritten, OrderWritten,
+            ProtocolWritten, ScheduleWritten, StateWritten, StepEffect, StepWritten,
+        };
+        let input = |name: usize| ScalarExpr::Input { name };
+        let value = |v: Q| ScalarExpr::Const { value: v };
+        let times = |a: ScalarExpr<usize>, b: ScalarExpr<usize>| ScalarExpr::Mul {
+            a: Box::new(a),
+            b: Box::new(b),
+        };
+        let one_less_price = || ScalarExpr::Add {
+            a: Box::new(value(Q::one())),
+            b: Box::new(ScalarExpr::Neg {
+                a: Box::new(input(1)),
+            }),
+        };
+        let protocol = ProtocolWritten {
+            protocol: code("protocol", "a venue order"),
+            states: vec![StateWritten {
+                code: held("resting"),
+                terminal: false,
+            }],
+            steps: vec![StepWritten {
+                step: code("a venue order", "create"),
+                from: Vec::new(),
+                to: vec![held("resting")],
+                effect: StepEffect::Acts,
+                passages: vec![passage()],
+            }],
+            passages: vec![passage()],
+        };
+        let charge = |role: &str| FillPayWritten {
+            protocol: code("protocol", "a venue order"),
+            role: code("role", role),
+            asset: code("asset", "USD"),
+            when: Vec::new(),
+            reads: Vec::new(),
+            amount: if role == "taker" {
+                ScalarExpr::Round {
+                    mode,
+                    quantum: quantum(1_000_000),
+                    a: Box::new(times(
+                        times(value(ratio(7, 100)), input(0)),
+                        times(input(1), one_less_price()),
+                    )),
+                }
+            } else {
+                value(Q::zero())
+            },
+            passages: vec![passage()],
+        };
+        let draw = |side: Side, amount: ScalarExpr<usize>| DrawWritten {
+            protocol: code("protocol", "a venue order"),
+            side,
+            opens: true,
+            asset: code("asset", "USD"),
+            projection: code("quantity", "balance"),
+            amount,
+            passages: vec![passage()],
+        };
+        in_force(
+            vec![protocol],
+            vec![ScheduleWritten {
+                protocols: vec![code("protocol", "a venue order")],
+                passages: vec![passage()],
+            }],
+            Vec::new(),
+            roles.iter().map(|role| charge(role)).collect(),
+        )
+        .and_then(|terms| {
+            terms.with_draws(vec![
+                draw(Side::Buy, times(input(0), input(1))),
+                draw(Side::Sell, times(input(0), one_less_price())),
+            ])
+        })
+        .and_then(|terms| {
+            terms.with_least_fills(vec![LeastFillWritten {
+                protocol: code("protocol", "a venue order"),
+                least: LeastFill::Quantum {
+                    quantum: quantum(100),
+                },
+                passages: vec![passage()],
+            }])
+        })
+        .and_then(|terms| {
+            terms.with_orders(vec![OrderWritten {
+                protocol: code("protocol", "a venue order"),
+                step: code("a venue order", "create"),
+                quantity: code("quantity", "count"),
+                limit: code("quantity", "price"),
+                filled: code("quantity", "filled"),
+                passages: vec![passage()],
+            }])
+        })
+        .expect("the terms are a set")
+    }
+
+    /// The order a create of `count` at `price` asks, as the terms read it from its named numbers.
+    fn ordered(terms: &crate::terms::Terms, count: Q, price: Q) -> Opt<crate::terms::Ordered> {
+        use crate::history::NamedNumber;
+        use crate::name::{Quantity, Scoped, Step};
+        let named = |name: &str, value: Q| NamedNumber {
+            quantity: Quantity::of(Scoped::of(b"quantity", name.as_bytes())),
+            value,
+        };
+        terms.order(
+            &the_protocol(),
+            &Step::of(Scoped::of(b"a venue order", b"create")),
+            &[named("count", count), named("price", price)],
+            &[],
+        )
+    }
+
+    fn the_protocol() -> crate::name::Protocol {
+        crate::name::Protocol::of(crate::name::Scoped::of(b"protocol", b"a venue order"))
+    }
+
+    /// An order's debit is read from the venue's terms: Lean's two values again, two contracts at
+    /// $0.47 posting at most $0.98 and at $0.981 at most $1.98, now through the order's own
+    /// statement, its side's opening draw and the most a fill of it is charged in any role; and a
+    /// sale of YES at $0.53 the same $0.98, since it draws one less the price. The taker's charge is
+    /// the most: were the maker's nothing taken, two at $0.47 would post $0.94.
+    #[test]
+    fn an_order_s_debit_is_read_from_its_venue_s_terms() {
+        use super::order_debit;
+        use crate::history::Side;
+        let terms = order_terms(&["taker", "maker"], Rounding::Up);
+        let grid = quantum(10_000);
+        let debit = |side: Side, price: Q| match ordered(&terms, Q::from_u64(2), price) {
+            Opt::Some { value } => order_debit(&terms, &the_protocol(), side, &value, &[], &grid),
+            Opt::None => panic!("the create states its order"),
+        };
+        assert!(
+            debit(Side::Buy, ratio(47, 100)) == some(ratio(98, 100)),
+            "$0.98"
+        );
+        assert!(
+            debit(Side::Buy, ratio(981, 1000)) == some(ratio(198, 100)),
+            "$1.98"
+        );
+        assert!(
+            debit(Side::Sell, ratio(53, 100)) == some(ratio(98, 100)),
+            "$0.98"
+        );
+        // Charged in no role a charge names, a fill of a covered protocol is charged nothing.
+        let unnamed = order_terms(&[], Rounding::Up);
+        let free = match ordered(&unnamed, Q::from_u64(2), ratio(47, 100)) {
+            Opt::Some { value } => {
+                order_debit(&unnamed, &the_protocol(), Side::Buy, &value, &[], &grid)
+            }
+            Opt::None => panic!("the create states its order"),
+        };
+        assert!(free == some(ratio(94, 100)), "$0.94 with no charge");
+    }
+
+    /// An order shows no debit where its step states no order, the step leaves its limit unsaid, or
+    /// its quantity is no whole number of least fills.
+    #[test]
+    fn an_order_the_terms_do_not_state_whole_shows_no_debit() {
+        use super::order_debit;
+        use crate::history::{NamedNumber, Side};
+        use crate::name::{Quantity, Scoped, Step};
+        let terms = order_terms(&["taker", "maker"], Rounding::Up);
+        let grid = quantum(10_000);
+        // A charge rounded to the nearest is not bounded by least fills: no debit is shown.
+        let nearest = order_terms(&["taker", "maker"], Rounding::HalfEven);
+        let half_even = match ordered(&nearest, Q::from_u64(2), ratio(47, 100)) {
+            Opt::Some { value } => {
+                order_debit(&nearest, &the_protocol(), Side::Buy, &value, &[], &grid)
+            }
+            Opt::None => panic!("the create states its order"),
+        };
+        assert!(
+            half_even == Opt::None,
+            "a half-even charge bounds nothing by least fills"
+        );
+        let count_only = [NamedNumber {
+            quantity: Quantity::of(Scoped::of(b"quantity", b"count")),
+            value: Q::from_u64(2),
+        }];
+        let create = Step::of(Scoped::of(b"a venue order", b"create"));
+        assert!(terms.order(&the_protocol(), &create, &count_only, &[]) == Opt::None);
+        let amend = Step::of(Scoped::of(b"a venue order", b"amend"));
+        assert!(terms.order(&the_protocol(), &amend, &count_only, &[]) == Opt::None);
+        let off_the_grid = match ordered(&terms, ratio(10_375, 1000), ratio(47, 100)) {
+            Opt::Some { value } => {
+                order_debit(&terms, &the_protocol(), Side::Buy, &value, &[], &grid)
+            }
+            Opt::None => panic!("the create states its order"),
+        };
+        assert!(off_the_grid == Opt::None);
     }
 
     /// An unattested balance, an unshown reserve or an unshown debit admits nothing.

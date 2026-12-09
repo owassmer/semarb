@@ -432,9 +432,10 @@ impl Door {
 
 /// What a statement is: a frame of the desk's or the custodian's channel, read by the kernel's
 /// own form; the tape's own statement of a hold; a writer's statement of why it stops; a process's
-/// statement of its source; or on no channel anything reads. An instruction
-/// is called by the SHA-256 of its bytes, which the door gives beside it, since the kernel reads
-/// trees and not bytes.
+/// statement of its source; or on no channel anything reads. A statement of the desk's or the
+/// custodian's is called by the SHA-256 of its bytes, which the door gives beside it, since the
+/// kernel reads trees and not bytes: an instruction's is its identity, and the statement of the
+/// word a run acts under roots the desk's chain of acts whose effect outlives their sending.
 fn stated(channel: &str, bytes: &[u8], at: At) -> Result<Passed, Refused> {
     if channel == INSTRUCTS_ON || channel == SENDS_ON {
         let (frame, not_of_its_grammar) = match statement::tree_of(bytes) {
@@ -444,12 +445,8 @@ fn stated(channel: &str, bytes: &[u8], at: At) -> Result<Passed, Refused> {
                 Some(NotOfItsGrammar::Statement(fault)),
             ),
         };
-        let identity = if channel == INSTRUCTS_ON {
-            Opt::Some {
-                value: statement::identity(bytes),
-            }
-        } else {
-            Opt::None
+        let identity = Opt::Some {
+            value: statement::identity(bytes),
         };
         let flow = Flow::Stated {
             channel: text(channel),

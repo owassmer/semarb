@@ -177,7 +177,7 @@ impl OfFlow {
                 judged,
             } => match judged {
                 Judged::Admitted => self.instructed.admitted += 1,
-                Judged::Refused => self.instructed.refused += 1,
+                Judged::Refused { why: _ } => self.instructed.refused += 1,
                 Judged::Unmeetable => self.instructed.unmeetable += 1,
                 Judged::Again => self.instructed.again += 1,
             },

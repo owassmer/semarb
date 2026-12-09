@@ -142,21 +142,23 @@ use crate::evidence::{
     asks, cursor_asked, establishes, Arrived, Assertion, BootClock, Descriptions, Ends,
     Establishes, Flow, Page, Projected, Reading, Sequenced, Unframed, Writer,
 };
+use crate::funding::{funded, order_debit, Funded};
 use crate::history::{
-    BookExtent, BookLevel, DeskEntry, EntryKey, Mechanism, Occurrence, Side, VenueEntry, Written,
+    BookExtent, BookLevel, DeskEntry, EntryKey, KeeperEntry, Mechanism, NamedNumber, Occurrence,
+    Side, VenueEntry, Written,
 };
 use crate::instant::{civil, Date, Offset, Precision, Time, TimeOfDay, UtcInstant};
 use crate::instruct::{
-    admits, custody_from, instruction_from, lasts, numeral, within, Answered, Attempt, Came,
+    admits, custody_from, instruction_from, lasts, numeral, within, Answered, Attempt, Came, Claim,
     Custody, Deadline, Holding, Instructed, Instruction, Intent, Opening, Returned, Standing, Tie,
     TiedBy, Wait, Why, Withhold, Word, Wrote,
 };
-use crate::name::{Agreement, Clock, Party, Protocol, Scoped};
+use crate::name::{Agreement, Asset, Clock, Interest, Party, Protocol, Quantity, Scoped, State};
 use crate::num::{Cmp, Int, Mag, PosMag, Sign, Q};
 use crate::opt::Opt;
 use crate::ordered::{first, get, put, take, take_first, Map, Taken};
-use crate::schema::Digest;
-use crate::terms::Terms;
+use crate::schema::{Digest, Param, ParamValue};
+use crate::terms::{DrawnOn, Ordered, Terms};
 use crate::text::Text;
 use crate::tree::{held_under, Held as Holds, Member, Node, Segment};
 
@@ -464,38 +466,86 @@ pub enum Answer<A> {
 // in a balanced tree. Where an entry is filed is written as bytes, so that one comparison of
 // bytes is the whole order of the tree.
 
-/// What a log's writer has stated under one key: one entry, or two that disagree.
+/// What a log's writer has stated under one key: one entry, with the record it stands as of, or
+/// two that disagree. A keeper's statement of what an account holds now stands as of the latest
+/// record that states it; any other entry as of the first, the record from which it was known.
 #[allow(
     clippy::large_enum_variant,
     reason = "one of these is kept for each key, and boxing the entry would add an allocation \
               to every key kept"
 )]
 enum Entered {
-    One { entry: Occurrence },
+    One { entry: Occurrence, record: Mag },
     Two,
 }
 
-/// What is stated under a key, with one more statement of an entry there: the same entry
-/// again is the one entry, and another is two that disagree.
-fn again(stated: Entered, entry: Occurrence) -> Entered {
-    match stated {
-        Entered::One { entry: held } => {
-            if held.written == entry.written {
-                Entered::One { entry: held }
-            } else {
-                Entered::Two
-            }
-        }
-        Entered::Two => Entered::Two,
+/// Whether an entry is a keeper's attestation of what an account holds now: a statement of the
+/// keeper's current state, which a later one of it supersedes.
+fn is_current_state(written: &Written) -> bool {
+    match written {
+        Written::Keeper { account: _, entry } => match entry {
+            KeeperEntry::Attestation { .. } => true,
+            KeeperEntry::Posting { .. } | KeeperEntry::Entitlement { .. } => false,
+        },
+        Written::Publisher { .. }
+        | Written::Power { .. }
+        | Written::Venue { .. }
+        | Written::Rail { .. }
+        | Written::Issuer { .. }
+        | Written::Parties { .. } => false,
     }
 }
 
-/// The record of obligations with one more statement of an entry under where it is filed.
-fn kept_with(kept: Map<Entered>, place: Vec<u8>, entry: Occurrence) -> Map<Entered> {
+fn superseded_or_two(entry: Occurrence, record: Mag, current: bool) -> Entered {
+    if current {
+        Entered::One { entry, record }
+    } else {
+        Entered::Two
+    }
+}
+
+/// The record an entry stated again stands as of: the later one for a keeper's current state, the
+/// first for any other entry.
+fn record_kept(first: Mag, later: Mag, current: bool) -> Mag {
+    if current {
+        later
+    } else {
+        first
+    }
+}
+
+/// What is stated under a key, with one more statement of an entry there: the same entry again is
+/// the one entry; a keeper's attestation of what an account holds now supersedes the one before it
+/// under its key, since the later record is the keeper's statement of its state as it served it (a
+/// key's instant can hold two states where the keeper states it to the second); and any other entry
+/// is two that disagree.
+fn again(stated: Entered, entry: Occurrence, record: Mag) -> Entered {
+    let current = is_current_state(&entry.written);
+    match stated {
+        Entered::One {
+            entry: held,
+            record: first,
+        } => {
+            if held.written == entry.written {
+                Entered::One {
+                    entry: held,
+                    record: record_kept(first, record, current),
+                }
+            } else {
+                superseded_or_two(entry, record, current)
+            }
+        }
+        Entered::Two => superseded_or_two(entry, record, current),
+    }
+}
+
+/// The record of obligations with one more statement of an entry under where it is filed, made
+/// at this record.
+fn kept_with(kept: Map<Entered>, place: Vec<u8>, entry: Occurrence, record: Mag) -> Map<Entered> {
     let Taken { rest, value } = take(kept, &place);
     let stated = match value {
-        Some(before) => again(before, entry),
-        None => Entered::One { entry },
+        Some(before) => again(before, entry, record),
+        None => Entered::One { entry, record },
     };
     put(rest, place, stated)
 }
@@ -513,7 +563,7 @@ enum Under {
 
 fn under_entered(stated: &Entered) -> Under {
     match stated {
-        Entered::One { entry } => Under::One {
+        Entered::One { entry, record: _ } => Under::One {
             entry: entry.clone(),
         },
         Entered::Two => Under::Two,
@@ -770,7 +820,12 @@ fn kept_one(kept: Map<Entered>, one: &Held) -> Map<Entered> {
     let constitutive = one.force == Force::Constitutive;
     if both(obligation, constitutive) {
         let place = place_of(&occurrence.written.mechanism(), &occurrence.key);
-        kept_with(kept, place, occurrence.clone())
+        kept_with(
+            kept,
+            place,
+            occurrence.clone(),
+            one.stated.position().clone(),
+        )
     } else {
         kept
     }
@@ -2397,7 +2452,9 @@ struct Seen {
 /// clocks its records were read on, the run that wrote the latest record, which is the one run
 /// that can still use a right, since a tape's runs are successive, and what that run has stated it
 /// carries. A use is written by the run its record makes current, so no earlier run's statements
-/// are read again, and a run's statements go with it.
+/// are read again, and a run's statements go with it. And the head of the desk's chain of acts
+/// whose effect outlives their sending, which is the tape's, whichever run wrote it: the latest
+/// admitted such act, or before the first, the first statement of a word on the tape.
 struct Own {
     instructs_on: Text,
     sends_on: Text,
@@ -2405,6 +2462,7 @@ struct Own {
     clocks: Vec<Seen>,
     current: Opt<Mag>,
     scope: Scope,
+    head: Opt<Digest>,
 }
 
 /// What a run has stated it carries: each origin, under a key or none; each connection it opens,
@@ -3116,8 +3174,1720 @@ fn heard_instruction(arrived: &Arrived) -> HeardInstruction {
     }
 }
 
+// Admission of an act whose effect outlives its sending: the chain it follows, and the funding
+// law over what the view keeps.
+//
+// An act whose effect outlives its sending (a create, a cancel, a quote, an answer to a request for
+// quotes) is judged first by the chain: its instruction must follow the head, the latest admitted
+// such act on the tape, or before the first, the first statement of a word on it. So no two
+// admitted acts follow one instruction, an order named by what it follows and its place is named
+// once, an act decided on a view that lacks an earlier one is refused and decided again, and two
+// desks on one tape resolve as compare-and-swap. A read exposes nothing and needs no name unique at
+// a venue, so reads are outside the chain.
+//
+// Then by the funding law. Its worst debit is the most it can take from its pool's buying power
+// however it fills (`funding::order_debit`): the venue's stated draw of a fill that opens a
+// position on its side and the most the terms charge a fill on its listing in any role, at its
+// limit, over its least fills, on the account's balance grid. It is admitted where the account's
+// attested buying power covers every open act's reserve on the account and its own (Lean's
+// `reserves_funded`), and where the reserves of every open act on the tape, with its own, are at
+// most the most the word's acts may lose. A reserve is the most an act can take however it fills,
+// and so the most it can lose in any world the terms allow, since a contract pays no less than
+// nothing: a review that pays every leg nothing is the worst case of every take, and it is the
+// reserve. Until the venue's statements release a reserve (the order law's terminal state, its
+// fills read through the alias), every reserve stays spent of the bound, which never overstates
+// what the word allows. Nothing is assumed: a word, an order, a draw, a charge, a grid or a base
+// the view does not show refuses the act, with what it lacks.
+
+/// Why an instruction is refused.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// Its claim's law does not hold of what its act asks, or no row reads what its act asks: a
+    /// read the terms do not fix as free, or an act that outlives its sending under the law of
+    /// information.
+    Unlawful,
+    /// Its act outlives its sending, and its instruction follows another than the head of the
+    /// desk's chain of such acts on the tape. The head it had to follow is stated, so the desk can
+    /// decide again from it.
+    Fork { head: Opt<Digest> },
+    /// The pool the act draws on cannot cover its worst debit beside every open act's reserve on
+    /// its account: short by this much.
+    Short { by: Q },
+    /// The reserves of every open act on the tape, with this act's worst debit, exceed the most the
+    /// word's acts may lose by this much.
+    OverBound { by: Q },
+    /// What the funding law reads of it is not shown.
+    Unshown { lacks: Lacks },
+}
+
+/// What the funding law reads of an act that the view does not show.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Lacks {
+    /// The word its run acts under: a run that states none may lose nothing.
+    Word,
+    /// The act's order: its side, its account or its listing, or the quantity and the limit its
+    /// step's order statement names.
+    Order,
+    /// Its worst debit: the terms state no draw of a fill that opens a position on its side, or fix
+    /// no charge of a fill on its listing in some role, or its quantity is no whole number of least
+    /// fills.
+    Debit,
+    /// The word's bound in the asset the act draws on: the bound is in another.
+    Asset,
+    /// The precision the account's balance is held to under its protocol's agreement, as the terms
+    /// state it.
+    Grid,
+    /// The account's buying power, as its keeper attests it.
+    Base,
+}
+
+/// Whether these bytes begin with the prefix.
+fn begins_with(bytes: &[u8], prefix: &[u8]) -> bool {
+    let mut same = bytes.len() >= prefix.len();
+    let mut i: usize = 0;
+    while both(same, i < prefix.len()) {
+        same = bytes[i] == prefix[i];
+        i += 1;
+    }
+    same
+}
+
+fn shorter_of(left: usize, right: usize) -> usize {
+    if left < right {
+        left
+    } else {
+        right
+    }
+}
+
+fn step_unless(at: usize, found: bool) -> usize {
+    if found {
+        at
+    } else {
+        at + 1
+    }
+}
+
+/// The first place two runs of bytes differ, or the shorter's length where neither differs from
+/// the other as far as it goes.
+fn first_difference(left: &[u8], right: &[u8]) -> usize {
+    let shorter = shorter_of(left.len(), right.len());
+    let mut at: usize = 0;
+    let mut found = false;
+    while both(!found, at < shorter) {
+        found = left[at] != right[at];
+        at = step_unless(at, found);
+    }
+    at
+}
+
+/// Whether one run of bytes is before another in the order of places: at the first place they
+/// differ, the lesser byte; where neither differs from the other as far as it goes, the shorter.
+fn bytes_before(left: &[u8], right: &[u8]) -> bool {
+    let at = first_difference(left, right);
+    let within_both = both(at < left.len(), at < right.len());
+    if within_both {
+        left[at] < right[at]
+    } else {
+        left.len() < right.len()
+    }
+}
+
+/// Where a place in the record of obligations lies against a log's prefix: before every place of
+/// the log, among them, or after them all. Every part of a place ends its run, so no place of
+/// another log begins with a log's prefix, and a place that neither begins with it nor is before
+/// it is after every place that does.
+enum Lies {
+    Before,
+    Among,
+    After,
+}
+
+fn lies_where(among: bool, before: bool) -> Lies {
+    if among {
+        Lies::Among
+    } else if before {
+        Lies::Before
+    } else {
+        Lies::After
+    }
+}
+
+fn lies(place: &[u8], prefix: &[u8]) -> Lies {
+    let among = begins_with(place, prefix);
+    let before = bytes_before(place, prefix);
+    lies_where(among, before)
+}
+
+/// What a log holds as the view keeps it: each entry stated under its key once, in the order of
+/// their places, with the record each stands as of (`records`, one for each entry), and whether
+/// two statements disagree under some key of it.
+struct Logged {
+    entries: Vec<Occurrence>,
+    records: Vec<Mag>,
+    disagree: bool,
+}
+
+fn with_record(so_far: Vec<Mag>, record: &Mag) -> Vec<Mag> {
+    let mut out = so_far;
+    out.push(record.clone());
+    out
+}
+
+fn logged_with(so_far: Logged, stated: &Entered) -> Logged {
+    let Logged {
+        entries,
+        records,
+        disagree,
+    } = so_far;
+    match stated {
+        Entered::One { entry, record } => Logged {
+            entries: with_entry(entries, entry.clone()),
+            records: with_record(records, record),
+            disagree,
+        },
+        Entered::Two => Logged {
+            entries,
+            records,
+            disagree: true,
+        },
+    }
+}
+
+/// What the record of obligations holds under the places that begin with a prefix, after what was
+/// found so far, walking only the subtrees that can hold such a place.
+fn logged_in(kept: &Map<Entered>, prefix: &[u8], so_far: Logged) -> Logged {
+    match kept {
+        Map::Empty => so_far,
+        Map::Node {
+            key,
+            value,
+            height: _,
+            lower,
+            higher,
+        } => match lies(key, prefix) {
+            Lies::Before => logged_in(higher, prefix, so_far),
+            Lies::After => logged_in(lower, prefix, so_far),
+            Lies::Among => {
+                let below = logged_in(lower, prefix, so_far);
+                let with_this = logged_with(below, value);
+                logged_in(higher, prefix, with_this)
+            }
+        },
+    }
+}
+
+/// What a mechanism's log holds, as the view keeps it.
+fn log_of(kept: &Map<Entered>, mechanism: &Mechanism) -> Logged {
+    let prefix = with_mechanism(Vec::new(), mechanism);
+    logged_in(
+        kept,
+        &prefix,
+        Logged {
+            entries: Vec::new(),
+            records: Vec::new(),
+            disagree: false,
+        },
+    )
+}
+
+/// Where an instant stands against the latest held: later, earlier, or at it. An instant not
+/// stated is before every stated one, and at every other not stated.
+enum Placed {
+    Later,
+    Earlier,
+    Same,
+}
+
+fn placed_by(later: bool, earlier: bool) -> Placed {
+    if later {
+        Placed::Later
+    } else if earlier {
+        Placed::Earlier
+    } else {
+        Placed::Same
+    }
+}
+
+fn placed_between(held: &UtcInstant, at: &UtcInstant) -> Placed {
+    let later = held.strictly_before(at);
+    let earlier = at.strictly_before(held);
+    placed_by(later, earlier)
+}
+
+fn placed(held: &Opt<UtcInstant>, at: &Opt<UtcInstant>) -> Placed {
+    match held {
+        Opt::None => match at {
+            Opt::None => Placed::Same,
+            Opt::Some { value: _ } => Placed::Later,
+        },
+        Opt::Some { value: held } => match at {
+            Opt::None => Placed::Earlier,
+            Opt::Some { value } => placed_between(held, value),
+        },
+    }
+}
+
+/// Parameters, as a list of their own.
+fn copied_params(params: &[Param]) -> Vec<Param> {
+    let mut out: Vec<Param> = Vec::new();
+    let mut i: usize = 0;
+    while i < params.len() {
+        out.push(params[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Two lists of parameters are the same, one by one.
+fn same_params(left: &[Param], right: &[Param]) -> bool {
+    let mut same = left.len() == right.len();
+    let mut i: usize = 0;
+    while both(same, i < left.len()) {
+        same = left[i] == right[i];
+        i += 1;
+    }
+    same
+}
+
+/// The latest of a listing's terms found so far: none, or the parameters its venue stated at the
+/// latest instant, and whether every statement at that instant said the same.
+enum LatestTerms {
+    Unstated,
+    At {
+        at: Opt<UtcInstant>,
+        params: Vec<Param>,
+        agreed: bool,
+    },
+}
+
+fn latest_terms_with(so_far: LatestTerms, at: &Opt<UtcInstant>, params: &[Param]) -> LatestTerms {
+    match so_far {
+        LatestTerms::Unstated => LatestTerms::At {
+            at: at.clone(),
+            params: copied_params(params),
+            agreed: true,
+        },
+        LatestTerms::At {
+            at: held,
+            params: held_params,
+            agreed,
+        } => match placed(&held, at) {
+            Placed::Later => LatestTerms::At {
+                at: at.clone(),
+                params: copied_params(params),
+                agreed: true,
+            },
+            Placed::Earlier => LatestTerms::At {
+                at: held,
+                params: held_params,
+                agreed,
+            },
+            Placed::Same => {
+                let same = same_params(&held_params, params);
+                LatestTerms::At {
+                    at: held,
+                    params: held_params,
+                    agreed: both(agreed, same),
+                }
+            }
+        },
+    }
+}
+
+/// The latest terms found so far, with one more entry of a listing's log, where it is the venue's
+/// statement of the listing's terms.
+fn terms_entry_with(so_far: LatestTerms, occurrence: &Occurrence) -> LatestTerms {
+    match &occurrence.written {
+        Written::Venue { listing: _, entry } => match entry {
+            VenueEntry::ListingTerms {
+                params,
+                legs: _,
+                trading_state: _,
+            } => latest_terms_with(so_far, &occurrence.key.at_utc, params),
+            VenueEntry::BookSnapshot { .. }
+            | VenueEntry::BookHidden { .. }
+            | VenueEntry::LevelNow { .. }
+            | VenueEntry::LevelChange { .. }
+            | VenueEntry::RowInserted { .. }
+            | VenueEntry::RowUpdated { .. }
+            | VenueEntry::RowDeleted { .. }
+            | VenueEntry::RowsReset { .. }
+            | VenueEntry::Trade { .. }
+            | VenueEntry::Fill { .. }
+            | VenueEntry::InterestStep { .. }
+            | VenueEntry::InterestState { .. }
+            | VenueEntry::Refusal { .. }
+            | VenueEntry::Alias { .. }
+            | VenueEntry::Attestation { .. } => so_far,
+        },
+        Written::Publisher { .. }
+        | Written::Power { .. }
+        | Written::Rail { .. }
+        | Written::Keeper { .. }
+        | Written::Issuer { .. }
+        | Written::Parties { .. } => so_far,
+    }
+}
+
+fn terms_if_agreed(latest: LatestTerms, disagree: bool) -> Opt<Vec<Param>> {
+    match latest {
+        LatestTerms::Unstated => Opt::None,
+        LatestTerms::At {
+            at: _,
+            params,
+            agreed,
+        } => {
+            if both(agreed, !disagree) {
+                Opt::Some { value: params }
+            } else {
+                Opt::None
+            }
+        }
+    }
+}
+
+/// A listing's terms as the latest of its venue's statements of them says, where every statement
+/// at the latest instant says the same and no two statements under one key of its log disagree.
+fn latest_terms(kept: &Map<Entered>, listing: &Agreement) -> Opt<Vec<Param>> {
+    let logged = log_of(
+        kept,
+        &Mechanism::Venue {
+            listing: listing.clone(),
+        },
+    );
+    let mut latest = LatestTerms::Unstated;
+    let mut i: usize = 0;
+    while i < logged.entries.len() {
+        latest = terms_entry_with(latest, &logged.entries[i]);
+        i += 1;
+    }
+    terms_if_agreed(latest, logged.disagree)
+}
+
+/// A term as one agreement a listing is under states it: the agreement, and the term.
+struct StatedBy {
+    by: Agreement,
+    param: Param,
+}
+
+/// The statements gathered so far, with one more.
+fn with_stated(so_far: Vec<StatedBy>, by: &Agreement, param: &Param) -> Vec<StatedBy> {
+    let mut out = so_far;
+    out.push(StatedBy {
+        by: by.clone(),
+        param: param.clone(),
+    });
+    out
+}
+
+/// The statements gathered so far, with each of an agreement's terms.
+fn stated_by_with(so_far: Vec<StatedBy>, by: &Agreement, params: &[Param]) -> Vec<StatedBy> {
+    let mut out = so_far;
+    let mut i: usize = 0;
+    while i < params.len() {
+        out = with_stated(out, by, &params[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Whether an agreement is among these.
+fn is_among(agreements: &[Agreement], agreement: &Agreement) -> bool {
+    let mut found = false;
+    let mut i: usize = 0;
+    while i < agreements.len() {
+        let same = agreements[i] == *agreement;
+        found = either(found, same);
+        i += 1;
+    }
+    found
+}
+
+/// These agreements, with one more after them.
+fn with_agreement(so_far: Vec<Agreement>, agreement: &Agreement) -> Vec<Agreement> {
+    let mut out = so_far;
+    out.push(agreement.clone());
+    out
+}
+
+/// The agreements gathered or waiting so far, and those whose terms come next.
+struct Named {
+    seen: Vec<Agreement>,
+    next: Vec<Agreement>,
+}
+
+/// What is named so far, with the agreement a term names, where it names one not seen yet.
+fn named_with(so_far: Named, param: &Param) -> Named {
+    match &param.value {
+        ParamValue::Agreement { agreement } => {
+            let known = is_among(&so_far.seen, agreement);
+            if known {
+                so_far
+            } else {
+                let Named { seen, next } = so_far;
+                Named {
+                    seen: with_agreement(seen, agreement),
+                    next: with_agreement(next, agreement),
+                }
+            }
+        }
+        ParamValue::Scalar { value: _ }
+        | ParamValue::Instant { value: _ }
+        | ParamValue::Asset { asset: _ }
+        | ParamValue::Quantity { quantity: _ }
+        | ParamValue::Flag { value: _ }
+        | ParamValue::Legs { items: _ } => so_far,
+    }
+}
+
+fn named_in(so_far: Named, params: &[Param]) -> Named {
+    let mut out = so_far;
+    let mut i: usize = 0;
+    while i < params.len() {
+        out = named_with(out, &params[i]);
+        i += 1;
+    }
+    out
+}
+
+/// One round of gathering a listing's terms: the statements so far, the agreements seen, and
+/// those named for the next round.
+struct Round {
+    stated: Vec<StatedBy>,
+    seen: Vec<Agreement>,
+    next: Vec<Agreement>,
+}
+
+/// A round with one more agreement's terms: what its venue's latest statement of them gives, and
+/// the agreements they name that are not seen yet.
+fn round_with(kept: &Map<Entered>, so_far: Round, agreement: &Agreement) -> Round {
+    match latest_terms(kept, agreement) {
+        Opt::None => so_far,
+        Opt::Some { value } => {
+            let Round { stated, seen, next } = so_far;
+            let named = named_in(Named { seen, next }, &value);
+            Round {
+                stated: stated_by_with(stated, agreement, &value),
+                seen: named.seen,
+                next: named.next,
+            }
+        }
+    }
+}
+
+fn round_of(kept: &Map<Entered>, so_far: Round, frontier: &[Agreement]) -> Round {
+    let mut out = so_far;
+    let mut i: usize = 0;
+    while i < frontier.len() {
+        out = round_with(kept, out, &frontier[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Every statement of a term by an agreement a listing is under: its own terms, then those of
+/// each agreement they name (the event a market is listed in), then of each agreement those name
+/// (its series), and so on until no agreement is named that was not gathered, each agreement once.
+/// It ends: each round gathers only agreements no earlier round did, and the view holds the terms
+/// of finitely many.
+fn gathered(kept: &Map<Entered>, listing: &Agreement) -> Vec<StatedBy> {
+    let mut stated: Vec<StatedBy> = Vec::new();
+    let mut seen = with_agreement(Vec::new(), listing);
+    let mut frontier = with_agreement(Vec::new(), listing);
+    while !frontier.is_empty() {
+        let round = round_of(
+            kept,
+            Round {
+                stated,
+                seen,
+                next: Vec::new(),
+            },
+            &frontier,
+        );
+        stated = round.stated;
+        seen = round.seen;
+        frontier = round.next;
+    }
+    stated
+}
+
+/// Whether a statement before this place is of this term.
+fn term_stated_before(all: &[StatedBy], before: usize, quantity: &Quantity) -> bool {
+    let mut found = false;
+    let mut j: usize = 0;
+    while j < before {
+        let same = all[j].param.quantity == *quantity;
+        found = either(found, same);
+        j += 1;
+    }
+    found
+}
+
+/// Whether another statement leaves a candidate standing: it is of another term, it says the
+/// same, or the terms put the candidate's agreement over its own for the term.
+fn leaves_standing(candidate: &StatedBy, other: &StatedBy, stated: &Terms) -> bool {
+    let other_term = other.param.quantity != candidate.param.quantity;
+    let agrees = other.param.value == candidate.param.value;
+    if either(other_term, agrees) {
+        true
+    } else {
+        stated.stands_over(
+            &candidate.param.quantity,
+            candidate.by.id().registry(),
+            other.by.id().registry(),
+        )
+    }
+}
+
+/// Whether a statement stands over every statement of its term that says otherwise.
+fn stands_over_every(candidate: &StatedBy, all: &[StatedBy], stated: &Terms) -> bool {
+    let mut stands = true;
+    let mut j: usize = 0;
+    while j < all.len() {
+        let left = leaves_standing(candidate, &all[j], stated);
+        stands = both(stands, left);
+        j += 1;
+    }
+    stands
+}
+
+fn standing_with(
+    so_far: Opt<Param>,
+    candidate: &StatedBy,
+    all: &[StatedBy],
+    of: &Quantity,
+    stated: &Terms,
+) -> Opt<Param> {
+    match so_far {
+        Opt::Some { value } => Opt::Some { value },
+        Opt::None => {
+            let of_it = candidate.param.quantity == *of;
+            let stands = stands_over_every(candidate, all, stated);
+            if both(of_it, stands) {
+                Opt::Some {
+                    value: candidate.param.clone(),
+                }
+            } else {
+                Opt::None
+            }
+        }
+    }
+}
+
+/// The statement of a term that stands, where one does: one that every other statement of the
+/// term agrees with or yields to by a precedence the terms state.
+fn standing(all: &[StatedBy], of: &Quantity, stated: &Terms) -> Opt<Param> {
+    let mut found: Opt<Param> = Opt::None;
+    let mut j: usize = 0;
+    while j < all.len() {
+        found = standing_with(found, &all[j], all, of, stated);
+        j += 1;
+    }
+    found
+}
+
+fn with_standing(so_far: Vec<Param>, stands: Opt<Param>) -> Vec<Param> {
+    match stands {
+        Opt::Some { value } => {
+            let mut out = so_far;
+            out.push(value);
+            out
+        }
+        Opt::None => so_far,
+    }
+}
+
+/// The terms in force so far, with the term stated at this place, where this is its term's first
+/// statement.
+fn in_force_with(so_far: Vec<Param>, all: &[StatedBy], at: usize, stated: &Terms) -> Vec<Param> {
+    let quantity = &all[at].param.quantity;
+    let decided = term_stated_before(all, at, quantity);
+    if decided {
+        so_far
+    } else {
+        with_standing(so_far, standing(all, quantity, stated))
+    }
+}
+
+/// The terms in force for a listing: every term the agreements it is under state (`gathered`),
+/// each once, in the order first stated. A term every statement of which agrees is in force. A
+/// term two agreements state differently is in force only where the terms state a precedence under
+/// which one statement stands over every other that differs (Kalshi's event's fee formula over its
+/// series'); otherwise no source says which it is, and it is not in force.
+fn listing_params(kept: &Map<Entered>, stated: &Terms, listing: &Agreement) -> Vec<Param> {
+    let all = gathered(kept, listing);
+    let mut out: Vec<Param> = Vec::new();
+    let mut at: usize = 0;
+    while at < all.len() {
+        out = in_force_with(out, &all, at, stated);
+        at += 1;
+    }
+    out
+}
+
+/// Whether a name is the one a description's code writes: one registry and one code.
+fn names_code(id: &Scoped, code: &Code) -> bool {
+    let of_registry = code.registry.is(id.registry());
+    let of_code = code.code.is(id.code());
+    both(of_registry, of_code)
+}
+
+/// An asset as the name a description's code writes.
+fn asset_named(code: &Code) -> Asset {
+    Asset::of(Scoped::of(code.registry.bytes(), code.code.bytes()))
+}
+
+/// The latest of a keeper's attestations of an account's buying power found so far: none, or
+/// the value at the latest instant, the record it stands as of, and whether every attestation at
+/// that instant agrees.
+enum LatestValue {
+    Unstated,
+    At {
+        at: Opt<UtcInstant>,
+        value: Q,
+        record: Mag,
+        agreed: bool,
+    },
+}
+
+/// The later of two records.
+fn later_record(held: Mag, other: &Mag) -> Mag {
+    match held.compare(other) {
+        Cmp::Less => other.clone(),
+        Cmp::Equal | Cmp::Greater => held,
+    }
+}
+
+fn value_with(so_far: LatestValue, at: &Opt<UtcInstant>, value: &Q, record: &Mag) -> LatestValue {
+    match so_far {
+        LatestValue::Unstated => LatestValue::At {
+            at: at.clone(),
+            value: value.clone(),
+            record: record.clone(),
+            agreed: true,
+        },
+        LatestValue::At {
+            at: held,
+            value: held_value,
+            record: held_record,
+            agreed,
+        } => match placed(&held, at) {
+            Placed::Later => LatestValue::At {
+                at: at.clone(),
+                value: value.clone(),
+                record: record.clone(),
+                agreed: true,
+            },
+            Placed::Earlier => LatestValue::At {
+                at: held,
+                value: held_value,
+                record: held_record,
+                agreed,
+            },
+            Placed::Same => {
+                let same = held_value == *value;
+                LatestValue::At {
+                    at: held,
+                    value: held_value,
+                    record: later_record(held_record, record),
+                    agreed: both(agreed, same),
+                }
+            }
+        },
+    }
+}
+
+fn base_if(
+    so_far: LatestValue,
+    at: &Opt<UtcInstant>,
+    value: &Q,
+    record: &Mag,
+    of_it: bool,
+) -> LatestValue {
+    if of_it {
+        value_with(so_far, at, value, record)
+    } else {
+        so_far
+    }
+}
+
+/// The attestations found so far, with one more entry of a keeper's log, where it attests the
+/// buying power a draw is on: its asset, in the projection the draw names.
+fn base_entry_with(
+    so_far: LatestValue,
+    occurrence: &Occurrence,
+    record: &Mag,
+    on: &DrawnOn,
+) -> LatestValue {
+    match &occurrence.written {
+        Written::Keeper { account: _, entry } => match entry {
+            KeeperEntry::Attestation {
+                projection,
+                asset,
+                valuation_basis: _,
+                value,
+                unit: _,
+                prospective_act: _,
+            } => {
+                let of_projection = names_code(projection.id(), &on.projection);
+                let of_asset = names_code(asset.id(), &on.asset);
+                let of_it = both(of_projection, of_asset);
+                base_if(so_far, &occurrence.key.at_utc, value, record, of_it)
+            }
+            KeeperEntry::Posting { .. } | KeeperEntry::Entitlement { .. } => so_far,
+        },
+        Written::Publisher { .. }
+        | Written::Power { .. }
+        | Written::Venue { .. }
+        | Written::Rail { .. }
+        | Written::Issuer { .. }
+        | Written::Parties { .. } => so_far,
+    }
+}
+
+/// An account's buying power as its keeper attests it, and the record the attestation stands as
+/// of: the latest record that states it, since a later read of a keeper's current state is its
+/// state as it served it.
+struct Attested {
+    value: Q,
+    record: Mag,
+}
+
+/// An account's buying power, in the asset and projection a draw is on, as its keeper attests it:
+/// the attestation at the latest instant, where every one at it agrees and no two statements under
+/// one key of the keeper's log disagree.
+fn attested(kept: &Map<Entered>, account: &Agreement, on: &DrawnOn) -> Opt<Attested> {
+    let logged = log_of(
+        kept,
+        &Mechanism::Keeper {
+            account: account.clone(),
+        },
+    );
+    let mut latest = LatestValue::Unstated;
+    let mut i: usize = 0;
+    while i < logged.entries.len() {
+        latest = base_entry_with(latest, &logged.entries[i], &logged.records[i], on);
+        i += 1;
+    }
+    match latest {
+        LatestValue::Unstated => Opt::None,
+        LatestValue::At {
+            at: _,
+            value,
+            record,
+            agreed,
+        } => {
+            if both(agreed, !logged.disagree) {
+                Opt::Some {
+                    value: Attested { value, record },
+                }
+            } else {
+                Opt::None
+            }
+        }
+    }
+}
+
+/// Whether an act's reserve still counts: it awaits a tie, is eligible, or was attempted, so it
+/// may yet reach its venue or may have. A refused, spent, withheld or settled act takes nothing.
+fn holds_reserve(standing: Standing) -> bool {
+    match standing {
+        Standing::Admitted | Standing::Eligible | Standing::Attempted => true,
+        Standing::Refused | Standing::Spent | Standing::Withheld | Standing::Settled => false,
+    }
+}
+
+/// Whether what an act asks is for this account.
+fn asked_for(asked: &Opt<DeskEntry>, account: &Agreement) -> bool {
+    match asked {
+        Opt::Some { value } => match value {
+            DeskEntry::Requested {
+                protocol: _,
+                step: _,
+                interest: _,
+                account: of,
+                listing: _,
+                side: _,
+                fields: _,
+                terms: _,
+            } => match of {
+                Opt::Some { value: of } => *of == *account,
+                Opt::None => false,
+            },
+        },
+        Opt::None => false,
+    }
+}
+
+// Reserves and their release. An act's admission reserved the most its order can take however it
+// fills. The venue's own statements release it: once the venue states where the order stands in a
+// state its protocol makes terminal, no fill follows, and what it still holds is what its filled
+// quantity can take. Against the account's buying power, even that is held only until the keeper
+// attests the account at a later record, since a later read of the keeper's current state is the
+// state as it served it, every fill before it in. Against the word's bound, a filled order's worst
+// case stays what it can have cost until its position is settled. A status of the reply alone
+// releases nothing: it is about the request, and what the venue changed only its statements say.
+
+/// What an open act holds back: against the buying power of its account, and against the word's
+/// bound.
+struct HeldBack {
+    funding: Q,
+    bound: Q,
+}
+
+fn holding(funding: Q, bound: Q) -> HeldBack {
+    HeldBack { funding, bound }
+}
+
+fn nothing_held() -> HeldBack {
+    holding(Q::zero(), Q::zero())
+}
+
+fn added(left: HeldBack, right: HeldBack) -> HeldBack {
+    holding(
+        left.funding.add(&right.funding),
+        left.bound.add(&right.bound),
+    )
+}
+
+/// An act's whole reserve, held against both.
+fn whole(reserve: &Opt<Q>) -> HeldBack {
+    match reserve {
+        Opt::Some { value } => holding(value.clone(), value.clone()),
+        Opt::None => nothing_held(),
+    }
+}
+
+/// The interest an act opens and the listing it is on, as what it asks names them.
+struct Opened {
+    listing: Agreement,
+    interest: Interest,
+}
+
+fn opened_by(asked: &DeskEntry) -> Opt<Opened> {
+    match asked {
+        DeskEntry::Requested {
+            protocol: _,
+            step: _,
+            interest,
+            account: _,
+            listing,
+            side: _,
+            fields: _,
+            terms: _,
+        } => match interest {
+            Opt::None => Opt::None,
+            Opt::Some { value: interest } => match listing {
+                Opt::None => Opt::None,
+                Opt::Some { value: listing } => Opt::Some {
+                    value: Opened {
+                        listing: listing.clone(),
+                        interest: interest.clone(),
+                    },
+                },
+            },
+        },
+    }
+}
+
+/// The venue's names found so far for the desk's name of an interest, with the one an entry
+/// states, where it is the venue's statement that the two are one interest's and the name is new.
+fn alias_with(
+    so_far: Vec<Interest>,
+    occurrence: &Occurrence,
+    interest: &Interest,
+) -> Vec<Interest> {
+    match &occurrence.written {
+        Written::Venue { listing: _, entry } => match entry {
+            VenueEntry::Alias {
+                interest: named,
+                alias,
+            } => {
+                let of_it = *named == *interest;
+                let new = !is_interest_among(&so_far, alias);
+                if both(of_it, new) {
+                    let mut out = so_far;
+                    out.push(alias.clone());
+                    out
+                } else {
+                    so_far
+                }
+            }
+            VenueEntry::BookSnapshot { .. }
+            | VenueEntry::BookHidden { .. }
+            | VenueEntry::LevelNow { .. }
+            | VenueEntry::LevelChange { .. }
+            | VenueEntry::RowInserted { .. }
+            | VenueEntry::RowUpdated { .. }
+            | VenueEntry::RowDeleted { .. }
+            | VenueEntry::RowsReset { .. }
+            | VenueEntry::Trade { .. }
+            | VenueEntry::Fill { .. }
+            | VenueEntry::InterestStep { .. }
+            | VenueEntry::InterestState { .. }
+            | VenueEntry::Refusal { .. }
+            | VenueEntry::ListingTerms { .. }
+            | VenueEntry::Attestation { .. } => so_far,
+        },
+        Written::Publisher { .. }
+        | Written::Power { .. }
+        | Written::Rail { .. }
+        | Written::Keeper { .. }
+        | Written::Issuer { .. }
+        | Written::Parties { .. } => so_far,
+    }
+}
+
+fn is_interest_among(interests: &[Interest], interest: &Interest) -> bool {
+    let mut found = false;
+    let mut i: usize = 0;
+    while i < interests.len() {
+        let same = interests[i] == *interest;
+        found = either(found, same);
+        i += 1;
+    }
+    found
+}
+
+/// Every name the venue states for the desk's name of an interest in a listing's log.
+fn aliases_in(logged: &Logged, interest: &Interest) -> Vec<Interest> {
+    let mut out: Vec<Interest> = Vec::new();
+    let mut i: usize = 0;
+    while i < logged.entries.len() {
+        out = alias_with(out, &logged.entries[i], interest);
+        i += 1;
+    }
+    out
+}
+
+/// Whether a statement names the act's interest: by the desk's own name, or by the one name the
+/// venue states for it. Where the venue states two names for it, they disagree, and only the
+/// desk's own name joins.
+fn names_the_order(named: &Interest, interest: &Interest, aliases: &[Interest]) -> bool {
+    let own = *named == *interest;
+    let one_alias = aliases.len() == 1;
+    let by_alias = both(one_alias, is_interest_among(aliases, named));
+    either(own, by_alias)
+}
+
+/// The latest statement found so far of where an act's order stands: its state and the numbers
+/// stated of it, at its instant, the record it stands as of, and whether every statement at that
+/// instant agrees.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one of these is made while one act's order is read and taken apart at once"
+)]
+enum LatestState {
+    Unstated,
+    At {
+        at: Opt<UtcInstant>,
+        state: State,
+        fields: Vec<NamedNumber>,
+        record: Mag,
+        agreed: bool,
+    },
+}
+
+fn state_at(
+    at: &Opt<UtcInstant>,
+    state: &State,
+    fields: &[NamedNumber],
+    record: &Mag,
+) -> LatestState {
+    LatestState::At {
+        at: at.clone(),
+        state: state.clone(),
+        fields: copied_numbers(fields),
+        record: record.clone(),
+        agreed: true,
+    }
+}
+
+fn copied_numbers(fields: &[NamedNumber]) -> Vec<NamedNumber> {
+    let mut out: Vec<NamedNumber> = Vec::new();
+    let mut i: usize = 0;
+    while i < fields.len() {
+        out.push(fields[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn latest_state_with(
+    so_far: LatestState,
+    at: &Opt<UtcInstant>,
+    state: &State,
+    fields: &[NamedNumber],
+    record: &Mag,
+) -> LatestState {
+    match so_far {
+        LatestState::Unstated => state_at(at, state, fields, record),
+        LatestState::At {
+            at: held,
+            state: held_state,
+            fields: held_fields,
+            record: held_record,
+            agreed,
+        } => match placed(&held, at) {
+            Placed::Later => state_at(at, state, fields, record),
+            Placed::Earlier => LatestState::At {
+                at: held,
+                state: held_state,
+                fields: held_fields,
+                record: held_record,
+                agreed,
+            },
+            Placed::Same => {
+                let same_state = held_state == *state;
+                let same_fields = held_fields.as_slice() == fields;
+                LatestState::At {
+                    at: held,
+                    state: held_state,
+                    fields: held_fields,
+                    record: held_record,
+                    agreed: both(agreed, both(same_state, same_fields)),
+                }
+            }
+        },
+    }
+}
+
+/// The latest statements found so far, with one more entry of the listing's log, where it states
+/// where the act's order stands under its protocol.
+fn order_state_with(
+    so_far: LatestState,
+    occurrence: &Occurrence,
+    record: &Mag,
+    protocol: &Protocol,
+    interest: &Interest,
+    aliases: &[Interest],
+) -> LatestState {
+    match &occurrence.written {
+        Written::Venue { listing: _, entry } => match entry {
+            VenueEntry::InterestState {
+                interest: named,
+                protocol: of,
+                state,
+                account: _,
+                fields,
+            } => {
+                let of_order = names_the_order(named, interest, aliases);
+                let of_protocol = *of == *protocol;
+                if both(of_order, of_protocol) {
+                    latest_state_with(so_far, &occurrence.key.at_utc, state, fields, record)
+                } else {
+                    so_far
+                }
+            }
+            VenueEntry::BookSnapshot { .. }
+            | VenueEntry::BookHidden { .. }
+            | VenueEntry::LevelNow { .. }
+            | VenueEntry::LevelChange { .. }
+            | VenueEntry::RowInserted { .. }
+            | VenueEntry::RowUpdated { .. }
+            | VenueEntry::RowDeleted { .. }
+            | VenueEntry::RowsReset { .. }
+            | VenueEntry::Trade { .. }
+            | VenueEntry::Fill { .. }
+            | VenueEntry::InterestStep { .. }
+            | VenueEntry::Alias { .. }
+            | VenueEntry::Refusal { .. }
+            | VenueEntry::ListingTerms { .. }
+            | VenueEntry::Attestation { .. } => so_far,
+        },
+        Written::Publisher { .. }
+        | Written::Power { .. }
+        | Written::Rail { .. }
+        | Written::Keeper { .. }
+        | Written::Issuer { .. }
+        | Written::Parties { .. } => so_far,
+    }
+}
+
+/// The venue's statement that an act's order ended: the quantity it states filled, and the record
+/// the statement stands as of.
+struct Ended {
+    filled: Q,
+    record: Mag,
+}
+
+fn ended_if(stated: &Terms, protocol: &Protocol, latest: LatestState) -> Opt<Ended> {
+    match latest {
+        LatestState::Unstated => Opt::None,
+        LatestState::At {
+            at: _,
+            state,
+            fields,
+            record,
+            agreed,
+        } => {
+            let terminal = stated.terminal(protocol, &state) == Opt::Some { value: true };
+            if both(agreed, terminal) {
+                match stated.filled(protocol, &fields) {
+                    Opt::Some { value } => Opt::Some {
+                        value: Ended {
+                            filled: value,
+                            record,
+                        },
+                    },
+                    Opt::None => Opt::None,
+                }
+            } else {
+                Opt::None
+            }
+        }
+    }
+}
+
+/// Where the venue's latest statement of an act's order puts it in a state its protocol makes
+/// terminal, the quantity it states filled and the record it stands as of. Not shown where the
+/// listing's log states no such statement, two disagree at the latest instant, or the terms name
+/// no filled number the statement says once.
+fn ended_of(
+    kept: &Map<Entered>,
+    stated: &Terms,
+    protocol: &Protocol,
+    opened: &Opened,
+) -> Opt<Ended> {
+    let logged = log_of(
+        kept,
+        &Mechanism::Venue {
+            listing: opened.listing.clone(),
+        },
+    );
+    let aliases = aliases_in(&logged, &opened.interest);
+    let mut latest = LatestState::Unstated;
+    let mut i: usize = 0;
+    while i < logged.entries.len() {
+        latest = order_state_with(
+            latest,
+            &logged.entries[i],
+            &logged.records[i],
+            protocol,
+            &opened.interest,
+            &aliases,
+        );
+        i += 1;
+    }
+    ended_if(stated, protocol, latest)
+}
+
+/// Whether the keeper attests the account's buying power at a later record than this one.
+fn attested_after(kept: &Map<Entered>, account: &Agreement, on: &DrawnOn, record: &Mag) -> bool {
+    match attested(kept, account, on) {
+        Opt::Some { value } => value.record.compare(record) == Cmp::Greater,
+        Opt::None => false,
+    }
+}
+
+/// What an order that ended still holds, from the most its filled quantity can take: against its
+/// account until the keeper attests the account at a later record than the statement that ended it,
+/// and against the word's bound until its position is settled. Where the venue states more filled
+/// than the order asked, or what the filled quantity can take is not shown, the whole reserve.
+fn ended_holds(
+    order: &OrderAsked,
+    ended: &Ended,
+    reserve: &Opt<Q>,
+    kept: &Map<Entered>,
+    stated: &Terms,
+) -> HeldBack {
+    let beyond = order.ordered.quantity.sub(&ended.filled).is_negative();
+    let below = ended.filled.is_negative();
+    if either(beyond, below) {
+        return whole(reserve);
+    }
+    let filled = Ordered {
+        quantity: ended.filled.clone(),
+        limit: order.ordered.limit.clone(),
+        least: order.ordered.least.clone(),
+    };
+    match stated.drawn_on(&order.protocol, order.side, true) {
+        Opt::None => whole(reserve),
+        Opt::Some { value: on } => {
+            match stated.balance_precision(&order.protocol, &asset_named(&on.asset)) {
+                Opt::None => whole(reserve),
+                Opt::Some { value: grid } => match order_debit(
+                    stated,
+                    &order.protocol,
+                    order.side,
+                    &filled,
+                    &order.params,
+                    &grid,
+                ) {
+                    Opt::None => whole(reserve),
+                    Opt::Some { value: debit } => {
+                        let covered = attested_after(kept, &order.account, &on, &ended.record);
+                        let funding = if covered { Q::zero() } else { debit.clone() };
+                        holding(funding, debit)
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// What an open act holds back now, by the venue's own statements of its order.
+fn holds_of(entry: &Instructed, kept: &Map<Entered>, stated: &Terms) -> HeldBack {
+    match entry.asks() {
+        Opt::None => whole(entry.reserve()),
+        Opt::Some { value: asked } => match order_asked(asked, stated, kept) {
+            Opt::None => whole(entry.reserve()),
+            Opt::Some { value: order } => match opened_by(asked) {
+                Opt::None => whole(entry.reserve()),
+                Opt::Some { value: opened } => {
+                    match ended_of(kept, stated, &order.protocol, &opened) {
+                        Opt::None => whole(entry.reserve()),
+                        Opt::Some { value: ended } => {
+                            ended_holds(&order, &ended, entry.reserve(), kept, stated)
+                        }
+                    }
+                }
+            },
+        },
+    }
+}
+
+/// What an act the log keeps holds back: what it holds now where it is open and of the account,
+/// where an account is given; nothing otherwise.
+fn held_by(
+    entry: &Instructed,
+    account: &Opt<Agreement>,
+    kept: &Map<Entered>,
+    stated: &Terms,
+) -> HeldBack {
+    let open = holds_reserve(entry.standing());
+    let of_it = match account {
+        Opt::None => true,
+        Opt::Some { value } => asked_for(entry.asks(), value),
+    };
+    if both(open, of_it) {
+        holds_of(entry, kept, stated)
+    } else {
+        nothing_held()
+    }
+}
+
+/// What the open acts the log keeps hold back, of an account where one is given, after what was
+/// summed so far. The log keeps every act whose effect is open, whichever run tied it, so the sum
+/// is the tape's.
+fn reserved_in(
+    acts: &Map<Instructed>,
+    account: &Opt<Agreement>,
+    kept: &Map<Entered>,
+    stated: &Terms,
+    so_far: HeldBack,
+) -> HeldBack {
+    match acts {
+        Map::Empty => so_far,
+        Map::Node {
+            key: _,
+            value,
+            height: _,
+            lower,
+            higher,
+        } => {
+            let below = reserved_in(lower, account, kept, stated, so_far);
+            let with_this = added(below, held_by(value, account, kept, stated));
+            reserved_in(higher, account, kept, stated, with_this)
+        }
+    }
+}
+
+/// What admission says of an act whose effect outlives its sending, under the funding law.
+enum Admission {
+    Admits { reserve: Q },
+    Refuses { why: Refusal },
+}
+
+fn unshown(lacks: Lacks) -> Admission {
+    Admission::Refuses {
+        why: Refusal::Unshown { lacks },
+    }
+}
+
+/// An act's order, as what it asks states it: its protocol, the side of its listing's book, its
+/// account, its listing's terms in force, and its quantity, limit and least fill.
+struct OrderAsked {
+    protocol: Protocol,
+    side: Side,
+    account: Agreement,
+    params: Vec<Param>,
+    ordered: Ordered,
+}
+
+fn order_if(
+    protocol: &Protocol,
+    side: &Opt<Side>,
+    account: &Opt<Agreement>,
+    params: Vec<Param>,
+    ordered: Opt<Ordered>,
+) -> Opt<OrderAsked> {
+    match side {
+        Opt::None => Opt::None,
+        Opt::Some { value: side } => match account {
+            Opt::None => Opt::None,
+            Opt::Some { value: account } => match ordered {
+                Opt::None => Opt::None,
+                Opt::Some { value: ordered } => Opt::Some {
+                    value: OrderAsked {
+                        protocol: protocol.clone(),
+                        side: *side,
+                        account: account.clone(),
+                        params,
+                        ordered,
+                    },
+                },
+            },
+        },
+    }
+}
+
+/// The order an act asks for, where it states its side, its account, its listing, and the
+/// quantity and limit its step's order statement names, with the least fill its protocol states
+/// for the listing: under the listing's terms in force (`listing_params`).
+fn order_asked(asked: &DeskEntry, stated: &Terms, kept: &Map<Entered>) -> Opt<OrderAsked> {
+    match asked {
+        DeskEntry::Requested {
+            protocol,
+            step,
+            interest: _,
+            account,
+            listing,
+            side,
+            fields,
+            terms: _,
+        } => match listing {
+            Opt::None => Opt::None,
+            Opt::Some { value: listing } => {
+                let params = listing_params(kept, stated, listing);
+                let ordered = stated.order(protocol, step, fields, &params);
+                order_if(protocol, side, account, params, ordered)
+            }
+        },
+    }
+}
+
+/// Reserves with one more after them. Pushed onto a list it is given, since `vec!` with elements
+/// reaches Aeneas through `MaybeUninit`, a type the model has no definition of.
+fn reserves_with(so_far: Vec<Opt<Q>>, reserve: Opt<Q>) -> Vec<Opt<Q>> {
+    let mut out = so_far;
+    out.push(reserve);
+    out
+}
+
+fn within_room(room: Q, debit: Q) -> Admission {
+    if room.is_negative() {
+        Admission::Refuses {
+            why: Refusal::OverBound { by: room.neg() },
+        }
+    } else {
+        Admission::Admits { reserve: debit }
+    }
+}
+
+fn admitted_if(pool: Funded, room: Q, debit: Q) -> Admission {
+    match pool {
+        Funded::Unshown => unshown(Lacks::Base),
+        Funded::Short { by } => Admission::Refuses {
+            why: Refusal::Short { by },
+        },
+        Funded::Admits { left: _ } => within_room(room, debit),
+    }
+}
+
+/// Admission of an act's worst debit: funded where its pool's attested buying power covers what
+/// every open act on its account still holds against it and its own (`funding::funded`), and
+/// within the word's bound where what every open act on the tape still holds against the bound,
+/// with its own, is at most the most the word's acts may lose.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the law reads the act's debit, its pool's base and account, the word, and what the \
+              view keeps of the acts, the obligations and the terms; each is its own input"
+)]
+fn admission_within(
+    debit: Q,
+    base: Q,
+    account: &Agreement,
+    word: &Word,
+    acts: &Map<Instructed>,
+    kept: &Map<Entered>,
+    stated: &Terms,
+) -> Admission {
+    let on_account = reserved_in(
+        acts,
+        &Opt::Some {
+            value: account.clone(),
+        },
+        kept,
+        stated,
+        nothing_held(),
+    );
+    let reserves = reserves_with(
+        Vec::new(),
+        Opt::Some {
+            value: on_account.funding,
+        },
+    );
+    let pool = funded(
+        &Opt::Some { value: base },
+        &reserves,
+        &Opt::Some {
+            value: debit.clone(),
+        },
+    );
+    let spent = reserved_in(acts, &Opt::None, kept, stated, nothing_held());
+    let room = word.bound.loss.to_q().sub(&spent.bound).sub(&debit);
+    admitted_if(pool, room, debit)
+}
+
+/// Admission of an order whose draw is on this buying power: the precision its account's balance
+/// is held to, the order's worst debit, and the account's attested buying power, each where it is
+/// shown.
+fn admission_on(
+    order: &OrderAsked,
+    on: &DrawnOn,
+    stated: &Terms,
+    kept: &Map<Entered>,
+    word: &Word,
+    acts: &Map<Instructed>,
+) -> Admission {
+    match stated.balance_precision(&order.protocol, &asset_named(&on.asset)) {
+        Opt::None => unshown(Lacks::Grid),
+        Opt::Some { value: grid } => {
+            let debit = order_debit(
+                stated,
+                &order.protocol,
+                order.side,
+                &order.ordered,
+                &order.params,
+                &grid,
+            );
+            match debit {
+                Opt::None => unshown(Lacks::Debit),
+                Opt::Some { value: debit } => match attested(kept, &order.account, on) {
+                    Opt::None => unshown(Lacks::Base),
+                    Opt::Some { value: base } => admission_within(
+                        debit,
+                        base.value,
+                        &order.account,
+                        word,
+                        acts,
+                        kept,
+                        stated,
+                    ),
+                },
+            }
+        }
+    }
+}
+
+/// Admission of an order under a word: what its side's opening draw is on, in the asset of the
+/// word's bound.
+fn admission_of(
+    order: &OrderAsked,
+    stated: &Terms,
+    kept: &Map<Entered>,
+    word: &Word,
+    acts: &Map<Instructed>,
+) -> Admission {
+    match stated.drawn_on(&order.protocol, order.side, true) {
+        Opt::None => unshown(Lacks::Debit),
+        Opt::Some { value: on } => {
+            let same_asset = on.asset == word.bound.asset;
+            if same_asset {
+                admission_on(order, &on, stated, kept, word, acts)
+            } else {
+                unshown(Lacks::Asset)
+            }
+        }
+    }
+}
+
+/// The funding law, of what an act asks: under the word its run acts under, its order.
+fn funded_admission(
+    asked: &DeskEntry,
+    stated: &Terms,
+    kept: &Map<Entered>,
+    word: &Opt<Word>,
+    acts: &Map<Instructed>,
+) -> Admission {
+    match word {
+        Opt::None => unshown(Lacks::Word),
+        Opt::Some { value } => match order_asked(asked, stated, kept) {
+            Opt::None => unshown(Lacks::Order),
+            Opt::Some { value: order } => admission_of(&order, stated, kept, value, acts),
+        },
+    }
+}
+
+/// How the fold judged an instruction, with what the act's log keeps of it: where it stands,
+/// whether its effect outlives its sending, and its reserve.
+struct Decided {
+    standing: Standing,
+    judged: Judged,
+    lasting: bool,
+    reserve: Opt<Q>,
+}
+
+fn refused(lasting: bool, why: Refusal) -> Decided {
+    Decided {
+        standing: Standing::Refused,
+        judged: Judged::Refused { why },
+        lasting,
+        reserve: Opt::None,
+    }
+}
+
+fn admitted_with(lasting: bool, reserve: Opt<Q>) -> Decided {
+    Decided {
+        standing: Standing::Admitted,
+        judged: Judged::Admitted,
+        lasting,
+        reserve,
+    }
+}
+
+/// An act that only informs: admitted where its claim's law holds of what it asks.
+fn informing(request: &DeskEntry, claim: &Claim, terms_in_force: &Terms) -> Decided {
+    if admits(request, claim, terms_in_force) {
+        admitted_with(false, Opt::None)
+    } else {
+        refused(false, Refusal::Unlawful)
+    }
+}
+
+/// An act whose effect outlives its sending, which follows the head: admitted under the funding
+/// law where it holds, with its worst debit reserved. The law of information holds of no such act.
+fn funded_decided(
+    request: &DeskEntry,
+    claim: &Claim,
+    terms_in_force: &Terms,
+    kept: &Map<Entered>,
+    word: &Opt<Word>,
+    acts: &Map<Instructed>,
+) -> Decided {
+    match claim {
+        Claim::Informs => refused(true, Refusal::Unlawful),
+        Claim::Funded => match funded_admission(request, terms_in_force, kept, word, acts) {
+            Admission::Admits { reserve } => admitted_with(true, Opt::Some { value: reserve }),
+            Admission::Refuses { why } => refused(true, why),
+        },
+    }
+}
+
+/// How an instruction is judged from what its act asks: refused where no row reads it; an act that
+/// only informs by the law of information; an act whose effect outlives its sending first by the
+/// chain, then by the funding law.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the law reads the act, its claim and place in the chain, and what the view keeps of \
+              the terms, the obligations, the word and the acts; each is its own input"
+)]
+fn decided_on(
+    asked: &Option<DeskEntry>,
+    claim: &Claim,
+    follows: &Opt<Digest>,
+    head: &Opt<Digest>,
+    terms_in_force: &Terms,
+    kept: &Map<Entered>,
+    word: &Opt<Word>,
+    acts: &Map<Instructed>,
+) -> Decided {
+    match asked {
+        None => refused(true, Refusal::Unlawful),
+        Some(request) => {
+            let lasting = lasts(request, terms_in_force);
+            let follows_head = *follows == *head;
+            if !lasting {
+                informing(request, claim, terms_in_force)
+            } else if !follows_head {
+                refused(true, Refusal::Fork { head: head.clone() })
+            } else {
+                funded_decided(request, claim, terms_in_force, kept, word, acts)
+            }
+        }
+    }
+}
+
+fn is_admitted(judged: &Judged) -> bool {
+    match judged {
+        Judged::Admitted => true,
+        Judged::Refused { why: _ } | Judged::Unmeetable | Judged::Again => false,
+    }
+}
+
+/// Whether the log keeps an act whose effect outlives its sending under this identity.
+fn lasting_kept(acts: &Map<Instructed>, instruction: &Digest) -> bool {
+    match get(acts, &key_of(instruction)) {
+        Some(entry) => entry.lasting(),
+        None => false,
+    }
+}
+
+fn head_if(head: Opt<Digest>, instruction: &Digest, moves: bool) -> Opt<Digest> {
+    if moves {
+        Opt::Some {
+            value: instruction.clone(),
+        }
+    } else {
+        head
+    }
+}
+
+/// The head, or where the chain has none yet, the statement that roots it.
+fn rooted(head: Opt<Digest>, identity: &Opt<Digest>) -> Opt<Digest> {
+    match head {
+        Opt::None => identity.clone(),
+        Opt::Some { value } => Opt::Some { value },
+    }
+}
+
+/// The head of the desk's chain of lasting acts after what a record gave: an admitted instruction
+/// whose act outlives its sending is the new head; the first statement of a word, on a tape whose
+/// chain has no head yet, roots it; nothing else moves it.
+fn head_after(
+    head: Opt<Digest>,
+    gave: &Gave,
+    acts: &Map<Instructed>,
+    identity: &Opt<Digest>,
+) -> Opt<Digest> {
+    match gave {
+        Gave::Instructed {
+            instruction,
+            judged,
+        } => {
+            let admitted = is_admitted(judged);
+            let lasting = lasting_kept(acts, instruction);
+            head_if(head, instruction, both(admitted, lasting))
+        }
+        Gave::Word { word: _ } => rooted(head, identity),
+        Gave::World { held: _ }
+        | Gave::Tied { tie: _, verdict: _ }
+        | Gave::Attempted {
+            attempt: _,
+            used: _,
+            asks: _,
+        }
+        | Gave::Withheld {
+            withhold: _,
+            used: _,
+        }
+        | Gave::Holding { holding: _ }
+        | Gave::Opening { opening: _ }
+        | Gave::Owed { owed: _ } => head,
+    }
+}
+
 /// An instruction judged at its record, which was read on this clock: by what its act's frame
-/// asks, as the row of what the desk sends on its flow reads it, under the terms in force.
+/// asks, as the row of what the desk sends on its flow reads it, under the terms in force; and, for
+/// an act whose effect outlives its sending, by the chain and the funding law over what the view
+/// keeps (`decided_on`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the fold hands the judgment its acts, its clocks and the record, and what the view \
+              keeps that the law reads; each is its own input"
+)]
 fn judged_instruction(
     acts: Map<Instructed>,
     clocks: Vec<Seen>,
@@ -3126,6 +4896,9 @@ fn judged_instruction(
     clock: &BootClock,
     descriptions: &Descriptions,
     terms_in_force: &Terms,
+    kept: &Map<Entered>,
+    word: &Opt<Word>,
+    head: &Opt<Digest>,
 ) -> Judging {
     let key = key_of(&identity);
     let held = is_held(&acts, &key);
@@ -3152,7 +4925,7 @@ fn judged_instruction(
         };
     }
     let Instruction {
-        follows: _,
+        follows,
         act,
         claim,
         deadline,
@@ -3162,28 +4935,32 @@ fn judged_instruction(
         channel: act.channel.clone(),
     };
     let asked = asks(descriptions, &sent_on, &act.credential, &act.frame);
-    let (admitted, lasting) = match &asked {
-        Some(request) => (
-            admits(request, &claim, terms_in_force),
-            lasts(request, terms_in_force),
-        ),
-        None => (false, true),
-    };
+    let decided = decided_on(
+        &asked,
+        &claim,
+        &follows,
+        head,
+        terms_in_force,
+        kept,
+        word,
+        &acts,
+    );
     let what_it_asks = match asked {
         Some(request) => Opt::Some { value: request },
         None => Opt::None,
     };
     let clocks = with_due(clocks, &deadline, &identity);
-    let (standing, judged) = if admitted {
-        (Standing::Admitted, Judged::Admitted)
-    } else {
-        (Standing::Refused, Judged::Refused)
-    };
+    let Decided {
+        standing,
+        judged,
+        lasting,
+        reserve,
+    } = decided;
     Judging {
         acts: put(
             acts,
             key,
-            Instructed::of(act, what_it_asks, deadline, standing, lasting),
+            Instructed::of(act, what_it_asks, deadline, standing, lasting, reserve),
         ),
         clocks,
         gave: Gave::Instructed {
@@ -3193,12 +4970,20 @@ fn judged_instruction(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the judgment of an instruction reads what the view keeps beside the record; each is \
+              its own input"
+)]
 fn instructed(
     acts: Map<Instructed>,
     clocks: Vec<Seen>,
     arrived: &Arrived,
     descriptions: &Descriptions,
     terms_in_force: &Terms,
+    kept: &Map<Entered>,
+    word: &Opt<Word>,
+    head: &Opt<Digest>,
 ) -> Judging {
     match heard_instruction(arrived) {
         HeardInstruction::Nothing { of } => Judging {
@@ -3219,6 +5004,9 @@ fn instructed(
             &arrived.writer().clock,
             descriptions,
             terms_in_force,
+            kept,
+            word,
+            head,
         ),
     }
 }
@@ -4268,8 +6056,9 @@ pub enum Gave {
 pub enum Judged {
     /// Its claim's law holds of its act: it awaits a tie, until its deadline.
     Admitted,
-    /// Its claim's law does not hold of its act. Nothing of it is ever sent.
-    Refused,
+    /// Its claim's law does not hold of its act, or its act outlives its sending and does not follow
+    /// the head of the desk's chain; why is stated. Nothing of it is ever sent.
+    Refused { why: Refusal },
     /// Its deadline is of another clock than its record's, or the tape already proves it over:
     /// it can never be committed, and no one keeps it.
     Unmeetable,
@@ -4452,6 +6241,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                 clocks,
                 current,
                 scope,
+                head,
             } = value;
             let writer_run = arrived.writer().run.clone();
             let moved_on = !is_current(&current, &writer_run);
@@ -4472,8 +6262,16 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                 gave,
                 page,
             } = if on_instructions {
-                let Judging { acts, clocks, gave } =
-                    instructed(acts, clocks, &arrived, &descriptions, &terms_in_force);
+                let Judging { acts, clocks, gave } = instructed(
+                    acts,
+                    clocks,
+                    &arrived,
+                    &descriptions,
+                    &terms_in_force,
+                    &kept,
+                    &scope.word,
+                    &head,
+                );
                 Stepped {
                     acts,
                     clocks,
@@ -4500,6 +6298,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                     page,
                 }
             };
+            let head = head_after(head, &gave, &acts, arrived.identity());
             let Swept {
                 clocks,
                 acts,
@@ -4527,6 +6326,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                             clocks,
                             current,
                             scope,
+                            head,
                         },
                     },
                     next: after,
@@ -4679,6 +6479,7 @@ impl View {
                         clocks: Vec::new(),
                         current: Opt::None,
                         scope: stated_nothing(),
+                        head: Opt::None,
                     },
                 },
                 next: Mag::zero(),
@@ -4714,6 +6515,16 @@ impl View {
     pub fn word(&self) -> Opt<Word> {
         match &self.own {
             Opt::Some { value } => value.scope.word.clone(),
+            Opt::None => Opt::None,
+        }
+    }
+
+    /// The instruction an act whose effect outlives its sending must follow to be admitted: the
+    /// latest admitted such act on the tape, or before the first, the first statement of a word on
+    /// it; none on a tape with neither. What the desk sets `follows` to, at the cut it decides from.
+    pub fn head(&self) -> Opt<Digest> {
+        match &self.own {
+            Opt::Some { value } => value.head.clone(),
             Opt::None => Opt::None,
         }
     }
@@ -4833,6 +6644,7 @@ impl View {
                             clocks,
                             current,
                             scope,
+                            head,
                         } = value;
                         let writer_run = unframed.writer().run.clone();
                         let moved_on = !is_current(&current, &writer_run);
@@ -4868,6 +6680,7 @@ impl View {
                                         clocks,
                                         current,
                                         scope,
+                                        head,
                                     },
                                 },
                                 next: after,
@@ -5459,10 +7272,16 @@ mod tests {
                 },
                 ProtocolWritten {
                     protocol: code("protocol", "a venue order"),
-                    states: vec![StateWritten {
-                        code: held("resting"),
-                        terminal: false,
-                    }],
+                    states: vec![
+                        StateWritten {
+                            code: held("resting"),
+                            terminal: false,
+                        },
+                        StateWritten {
+                            code: held("canceled"),
+                            terminal: true,
+                        },
+                    ],
                     steps: vec![step(
                         "a venue order",
                         "CreateOrder",
@@ -5970,7 +7789,7 @@ mod tests {
         let mut kept: Map<Entered> = Map::Empty;
         for act in 0..1000 {
             let one = entry(act);
-            kept = kept_with(kept, place(&one), one);
+            kept = kept_with(kept, place(&one), one, Mag::zero());
         }
         assert!(height_of(&kept) <= 14);
         for act in [0, 1, 499, 998, 999] {
@@ -5984,7 +7803,7 @@ mod tests {
             Under::Nothing
         ));
         let again = entry(7);
-        let kept = kept_with(kept, place(&again), again);
+        let kept = kept_with(kept, place(&again), again, Mag::from_u64(1));
         assert!(matches!(
             under_place(&kept, &place(&entry(7))),
             Under::One { .. }
@@ -5998,7 +7817,7 @@ mod tests {
                 reason: held("halted"),
             },
         };
-        let kept = kept_with(kept, place(&other), other);
+        let kept = kept_with(kept, place(&other), other, Mag::from_u64(2));
         assert!(matches!(under_place(&kept, &place(&entry(7))), Under::Two));
         assert!(height_of(&kept) <= 14);
     }
@@ -6751,10 +8570,10 @@ mod tests {
         let by = || on(first_boot(), 1_000);
         let priced = instructing(sending("the venue's positions"), by());
         let (seen, gave) = applied(seen, instructed(3, 130, 13, &priced));
-        assert!(matches!(judged(&gave), Judged::Refused));
+        assert!(matches!(judged(&gave), Judged::Refused { .. }));
         let order = instructing(sending("the venue's orders"), by());
         let (seen, gave) = applied(seen, instructed(4, 140, 14, &order));
-        assert!(matches!(judged(&gave), Judged::Refused));
+        assert!(matches!(judged(&gave), Judged::Refused { .. }));
         let mut recorded = a_read_act();
         if let Node::Object { members } = &mut recorded.frame {
             members.push(Member {
@@ -6763,10 +8582,10 @@ mod tests {
             });
         }
         let (seen, gave) = applied(seen, instructed(5, 150, 15, &instructing(recorded, by())));
-        assert!(matches!(judged(&gave), Judged::Refused));
+        assert!(matches!(judged(&gave), Judged::Refused { .. }));
         let undescribed = instructing(sending("the venue's trades"), by());
         let (seen, gave) = applied(seen, instructed(6, 160, 16, &undescribed));
-        assert!(matches!(judged(&gave), Judged::Refused));
+        assert!(matches!(judged(&gave), Judged::Refused { .. }));
         assert!(standing(&seen, 13) == Some(Standing::Refused));
         assert!(seen.awaiting() == vec![digest(11), digest(12)]);
     }
@@ -7222,7 +9041,7 @@ mod tests {
             instructing(act, on(first_boot(), 1_000))
         };
         let (seen, gave) = applied(a_desk_s_view(), instructed(0, 100, 11, &under(Opt::None)));
-        assert!(matches!(judged(&gave), Judged::Refused));
+        assert!(matches!(judged(&gave), Judged::Refused { .. }));
         let keyed = Opt::Some {
             value: held("a key's public identifier"),
         };
@@ -7244,7 +9063,7 @@ mod tests {
             instructing(act, on(first_boot(), 1_000))
         };
         let (seen, gave) = applied(a_desk_s_view(), instructed(0, 100, 11, &under(Opt::None)));
-        assert!(matches!(judged(&gave), Judged::Refused));
+        assert!(matches!(judged(&gave), Judged::Refused { .. }));
         let keyed = Opt::Some {
             value: held("a key's public identifier"),
         };
@@ -7423,5 +9242,708 @@ mod tests {
             ),
         );
         assert!(matches!(owed_by(&gave).reading(), Reading::Statement));
+    }
+
+    // Admission of an act whose effect outlives its sending: the chain, the word's bound, and
+    // funding.
+
+    /// A create of an order on the venue's book: the listing by its ticker, and its count and price
+    /// as named numbers of the step, for the account the desk trades under, on the buy side.
+    fn a_create() -> Description {
+        let named = |name: &str| {
+            token(Binding::Number {
+                written: Written::Text,
+                exponents: Exponents::None,
+                scale: PosQ::one(),
+                measure: Measure::SubjectNamed {
+                    quantity: NameSlot::Stated {
+                        code: code("quantity", name),
+                    },
+                },
+            })
+        };
+        let field = |name: &str, at: usize| crate::description::NamedSlot {
+            quantity: NameSlot::Stated {
+                code: code("quantity", name),
+            },
+            value: the_number(at),
+        };
+        Description {
+            message: Group {
+                shape: Shape::Object {
+                    members: vec![
+                        always("method", Shape::NotHeld { form: Form::Text }),
+                        always("ticker", key_of("listing")),
+                        always("count", named("count")),
+                        always("price", named("price")),
+                        always("client", key_of("order")),
+                        Part::Carries {
+                            key: held("record"),
+                            coordinate: Coordinate::Record,
+                        },
+                    ],
+                    additional: Additional::Absent,
+                },
+                instants: Vec::new(),
+            },
+            outputs: Vec::new(),
+            request: Opt::Some {
+                value: Request {
+                    protocol: code("protocol", "a venue order"),
+                    step: code("a venue order", "CreateOrder"),
+                    authenticated: false,
+                    interest: Opt::Some {
+                        value: NameSlot::At {
+                            key: KeyAt { out: 0, at: 1 },
+                        },
+                    },
+                    account: Opt::Some {
+                        value: NameSlot::Stated {
+                            code: code("account", "the account"),
+                        },
+                    },
+                    listing: Opt::Some {
+                        value: NameSlot::At {
+                            key: KeyAt { out: 0, at: 0 },
+                        },
+                    },
+                    side: Opt::Some {
+                        value: SideSlot::Stated { side: Side::Buy },
+                    },
+                    fields: vec![field("count", 0), field("price", 1)],
+                    terms: Vec::new(),
+                },
+            },
+        }
+    }
+
+    /// The venue's orders, whose creates the desk sends on one channel.
+    fn create_descriptions() -> Descriptions {
+        in_force(
+            vec![Channel {
+                flow: Flow::Sent {
+                    origin: held("an origin"),
+                    channel: held("the venue's orders"),
+                },
+                party: code("party", "the desk"),
+                telling: Telling::Row { row: 0 },
+                answers: false,
+            }],
+            vec![a_create()],
+        )
+        .expect("the descriptions are in force")
+    }
+
+    /// The venue's terms with what its orders' fills draw and how they fill: a fill that opens a
+    /// long position draws its count times its price from the balance its keeper attests, in
+    /// dollars; a create states its order's count and price; orders fill in hundredths of a
+    /// contract; and the account's dollars are held to a ten-thousandth.
+    fn funded_terms() -> Terms {
+        use crate::terms::{
+            BalancePrecisionWritten, DrawWritten, LeastFill, LeastFillWritten, OrderWritten,
+        };
+        let quantum = |denom: u64| PosQ::unit_fraction(PosMag::from_u64(denom).expect("not zero"));
+        the_terms()
+            .with_draws(vec![DrawWritten {
+                protocol: code("protocol", "a venue order"),
+                side: Side::Buy,
+                opens: true,
+                asset: code("asset", "USD"),
+                projection: code("quantity", "balance"),
+                amount: ScalarExpr::Mul {
+                    a: Box::new(ScalarExpr::Input { name: 0 }),
+                    b: Box::new(ScalarExpr::Input { name: 1 }),
+                },
+                passages: vec![passage()],
+            }])
+            .and_then(|terms| {
+                terms.with_least_fills(vec![LeastFillWritten {
+                    protocol: code("protocol", "a venue order"),
+                    least: LeastFill::Quantum {
+                        quantum: quantum(100),
+                    },
+                    passages: vec![passage()],
+                }])
+            })
+            .and_then(|terms| {
+                terms.with_balance_precisions(vec![BalancePrecisionWritten {
+                    protocol: code("protocol", "a venue order"),
+                    asset: code("asset", "USD"),
+                    quantum: quantum(10_000),
+                    passages: vec![passage()],
+                }])
+            })
+            .and_then(|terms| {
+                terms.with_orders(vec![OrderWritten {
+                    protocol: code("protocol", "a venue order"),
+                    step: code("a venue order", "CreateOrder"),
+                    quantity: code("quantity", "count"),
+                    limit: code("quantity", "price"),
+                    filled: code("quantity", "filled"),
+                    passages: vec![passage()],
+                }])
+            })
+            .expect("the terms are a set")
+    }
+
+    /// A desk's view under the creates and the funded terms.
+    fn a_funding_desk() -> View {
+        View::of_desk(
+            create_descriptions(),
+            the_venue_writes_its_books(),
+            funded_terms(),
+            desk(),
+        )
+        .expect("no description is of the desk's channels")
+    }
+
+    /// The view with one more entry kept, as a constitutive statement of it leaves it, at the
+    /// tape's first record.
+    fn keeping(seen: View, entry: Occurrence) -> View {
+        keeping_at(seen, entry, 0)
+    }
+
+    /// The view with one more entry kept, as a constitutive statement made at this record leaves it.
+    fn keeping_at(seen: View, entry: Occurrence, record: u64) -> View {
+        let View {
+            descriptions,
+            known,
+            terms_in_force,
+            own,
+            next,
+            kept,
+            sequences,
+            stated,
+            pages,
+        } = seen;
+        let place = place_of(&entry.written.mechanism(), &entry.key);
+        View {
+            descriptions,
+            known,
+            terms_in_force,
+            own,
+            next,
+            kept: kept_with(kept, place, entry, Mag::from_u64(record)),
+            sequences,
+            stated,
+            pages,
+        }
+    }
+
+    /// The account's keeper attests its balance in dollars, under its key at no instant.
+    fn balance(value: Q) -> Occurrence {
+        use crate::history::KeeperEntry;
+        use crate::name::{Asset, Quantity};
+        use crate::unit::{Denominator, Dimension, UnitSpec};
+        let usd = || Asset::of(Scoped::of(b"asset", b"USD"));
+        Occurrence {
+            key: filed("balances", "the account"),
+            written: Entry::Keeper {
+                account: Agreement::of(Scoped::of(b"account", b"the account")),
+                entry: KeeperEntry::Attestation {
+                    projection: Quantity::of(Scoped::of(b"quantity", b"balance")),
+                    asset: usd(),
+                    valuation_basis: Quantity::of(Scoped::of(b"quantity", b"cash")),
+                    value,
+                    unit: UnitSpec::of(
+                        Dimension::Asset { asset: usd() },
+                        Denominator::One,
+                        PosQ::one(),
+                    ),
+                    prospective_act: Opt::None,
+                },
+            },
+        }
+    }
+
+    /// A create of `count` at `price` on the venue's orders.
+    fn create_of(count: &str, price: &str) -> Intent {
+        Intent {
+            origin: held("an origin"),
+            channel: held("the venue's orders"),
+            credential: Opt::None,
+            connection: the_connection(),
+            frame: Node::Object {
+                members: vec![
+                    Member {
+                        key: held("method"),
+                        value: text("POST"),
+                    },
+                    Member {
+                        key: held("ticker"),
+                        value: text("KXT"),
+                    },
+                    Member {
+                        key: held("count"),
+                        value: text(count),
+                    },
+                    Member {
+                        key: held("price"),
+                        value: text(price),
+                    },
+                    Member {
+                        key: held("client"),
+                        value: text(&format!("{count}@{price}")),
+                    },
+                ],
+            },
+        }
+    }
+
+    /// An instruction of an act resting on the funding claim, after the instruction of this digest,
+    /// by reading 10,000 of the first boot's clock.
+    fn funded(follows: Digest, act: Intent) -> Instruction {
+        Instruction {
+            follows: Opt::Some { value: follows },
+            act,
+            claim: Claim::Funded,
+            deadline: on(first_boot(), 10_000),
+        }
+    }
+
+    /// A statement of the custodian's, named by its digest as the door names it.
+    fn custody_named(position: u64, ns: u64, id: u8, statement: Custody) -> Arrived {
+        record(
+            position,
+            Flow::Stated {
+                channel: held("the custodian's statements"),
+            },
+            ns,
+            run_on(1, first_boot()),
+            Opt::Some { value: digest(id) },
+            Projected::Tree {
+                root: custody_to(&statement),
+            },
+        )
+    }
+
+    /// A run that holds the origin, opens the orders' connection, and states a word of a $50
+    /// bound naming its holding, the word's statement named by digest 50.
+    fn word_stated() -> View {
+        let holding = Custody::Holding {
+            holding: the_holding(),
+        };
+        let opening = Custody::Opening {
+            opening: Opening {
+                origin: held("an origin"),
+                channel: held("the venue's orders"),
+                connection: the_connection(),
+            },
+        };
+        let word = Custody::Word {
+            word: a_word("go when ready", vec![the_holding()]),
+        };
+        let seen = after(a_funding_desk(), custody(0, 10, first_boot(), holding));
+        let seen = after(seen, custody(1, 20, first_boot(), opening));
+        after(seen, custody_named(2, 30, 50, word))
+    }
+
+    /// The same, with the account's balance attested at `base`.
+    fn under_the_word(base: u64) -> View {
+        keeping(word_stated(), balance(Q::from_u64(base)))
+    }
+
+    /// Why an instruction was refused, where it was.
+    fn refused_why(gave: &Gave) -> Option<super::Refusal> {
+        match judged(gave) {
+            Judged::Refused { why } => Some(why.clone()),
+            Judged::Admitted | Judged::Unmeetable | Judged::Again => None,
+        }
+    }
+
+    /// An act whose effect outlives its sending is admitted under the funding law where it follows
+    /// the head, the word's statement before any act: a buy of 10 at $0.40 is 1,000 least fills of
+    /// $0.004 on the ten-thousandth, so $4.00 is reserved with the act, and the head moves to it.
+    #[test]
+    fn a_funded_create_is_admitted_with_its_worst_debit_reserved() {
+        let seen = under_the_word(100);
+        assert!(
+            seen.head() == Opt::Some { value: digest(50) },
+            "the word's statement roots the chain"
+        );
+        let (seen, gave) = applied(
+            seen,
+            instructed(3, 100, 11, &funded(digest(50), create_of("10", "0.40"))),
+        );
+        assert!(matches!(judged(&gave), Judged::Admitted));
+        assert!(seen.head() == Opt::Some { value: digest(11) });
+        let reserve = seen.act(&digest(11)).map(|entry| entry.reserve().clone());
+        assert!(
+            reserve
+                == Some(Opt::Some {
+                    value: Q::from_u64(4)
+                }),
+            "10 at $0.40 reserves $4.00"
+        );
+    }
+
+    /// The desk's chain: an act that does not follow the head is refused as a fork, with the head
+    /// it had to follow stated, and moves no head; one that follows the new head is judged on.
+    #[test]
+    fn an_act_that_does_not_follow_the_head_is_a_fork() {
+        let seen = under_the_word(100);
+        let first = funded(digest(50), create_of("10", "0.40"));
+        let (seen, _) = applied(seen, instructed(3, 100, 11, &first));
+        let stale = funded(digest(50), create_of("5", "0.40"));
+        let (seen, gave) = applied(seen, instructed(4, 110, 12, &stale));
+        assert!(
+            refused_why(&gave)
+                == Some(super::Refusal::Fork {
+                    head: Opt::Some { value: digest(11) }
+                })
+        );
+        assert!(
+            seen.head() == Opt::Some { value: digest(11) },
+            "a refusal moves no head"
+        );
+        let next = funded(digest(11), create_of("5", "0.40"));
+        let (seen, gave) = applied(seen, instructed(5, 120, 13, &next));
+        assert!(matches!(judged(&gave), Judged::Admitted));
+        assert!(seen.head() == Opt::Some { value: digest(13) });
+    }
+
+    /// The word's bound: every open act's reserve on the tape, with the act's own worst debit, is at
+    /// most the $50 the word's acts may lose. After $4.00 reserved, a buy of 120 at $0.40 ($48.00)
+    /// is over by $2.00, and a buy of 115 ($46.00) is within it to the cent.
+    #[test]
+    fn the_word_s_bound_holds_every_open_reserve_and_the_act_s_own() {
+        let seen = under_the_word(1_000);
+        let first = funded(digest(50), create_of("10", "0.40"));
+        let (seen, _) = applied(seen, instructed(3, 100, 11, &first));
+        let over = funded(digest(11), create_of("120", "0.40"));
+        let (seen, gave) = applied(seen, instructed(4, 110, 12, &over));
+        assert!(refused_why(&gave) == Some(super::Refusal::OverBound { by: Q::from_u64(2) }));
+        let within = funded(digest(11), create_of("115", "0.40"));
+        let (_, gave) = applied(seen, instructed(5, 120, 13, &within));
+        assert!(
+            matches!(judged(&gave), Judged::Admitted),
+            "$4.00 and $46.00 is the $50"
+        );
+    }
+
+    /// Funding: the account's attested buying power covers every open reserve on it and the act's
+    /// own. At a $10 balance, after $4.00 reserved, a buy of 20 at $0.40 ($8.00) is short by $2.00;
+    /// and a later attestation under the balance's key supersedes the one before it, so at $12 the
+    /// same buy is funded.
+    #[test]
+    fn an_act_its_account_cannot_fund_beside_every_reserve_is_short() {
+        let seen = under_the_word(10);
+        let first = funded(digest(50), create_of("10", "0.40"));
+        let (seen, _) = applied(seen, instructed(3, 100, 11, &first));
+        let short = funded(digest(11), create_of("20", "0.40"));
+        let (seen, gave) = applied(seen, instructed(4, 110, 12, &short));
+        assert!(refused_why(&gave) == Some(super::Refusal::Short { by: Q::from_u64(2) }));
+        let seen = keeping(seen, balance(Q::from_u64(12)));
+        let (_, gave) = applied(seen, instructed(5, 120, 13, &short));
+        assert!(
+            matches!(judged(&gave), Judged::Admitted),
+            "the later attestation, $12, is the balance"
+        );
+    }
+
+    /// What the funding law reads and the view does not show refuses the act, with what it lacks:
+    /// a run that states no word, a balance no keeper attests, a quantity that is no whole number of
+    /// least fills; and an act that outlives its sending under the law of information is unlawful.
+    #[test]
+    fn what_the_funding_law_lacks_refuses_the_act() {
+        use super::{Lacks, Refusal};
+        let holding = Custody::Holding {
+            holding: the_holding(),
+        };
+        let seen = after(a_funding_desk(), custody(0, 10, first_boot(), holding));
+        let seen = keeping(seen, balance(Q::from_u64(100)));
+        let first = Instruction {
+            follows: Opt::None,
+            ..funded(digest(50), create_of("10", "0.40"))
+        };
+        let (_, gave) = applied(seen, instructed(1, 100, 11, &first));
+        assert!(refused_why(&gave) == Some(Refusal::Unshown { lacks: Lacks::Word }));
+        let (_, gave) = applied(
+            word_stated(),
+            instructed(3, 100, 11, &funded(digest(50), create_of("10", "0.40"))),
+        );
+        assert!(refused_why(&gave) == Some(Refusal::Unshown { lacks: Lacks::Base }));
+        let (_, gave) = applied(
+            under_the_word(100),
+            instructed(3, 100, 11, &funded(digest(50), create_of("10.005", "0.40"))),
+        );
+        assert!(
+            refused_why(&gave)
+                == Some(Refusal::Unshown {
+                    lacks: Lacks::Debit
+                })
+        );
+        let informing = Instruction {
+            claim: Claim::Informs,
+            ..funded(digest(50), create_of("10", "0.40"))
+        };
+        let (seen, gave) = applied(under_the_word(100), instructed(3, 100, 11, &informing));
+        assert!(refused_why(&gave) == Some(Refusal::Unlawful));
+        assert!(
+            seen.head() == Opt::Some { value: digest(50) },
+            "a refusal moves no head"
+        );
+    }
+
+    /// The terms in force for a listing: its own, then those of every agreement they name, then of
+    /// every agreement those name, to the end of what is named, each agreement once; and a term two
+    /// agreements state differently is in force only by a precedence the terms state. A market
+    /// names its event, the event its series, and the series a rulebook, four agreements deep. The
+    /// series states a fee formula and a multiplier, and one event states its own formula, as
+    /// Kalshi's event does where it overrides its series' fee for its markets, which Kalshi states
+    /// takes precedence. So under that precedence a market of the overriding event is charged by the
+    /// event's formula and the series' multiplier, a market of an event that says nothing of its fee
+    /// by the series' formula, and the rulebook's term reaches both. Without it, no source says
+    /// which formula the overriding event's market is charged by, and none is in force for it.
+    #[test]
+    fn a_listing_s_terms_are_every_agreement_s_it_is_under_by_stated_precedence() {
+        use crate::name::Quantity;
+        use crate::schema::{Param, ParamValue};
+        use crate::terms::PrecedenceWritten;
+        let term = |code: &str| Quantity::of(Scoped::of(b"term", code.as_bytes()));
+        let agreement = |registry: &str, code: &str| {
+            Agreement::of(Scoped::of(registry.as_bytes(), code.as_bytes()))
+        };
+        let fee_type = |code: &str| ParamValue::Quantity {
+            quantity: Quantity::of(Scoped::of(b"kalshi fee type", code.as_bytes())),
+        };
+        let param = |code: &str, value: ParamValue| Param {
+            quantity: term(code),
+            value,
+        };
+        let terms_of = |listing: &Agreement, params: Vec<Param>| Occurrence {
+            key: filed("terms", "of the listing"),
+            written: Entry::Venue {
+                listing: listing.clone(),
+                entry: VenueEntry::ListingTerms {
+                    params,
+                    legs: Opt::None,
+                    trading_state: Opt::None,
+                },
+            },
+        };
+        let rulebook = agreement("kalshi rulebook", "v1.32");
+        let series = agreement("kalshi series", "KXS");
+        let overriding = agreement("kalshi event", "KXS-A");
+        let plain = agreement("kalshi event", "KXS-B");
+        let market = agreement("kalshi market", "KXS-A-1");
+        let other = agreement("kalshi market", "KXS-B-1");
+        let one = || ParamValue::Scalar {
+            value: Q::from_u64(1),
+        };
+        let under = |of: &Agreement| ParamValue::Agreement {
+            agreement: of.clone(),
+        };
+        let seen = a_funding_desk();
+        let seen = keeping(
+            seen,
+            terms_of(&rulebook, vec![param("review", fee_type("by market"))]),
+        );
+        let seen = keeping(
+            seen,
+            terms_of(
+                &series,
+                vec![
+                    param("rulebook", under(&rulebook)),
+                    param("fee formula", fee_type("quadratic")),
+                    param("fee multiplier", one()),
+                ],
+            ),
+        );
+        let seen = keeping(
+            seen,
+            terms_of(
+                &overriding,
+                vec![
+                    param("series", under(&series)),
+                    param("fee formula", fee_type("quadratic_with_maker_fees")),
+                ],
+            ),
+        );
+        let seen = keeping(
+            seen,
+            terms_of(&plain, vec![param("series", under(&series))]),
+        );
+        let seen = keeping(
+            seen,
+            terms_of(&market, vec![param("event", under(&overriding))]),
+        );
+        let seen = keeping(seen, terms_of(&other, vec![param("event", under(&plain))]));
+        let precedence = PrecedenceWritten {
+            term: code("term", "fee formula"),
+            over: held("kalshi event"),
+            under: held("kalshi series"),
+            passages: vec![passage()],
+        };
+        let with_precedence = funded_terms()
+            .with_precedences(vec![precedence])
+            .expect("the terms are a set");
+        let without = funded_terms();
+        // The one value in force under a name: none where the name is said twice or not at all.
+        let in_force = |stated: &Terms, listing: &Agreement, code: &str| -> Option<ParamValue> {
+            let found: Vec<Param> = super::listing_params(&seen.kept, stated, listing)
+                .into_iter()
+                .filter(|found| found.quantity == term(code))
+                .collect();
+            match found.as_slice() {
+                [one] => Some(one.value.clone()),
+                _ => None,
+            }
+        };
+        assert!(
+            in_force(&with_precedence, &market, "fee formula")
+                == Some(fee_type("quadratic_with_maker_fees")),
+            "the event's formula stands over its series' by the precedence stated"
+        );
+        assert!(
+            in_force(&with_precedence, &market, "fee multiplier") == Some(one()),
+            "the series' multiplier, which the event leaves unsaid"
+        );
+        assert!(
+            in_force(&with_precedence, &other, "fee formula") == Some(fee_type("quadratic")),
+            "an event that says nothing of its fee leaves its series'"
+        );
+        assert!(
+            in_force(&with_precedence, &market, "review") == Some(fee_type("by market")),
+            "a term four agreements deep is in force"
+        );
+        assert!(
+            in_force(&without, &market, "fee formula").is_none(),
+            "without a precedence no source says which formula stands"
+        );
+        assert!(
+            in_force(&without, &other, "fee formula") == Some(fee_type("quadratic")),
+            "a term only one agreement states needs no precedence"
+        );
+    }
+
+    /// The venue's statement of where the act's order stands, under the desk's name for it: in
+    /// this state, with this quantity filled.
+    fn order_stands(client: &str, state: &str, filled: u64) -> Occurrence {
+        use crate::history::NamedNumber;
+        use crate::name::{Interest, Quantity, State};
+        Occurrence {
+            key: filed(state, client),
+            written: Entry::Venue {
+                listing: Agreement::of(Scoped::of(b"listing", b"KXT")),
+                entry: VenueEntry::InterestState {
+                    interest: Interest::of(Scoped::of(b"order", client.as_bytes())),
+                    protocol: Protocol::of(Scoped::of(b"protocol", b"a venue order")),
+                    state: State::of(Scoped::of(b"a venue order", state.as_bytes())),
+                    account: Opt::None,
+                    fields: vec![NamedNumber {
+                        quantity: Quantity::of(Scoped::of(b"quantity", b"filled")),
+                        value: Q::from_u64(filled),
+                    }],
+                },
+            },
+        }
+    }
+
+    /// A view under the word with the account attested at `base` and a buy of 10 at $0.40 admitted,
+    /// $4.00 reserved, its order named "10@0.40"; then each entry kept, at its record.
+    fn after_a_buy(base: u64, then: Vec<(Occurrence, u64)>) -> View {
+        let first = funded(digest(50), create_of("10", "0.40"));
+        let (mut seen, gave) = applied(under_the_word(base), instructed(3, 100, 11, &first));
+        assert!(matches!(judged(&gave), Judged::Admitted));
+        for (entry, record) in then {
+            seen = keeping_at(seen, entry, record);
+        }
+        seen
+    }
+
+    /// How the next act, a buy of `count` at $0.40 following the first, is judged.
+    fn next_buy(seen: View, count: &str) -> Gave {
+        let (_, gave) = applied(
+            seen,
+            instructed(4, 110, 12, &funded(digest(11), create_of(count, "0.40"))),
+        );
+        gave
+    }
+
+    /// Reserves release by the venue's own statements of the order. A buy of 10 at $0.40 holds
+    /// $4.00 against the account and against the word's $50. Once the venue states the order in a
+    /// state its protocol makes terminal, with 3 filled, it holds what 3 can take, $1.20, against
+    /// both; once the keeper attests the account at a later record than that statement, nothing
+    /// against the account, the fills in the balance, and still $1.20 against the word until its
+    /// position is settled. The controls: a state that is not terminal releases nothing; and an
+    /// attestation at an earlier record than the statement leaves the $1.20 held against the
+    /// account.
+    #[test]
+    fn a_reserve_follows_the_venue_s_statements_of_its_order() {
+        use super::Refusal;
+        let short = |by: Q| Some(Refusal::Short { by });
+        let over = |by: Q| Some(Refusal::OverBound { by });
+        let tenths = |n: u64| {
+            Q::from_u64(n).over(
+                crate::num::Sign::Pos,
+                &PosQ::whole(PosMag::from_u64(10).expect("ten")),
+            )
+        };
+
+        // At a $5 balance, $4.00 held and a buy of 8 ($3.20) is short by $2.20.
+        let held = after_a_buy(5, Vec::new());
+        assert!(refused_why(&next_buy(held, "8")) == short(tenths(22)));
+        // Still resting: nothing is released.
+        let resting = after_a_buy(5, vec![(order_stands("10@0.40", "resting", 3), 10)]);
+        assert!(
+            refused_why(&next_buy(resting, "8")) == short(tenths(22)),
+            "a state that is not terminal releases nothing"
+        );
+        // Canceled with 3 filled: $1.20 held, and $1.20 and $3.20 fit in $5.
+        let ended = after_a_buy(5, vec![(order_stands("10@0.40", "canceled", 3), 10)]);
+        assert!(
+            matches!(judged(&next_buy(ended, "8")), Judged::Admitted),
+            "the unfilled 7 are released"
+        );
+
+        // The keeper attests $3.80 after the statement, the 3 fills paid: they are in it, and $3.20
+        // fits.
+        let covered = after_a_buy(
+            5,
+            vec![
+                (order_stands("10@0.40", "canceled", 3), 10),
+                (balance(tenths(38)), 20),
+            ],
+        );
+        assert!(
+            matches!(judged(&next_buy(covered, "8")), Judged::Admitted),
+            "a later attestation holds the fills, so nothing more is held against the account"
+        );
+        // Attested $3.80 at an earlier record: $1.20 and $3.20 against $3.80 is short by $0.60.
+        let earlier = after_a_buy(
+            5,
+            vec![
+                (balance(tenths(38)), 10),
+                (order_stands("10@0.40", "canceled", 3), 20),
+            ],
+        );
+        assert!(
+            refused_why(&next_buy(earlier, "8")) == short(tenths(6)),
+            "an attestation from before the statement does not hold the fills"
+        );
+
+        // Against the word: $4.00 held, so a buy of 121 ($48.40) is over by $2.40.
+        let bound = after_a_buy(1_000, Vec::new());
+        assert!(refused_why(&next_buy(bound, "121")) == over(tenths(24)));
+        // Ended with 3 filled and the account attested after: $1.20 still held against the
+        // word, so 121 fits and 123 ($49.20) is over by $0.40.
+        let settled_not = || {
+            after_a_buy(
+                1_000,
+                vec![
+                    (order_stands("10@0.40", "canceled", 3), 10),
+                    (balance(Q::from_u64(999)), 20),
+                ],
+            )
+        };
+        assert!(matches!(
+            judged(&next_buy(settled_not(), "121")),
+            Judged::Admitted
+        ));
+        assert!(
+            refused_why(&next_buy(settled_not(), "123")) == over(tenths(4)),
+            "a filled order's worst case stays against the word until its position settles"
+        );
     }
 }

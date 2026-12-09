@@ -17,7 +17,7 @@ use codec::rows_description::{Asked, LoadedCatalog};
 use exact::cumulative::{cumulative, Cumulative};
 use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading, Stamp, Writer};
 use exact::history::{DeskEntry, KeeperEntry, Side, VenueEntry, Written};
-use exact::name::{Asset, Protocol, Role};
+use exact::name::{Agreement, Asset, Protocol, Role};
 use exact::num::{Int, Mag, Part, PosMag, PosQ, Sign, Q};
 use exact::opt::Opt;
 use exact::schema::{Param, ParamValue, PostingTarget};
@@ -904,8 +904,13 @@ fn under(value: Option<&ParamValue>, code: &str) -> bool {
 /// collateral returned MECNET, under its series; KXELONMARS-99 neither. A real KXBTC15M market,
 /// read nested in the captured NATO event (two captures put together), states the event it names
 /// itself, not the one it is nested in, its type, strike, notional value, times and settlement
-/// terms, and nothing its object leaves out (no cap strike, no settlement floor). The control
-/// drops the event's "mutually exclusive" term from its output, and the term is no longer said.
+/// terms, and nothing its object leaves out (no cap strike, no settlement floor). An event that
+/// overrides its series' fee states the override under the names its series states its own fee
+/// by, since Kalshi's override "takes precedence over the series-level fee for this event's
+/// markets": with the precedence the terms state, the event's term stands wherever a market's
+/// terms are gathered. The controls drop the event's "mutually exclusive" term from its output, and
+/// the term is no longer said; and name the override apart from the series' fee, and the
+/// event's terms no longer state a fee formula.
 #[test]
 fn kalshi_s_events_state_their_terms_and_their_markets_terms() {
     let catalog = full_catalog();
@@ -986,6 +991,35 @@ fn kalshi_s_events_state_their_terms_and_their_markets_terms() {
         "kalshi collateral return",
         ""
     ));
+
+    let mut overridden = events["payload"].clone();
+    let nato = overridden["events"][1].clone();
+    overridden["events"] = serde_json::json!([nato]);
+    overridden["events"][0]["fee_type_override"] = serde_json::json!("quadratic_with_maker_fees");
+    overridden["events"][0]["fee_multiplier_override"] = serde_json::json!(0.5);
+    let stated = stated_of(&overridden, "/trade-api/v2/events?limit=1&status=open");
+    assert_eq!(stated.len(), 1, "the event's terms, once");
+    let (_, _, params) = &stated[0];
+    assert!(
+        names(
+            term(params, "fee formula"),
+            "kalshi fee type",
+            "quadratic_with_maker_fees"
+        ),
+        "the event's fee formula, under the name its series states its own by"
+    );
+    assert!(
+        term(params, "fee multiplier")
+            == Some(&ParamValue::Scalar {
+                value: q(Sign::Pos, 1, 2)
+            }),
+        "the event's fee multiplier, under the name its series states its own by"
+    );
+    assert_eq!(
+        params.len(),
+        5,
+        "the override is said with the event's terms"
+    );
 
     let market = fixture("rest_market_binary_strike.json")["payload"]["markets"][0].clone();
     let mut nested = events["payload"].clone();
@@ -2032,6 +2066,115 @@ fn the_desk_s_order_goes_by_its_own_name_and_by_kalshi_s() {
     assert!(every.values().all(|desk_s| !desk_s.is_empty()));
     let executed = named_by(&["kalshi/portfolio_orders_executed_p1.json"]);
     assert_eq!(reached(&executed), 196);
+}
+
+/// A Kalshi create draws on the account whose balance Kalshi attests: the create names the
+/// subaccount it trades under by number, and the balance reply names it by the subaccount its
+/// request asked or, asking none, by the default its breakdown proves; under one credential both
+/// are one account, so admission finds the balance an act's debit is funded from. The control
+/// sends the create under another subaccount, which is another account.
+#[test]
+fn a_kalshi_create_draws_on_the_account_its_balance_is_attested_for() {
+    let catalog = full_catalog();
+    let signed = || Opt::Some {
+        value: Text::from_bytes(KALSHI_KEY.as_bytes()),
+    };
+    let mut attested: Vec<Agreement> = Vec::new();
+    for captured in &kalshi_capture() {
+        if captured.channel != "external-api.kalshi.com/trade-api/v2/portfolio/balance" {
+            continue;
+        }
+        let body = body_of(&catalog, "kalshi", &captured.channel, &captured.bytes);
+        let node = exchange(&captured.target, &[], body);
+        let got = received(&catalog, "kalshi", &captured.channel, node, signed());
+        let Establishes::What { assertions } = got else {
+            panic!("{}: {}", captured.file, said(&got));
+        };
+        for assertion in &assertions {
+            if let Written::Keeper {
+                account,
+                entry: KeeperEntry::Attestation { .. },
+            } = &assertion.occurrence().written
+            {
+                attested.push(account.clone());
+            }
+        }
+    }
+    assert!(!attested.is_empty(), "the captures attest a balance");
+
+    let channel = "external-api.kalshi.com/trade-api/v2/portfolio/events/orders";
+    let Some(meta) = catalog.sent_channel("kalshi", channel) else {
+        panic!("the catalog describes nothing the desk sends on kalshi | {channel}");
+    };
+    let grammar = meta.grammar.clone();
+    let descriptions = catalog.descriptions();
+    let account_of = |subaccount: u64| -> Agreement {
+        let body = serde_json::json!({
+            "ticker": "KXBTC15M-26DEC090315-15",
+            "client_order_id": "5f0c8a7e2b1d4c6f9a3e0b7d1c2f4a6e8b0d2c4f6a8e0b2d4c6f8a0e2b4d6c8f",
+            "side": "bid",
+            "count": "3.00",
+            "price": "0.4100",
+            "time_in_force": "immediate_or_cancel",
+            "self_trade_prevention_type": "taker_at_cross",
+            "post_only": false,
+            "cancel_order_on_pause": false,
+            "reduce_only": false,
+            "subaccount": subaccount
+        });
+        let bytes = serde_json::to_vec(&body).expect("a body");
+        let node = match codec::project_grammar_node(&grammar, &bytes) {
+            Ok(node) => node,
+            Err(err) => panic!("not of the grammar {grammar}: {err}"),
+        };
+        let mut request = codec::tree::http_request_node(
+            45,
+            "POST",
+            "/trade-api/v2/portfolio/events/orders",
+            Some(node),
+        )
+        .expect("a request");
+        if let Node::Object { members } = &mut request {
+            members.retain(|member| !member.key.is(b"record"));
+        }
+        let asked = exact::evidence::asks(
+            descriptions,
+            &Flow::Sent {
+                origin: Text::from_bytes(b"kalshi"),
+                channel: Text::from_bytes(channel.as_bytes()),
+            },
+            &signed(),
+            &request,
+        );
+        let Some(DeskEntry::Requested {
+            account: Opt::Some { value },
+            ..
+        }) = asked
+        else {
+            panic!("a create the desk sends asks under an account");
+        };
+        value
+    };
+    let shown = |account: &Agreement| {
+        format!(
+            "{}: {}",
+            String::from_utf8_lossy(account.id().registry()),
+            String::from_utf8_lossy(account.id().code())
+        )
+    };
+    let trades_under = account_of(0);
+    for account in &attested {
+        assert!(
+            *account == trades_under,
+            "the create trades under {} and the balance is attested for {}",
+            shown(&trades_under),
+            shown(account)
+        );
+    }
+    assert!(
+        attested.iter().all(|account| *account != account_of(1)),
+        "another subaccount is another account"
+    );
 }
 
 /// Every reply of Kalshi's own record of the account in the two captures of 5 December 2026:
@@ -3153,7 +3296,7 @@ fn kalshi_s_fills_are_charged_by_their_series_fee_through_the_order_s_fold() {
         fills_reproduced(terms, &protocol, &orders, &series, &direct),
         208
     );
-    let least = match terms.least_fill(&protocol) {
+    let least = match terms.least_fill(&protocol, &[]) {
         Opt::Some { value } => value,
         Opt::None => panic!("the order terms state the least fill"),
     };

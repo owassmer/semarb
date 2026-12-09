@@ -139,7 +139,7 @@ use crate::evidence::BootClock;
 use crate::history::DeskEntry;
 use crate::instant::UtcInstant;
 use crate::name::Scoped;
-use crate::num::{Cmp, DivRem, Mag, PosMag, PosQ};
+use crate::num::{Cmp, DivRem, Mag, PosMag, PosQ, Q};
 use crate::opt::Opt;
 use crate::schema::Digest;
 use crate::terms::{StepEffect, Terms};
@@ -346,15 +346,17 @@ pub enum Came {
 
 /// An act as the desk's log keeps it: what it is; what it asks of its origin, as the fold read it
 /// from the frame through its row at the instruction's record, once, where the row reads anything
-/// of it; its deadline; where it stands; whether its effect outlives its sending; what its tie
-/// bound it to, where a tie reached it; how its write went, where its right was used by a write;
-/// and what came back to that write.
+/// of it; its deadline; where it stands; whether its effect outlives its sending; what its
+/// admission reserved, the most it can take from its pool however it fills, where the funding law
+/// admitted it; what its tie bound it to, where a tie reached it; how its write went, where its
+/// right was used by a write; and what came back to that write.
 pub struct Instructed {
     act: Intent,
     asks: Opt<DeskEntry>,
     deadline: Deadline,
     standing: Standing,
     lasting: bool,
+    reserve: Opt<Q>,
     tied: Opt<TiedBy>,
     wrote: Opt<Wrote>,
     answer: Came,
@@ -367,6 +369,7 @@ impl Instructed {
         deadline: Deadline,
         standing: Standing,
         lasting: bool,
+        reserve: Opt<Q>,
     ) -> Instructed {
         Instructed {
             act,
@@ -374,6 +377,7 @@ impl Instructed {
             deadline,
             standing,
             lasting,
+            reserve,
             tied: Opt::None,
             wrote: Opt::None,
             answer: Came::Awaited,
@@ -415,6 +419,13 @@ impl Instructed {
         self.lasting
     }
 
+    /// What its admission reserved: the most it can take from its pool however it fills, which
+    /// counts against its pool's buying power and the word's bound while it is open. Not said where
+    /// it was not admitted under the funding law.
+    pub fn reserve(&self) -> &Opt<Q> {
+        &self.reserve
+    }
+
     /// The run that tied it and the key it goes under, where a tie reached it.
     pub fn tied(&self) -> &Opt<TiedBy> {
         &self.tied
@@ -428,6 +439,7 @@ impl Instructed {
             deadline,
             standing: _,
             lasting,
+            reserve,
             tied,
             wrote,
             answer,
@@ -438,6 +450,7 @@ impl Instructed {
             deadline,
             standing,
             lasting,
+            reserve,
             tied,
             wrote,
             answer,
@@ -452,6 +465,7 @@ impl Instructed {
             deadline,
             standing: _,
             lasting,
+            reserve,
             tied: _,
             wrote,
             answer,
@@ -462,6 +476,7 @@ impl Instructed {
             deadline,
             standing,
             lasting,
+            reserve,
             tied: Opt::Some { value: tied },
             wrote,
             answer,
@@ -476,6 +491,7 @@ impl Instructed {
             deadline,
             standing: _,
             lasting,
+            reserve,
             tied,
             wrote: _,
             answer,
@@ -486,6 +502,7 @@ impl Instructed {
             deadline,
             standing,
             lasting,
+            reserve,
             tied,
             wrote: Opt::Some { value: wrote },
             answer,
@@ -500,6 +517,7 @@ impl Instructed {
             deadline,
             standing,
             lasting,
+            reserve,
             tied,
             wrote,
             answer: _,
@@ -510,6 +528,7 @@ impl Instructed {
             deadline,
             standing,
             lasting,
+            reserve,
             tied,
             wrote,
             answer,
@@ -1562,9 +1581,10 @@ mod tests {
     use crate::schema::{ByteSpan, Digest, Param, ParamValue};
     use crate::terms::{
         first_balance_precision_fault, first_draw_fault, first_fault, first_fold_fault,
-        first_least_fill_fault, in_force, BalancePrecisionWritten, DrawWritten, Fault,
-        FillPayWritten, FoldWritten, LeastFillWritten, PayWritten, ProtocolWritten, Rule,
-        ScheduleWritten, StateWritten, StepEffect, StepWritten, TermIs, Terms,
+        first_least_fill_fault, first_precedence_fault, in_force, BalancePrecisionWritten,
+        DrawWritten, Fault, FillPayWritten, FoldWritten, LeastFill, LeastFillWritten, PayWritten,
+        PrecedenceWritten, ProtocolWritten, Rule, ScheduleWritten, StateWritten, StepEffect,
+        StepWritten, TermIs, Terms,
     };
     use crate::text::Text;
     use crate::tree::{Member, Node};
@@ -1766,6 +1786,7 @@ mod tests {
             side,
             opens,
             asset: code("iso4217", "USD"),
+            projection: code("quantity", "balance"),
             amount,
             passages: vec![passage()],
         }
@@ -2376,7 +2397,9 @@ mod tests {
     fn least_fill() -> LeastFillWritten {
         LeastFillWritten {
             protocol: code("protocol", "a venue order"),
-            quantum: hundredth(),
+            least: LeastFill::Quantum {
+                quantum: hundredth(),
+            },
             passages: vec![passage()],
         }
     }
@@ -2388,6 +2411,109 @@ mod tests {
             quantum: ten_thousandth(),
             passages: vec![passage()],
         }
+    }
+
+    /// A protocol may state its least fill as each listing's own term, as Polymarket US states
+    /// each market's step: the quantum is then the positive number the listing's terms state under
+    /// that term, said once. A listing that does not state it, states it twice, or states a number
+    /// that is not positive shows none.
+    #[test]
+    fn a_protocol_s_least_fill_may_be_each_listing_s_own() {
+        let order = Protocol::of(Scoped::of(b"protocol", b"a venue order"));
+        let mut per_listing = least_fill();
+        per_listing.least = LeastFill::ListingTerm {
+            term: code("term", "least fill"),
+        };
+        let terms = in_force(protocols(), Vec::new(), Vec::new(), Vec::new())
+            .and_then(|terms| terms.with_least_fills(vec![per_listing]))
+            .expect("the terms are a set");
+        let step = |value: Q| Param {
+            quantity: Quantity::of(Scoped::of(b"term", b"least fill")),
+            value: ParamValue::Scalar { value },
+        };
+        let a_hundredth = hundredth().to_q();
+        assert!(
+            terms.least_fill(&order, &[step(a_hundredth.clone())])
+                == Opt::Some { value: hundredth() }
+        );
+        assert!(
+            terms.least_fill(&order, &[]) == Opt::None,
+            "a listing that states no step"
+        );
+        assert!(
+            terms.least_fill(&order, &[step(a_hundredth), step(Q::one())]) == Opt::None,
+            "a step said twice"
+        );
+        assert!(
+            terms.least_fill(&order, &[step(Q::zero())]) == Opt::None,
+            "a step that is no positive number"
+        );
+    }
+
+    /// Whose statement of a term stands between two agreements a listing is under is the venue's
+    /// to say: the terms read back exactly the precedences stated, by the term and the registries of
+    /// the two agreements, and no other order. Precedences are a set: none puts an agreement over
+    /// its own kind or reverses another of its term, none is said twice, and each is cited.
+    #[test]
+    fn whose_term_stands_is_the_precedence_the_venue_states() {
+        let event_over_series = || PrecedenceWritten {
+            term: code("term", "fee formula"),
+            over: held("kalshi event"),
+            under: held("kalshi series"),
+            passages: vec![passage()],
+        };
+        let terms = in_force(protocols(), Vec::new(), Vec::new(), Vec::new())
+            .and_then(|terms| terms.with_precedences(vec![event_over_series()]))
+            .expect("the terms are a set");
+        let formula = Quantity::of(Scoped::of(b"term", b"fee formula"));
+        let multiplier = Quantity::of(Scoped::of(b"term", b"fee multiplier"));
+        assert!(terms.stands_over(&formula, b"kalshi event", b"kalshi series"));
+        assert!(
+            !terms.stands_over(&formula, b"kalshi series", b"kalshi event"),
+            "not the other way round"
+        );
+        assert!(
+            !terms.stands_over(&multiplier, b"kalshi event", b"kalshi series"),
+            "nor for a term it does not name"
+        );
+
+        let fault = |precedences: Vec<PrecedenceWritten>| first_precedence_fault(&precedences);
+        assert!(fault(vec![event_over_series()]).is_none());
+        let mut reversed = event_over_series();
+        reversed.over = held("kalshi series");
+        reversed.under = held("kalshi event");
+        assert!(
+            fault(vec![event_over_series(), reversed])
+                == Some(Fault::Precedence {
+                    at: 1,
+                    rule: Rule::BothWays
+                })
+        );
+        let mut itself = event_over_series();
+        itself.under = held("kalshi event");
+        assert!(
+            fault(vec![itself])
+                == Some(Fault::Precedence {
+                    at: 0,
+                    rule: Rule::BothWays
+                })
+        );
+        assert!(
+            fault(vec![event_over_series(), event_over_series()])
+                == Some(Fault::Precedence {
+                    at: 1,
+                    rule: Rule::SaidTwice
+                })
+        );
+        let mut uncited = event_over_series();
+        uncited.passages = Vec::new();
+        assert!(
+            fault(vec![uncited])
+                == Some(Fault::Precedence {
+                    at: 0,
+                    rule: Rule::Uncited
+                })
+        );
     }
 
     /// An order protocol states the least quantity its interests fill in and the precision an
@@ -2406,14 +2532,14 @@ mod tests {
             .and_then(|terms| terms.with_least_fills(vec![least_fill()]))
             .and_then(|terms| terms.with_balance_precisions(vec![dollar_precision()]))
             .expect("the terms are a set");
-        assert!(terms.least_fill(&order) == Opt::Some { value: hundredth() });
+        assert!(terms.least_fill(&order, &[]) == Opt::Some { value: hundredth() });
         assert!(
             terms.balance_precision(&order, &usd)
                 == Opt::Some {
                     value: ten_thousandth()
                 }
         );
-        assert!(terms.least_fill(&transfers) == Opt::None);
+        assert!(terms.least_fill(&transfers, &[]) == Opt::None);
         assert!(terms.balance_precision(&order, &eur) == Opt::None);
         assert!(terms.balance_precision(&transfers, &usd) == Opt::None);
 

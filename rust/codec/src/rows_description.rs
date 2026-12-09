@@ -40,9 +40,9 @@ use exact::num::{Mag, PosMag, PosQ, Q};
 use exact::opt::Opt;
 use exact::schema::{ByteSpan, Digest};
 use exact::terms::{
-    BalancePrecisionWritten, DrawWritten, Fault, FillPayWritten, FoldWritten, LeastFillWritten,
-    PayWritten, ProtocolWritten, Rule, ScheduleWritten, StateWritten, StepEffect, StepWritten,
-    TermIs, Terms,
+    BalancePrecisionWritten, DrawWritten, Fault, FillPayWritten, FoldWritten, LeastFill,
+    LeastFillWritten, OrderWritten, PayWritten, PrecedenceWritten, ProtocolWritten, Rule,
+    ScheduleWritten, StateWritten, StepEffect, StepWritten, TermIs, Terms,
 };
 use exact::text::Text;
 use exact::tree::{held_under, Held, Member, Node, Segment};
@@ -3781,11 +3781,23 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
             &format!("{path}.balancePrecisions[{i}]"),
         )?);
     }
+    let orders_arr = req_array(m, "orders", path)?;
+    let mut orders = Vec::with_capacity(orders_arr.len());
+    for (i, term) in orders_arr.iter().enumerate() {
+        orders.push(parse_order(term, &format!("{path}.orders[{i}]"))?);
+    }
+    let precedences_arr = req_array(m, "precedences", path)?;
+    let mut precedences = Vec::with_capacity(precedences_arr.len());
+    for (i, term) in precedences_arr.iter().enumerate() {
+        precedences.push(parse_precedence(term, &format!("{path}.precedences[{i}]"))?);
+    }
     let fault = exact::terms::first_fault(&protocols, &schedules, &pay, &fill_pay)
         .or_else(|| exact::terms::first_draw_fault(&protocols, &draws))
         .or_else(|| exact::terms::first_fold_fault(&protocols, &folds))
         .or_else(|| exact::terms::first_least_fill_fault(&protocols, &least_fills))
-        .or_else(|| exact::terms::first_balance_precision_fault(&protocols, &balance_precisions));
+        .or_else(|| exact::terms::first_balance_precision_fault(&protocols, &balance_precisions))
+        .or_else(|| exact::terms::first_order_fault(&protocols, &orders))
+        .or_else(|| exact::terms::first_precedence_fault(&precedences));
     if let Some(fault) = fault {
         let written = TermsWritten {
             protocols: &protocols,
@@ -3796,6 +3808,8 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
             folds: &folds,
             least_fills: &least_fills,
             balance_precisions: &balance_precisions,
+            orders: &orders,
+            precedences: &precedences,
         };
         return Err(terms_fault(path, fault, &written));
     }
@@ -3804,6 +3818,8 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
         .and_then(|terms| terms.with_folds(folds))
         .and_then(|terms| terms.with_least_fills(least_fills))
         .and_then(|terms| terms.with_balance_precisions(balance_precisions))
+        .and_then(|terms| terms.with_orders(orders))
+        .and_then(|terms| terms.with_precedences(precedences))
         .ok_or_else(|| {
             DescriptionError::new(
                 path,
@@ -3812,16 +3828,53 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
         })
 }
 
-/// The least quantity an interest of a protocol fills in: the protocol, the quantum, a positive
-/// rational every fill of its interests is a whole number of, and the passages that state it.
+/// The least quantity an interest of a protocol fills in: the protocol; what every fill of its
+/// interests is a whole number of, `{"kind": "quantum", "quantum"}` (a positive rational on every
+/// listing) or `{"kind": "listingTerm", "term"}` (the positive number each listing's terms state
+/// under that term); and the passages that state it.
 fn parse_least_fill(node: &Node, path: &str) -> Result<LeastFillWritten, DescriptionError> {
     let m = expect_object(node, path)?;
+    let least_path = format!("{path}.least");
+    let least_m = expect_object(req_member(m, "least", path)?, &least_path)?;
+    let least = match req_str(least_m, "kind", &least_path)? {
+        "quantum" => LeastFill::Quantum {
+            quantum: parse_pos_q(
+                req_member(least_m, "quantum", &least_path)?,
+                &format!("{least_path}.quantum"),
+            )?,
+        },
+        "listingTerm" => LeastFill::ListingTerm {
+            term: parse_code(
+                req_member(least_m, "term", &least_path)?,
+                &format!("{least_path}.term"),
+            )?,
+        },
+        other => {
+            return Err(DescriptionError::new(
+                format!("{least_path}.kind"),
+                format!("a least fill is a quantum or a listing's term, not {other:?}"),
+            ));
+        }
+    };
     Ok(LeastFillWritten {
         protocol: parse_code(
             req_member(m, "protocol", path)?,
             &format!("{path}.protocol"),
         )?,
-        quantum: parse_pos_q(req_member(m, "quantum", path)?, &format!("{path}.quantum"))?,
+        least,
+        passages: parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?,
+    })
+}
+
+/// Whose statement of a term stands between two agreements a listing is under: the term, the
+/// registry of the agreements whose statement stands (`over`) and of those whose statement yields
+/// (`under`), and the passages that state it.
+fn parse_precedence(node: &Node, path: &str) -> Result<PrecedenceWritten, DescriptionError> {
+    let m = expect_object(node, path)?;
+    Ok(PrecedenceWritten {
+        term: parse_code(req_member(m, "term", path)?, &format!("{path}.term"))?,
+        over: Text::from_bytes(req_str(m, "over", path)?.as_bytes()),
+        under: Text::from_bytes(req_str(m, "under", path)?.as_bytes()),
         passages: parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?,
     })
 }
@@ -3842,6 +3895,32 @@ fn parse_balance_precision(
         asset: parse_code(req_member(m, "asset", path)?, &format!("{path}.asset"))?,
         quantum: parse_pos_q(req_member(m, "quantum", path)?, &format!("{path}.quantum"))?,
         passages: parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?,
+    })
+}
+
+/// An order a step opens: its protocol and step, the step's named numbers that are the order's
+/// quantity and its limit price, and the passages that state it.
+fn parse_order(node: &Node, path: &str) -> Result<OrderWritten, DescriptionError> {
+    let m = expect_object(node, path)?;
+    let protocol = parse_code(
+        req_member(m, "protocol", path)?,
+        &format!("{path}.protocol"),
+    )?;
+    let step = parse_code(req_member(m, "step", path)?, &format!("{path}.step"))?;
+    let quantity = parse_code(
+        req_member(m, "quantity", path)?,
+        &format!("{path}.quantity"),
+    )?;
+    let limit = parse_code(req_member(m, "limit", path)?, &format!("{path}.limit"))?;
+    let filled = parse_code(req_member(m, "filled", path)?, &format!("{path}.filled"))?;
+    let passages = parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?;
+    Ok(OrderWritten {
+        protocol,
+        step,
+        quantity,
+        limit,
+        filled,
+        passages,
     })
 }
 
@@ -3897,11 +3976,14 @@ struct TermsWritten<'a> {
     folds: &'a [FoldWritten],
     least_fills: &'a [LeastFillWritten],
     balance_precisions: &'a [BalancePrecisionWritten],
+    orders: &'a [OrderWritten],
+    precedences: &'a [PrecedenceWritten],
 }
 
 /// What a fill draws on buying power: the protocol of its order, the side of its listing's book,
-/// whether it opens a position or closes one, the asset of the pool's buying power, and the draw,
-/// an expression over the fill's quantity (input 0) and price (input 1).
+/// whether it opens a position or closes one, the asset of the pool's buying power, the projection
+/// of the keeper's attestation that states it, and the draw, an expression over the fill's quantity
+/// (input 0) and price (input 1).
 fn parse_draw(node: &Node, path: &str) -> Result<DrawWritten, DescriptionError> {
     let m = expect_object(node, path)?;
     let protocol = parse_code(
@@ -3920,6 +4002,10 @@ fn parse_draw(node: &Node, path: &str) -> Result<DrawWritten, DescriptionError> 
     };
     let opens = req_bool(m, "opens", path)?;
     let asset = parse_code(req_member(m, "asset", path)?, &format!("{path}.asset"))?;
+    let projection = parse_code(
+        req_member(m, "projection", path)?,
+        &format!("{path}.projection"),
+    )?;
     let amount = parse_scalar_expr(
         req_member(m, "amount", path)?,
         &mut |at_m: &[Member], at: &str| req_usize(at_m, "input", at),
@@ -3931,6 +4017,7 @@ fn parse_draw(node: &Node, path: &str) -> Result<DrawWritten, DescriptionError> 
         side,
         opens,
         asset,
+        projection,
         amount,
         passages,
     })
@@ -3948,6 +4035,8 @@ fn terms_fault(path: &str, fault: Fault, written: &TermsWritten) -> DescriptionE
         folds,
         least_fills,
         balance_precisions,
+        orders,
+        precedences,
     } = written;
     let named = |code: &Code| String::from_utf8_lossy(code.code.bytes()).into_owned();
     let (at, term, rule) = match fault {
@@ -4043,6 +4132,25 @@ fn terms_fault(path: &str, fault: Fault, written: &TermsWritten) -> DescriptionE
             ),
             rule,
         ),
+        Fault::Order { at, rule } => (
+            format!("{path}.orders[{at}]"),
+            format!(
+                "order opened by step `{}` of protocol `{}`",
+                named(&orders[at].step),
+                named(&orders[at].protocol)
+            ),
+            rule,
+        ),
+        Fault::Precedence { at, rule } => (
+            format!("{path}.precedences[{at}]"),
+            format!(
+                "precedence of `{}` over `{}` for term `{}`",
+                String::from_utf8_lossy(precedences[at].over.bytes()),
+                String::from_utf8_lossy(precedences[at].under.bytes()),
+                named(&precedences[at].term)
+            ),
+            rule,
+        ),
     };
     DescriptionError::new(at, format!("{term} {}", breaks(rule)))
 }
@@ -4062,6 +4170,10 @@ fn breaks(rule: Rule) -> &'static str {
         Rule::ReachesNoState => "reaches no state",
         Rule::LeavesATerminalState => "leaves a terminal state",
         Rule::NotOnePerAmount => "has next values that are not one for each amount it carries",
+        Rule::BothWays => {
+            "puts an agreement over its own kind, or over one another precedence of its term puts \
+             over it"
+        }
     }
 }
 
@@ -4262,7 +4374,8 @@ mod tests {
                     "states": [{{"code": "answered", "terminal": true}}],
                     "steps": [{}], "passages": {protocol_passages}}}],
                   "schedules": [], "pay": [], "fillPay": [], "draws": [], "folds": [],
-                  "leastFills": [], "balancePrecisions": []}}"#,
+                  "leastFills": [], "balancePrecisions": [], "orders": [],
+                  "precedences": []}}"#,
                 step(step_passages)
             );
             let node = parse_json_node(written.as_bytes()).expect("the terms are JSON");

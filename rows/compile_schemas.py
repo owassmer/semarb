@@ -71,6 +71,8 @@ ORIGIN_LISTS = (
     "folds",
     "leastFills",
     "balancePrecisions",
+    "orders",
+    "precedences",
 )
 ORIGIN_MAPS = ("asked", "channelServers", "takes")
 SHARED_SECTIONS = ("schemaVersion", "dialects", "queryListsAsked")
@@ -2879,7 +2881,10 @@ def requests_and_terms(
     # that holds margin against a short takes the margin and gives back the proceeds.
     draws: list[dict[str, Any]] = []
     for draw in sources_cfg.get("draws", []):
-        unread = sorted(set(draw) - {"origin", "kind", "side", "opens", "asset", "amount", "why", "by"})
+        unread = sorted(
+            set(draw)
+            - {"origin", "kind", "side", "opens", "asset", "projection", "amount", "why", "by"}
+        )
         if unread:
             raise ValueError(f"a draw on buying power stated with members no reader reads: {unread}")
         name = f"{draw['origin']} {draw['kind']}"
@@ -2897,28 +2902,41 @@ def requests_and_terms(
                 "side": draw["side"],
                 "opens": draw["opens"],
                 "asset": code_of("asset", draw["asset"]),
+                "projection": code_of("quantity", draw["projection"]),
                 "amount": copy.deepcopy(draw["amount"]),
                 "passages": [resolve_citation_spec(manifest, spec) for spec in draw["by"]],
             }
         )
 
-    # The least quantity an order protocol's interests fill in, every fill a whole number of it;
-    # and the precision an account's balance in an asset is held to under the agreement a protocol
-    # is of, the balance a whole number of it after every fill. Each is a positive rational, cited.
+    # The least quantity an order protocol's interests fill in, every fill a whole number of it:
+    # one quantum on every listing (`quantum`, a positive rational), or the quantum each listing's
+    # own terms state under a term (`listingTerm`, the term's code in the registry of terms), as
+    # the protocol states it; and the precision an account's balance in an asset is held to under
+    # the agreement a protocol is of, the balance a whole number of it after every fill, a positive
+    # rational. Each is cited.
     least_fills: list[dict[str, Any]] = []
     for least in sources_cfg.get("leastFills", []):
-        unread = sorted(set(least) - {"origin", "kind", "quantum", "why", "by"})
+        unread = sorted(set(least) - {"origin", "kind", "quantum", "listingTerm", "why", "by"})
         if unread:
             raise ValueError(f"a least fill stated with members no reader reads: {unread}")
         name = f"{least['origin']} {least['kind']}"
         if name not in protocols:
             raise ValueError(f"a least fill of the interests of {name!r}, which is no protocol")
+        if ("quantum" in least) == ("listingTerm" in least):
+            raise ValueError(f"{name}: a least fill states a quantum or a listing's term, exactly one")
         if not least.get("by"):
             raise ValueError(f"{name}: a least fill cites no passage")
+        if "quantum" in least:
+            stated_least = {
+                "kind": "quantum",
+                "quantum": positive_ratio(least["quantum"], f"{name}: a least fill"),
+            }
+        else:
+            stated_least = {"kind": "listingTerm", "term": code_of("term", least["listingTerm"])}
         least_fills.append(
             {
                 "protocol": code_of("protocol", name),
-                "quantum": positive_ratio(least["quantum"], f"{name}: a least fill"),
+                "least": stated_least,
                 "passages": [resolve_citation_spec(manifest, spec) for spec in least["by"]],
             }
         )
@@ -2941,6 +2959,77 @@ def requests_and_terms(
             }
         )
 
+    # What order a protocol's step opens: the step's named numbers that are the order's quantity and
+    # its limit price, by their quantity names, cited. With the draws, the charges on fills, the
+    # protocol's least fill and the balance's precision, that bounds the most an order can take
+    # however it fills. Refused: a step its protocol does not state, a step no operation performs,
+    # and a quantity or a limit that no request of the step states among its fields.
+    orders: list[dict[str, Any]] = []
+    for order in sources_cfg.get("orders", []):
+        unread = sorted(set(order) - {"origin", "kind", "step", "quantity", "limit", "filled", "why", "by"})
+        if unread:
+            raise ValueError(f"an order statement with members no reader reads: {unread}")
+        name = f"{order['origin']} {order['kind']}"
+        if name not in protocols:
+            raise ValueError(f"an order opened by a step of {name!r}, which is no protocol")
+        if order["step"] not in protocols[name]["steps"]:
+            raise ValueError(f"{name}: an order opened by step {order['step']!r}, which it lacks")
+        requests_of_step = [
+            request
+            for of_protocol, of_step, request in performed.values()
+            if of_protocol == name and of_step == order["step"]
+        ]
+        if not requests_of_step:
+            raise ValueError(f"{name}: an order opened by step {order['step']!r}, which no operation performs")
+        for named in (order["quantity"], order["limit"]):
+            for request in requests_of_step:
+                stated = {
+                    field["quantity"]["code"]["code"]
+                    for field in request.get("fields", [])
+                    if field["quantity"].get("kind") == "stated"
+                    and field["quantity"]["code"]["registry"] == "quantity"
+                }
+                if named not in stated:
+                    raise ValueError(
+                        f"{name}: the order of step {order['step']!r} names {named!r}, which a "
+                        "request of the step does not state among its fields"
+                    )
+        if not order.get("by"):
+            raise ValueError(f"{name}: an order statement cites no passage")
+        orders.append(
+            {
+                "protocol": code_of("protocol", name),
+                "step": code_of(name, order["step"]),
+                "quantity": code_of("quantity", order["quantity"]),
+                "limit": code_of("quantity", order["limit"]),
+                # The named number of the venue's statement of where the order stands that is the
+                # quantity filled so far, by its quantity name.
+                "filled": code_of("quantity", order["filled"]),
+                "passages": [resolve_citation_spec(manifest, spec) for spec in order["by"]],
+            }
+        )
+
+    # Whose statement of a term stands where two agreements a listing is under both state it, as
+    # the venue states it: the term, in the registry of terms; the registry of the agreements whose
+    # statement stands (`over`) and of those whose statement yields (`under`); cited. Without one,
+    # a term two agreements state differently is in force for none of their listings.
+    precedences: list[dict[str, Any]] = []
+    for precedence in sources_cfg.get("precedences", []):
+        unread = sorted(set(precedence) - {"origin", "term", "over", "under", "why", "by"})
+        if unread:
+            raise ValueError(f"a precedence stated with members no reader reads: {unread}")
+        what = f"{precedence['origin']}: {precedence['over']!r} over {precedence['under']!r} for {precedence['term']!r}"
+        if not precedence.get("by"):
+            raise ValueError(f"{what}: a precedence cites no passage")
+        precedences.append(
+            {
+                "term": code_of("term", precedence["term"]),
+                "over": precedence["over"],
+                "under": precedence["under"],
+                "passages": [resolve_citation_spec(manifest, spec) for spec in precedence["by"]],
+            }
+        )
+
     terms = {
         "protocols": [
             {
@@ -2957,6 +3046,8 @@ def requests_and_terms(
         "folds": folds,
         "leastFills": least_fills,
         "balancePrecisions": balance_precisions,
+        "orders": orders,
+        "precedences": precedences,
         "schedules": schedules,
     }
     return requests, terms, notes

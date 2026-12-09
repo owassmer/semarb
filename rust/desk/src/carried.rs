@@ -698,7 +698,7 @@ impl Carried {
                         },
                     );
                 }
-                Judged::Refused => {
+                Judged::Refused { why: _ } => {
                     if let Some(key) = self.awaiting(instruction) {
                         self.standing.insert(key, Carriage::Refused);
                     }

@@ -862,7 +862,7 @@ pub(crate) fn desk(
         DeskRecord::Instructed { judged, act } => {
             let index = match judged {
                 Judged::Admitted => 0,
-                Judged::Refused => 1,
+                Judged::Refused { why: _ } => 1,
                 Judged::Unmeetable => 2,
                 Judged::Again => 3,
             };

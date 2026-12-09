@@ -66,11 +66,21 @@
 //! grid, and Polymarket US's cap on an order's rounded total are folds.
 //!
 //! An order protocol also states the least quantity its interests fill in, every fill a whole
-//! number of it, and the precision an account's balance in an asset is held to under the agreement
-//! the protocol is of, the balance a whole number of it after every fill. Kalshi fills in
-//! hundredths of a contract and holds a direct member's dollars to $0.0001. With the charges, they
+//! number of it, either as one quantum or as the quantum each listing's own terms state, and the
+//! precision an account's balance in an asset is held to under the agreement the protocol is of,
+//! the balance a whole number of it after every fill. Kalshi fills in hundredths of a contract and
+//! holds a direct member's dollars to $0.0001; Polymarket US states each market's step as the
+//! market's own. Where two agreements a listing is under state one of its terms, a **precedence**
+//! the venue states says whose stands: Kalshi's event over its series for the event's fee. With the charges, they
 //! bound what a take can debit: its fills are whole numbers of the least fill, and each fill's
 //! debit is aligned to the balance's precision.
+//!
+//! What a fill takes from the buying power of its pool is a **draw**, by the side of its listing's
+//! book and whether it opens a position or closes one, on the keeper's statement of that buying
+//! power (its attestation's projection, Kalshi's available balance). An **order** a step opens is
+//! stated by the step's named numbers that are its quantity and its limit price. With the draw,
+//! the charge on fills, the least fill and the balance's precision, that is what bounds the most an
+//! order can take however it fills (`funding::order_debit`).
 //!
 //! Where these differ from `Schema.lean`: a step holds only what the laws here read, its states
 //! and what it asks. Its sender's role, its fields' specifications, its validity and what it
@@ -78,11 +88,11 @@
 
 use alloc::vec::Vec;
 
-use crate::amount::{Inputs, ScalarExpr};
+use crate::amount::{Inputs, Rounding, ScalarExpr};
 use crate::description::{Citation, Code};
 use crate::history::{NamedNumber, Side};
-use crate::name::{Asset, Protocol, Role, State, Step};
-use crate::num::{PosQ, Q};
+use crate::name::{Asset, Protocol, Quantity, Role, Scoped, State, Step};
+use crate::num::{PosQ, Sign, Q};
 use crate::opt::Opt;
 use crate::schema::{Param, ParamValue};
 use crate::text::{same_bytes, Text};
@@ -170,18 +180,51 @@ pub struct FillPayWritten {
 /// What a fill of an order on one side of its listing's book does to the buying power of the pool
 /// it is funded from, as the venue states it: the order's protocol; the side of the book, `Buy` or
 /// `Sell` (on a venue whose listing is one instrument, that instrument's book); whether the fill
-/// opens a position or closes one; the asset the pool's buying power is in; how much buying power
-/// the fill takes, an expression over its quantity (input 0) and price (input 1), negative where
-/// it frees buying power; and the passages that state it. Buying power, not cash: a venue that
-/// holds margin against a short takes the margin, as PMUS takes $1.00 a contract from a sale of
-/// YES not held, and gives the proceeds back.
+/// opens a position or closes one; the asset the pool's buying power is in; the keeper's statement
+/// of that buying power, by the projection of the account's attestation of it (Kalshi's available
+/// balance); how much buying power the fill takes, an expression over its quantity (input 0) and
+/// price (input 1), negative where it frees buying power; and the passages that state it. Buying
+/// power, not cash: a venue that holds margin against a short takes the margin, as PMUS takes
+/// $1.00 a contract from a sale of YES not held, and gives the proceeds back.
 pub struct DrawWritten {
     pub protocol: Code,
     pub side: Side,
     pub opens: bool,
     pub asset: Code,
+    pub projection: Code,
     pub amount: ScalarExpr<usize>,
     pub passages: Vec<Citation>,
+}
+
+/// What a draw is on: the asset of the pool's buying power, and the projection of the keeper's
+/// attestation that states it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DrawnOn {
+    pub asset: Code,
+    pub projection: Code,
+}
+
+/// An order a step of a protocol opens, as the venue states it: the protocol and the step; the
+/// step's named numbers that are the order's quantity and its limit price, by their quantity names;
+/// the named number of the venue's statement of where the order stands that is the quantity filled
+/// so far (FIX's CumQty), by its quantity name; and the passages that state it. The least quantity
+/// a fill of it can be is its protocol's (`LeastFillWritten`).
+pub struct OrderWritten {
+    pub protocol: Code,
+    pub step: Code,
+    pub quantity: Code,
+    pub limit: Code,
+    pub filled: Code,
+    pub passages: Vec<Citation>,
+}
+
+/// An order as its step's named numbers state it, with its protocol's least fill: its quantity,
+/// its limit price, and the least quantity a fill of it can be.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Ordered {
+    pub quantity: Q,
+    pub limit: Q,
+    pub least: PosQ,
 }
 
 /// What an interest of a protocol carries from one of its fills to the next, as written: the
@@ -215,12 +258,22 @@ pub struct ScheduleWritten {
     pub passages: Vec<Citation>,
 }
 
+/// What every fill of an interest of a protocol is a whole number of, as the protocol states it:
+/// one quantum whatever the listing, or the quantum each listing's own terms state under a term.
+#[derive(Clone, PartialEq, Eq)]
+pub enum LeastFill {
+    /// This quantum, on every listing: Kalshi fills an order in hundredths of a contract.
+    Quantum { quantum: PosQ },
+    /// The positive number the listing's terms state under this term, said once: Polymarket US
+    /// states each market's step as the market's own.
+    ListingTerm { term: Code },
+}
+
 /// The least quantity an interest of a protocol fills in, as written: every fill of an interest
-/// of the protocol is a whole number of it; and the passages that state it. Kalshi fills an order
-/// in hundredths of a contract.
+/// of the protocol is a whole number of it; and the passages that state it.
 pub struct LeastFillWritten {
     pub protocol: Code,
-    pub quantum: PosQ,
+    pub least: LeastFill,
     pub passages: Vec<Citation>,
 }
 
@@ -236,6 +289,19 @@ pub struct BalancePrecisionWritten {
     pub passages: Vec<Citation>,
 }
 
+/// Whose statement of a term stands where two agreements a listing is under both state it, as the
+/// venue states it: the term; the registry of the agreements whose statement stands, and of those
+/// whose statement yields to it; and the passages that state it. Kalshi's event states its fee
+/// formula and multiplier over its series' for the event's markets. Where two agreements a listing
+/// is under state a term differently and no precedence orders them, the term is not in force for
+/// the listing: no source says which it is.
+pub struct PrecedenceWritten {
+    pub term: Code,
+    pub over: Text,
+    pub under: Text,
+    pub passages: Vec<Citation>,
+}
+
 /// The terms in force: protocols, schedules and pay terms of which none is said twice, each
 /// schedule of protocols there are, and each pay term of a step there is.
 pub struct Terms {
@@ -247,6 +313,8 @@ pub struct Terms {
     folds: Vec<FoldWritten>,
     least_fills: Vec<LeastFillWritten>,
     balance_precisions: Vec<BalancePrecisionWritten>,
+    orders: Vec<OrderWritten>,
+    precedences: Vec<PrecedenceWritten>,
 }
 
 /// A rule of what makes written terms a set.
@@ -276,6 +344,9 @@ pub enum Rule {
     PastItsInputs,
     /// A fold's next values are not one for each amount it carries.
     NotOnePerAmount,
+    /// A precedence puts an agreement over its own kind, or over one another precedence of the
+    /// same term puts over it.
+    BothWays,
 }
 
 /// Where written terms first break a rule: the term, by its place among them, and the rule.
@@ -315,6 +386,10 @@ pub enum Fault {
     LeastFill { at: usize, rule: Rule },
     /// The balance precision at this place.
     BalancePrecision { at: usize, rule: Rule },
+    /// An order a step opens, the statement at this place.
+    Order { at: usize, rule: Rule },
+    /// Whose statement of a term stands, the precedence at this place.
+    Precedence { at: usize, rule: Rule },
 }
 
 fn both(left: bool, right: bool) -> bool {
@@ -1251,6 +1326,276 @@ fn fold_fault(protocols: &[ProtocolWritten], folds: &[FoldWritten], at: usize) -
     }
 }
 
+/// Whether an order statement before this place is of this protocol's step.
+fn order_before(orders: &[OrderWritten], before: usize, protocol: &Code, step: &Code) -> bool {
+    let mut found = false;
+    let mut j: usize = 0;
+    while j < before {
+        let of_protocol = same_code(&orders[j].protocol, protocol);
+        let of_step = same_code(&orders[j].step, step);
+        found = either(found, both(of_protocol, of_step));
+        j += 1;
+    }
+    found
+}
+
+/// The rule an order statement breaks, from what holds of it: whether its step is one the terms
+/// state, whether a statement of the same step came before it, and whether it cites a passage.
+fn order_rule(of_a_step: bool, twice: bool, cited: bool) -> Option<Rule> {
+    if !of_a_step {
+        Some(Rule::NoSuchStep)
+    } else if twice {
+        Some(Rule::SaidTwice)
+    } else if cited {
+        None
+    } else {
+        Some(Rule::Uncited)
+    }
+}
+
+/// The fault of the order statement at `at`, where it breaks a rule: its step is none the terms
+/// state; a statement of the same step came before it; or it cites no passage.
+fn order_fault(protocols: &[ProtocolWritten], orders: &[OrderWritten], at: usize) -> Option<Fault> {
+    let term = &orders[at];
+    let of_a_step = step_is_there(protocols, &term.protocol, &term.step);
+    let twice = order_before(orders, at, &term.protocol, &term.step);
+    let cited = !term.passages.is_empty();
+    match order_rule(of_a_step, twice, cited) {
+        Some(rule) => Some(Fault::Order { at, rule }),
+        None => None,
+    }
+}
+
+/// The first order statement that breaks a rule over these protocols, in their order. None where
+/// they are a set.
+pub fn first_order_fault(protocols: &[ProtocolWritten], orders: &[OrderWritten]) -> Option<Fault> {
+    let mut found: Option<Fault> = None;
+    let mut o: usize = 0;
+    while o < orders.len() {
+        found = or_first(found, order_fault(protocols, orders, o));
+        o += 1;
+    }
+    found
+}
+
+/// The place of the order statement of this protocol's step, where it is this one, or the place
+/// found so far.
+fn order_place_if(
+    term: &OrderWritten,
+    protocol: &Protocol,
+    step: &Step,
+    at: usize,
+    so_far: Opt<usize>,
+) -> Opt<usize> {
+    let of_protocol = names(
+        &term.protocol,
+        protocol.id().registry(),
+        protocol.id().code(),
+    );
+    let of_step = names(&term.step, step.id().registry(), step.id().code());
+    if both(of_protocol, of_step) {
+        Opt::Some { value: at }
+    } else {
+        so_far
+    }
+}
+
+/// The place of the order statement of this protocol's step among these, where one is stated.
+fn order_place(orders: &[OrderWritten], protocol: &Protocol, step: &Step) -> Opt<usize> {
+    let mut found: Opt<usize> = Opt::None;
+    let mut i: usize = 0;
+    while i < orders.len() {
+        found = order_place_if(&orders[i], protocol, step, i, found);
+        i += 1;
+    }
+    found
+}
+
+/// The order of a quantity and a limit, where the step says each.
+fn ordered_if(quantity: Option<Q>, limit: Option<Q>, least: &PosQ) -> Opt<Ordered> {
+    match quantity {
+        Some(quantity) => match limit {
+            Some(limit) => Opt::Some {
+                value: Ordered {
+                    quantity,
+                    limit,
+                    least: least.clone(),
+                },
+            },
+            None => Opt::None,
+        },
+        None => Opt::None,
+    }
+}
+
+/// The order a step's named numbers state by its order statement: its quantity and its limit, where
+/// the step says each once, with its protocol's least fill, where one is stated. Outside `impl
+/// Terms`, as `terms_with_draws_unless` is.
+fn order_in(
+    orders: &[OrderWritten],
+    protocol: &Protocol,
+    step: &Step,
+    fields: &[NamedNumber],
+    least: Opt<PosQ>,
+) -> Opt<Ordered> {
+    match least {
+        Opt::None => Opt::None,
+        Opt::Some { value: least } => match order_place(orders, protocol, step) {
+            Opt::Some { value } => {
+                let term = &orders[value];
+                let quantity = field_of(fields, &term.quantity);
+                let limit = field_of(fields, &term.limit);
+                ordered_if(quantity, limit, &least)
+            }
+            Opt::None => Opt::None,
+        },
+    }
+}
+
+/// What this draw term is on, where it is of the protocol, side and opening; or what was found so
+/// far.
+fn drawn_on_if(
+    term: &DrawWritten,
+    protocol: &Protocol,
+    side: Side,
+    opens: bool,
+    so_far: Opt<DrawnOn>,
+) -> Opt<DrawnOn> {
+    if draw_names(term, protocol, side, opens) {
+        Opt::Some {
+            value: DrawnOn {
+                asset: term.asset.clone(),
+                projection: term.projection.clone(),
+            },
+        }
+    } else {
+        so_far
+    }
+}
+
+/// The most found so far, with one more charge: not shown where either is not.
+fn most_with(so_far: Opt<Q>, charge: Opt<Q>) -> Opt<Q> {
+    match so_far {
+        Opt::None => Opt::None,
+        Opt::Some { value: most } => match charge {
+            Opt::None => Opt::None,
+            Opt::Some { value } => Opt::Some {
+                value: most.max(&value),
+            },
+        },
+    }
+}
+
+/// A charge on fills' role, as the name it is.
+fn role_of(term: &FillPayWritten) -> Role {
+    Role::of(Scoped::of(
+        term.role.registry.bytes(),
+        term.role.code.bytes(),
+    ))
+}
+
+/// The most found so far, with what the terms charge a fill in this charge's role, where it is of
+/// the protocol.
+fn charged_most(
+    stated: &Terms,
+    term: &FillPayWritten,
+    protocol: &Protocol,
+    qty: &Q,
+    price: &Q,
+    listing: &[Param],
+    so_far: Opt<Q>,
+) -> Opt<Q> {
+    let of_it = names(
+        &term.protocol,
+        protocol.id().registry(),
+        protocol.id().code(),
+    );
+    if of_it {
+        let charge = stated.fill_charge(protocol, &role_of(term), qty, price, listing);
+        most_with(so_far, charge)
+    } else {
+        so_far
+    }
+}
+
+fn is_up(mode: Rounding) -> bool {
+    match mode {
+        Rounding::Up => true,
+        Rounding::Down | Rounding::HalfUp | Rounding::HalfEven => false,
+    }
+}
+
+/// Whether every rounding in an amount rounds up, and none lies under a negation, a division or a
+/// choice, where rounding up could come out as rounding down. An amount so rounded charges a fill of
+/// `m` least fills no more than `m` times what it charges one, since `m` amounts rounded up are no
+/// less than their sum rounded up: what bounds an order's charges by its least fills (Lean's
+/// `partition_debit_sum_le`). A charge rounded to the nearest does not: PMUS's half-even cent on a
+/// fill of 0.01 contract at 0.50 is nothing, and on the order of 10 it is $0.17.
+fn rounds_only_up(expr: &ScalarExpr<usize>, guarded: bool) -> bool {
+    match expr {
+        ScalarExpr::Const { value: _ } => true,
+        ScalarExpr::Input { name: _ } => true,
+        ScalarExpr::Neg { a } => rounds_only_up(a, true),
+        ScalarExpr::Round {
+            mode,
+            quantum: _,
+            a,
+        } => {
+            let up = both(is_up(*mode), !guarded);
+            both(up, rounds_only_up(a, guarded))
+        }
+        ScalarExpr::Add { a, b } => both(rounds_only_up(a, guarded), rounds_only_up(b, guarded)),
+        ScalarExpr::Mul { a, b } => both(rounds_only_up(a, guarded), rounds_only_up(b, guarded)),
+        ScalarExpr::Least { a, b } => both(rounds_only_up(a, guarded), rounds_only_up(b, guarded)),
+        ScalarExpr::Greatest { a, b } => {
+            both(rounds_only_up(a, guarded), rounds_only_up(b, guarded))
+        }
+        ScalarExpr::DivOr { a, b, otherwise } => {
+            let of_a = rounds_only_up(a, true);
+            let of_b = rounds_only_up(b, true);
+            both(both(of_a, of_b), rounds_only_up(otherwise, true))
+        }
+        ScalarExpr::IfLe {
+            a,
+            b,
+            when_le,
+            otherwise,
+        } => {
+            let of_a = rounds_only_up(a, true);
+            let of_b = rounds_only_up(b, true);
+            let of_when = rounds_only_up(when_le, true);
+            both(
+                both(of_a, of_b),
+                both(of_when, rounds_only_up(otherwise, true)),
+            )
+        }
+    }
+}
+
+/// Whether every charge found so far rounds only up, with one more, where it is of the protocol.
+fn rounds_up_if(term: &FillPayWritten, protocol: &Protocol, so_far: bool) -> bool {
+    let of_it = names(
+        &term.protocol,
+        protocol.id().registry(),
+        protocol.id().code(),
+    );
+    if of_it {
+        both(so_far, rounds_only_up(&term.amount, false))
+    } else {
+        so_far
+    }
+}
+
+/// The most charged, where some charge on fills names the protocol; otherwise what any fill of it is
+/// charged: nothing where a schedule covers the protocol, no charge the terms fix where none does.
+fn most_or_unnamed(most: Opt<Q>, named: bool, is_covered: bool) -> Opt<Q> {
+    if named {
+        most
+    } else {
+        charge_or_nothing(Opt::None, is_covered)
+    }
+}
+
 /// The first fold that breaks a rule over these protocols, in their order. None where they are a
 /// set.
 pub fn first_fold_fault(protocols: &[ProtocolWritten], folds: &[FoldWritten]) -> Option<Fault> {
@@ -1322,6 +1667,86 @@ pub fn first_least_fill_fault(
     found
 }
 
+/// Whether two precedences are of one term.
+fn same_term(left: &PrecedenceWritten, right: &PrecedenceWritten) -> bool {
+    same_code(&left.term, &right.term)
+}
+
+/// Whether an earlier precedence says the same as this one.
+fn said_before(earlier: &PrecedenceWritten, term: &PrecedenceWritten) -> bool {
+    let over = same_bytes(earlier.over.bytes(), term.over.bytes());
+    let under = same_bytes(earlier.under.bytes(), term.under.bytes());
+    both(same_term(earlier, term), both(over, under))
+}
+
+/// Whether an earlier precedence puts the other way round the two agreements this one orders.
+fn reversed_before(earlier: &PrecedenceWritten, term: &PrecedenceWritten) -> bool {
+    let over = same_bytes(earlier.over.bytes(), term.under.bytes());
+    let under = same_bytes(earlier.under.bytes(), term.over.bytes());
+    both(same_term(earlier, term), both(over, under))
+}
+
+/// What the precedences before this place say of it: whether one says the same, and whether one
+/// says the reverse.
+struct Before {
+    twice: bool,
+    reversed: bool,
+}
+
+fn before_with(so_far: Before, earlier: &PrecedenceWritten, term: &PrecedenceWritten) -> Before {
+    let twice = said_before(earlier, term);
+    let reversed = reversed_before(earlier, term);
+    Before {
+        twice: either(so_far.twice, twice),
+        reversed: either(so_far.reversed, reversed),
+    }
+}
+
+fn precedence_rule(itself: bool, before: Before, cited: bool) -> Option<Rule> {
+    if either(itself, before.reversed) {
+        Some(Rule::BothWays)
+    } else if before.twice {
+        Some(Rule::SaidTwice)
+    } else if cited {
+        None
+    } else {
+        Some(Rule::Uncited)
+    }
+}
+
+/// The fault of the precedence at `at`, where it breaks a rule: it puts an agreement over its own
+/// kind, or an earlier precedence of its term puts its two the other way round; an earlier one
+/// says the same; or it cites no passage.
+fn precedence_fault(precedences: &[PrecedenceWritten], at: usize) -> Option<Fault> {
+    let term = &precedences[at];
+    let itself = same_bytes(term.over.bytes(), term.under.bytes());
+    let mut before = Before {
+        twice: false,
+        reversed: false,
+    };
+    let mut j: usize = 0;
+    while j < at {
+        before = before_with(before, &precedences[j], term);
+        j += 1;
+    }
+    let cited = !term.passages.is_empty();
+    match precedence_rule(itself, before, cited) {
+        Some(rule) => Some(Fault::Precedence { at, rule }),
+        None => None,
+    }
+}
+
+/// The first precedence that breaks a rule, in their order. None where they are a set.
+pub fn first_precedence_fault(precedences: &[PrecedenceWritten]) -> Option<Fault> {
+    let mut found: Option<Fault> = None;
+    let mut p: usize = 0;
+    while p < precedences.len() {
+        found = or_first(found, precedence_fault(precedences, p));
+        p += 1;
+    }
+    found
+}
+
 /// Whether a balance precision is of this protocol and asset.
 fn precision_is_of(term: &BalancePrecisionWritten, protocol: &Code, asset: &Code) -> bool {
     let of_protocol = same_code(&term.protocol, protocol);
@@ -1378,8 +1803,12 @@ pub fn first_balance_precision_fault(
     found
 }
 
-/// The least fill of this protocol, where this one is of it; or what was found so far.
-fn least_fill_if(term: &LeastFillWritten, protocol: &Protocol, so_far: Opt<PosQ>) -> Opt<PosQ> {
+/// The least fill statement of this protocol, where this one is of it; or what was found so far.
+fn least_fill_if(
+    term: &LeastFillWritten,
+    protocol: &Protocol,
+    so_far: Opt<LeastFill>,
+) -> Opt<LeastFill> {
     let of_it = names(
         &term.protocol,
         protocol.id().registry(),
@@ -1387,22 +1816,107 @@ fn least_fill_if(term: &LeastFillWritten, protocol: &Protocol, so_far: Opt<PosQ>
     );
     if of_it {
         Opt::Some {
-            value: term.quantum.clone(),
+            value: term.least.clone(),
         }
     } else {
         so_far
     }
 }
 
-/// The least fill of a protocol among these, where one is stated.
-fn least_fill_in(least_fills: &[LeastFillWritten], protocol: &Protocol) -> Opt<PosQ> {
-    let mut found: Opt<PosQ> = Opt::None;
+/// The least fill statement of a protocol among these, where one is stated.
+fn least_fill_in(least_fills: &[LeastFillWritten], protocol: &Protocol) -> Opt<LeastFill> {
+    let mut found: Opt<LeastFill> = Opt::None;
     let mut i: usize = 0;
     while i < least_fills.len() {
         found = least_fill_if(&least_fills[i], protocol, found);
         i += 1;
     }
     found
+}
+
+/// A term's value as a positive rational, where it is one.
+fn positive_value(value: &ParamValue) -> Opt<PosQ> {
+    match value {
+        ParamValue::Scalar { value } => match value {
+            Q::Of { sign, size } => match sign {
+                Sign::Pos => Opt::Some {
+                    value: size.clone(),
+                },
+                Sign::Neg => Opt::None,
+            },
+            Q::Zero => Opt::None,
+        },
+        ParamValue::Instant { value: _ }
+        | ParamValue::Asset { asset: _ }
+        | ParamValue::Quantity { quantity: _ }
+        | ParamValue::Flag { value: _ }
+        | ParamValue::Legs { items: _ }
+        | ParamValue::Agreement { agreement: _ } => Opt::None,
+    }
+}
+
+/// How many of a listing's terms seen so far are of one term, and the value of the last of them as
+/// a positive rational, where it is one.
+struct NamedQuantum {
+    count: usize,
+    value: Opt<PosQ>,
+}
+
+fn named_quantum_with(so_far: NamedQuantum, param: &Param, term: &Code) -> NamedQuantum {
+    let of_it = names(
+        term,
+        param.quantity.id().registry(),
+        param.quantity.id().code(),
+    );
+    if of_it {
+        NamedQuantum {
+            count: so_far.count + 1,
+            value: positive_value(&param.value),
+        }
+    } else {
+        so_far
+    }
+}
+
+/// The positive number a listing's terms state under a term, where they state it once.
+fn listing_quantum(listing: &[Param], term: &Code) -> Opt<PosQ> {
+    let mut found = NamedQuantum {
+        count: 0,
+        value: Opt::None,
+    };
+    let mut i: usize = 0;
+    while i < listing.len() {
+        found = named_quantum_with(found, &listing[i], term);
+        i += 1;
+    }
+    if found.count == 1 {
+        found.value
+    } else {
+        Opt::None
+    }
+}
+
+/// The least fill a statement gives on a listing with these terms.
+fn least_on(least: &LeastFill, listing: &[Param]) -> Opt<PosQ> {
+    match least {
+        LeastFill::Quantum { quantum } => Opt::Some {
+            value: quantum.clone(),
+        },
+        LeastFill::ListingTerm { term } => listing_quantum(listing, term),
+    }
+}
+
+/// The least fill of a protocol's interests on a listing with these terms, where the protocol
+/// states one and the listing what it reads. Outside `impl Terms`, as `terms_with_draws_unless` is.
+fn least_fill_on(
+    least_fills: &[LeastFillWritten],
+    protocol: &Protocol,
+    listing: &[Param],
+) -> Opt<PosQ> {
+    match least_fill_in(least_fills, protocol) {
+        Opt::Some { value } => least_on(&value, listing),
+        Opt::None => Opt::None,
+    }
 }
 
 /// The balance precision of this protocol and asset, where this one is of them; or what was found
@@ -1599,6 +2113,8 @@ pub fn in_force(
             folds: Vec::new(),
             least_fills: Vec::new(),
             balance_precisions: Vec::new(),
+            orders: Vec::new(),
+            precedences: Vec::new(),
         }),
     }
 }
@@ -1771,6 +2287,40 @@ fn field_of(fields: &[NamedNumber], quantity: &Code) -> Option<Q> {
     }
 }
 
+/// The quantity filled that a statement of where an order of this protocol stands states, by the
+/// named number an order statement of the protocol names as filled, where one does and the
+/// statement says it once. Outside `impl Terms`, as `terms_with_draws_unless` is.
+fn filled_in(orders: &[OrderWritten], protocol: &Protocol, fields: &[NamedNumber]) -> Opt<Q> {
+    let mut found: Opt<Q> = Opt::None;
+    let mut i: usize = 0;
+    while i < orders.len() {
+        found = filled_if(&orders[i], protocol, fields, found);
+        i += 1;
+    }
+    found
+}
+
+fn filled_if(
+    term: &OrderWritten,
+    protocol: &Protocol,
+    fields: &[NamedNumber],
+    so_far: Opt<Q>,
+) -> Opt<Q> {
+    let of_it = names(
+        &term.protocol,
+        protocol.id().registry(),
+        protocol.id().code(),
+    );
+    if of_it {
+        match field_of(fields, &term.filled) {
+            Some(value) => Opt::Some { value },
+            None => so_far,
+        }
+    } else {
+        so_far
+    }
+}
+
 /// What a pay term charges on a step with these named numbers, where every number it reads is
 /// said.
 fn charge_of(pay: &PayWritten, fields: &[NamedNumber]) -> Option<Q> {
@@ -1864,6 +2414,8 @@ fn terms_with_draws_unless(
             folds: stated.folds,
             least_fills: stated.least_fills,
             balance_precisions: stated.balance_precisions,
+            orders: stated.orders,
+            precedences: stated.precedences,
         }),
     }
 }
@@ -1887,6 +2439,8 @@ fn terms_with_folds_unless(
             folds,
             least_fills: stated.least_fills,
             balance_precisions: stated.balance_precisions,
+            orders: stated.orders,
+            precedences: stated.precedences,
         }),
     }
 }
@@ -1909,6 +2463,8 @@ fn terms_with_least_fills_unless(
             folds: stated.folds,
             least_fills,
             balance_precisions: stated.balance_precisions,
+            orders: stated.orders,
+            precedences: stated.precedences,
         }),
     }
 }
@@ -1932,8 +2488,86 @@ fn terms_with_balance_precisions_unless(
             folds: stated.folds,
             least_fills: stated.least_fills,
             balance_precisions,
+            orders: stated.orders,
+            precedences: stated.precedences,
         }),
     }
+}
+
+/// Terms with these order statements, where no fault was found in them; none where one was. It
+/// stands outside `impl Terms` for the reason `terms_with_draws_unless` does, and names its terms
+/// `stated` for the same reason.
+fn terms_with_orders_unless(
+    fault: Option<Fault>,
+    stated: Terms,
+    orders: Vec<OrderWritten>,
+) -> Option<Terms> {
+    match fault {
+        Some(_) => None,
+        None => Some(Terms {
+            protocols: stated.protocols,
+            schedules: stated.schedules,
+            pay: stated.pay,
+            fill_pay: stated.fill_pay,
+            draws: stated.draws,
+            folds: stated.folds,
+            least_fills: stated.least_fills,
+            balance_precisions: stated.balance_precisions,
+            orders,
+            precedences: stated.precedences,
+        }),
+    }
+}
+
+/// Terms with these precedences, where no fault was found in them; none where one was. Outside
+/// `impl Terms`, and naming its terms `stated`, for the reasons `terms_with_draws_unless` gives.
+fn terms_with_precedences_unless(
+    fault: Option<Fault>,
+    stated: Terms,
+    precedences: Vec<PrecedenceWritten>,
+) -> Option<Terms> {
+    match fault {
+        Some(_) => None,
+        None => Some(Terms {
+            protocols: stated.protocols,
+            schedules: stated.schedules,
+            pay: stated.pay,
+            fill_pay: stated.fill_pay,
+            draws: stated.draws,
+            folds: stated.folds,
+            least_fills: stated.least_fills,
+            balance_precisions: stated.balance_precisions,
+            orders: stated.orders,
+            precedences,
+        }),
+    }
+}
+
+/// Whether a precedence says that agreements of this registry stand over those of that registry
+/// for this term.
+fn precedence_states(term: &PrecedenceWritten, of: &Quantity, over: &[u8], under: &[u8]) -> bool {
+    let of_term = names(&term.term, of.id().registry(), of.id().code());
+    let of_over = same_bytes(term.over.bytes(), over);
+    let of_under = same_bytes(term.under.bytes(), under);
+    both(of_term, both(of_over, of_under))
+}
+
+/// Whether one of these precedences says that agreements of this registry stand over those of that
+/// registry for this term. Outside `impl Terms`, as `terms_with_draws_unless` is.
+fn stands_over_in(
+    precedences: &[PrecedenceWritten],
+    of: &Quantity,
+    over: &[u8],
+    under: &[u8],
+) -> bool {
+    let mut found = false;
+    let mut i: usize = 0;
+    while i < precedences.len() {
+        let this = precedence_states(&precedences[i], of, over, under);
+        found = either(found, this);
+        i += 1;
+    }
+    found
 }
 
 /// The amounts an interest of a protocol starts with, by these folds: zero for each the
@@ -1974,7 +2608,105 @@ impl Terms {
             folds: Vec::new(),
             least_fills: Vec::new(),
             balance_precisions: Vec::new(),
+            orders: Vec::new(),
+            precedences: Vec::new(),
         }
+    }
+
+    /// These terms with the orders steps open, where the statements are a set over these terms'
+    /// protocols (`first_order_fault`).
+    pub fn with_orders(self, orders: Vec<OrderWritten>) -> Option<Terms> {
+        let fault = first_order_fault(&self.protocols, &orders);
+        terms_with_orders_unless(fault, self, orders)
+    }
+
+    /// The order a step of a protocol opens on a listing with these terms, as the step's named
+    /// numbers state it by the step's order statement: its quantity and limit, each said once,
+    /// with its protocol's least fill on the listing. Not shown where no order statement is of the
+    /// step, the step does not say one of the two, or no least fill is shown for the listing.
+    pub fn order(
+        &self,
+        protocol: &Protocol,
+        step: &Step,
+        fields: &[NamedNumber],
+        listing: &[Param],
+    ) -> Opt<Ordered> {
+        let least = least_fill_on(&self.least_fills, protocol, listing);
+        order_in(&self.orders, protocol, step, fields, least)
+    }
+
+    /// The quantity filled so far that the venue states of an order of a protocol, by the named
+    /// numbers of its statement of where the order stands, where the terms name the number.
+    pub fn filled(&self, protocol: &Protocol, fields: &[NamedNumber]) -> Opt<Q> {
+        filled_in(&self.orders, protocol, fields)
+    }
+
+    /// These terms with whose statement of a term stands between two agreements, where the
+    /// precedences are a set (`first_precedence_fault`).
+    pub fn with_precedences(self, precedences: Vec<PrecedenceWritten>) -> Option<Terms> {
+        let fault = first_precedence_fault(&precedences);
+        terms_with_precedences_unless(fault, self, precedences)
+    }
+
+    /// Whether the terms say that, for this term, the statement of an agreement of the registry
+    /// `over` stands over that of an agreement of the registry `under`.
+    pub fn stands_over(&self, term: &Quantity, over: &[u8], under: &[u8]) -> bool {
+        stands_over_in(&self.precedences, term, over, under)
+    }
+
+    /// What a draw of a fill of this protocol, on this side, opening a position or closing one, is
+    /// on, where the terms state the draw: the asset of the pool's buying power, and the projection
+    /// of the keeper's attestation of it.
+    pub fn drawn_on(&self, protocol: &Protocol, side: Side, opens: bool) -> Opt<DrawnOn> {
+        let mut found: Opt<DrawnOn> = Opt::None;
+        let mut i: usize = 0;
+        while i < self.draws.len() {
+            found = drawn_on_if(&self.draws[i], protocol, side, opens, found);
+            i += 1;
+        }
+        found
+    }
+
+    /// The most the terms charge a fill of a protocol, of this quantity at this price, on a
+    /// listing with these terms, in any liquidity role: the greatest of what `fill_charge` gives
+    /// in each role a charge on the protocol's fills names, where it gives each; where none names
+    /// the protocol, what a fill of any role is charged. A fill's role is the venue's, not the
+    /// desk's, so the most a fill can be charged is the most over every role.
+    pub fn most_fill_charge(
+        &self,
+        protocol: &Protocol,
+        qty: &Q,
+        price: &Q,
+        listing: &[Param],
+    ) -> Opt<Q> {
+        let mut most: Opt<Q> = Opt::Some { value: Q::zero() };
+        let mut named = false;
+        let mut i: usize = 0;
+        while i < self.fill_pay.len() {
+            let of_it = names(
+                &self.fill_pay[i].protocol,
+                protocol.id().registry(),
+                protocol.id().code(),
+            );
+            named = either(named, of_it);
+            most = charged_most(self, &self.fill_pay[i], protocol, qty, price, listing, most);
+            i += 1;
+        }
+        let is_covered = covered(&self.schedules, protocol);
+        most_or_unnamed(most, named, is_covered)
+    }
+
+    /// Whether every charge on the fills of a protocol rounds only up, so that an order's charges are
+    /// bounded by its least fills (`rounds_only_up`). A protocol with no charge on its fills charges
+    /// none, which is bounded too.
+    pub fn charges_round_up(&self, protocol: &Protocol) -> bool {
+        let mut all = true;
+        let mut i: usize = 0;
+        while i < self.fill_pay.len() {
+            all = rounds_up_if(&self.fill_pay[i], protocol, all);
+            i += 1;
+        }
+        all
     }
 
     /// These terms with what fills draw on buying power, where the draws are a set over these
@@ -2009,10 +2741,12 @@ impl Terms {
         terms_with_balance_precisions_unless(fault, self, balance_precisions)
     }
 
-    /// The least quantity an interest of a protocol fills in, where the terms state it: every
-    /// fill of the interest is a whole number of it.
-    pub fn least_fill(&self, protocol: &Protocol) -> Opt<PosQ> {
-        least_fill_in(&self.least_fills, protocol)
+    /// The least quantity an interest of a protocol fills in on a listing with these terms, where
+    /// the terms state it: every fill of the interest is a whole number of it. A protocol that
+    /// states its quantum as a listing's term shows none where the listing does not state it once,
+    /// as a positive number.
+    pub fn least_fill(&self, protocol: &Protocol, listing: &[Param]) -> Opt<PosQ> {
+        least_fill_on(&self.least_fills, protocol, listing)
     }
 
     /// The precision an account's balance in an asset is held to under the agreement a protocol

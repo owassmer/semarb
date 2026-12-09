@@ -2004,5 +2004,173 @@
         }
       ]
     }
+  ],
+  "draws": [
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "side": "buy",
+      "opens": true,
+      "asset": "USD",
+      "projection": "balance",
+      "amount": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "input", "input": 1}},
+      "why": "A bid buys YES at its price: a fill that opens a long YES position takes its count times the price from the member's available balance, which only fills, settlements and transfers move.",
+      "by": [
+        {
+          "doc_key": "kalshi_rest_create_order_v2",
+          "from": "Side of the book for an order or trade.",
+          "through": "endpoint quotes everything from the YES side.)"
+        },
+        {
+          "doc_key": "kalshi_rest_get_balance",
+          "start": 4192,
+          "stop": 4248
+        }
+      ]
+    },
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "side": "sell",
+      "opens": true,
+      "asset": "USD",
+      "projection": "balance",
+      "amount": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}},
+      "why": "An ask sells YES at its price, which is buying NO at one less the price: a fill that opens a long NO position takes its count times one less the price from the member's available balance.",
+      "by": [
+        {
+          "doc_key": "kalshi_rest_create_order_v2",
+          "from": "Side of the book for an order or trade.",
+          "through": "endpoint quotes everything from the YES side.)"
+        },
+        {
+          "doc_key": "kalshi_order_direction",
+          "from": "Buy-yes and sell-no produce the same directional exposure (long yes);",
+          "through": "buy-no and sell-yes both produce long no."
+        },
+        {
+          "doc_key": "kalshi_rest_get_balance",
+          "start": 4192,
+          "stop": 4248
+        }
+      ]
+    },
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "side": "sell",
+      "opens": false,
+      "asset": "USD",
+      "projection": "balance",
+      "amount": {"kind": "neg", "a": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "input", "input": 1}}},
+      "why": "An ask against a long YES position sells the YES held at the ask's price: a fill that closes it frees its count times the price to the member's available balance.",
+      "by": [
+        {
+          "doc_key": "kalshi_rest_create_order_v2",
+          "from": "Side of the book for an order or trade.",
+          "through": "endpoint quotes everything from the YES side.)"
+        },
+        {
+          "doc_key": "kalshi_rest_get_balance",
+          "start": 4192,
+          "stop": 4248
+        }
+      ]
+    },
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "side": "buy",
+      "opens": false,
+      "asset": "USD",
+      "projection": "balance",
+      "amount": {"kind": "neg", "a": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}},
+      "why": "A bid against a long NO position buys YES, which is selling the NO held at one less the price: a fill that closes it frees its count times one less the price to the member's available balance.",
+      "by": [
+        {
+          "doc_key": "kalshi_rest_create_order_v2",
+          "from": "Side of the book for an order or trade.",
+          "through": "endpoint quotes everything from the YES side.)"
+        },
+        {
+          "doc_key": "kalshi_order_direction",
+          "from": "Buy-yes and sell-no produce the same directional exposure (long yes);",
+          "through": "buy-no and sell-yes both produce long no."
+        },
+        {
+          "doc_key": "kalshi_rest_get_balance",
+          "start": 4192,
+          "stop": 4248
+        }
+      ]
+    }
+  ],
+  "orders": [
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "step": "create",
+      "quantity": "count",
+      "limit": "price",
+      "filled": "filled",
+      "why": "A create's count is the order's quantity in contracts and its price the order's limit, the YES price for both sides; an order's fill_count_fp, read as the quantity filled, is the number of its contracts filled so far.",
+      "by": [
+        {
+          "doc_key": "kalshi_rest_create_order_v2",
+          "from": "String representation of the order quantity in contracts.",
+          "through": "String representation of the order quantity in contracts."
+        },
+        {
+          "doc_key": "kalshi_rest_create_order_v2",
+          "from": "Price for the order in fixed-point dollars.",
+          "through": "Price for the order in fixed-point dollars."
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "String representation of the number of contracts that have been filled",
+          "through": "String representation of the number of contracts that have been filled"
+        }
+      ]
+    }
+  ],
+  "precedences": [
+    {
+      "origin": "kalshi",
+      "term": "fee formula",
+      "over": "kalshi event",
+      "under": "kalshi series",
+      "why": "An event's fee type override takes precedence over its series' fee type for the event's markets, and with no override the series' stands.",
+      "by": [
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "Fee type override for this event. When present, takes precedence over the series-level fee for this event's markets.",
+          "through": "Fee type override for this event. When present, takes precedence over the series-level fee for this event's markets."
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "New fee type override for the event. When null, the event clears any prior override and falls back to the parent series' fee structure.",
+          "through": "New fee type override for the event. When null, the event clears any prior override and falls back to the parent series' fee structure."
+        }
+      ]
+    },
+    {
+      "origin": "kalshi",
+      "term": "fee multiplier",
+      "over": "kalshi event",
+      "under": "kalshi series",
+      "why": "An event's fee multiplier override, paired with its fee type override, stands over its series' multiplier for the event's markets, and with no override the series' stands.",
+      "by": [
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "Fee multiplier override for this event. Paired with fee_type_override.",
+          "through": "Fee multiplier override for this event. Paired with fee_type_override."
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "New fee multiplier override for the event. When null, the event clears any prior override and falls back to the parent series' fee multiplier.",
+          "through": "New fee multiplier override for the event. When null, the event clears any prior override and falls back to the parent series' fee multiplier."
+        }
+      ]
+    }
   ]
 }

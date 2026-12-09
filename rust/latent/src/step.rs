@@ -221,7 +221,7 @@ impl Latent {
                 judged,
             } => match judged {
                 Judged::Again => nothing(What::Instructed),
-                Judged::Admitted | Judged::Refused | Judged::Unmeetable => {
+                Judged::Admitted | Judged::Refused { why: _ } | Judged::Unmeetable => {
                     let act = view.act(instruction);
                     let record = DeskRecord::Instructed { judged, act };
                     self.desk_record(state, What::Instructed, &record, &asked(act), arrival)?
