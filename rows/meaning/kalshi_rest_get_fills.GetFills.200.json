@@ -1,0 +1,47 @@
+{
+  "fields": {
+    "body.fills.*.fill_id": {"kind": "token", "read": {"label": "fill", "kind": "key", "registry": "kalshi fill", "written": "text"}},
+    "body.fills.*.subaccount_number": {"kind": "token", "read": {"label": "fill_subaccount", "kind": "key", "registry": "kalshi subaccount number", "written": "number"}},
+    "body.fills.*.count_fp": {"kind": "token", "read": {"label": "count", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "count"}, "denominator": null}}},
+    "body.fills.*.yes_price_dollars": {"kind": "token", "read": {"label": "yes_price", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": {"kind": "count"}}}},
+    "body.fills.*.no_price_dollars": {"kind": "token", "read": {"label": "no_price", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": {"kind": "count"}}}},
+    "body.fills.*.fee_cost": {"kind": "token", "read": {"label": "fee", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}}}
+  },
+  "outputs": [
+    {
+      "by": [
+        {"doc_key": "kalshi_rest_get_fills", "from": "The outcome side this fill positioned the user for.", "through": "sell-yes produce 'no'."},
+        {"doc_key": "kalshi_rest_get_fills", "from": "String representation of the number of contracts bought or sold in", "through": "Fill price for the no side in fixed-point dollars"},
+        {"doc_key": "kalshi_rulebook_v1_32_pdf"}
+      ],
+      "scope": [0],
+      "condition": {"kind": "isCode", "key": "outcome_side", "is": "yes"},
+      "key": {"registry": "kalshi fill", "first": "fill", "more": [], "at": null, "seq": null},
+      "valid": null,
+      "written": {"kind": "keeper", "account": {"kind": "parts", "registry": "kalshi subaccount", "parts": [{"kind": "credential", "registry": "kalshi credential"}, {"kind": "at", "key": "fill_subaccount"}]}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "kalshi_rulebook_v1_32_pdf"}}, "locator": {"kind": "stated", "stated": "RULE 5.10 FILLING ORDERS TO TRADE CONTRACTS"}}, "cause": {"kind": "at", "key": "fill"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "neg", "a": {"kind": "mul", "a": {"kind": "input", "binding": "count"}, "b": {"kind": "input", "binding": "yes_price"}}}, "resultingBalance": null}}
+    },
+    {
+      "by": [
+        {"doc_key": "kalshi_rest_get_fills", "from": "The outcome side this fill positioned the user for.", "through": "sell-yes produce 'no'."},
+        {"doc_key": "kalshi_rest_get_fills", "from": "String representation of the number of contracts bought or sold in", "through": "Fill price for the no side in fixed-point dollars"},
+        {"doc_key": "kalshi_rulebook_v1_32_pdf"}
+      ],
+      "scope": [0],
+      "condition": {"kind": "isCode", "key": "outcome_side", "is": "no"},
+      "key": {"registry": "kalshi fill", "first": "fill", "more": [], "at": null, "seq": null},
+      "valid": null,
+      "written": {"kind": "keeper", "account": {"kind": "parts", "registry": "kalshi subaccount", "parts": [{"kind": "credential", "registry": "kalshi credential"}, {"kind": "at", "key": "fill_subaccount"}]}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "kalshi_rulebook_v1_32_pdf"}}, "locator": {"kind": "stated", "stated": "RULE 5.10 FILLING ORDERS TO TRADE CONTRACTS"}}, "cause": {"kind": "at", "key": "fill"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "neg", "a": {"kind": "mul", "a": {"kind": "input", "binding": "count"}, "b": {"kind": "input", "binding": "no_price"}}}, "resultingBalance": null}}
+    },
+    {
+      "by": [
+        {"doc_key": "kalshi_rest_get_fills", "from": "description: Fee cost in fixed-point dollars", "through": "description: Fee cost in fixed-point dollars"},
+        {"doc_key": "kalshi_fee_schedule_pdf"}
+      ],
+      "scope": [0],
+      "condition": {"kind": "always"},
+      "key": {"registry": "kalshi fill fee", "first": "fill", "more": [], "at": null, "seq": null},
+      "valid": null,
+      "written": {"kind": "keeper", "account": {"kind": "parts", "registry": "kalshi subaccount", "parts": [{"kind": "credential", "registry": "kalshi credential"}, {"kind": "at", "key": "fill_subaccount"}]}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "kalshi_fee_schedule_pdf"}}, "locator": {"kind": "stated", "stated": "Trading Fees"}}, "cause": {"kind": "at", "key": "fill"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "neg", "a": {"kind": "input", "binding": "fee"}}, "resultingBalance": null}}
+    }
+  ]
+}

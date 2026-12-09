@@ -295,10 +295,11 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     };
     // Kalshi's demo is another exchange instance, so none of its 24 places is a channel of
     // Kalshi's.
-    // TWS's requests are a sent flow of its own: the account read's four.
-    assert_eq!((flows("received"), flows("sent")), (147, 144));
-    assert_eq!(catalog.channels.len(), 291);
-    assert_eq!(catalog.rows.len(), 446);
+    // TWS's requests are a sent flow of its own: the account read's four. Kalshi's deposits and
+    // withdrawals are read at both of its production hosts.
+    assert_eq!((flows("received"), flows("sent")), (151, 148));
+    assert_eq!(catalog.channels.len(), 299);
+    assert_eq!(catalog.rows.len(), 456);
     // The channels whose sent side is not yet described, by name: no stream on them can be
     // read, and that is stated here so that it is seen when it changes.
     let mut unsent: Vec<&str> = catalog
@@ -646,18 +647,19 @@ fn every_request_states_whether_it_is_authenticated() {
         };
         stated.insert(code, authenticated);
     }
-    assert_eq!(stated.len(), 105, "requests");
+    assert_eq!(stated.len(), 107, "requests");
     assert_eq!(
         stated
             .values()
             .filter(|authenticated| **authenticated)
             .count(),
-        48,
+        50,
         "authenticated requests"
     );
     for (row, expected) in [
         ("kalshi_rest_get_balance.GetBalance.request", true),
         ("kalshi_rest_get_order.GetOrder.request", true),
+        ("kalshi_rest_get_deposits.GetDeposits.request", true),
         ("kalshi_rest_get_markets.GetMarkets.request", false),
         (
             "pmus_portfolio_openapi.AccountService_GetAccountBalances.request",
@@ -912,6 +914,348 @@ fn pmus_s_account_ties_to_its_own_balance() {
             .sub(&Q::from_u64(10))
             .is_zero(),
         "without its advance the balance is 10 above the postings"
+    );
+}
+
+/// The credential Kalshi's replies are read under: the lowercase-hex SPKI digest of a key this
+/// test states. The captures record no key, so the member their replies name is this statement.
+const KALSHI_KEY: &str = "7b2e9c1d4f6a8b0c3e5d7f9a1b3c5e7d9f0a2b4c6d8e0f1a3b5c7d9e1f2a4b6c";
+
+/// The instant Kalshi's window opens, 2026-12-03T09:56:26Z: the retired recorder's first reading
+/// of Kalshi's balance, 100.31 (`data/equity_history.jsonl`, its first line). No reply of Kalshi's
+/// states the balance then, so the opening is that record's, named as such.
+const KALSHI_WINDOW_OPENS: i64 = 1_796_291_786;
+
+fn q(sign: Sign, numerator: u64, denominator: u64) -> Q {
+    Q::from_u64_ratio(
+        sign,
+        numerator,
+        PosMag::from_u64(denominator).expect("positive"),
+    )
+}
+
+/// A fixed-point dollar text with at most four places, in ten-thousandths.
+fn ten_thousandths(text: &str) -> i64 {
+    let (whole, places) = match text.split_once('.') {
+        Some(parts) => parts,
+        None => (text, ""),
+    };
+    let padded = format!("{places:0<4}");
+    whole.parse::<i64>().expect("whole dollars") * 10_000
+        + padded.parse::<i64>().expect("four places")
+}
+
+/// Every reply of Kalshi's own record of the account in the two captures of 5 December 2026:
+/// the india capture's balance, fills and settlements (`20261205T0700Z`), and the later capture's
+/// balance and deposits (`20261205T073848Z`), each beside the request its manifest records.
+fn kalshi_capture() -> Vec<Captured> {
+    let record = [
+        "/trade-api/v2/portfolio/balance",
+        "/trade-api/v2/portfolio/fills",
+        "/trade-api/v2/portfolio/settlements",
+        "/trade-api/v2/portfolio/deposits",
+    ];
+    let mut replies = Vec::new();
+    for capture in ["20261205T0700Z", "20261205T073848Z"] {
+        let dir = root().join("rows/evidence/captures").join(capture);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("manifest.json")).expect("manifest"))
+                .expect("the manifest is JSON");
+        for entry in manifest["entries"].as_array().expect("entries") {
+            let file = entry["file"].as_str().expect("file");
+            let path = entry["path"].as_str().expect("path");
+            if Path::new(file).parent() != Some(Path::new("kalshi")) || !record.contains(&path) {
+                continue;
+            }
+            let params = entry["params"].as_object().expect("params");
+            let query: Vec<String> = params
+                .iter()
+                .map(|(key, value)| {
+                    let value = match value {
+                        serde_json::Value::String(text) => text.clone(),
+                        serde_json::Value::Number(number) => number.to_string(),
+                        serde_json::Value::Null
+                        | serde_json::Value::Bool(_)
+                        | serde_json::Value::Array(_)
+                        | serde_json::Value::Object(_) => {
+                            panic!("a query value is a text or a number")
+                        }
+                    };
+                    format!(
+                        "{}={}",
+                        codec::percent_encode(key),
+                        codec::percent_encode(&value)
+                    )
+                })
+                .collect();
+            let target = if query.is_empty() {
+                path.to_owned()
+            } else {
+                format!("{path}?{}", query.join("&"))
+            };
+            replies.push(Captured {
+                file: format!("{capture}/{file}"),
+                channel: format!("api.elections.kalshi.com{path}"),
+                target,
+                bytes: fs::read(dir.join(file)).expect("a reply's body"),
+            });
+        }
+    }
+    replies
+}
+
+/// The account, registry and code an entry is filed under.
+type FiledIn = (String, String, String);
+
+/// What Kalshi's keeper writes across replies, each entry counted once under the account and the
+/// key it is filed by: the postings to the balance, each account's attested balance, and each key
+/// written with two contents.
+struct KalshiKept {
+    postings: BTreeMap<FiledIn, Q>,
+    balances: BTreeMap<String, Q>,
+    conflicts: Vec<String>,
+}
+
+impl KalshiKept {
+    fn sum(&self, registry: &str) -> Q {
+        self.postings
+            .iter()
+            .filter(|((_, filed, _), _)| filed == registry)
+            .fold(Q::zero(), |sum, (_, amount)| sum.add(amount))
+    }
+
+    fn accounts_of(&self, registry: &str) -> Vec<&String> {
+        let mut accounts: Vec<&String> = self
+            .postings
+            .keys()
+            .filter(|(_, filed, _)| filed == registry)
+            .map(|(account, _, _)| account)
+            .collect();
+        accounts.dedup();
+        accounts
+    }
+}
+
+/// Read one captured reply under the catalog the desk reads, signed by the test's key, and keep
+/// what Kalshi's keeper writes in it.
+fn keep_kalshi(kept: &mut KalshiKept, catalog: &LoadedCatalog, captured: &Captured) {
+    let body = body_of(catalog, "kalshi", &captured.channel, &captured.bytes);
+    let got = received(
+        catalog,
+        "kalshi",
+        &captured.channel,
+        exchange(&captured.target, &[], body),
+        Opt::Some {
+            value: Text::from_bytes(KALSHI_KEY.as_bytes()),
+        },
+    );
+    let Establishes::What { assertions } = got else {
+        panic!("{}: {}", captured.file, said(&got));
+    };
+    for assertion in &assertions {
+        let occurrence = assertion.occurrence();
+        let Written::Keeper { account, entry } = &occurrence.written else {
+            continue;
+        };
+        let named = format!(
+            "{}|{}",
+            utf8(account.id().registry()),
+            utf8(account.id().code())
+        );
+        match entry {
+            KeeperEntry::Posting {
+                amount,
+                target: PostingTarget::Balance,
+                ..
+            } => {
+                let key: FiledIn = (
+                    named,
+                    utf8(occurrence.key.id.registry()),
+                    utf8(occurrence.key.id.code()),
+                );
+                match kept.postings.get(&key) {
+                    Some(held) if held != amount => {
+                        kept.conflicts.push(format!("{} {}", key.1, key.2));
+                    }
+                    Some(_) => {}
+                    None => {
+                        kept.postings.insert(key, amount.clone());
+                    }
+                }
+            }
+            KeeperEntry::Attestation {
+                projection, value, ..
+            } if utf8(projection.id().code()) == "balance" => match kept.balances.get(&named) {
+                Some(held) if held != value => kept.conflicts.push(format!("balance of {named}")),
+                Some(_) => {}
+                None => {
+                    kept.balances.insert(named, value.clone());
+                }
+            },
+            KeeperEntry::Posting { .. }
+            | KeeperEntry::Attestation { .. }
+            | KeeperEntry::Entitlement { .. } => {}
+        }
+    }
+}
+
+/// Kalshi's account, read from Kalshi's own replies, ties over its window to the balance Kalshi
+/// attests, to the last digit it states. Each fill buys its outcome side at that side's price
+/// (Kalshi's fills page: buy-yes and sell-no produce `yes`, buy-no and sell-yes produce `no`) and
+/// pays its fee; each settlement pays the revenue Kalshi states and redeems each YES and NO pair
+/// held in its market at $1; each applied deposit is credited. Over the 208 fills, 89
+/// settlements and the window's one deposit, trading before fees is -69.0272 and fees are
+/// -13.5917, as the bankroll audit of 7 December has them, and from the opening of 100.31 the
+/// postings reach the 22.6911 Kalshi attests at 07:00 and 07:40 on 5 December, with nothing left
+/// over. The account is the member's one subaccount: every fill names subaccount 0, the balance
+/// read with no subaccount is subaccount 0's by Kalshi's default for an unrestricted key (its
+/// reply carries the member-wide breakdown, which Kalshi omits for a restricted one), and that
+/// breakdown sums to the subaccount's balance; the settlements and deposits, read with no
+/// subaccount, are the member's. A replay books nothing twice. The control leaves the pair
+/// redemptions out: the balance is then exactly 534.37 above the postings. Two things no reply
+/// here states: the opening balance (the retired recorder's) and when a pair's dollar is credited
+/// (at its settlement here; at the fill that makes it, if Kalshi nets positions as they form), which
+/// moves no total over a window whose markets have all settled.
+#[test]
+fn kalshi_s_account_ties_over_its_window() {
+    let catalog = full_catalog();
+    let replies = kalshi_capture();
+    let mut kept = KalshiKept {
+        postings: BTreeMap::new(),
+        balances: BTreeMap::new(),
+        conflicts: Vec::new(),
+    };
+    for captured in &replies {
+        keep_kalshi(&mut kept, &catalog, captured);
+    }
+    let once = kept.postings.len();
+    for captured in &replies {
+        keep_kalshi(&mut kept, &catalog, captured);
+    }
+    assert_eq!(kept.postings.len(), once, "a replay booked a posting twice");
+    assert!(
+        kept.conflicts.is_empty(),
+        "keys written with two contents: {:?}",
+        kept.conflicts
+    );
+    let mut by_registry: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, registry, _) in kept.postings.keys() {
+        *by_registry.entry(registry.as_str()).or_insert(0) += 1;
+    }
+    let counted: Vec<(&str, usize)> = by_registry.into_iter().collect();
+    assert_eq!(
+        counted,
+        vec![
+            ("kalshi deposit", 12),
+            ("kalshi fill", 208),
+            ("kalshi fill fee", 208),
+            ("kalshi pair redemption", 89),
+            ("kalshi settlement", 89),
+        ]
+    );
+    let member = format!("kalshi credential|{KALSHI_KEY}");
+    for registry in [
+        "kalshi settlement",
+        "kalshi pair redemption",
+        "kalshi deposit",
+    ] {
+        assert_eq!(
+            kept.accounts_of(registry),
+            vec![&member],
+            "{registry}: the member's, read across its subaccounts"
+        );
+    }
+    let filled = kept.accounts_of("kalshi fill");
+    assert_eq!(filled.len(), 1, "every fill names one subaccount");
+    assert_eq!(kept.accounts_of("kalshi fill fee"), filled);
+    let subaccount = filled[0].clone();
+    assert_eq!(
+        subaccount.split('|').next(),
+        Some("kalshi subaccount"),
+        "a fill is its subaccount's"
+    );
+    let attested: Vec<&String> = kept.balances.keys().collect();
+    assert_eq!(
+        attested,
+        vec![&subaccount],
+        "the balance read with no subaccount names the subaccount every fill names"
+    );
+    let balance = kept.balances[&subaccount].clone();
+    assert!(
+        balance == q(Sign::Pos, 226_911, 10_000),
+        "Kalshi attests 22.6911"
+    );
+    let reply: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            root().join("rows/evidence/captures/20261205T073848Z/kalshi/portfolio_balance.json"),
+        )
+        .expect("the balance reply"),
+    )
+    .expect("JSON");
+    let breakdown: i64 = reply["balance_breakdown"]
+        .as_array()
+        .expect("the member-wide breakdown")
+        .iter()
+        .map(|shard| ten_thousandths(shard["balance"].as_str().expect("a shard's balance")))
+        .sum();
+    assert_eq!(
+        breakdown,
+        ten_thousandths(reply["balance_dollars"].as_str().expect("balance_dollars")),
+        "the member's cash across its subaccounts is the one subaccount's"
+    );
+    let gross = kept
+        .sum("kalshi fill")
+        .add(&kept.sum("kalshi settlement"))
+        .add(&kept.sum("kalshi pair redemption"));
+    assert!(
+        gross.sub(&q(Sign::Neg, 690_272, 10_000)).is_zero(),
+        "trading before fees is -69.0272"
+    );
+    let fees = kept.sum("kalshi fill fee");
+    assert!(
+        fees.sub(&q(Sign::Neg, 135_917, 10_000)).is_zero(),
+        "fees are -13.5917"
+    );
+    let deposits: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            root().join("rows/evidence/captures/20261205T073848Z/kalshi/portfolio_deposits.json"),
+        )
+        .expect("the deposits reply"),
+    )
+    .expect("JSON");
+    let in_window: Vec<String> = deposits["deposits"]
+        .as_array()
+        .expect("deposits")
+        .iter()
+        .filter(|deposit| deposit["created_ts"].as_i64().expect("created_ts") > KALSHI_WINDOW_OPENS)
+        .map(|deposit| {
+            let id = deposit["id"].as_str().expect("id");
+            format!("{}:{id}", id.len())
+        })
+        .collect();
+    assert_eq!(in_window.len(), 1, "one deposit after the window opens");
+    let deposited = kept
+        .postings
+        .iter()
+        .filter(|((_, registry, code), _)| registry == "kalshi deposit" && in_window.contains(code))
+        .fold(Q::zero(), |sum, (_, amount)| sum.add(amount));
+    assert!(
+        deposited == q(Sign::Pos, 5, 1),
+        "the window's deposit is 5.00"
+    );
+    let opening = q(Sign::Pos, 10_031, 100);
+    let reached = opening.add(&gross).add(&fees).add(&deposited);
+    assert!(
+        balance.sub(&reached).is_zero(),
+        "the postings miss the attested balance"
+    );
+    let without_pairs = reached.sub(&kept.sum("kalshi pair redemption"));
+    assert!(
+        balance
+            .sub(&without_pairs)
+            .sub(&q(Sign::Pos, 53_437, 100))
+            .is_zero(),
+        "without the pair redemptions the balance is 534.37 above the postings"
     );
 }
 

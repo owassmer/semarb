@@ -1,0 +1,47 @@
+{
+  "fields": {
+    "request.query.subaccount.0": {"kind": "token", "read": {"label": "asked_subaccount", "kind": "key", "registry": "kalshi subaccount number", "written": "text"}},
+    "body.settlements.*.ticker": {"kind": "token", "read": {"label": "settled_market", "kind": "key", "registry": "kalshi market", "written": "text"}},
+    "body.settlements.*.yes_count_fp": {"kind": "token", "read": {"label": "yes_count", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "count"}, "denominator": null}}, "also": [
+      {"label": "yes_notional", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}}
+    ]},
+    "body.settlements.*.no_count_fp": {"kind": "token", "read": {"label": "no_count", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "count"}, "denominator": null}}, "also": [
+      {"label": "no_notional", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}}
+    ]},
+    "body.settlements.*.revenue_dollars": {"kind": "token", "read": {"label": "revenue", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}}}
+  },
+  "outputs": [
+    {
+      "by": [{"doc_key": "kalshi_rest_get_settlements"}, {"doc_key": "kalshi_rulebook_v1_32_pdf"}],
+      "scope": [0],
+      "condition": {"kind": "said", "place": "asked_subaccount"},
+      "key": {"registry": "kalshi settlement", "first": "settled_market", "more": [], "at": null, "seq": null},
+      "valid": null,
+      "written": {"kind": "keeper", "account": {"kind": "parts", "registry": "kalshi subaccount", "parts": [{"kind": "credential", "registry": "kalshi credential"}, {"kind": "at", "key": "asked_subaccount"}]}, "entry": {"kind": "posting", "term": {"source": {"kind": "at", "key": "settled_market"}, "locator": {"kind": "stated", "stated": "settlement"}}, "cause": {"kind": "at", "key": "settled_market"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "input", "binding": "revenue"}, "resultingBalance": null}}
+    },
+    {
+      "by": [{"doc_key": "kalshi_rest_get_settlements"}, {"doc_key": "kalshi_rest_get_settlements", "from": "Subaccount number (0 for primary, 1-63 for subaccounts). If omitted,", "through": "defaults to all subaccounts."}, {"doc_key": "kalshi_rulebook_v1_32_pdf"}],
+      "scope": [0],
+      "condition": {"kind": "notSaid", "place": "asked_subaccount"},
+      "key": {"registry": "kalshi settlement", "first": "settled_market", "more": [], "at": null, "seq": null},
+      "valid": null,
+      "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "kalshi credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "at", "key": "settled_market"}, "locator": {"kind": "stated", "stated": "settlement"}}, "cause": {"kind": "at", "key": "settled_market"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "input", "binding": "revenue"}, "resultingBalance": null}}
+    },
+    {
+      "by": [{"doc_key": "kalshi_rest_get_settlements"}, {"doc_key": "kalshi_rest_get_fills", "from": "The outcome side this fill positioned the user for.", "through": "sell-yes produce 'no'."}, {"doc_key": "kalshi_rulebook_v1_32_pdf"}],
+      "scope": [0],
+      "condition": {"kind": "said", "place": "asked_subaccount"},
+      "key": {"registry": "kalshi pair redemption", "first": "settled_market", "more": [], "at": null, "seq": null},
+      "valid": null,
+      "written": {"kind": "keeper", "account": {"kind": "parts", "registry": "kalshi subaccount", "parts": [{"kind": "credential", "registry": "kalshi credential"}, {"kind": "at", "key": "asked_subaccount"}]}, "entry": {"kind": "posting", "term": {"source": {"kind": "at", "key": "settled_market"}, "locator": {"kind": "stated", "stated": "settlement"}}, "cause": {"kind": "at", "key": "settled_market"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "least", "a": {"kind": "input", "binding": "yes_notional"}, "b": {"kind": "input", "binding": "no_notional"}}, "resultingBalance": null}}
+    },
+    {
+      "by": [{"doc_key": "kalshi_rest_get_settlements"}, {"doc_key": "kalshi_rest_get_settlements", "from": "Subaccount number (0 for primary, 1-63 for subaccounts). If omitted,", "through": "defaults to all subaccounts."}, {"doc_key": "kalshi_rest_get_fills", "from": "The outcome side this fill positioned the user for.", "through": "sell-yes produce 'no'."}, {"doc_key": "kalshi_rulebook_v1_32_pdf"}],
+      "scope": [0],
+      "condition": {"kind": "notSaid", "place": "asked_subaccount"},
+      "key": {"registry": "kalshi pair redemption", "first": "settled_market", "more": [], "at": null, "seq": null},
+      "valid": null,
+      "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "kalshi credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "at", "key": "settled_market"}, "locator": {"kind": "stated", "stated": "settlement"}}, "cause": {"kind": "at", "key": "settled_market"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "least", "a": {"kind": "input", "binding": "yes_notional"}, "b": {"kind": "input", "binding": "no_notional"}}, "resultingBalance": null}}
+    }
+  ]
+}

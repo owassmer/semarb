@@ -4625,6 +4625,8 @@
         "kalshi_rest_get_fills",
         "kalshi_rest_get_positions",
         "kalshi_rest_get_settlements",
+        "kalshi_rest_get_deposits",
+        "kalshi_rest_get_withdrawals",
         "kalshi_rest_create_order_v2",
         "kalshi_rest_cancel_order_v2",
         "kalshi_rest_amend_order_v2"
@@ -5077,7 +5079,7 @@
         "request",
         "subscription"
       ],
-      "why": "PMUS's own terms make its fees the ones it posts or communicates: Rule 3.8(a)-(b) charges transactions at the rates posted on its website, and the Participant Agreement's section IV charges fees as specified on PMUS's websites or otherwise communicated to the participant. The fee schedule at this archived revision names two fee events, trades and deposits, and the legal agreements page says no terms apply beyond its five documents. The premise, which only the account holder can confirm: no charge beyond the posted schedule has been agreed or communicated for the account. Its evidence: the account's whole history through 5 December 2026 ties to its balance at $0.000000 with no charge outside the schedule (codec's pmus_s_account_ties_to_its_own_balance). So at this revision a read and a subscription are charged nothing. 17 CFR Part 40 is no closing passage: 40.6(e)(2)(v) lets an exchange put a fee under $1.00 a contract into effect without certification or notice.",
+      "why": "PMUS's own terms make its fees the ones it posts or communicates: Rule 3.8(a)-(b) charges transactions at the rates posted on its website, and the Participant Agreement's section IV charges fees as specified on PMUS's websites or otherwise communicated to the participant. The fee schedule at this archived revision names two fee events, trades and deposits, and the legal agreements page says no terms apply beyond its five documents. The premise, confirmed by the account holder (Owen, 9 December 2026): no charge beyond the posted schedule has been agreed or communicated for the account. Its evidence besides: the account's whole history through 5 December 2026 ties to its balance at $0.000000 with no charge outside the schedule (codec's pmus_s_account_ties_to_its_own_balance). So at this revision a read and a subscription are charged nothing. 17 CFR Part 40 is no closing passage: 40.6(e)(2)(v) lets an exchange put a fee under $1.00 a contract into effect without certification or notice.",
       "passages": [
         {
           "doc_key": "pmus_fees"
@@ -5101,7 +5103,7 @@
         "request",
         "subscription"
       ],
-      "why": "Kalshi's own rule makes its fees the ones it posts: Rule 3.13(b)-(d) charges trading, settlement and account-activity fees in amounts reflected from time to time on Kalshi's website. The fee schedule at this archived revision names Kalshi's fee events: trades, settlement (none), membership (none), card deposits, crypto processing, and perpetual futures. The premise, which only the account holder can confirm: no charge beyond the posted schedule has been agreed or communicated for the account. Its evidence: the account's lifetime history, reconstructed on 7 December 2026, ties to its balance with no difference (tests/fixtures/exchange_truth); the tie from Kalshi's own replies is next. The fee clause of Kalshi's member agreement is owed as a passage. So at this revision a read and a subscription are charged nothing. 17 CFR Part 40 is no closing passage: 40.6(e)(2)(v) lets an exchange put a fee under $1.00 a contract into effect without certification or notice.",
+      "why": "Kalshi's own rule makes its fees the ones it posts: Rule 3.13(b)-(d) charges trading, settlement and account-activity fees in amounts reflected from time to time on Kalshi's website. The fee schedule at this archived revision names Kalshi's fee events: trades, settlement (none), membership (none), card deposits, crypto processing, and perpetual futures. The premise, confirmed by the account holder (Owen, 9 December 2026): no charge beyond the posted schedule has been agreed or communicated for the account. Its evidence besides: Kalshi's own replies over 3 to 5 December 2026 tie to the balance Kalshi attests with nothing left over (codec's kalshi_s_account_ties_over_its_window). The fee clause of Kalshi's member agreement is owed as a passage. So at this revision a read and a subscription are charged nothing. 17 CFR Part 40 is no closing passage: 40.6(e)(2)(v) lets an exchange put a fee under $1.00 a contract into effect without certification or notice.",
       "passages": [
         {
           "doc_key": "kalshi_fee_schedule_pdf"
@@ -5128,7 +5130,7 @@
     {
       "origin": "ibkr",
       "protocols": ["subscription"],
-      "why": "IBKR's customer agreement makes the commissions and fees a client pays those the IBKR website specifies, unless otherwise agreed in writing, with changes effective on posting or written notice (paragraph 33.A); IBKR's posted Commissions & Fees schedule charges executions and the fees it lists, and lists none for the account and position reads of the TWS API, so under this schedule those reads cost nothing. Market data is charged by subscription and needs its own pay term before reqMktData is stated. Premise, the account holder's to confirm: no commission or fee schedule other than the posted one has been agreed in writing or communicated for the account.",
+      "why": "IBKR's customer agreement makes the commissions and fees a client pays those the IBKR website specifies, unless otherwise agreed in writing, with changes effective on posting or written notice (paragraph 33.A); IBKR's posted Commissions & Fees schedule charges executions and the fees it lists, and lists none for the account and position reads of the TWS API, so under this schedule those reads cost nothing. Market data is charged by subscription and needs its own pay term before reqMktData is stated. Premise, confirmed by the account holder (Owen, 9 December 2026): no commission or fee schedule other than the posted one has been agreed in writing or communicated for the account.",
       "passages": [{"doc_key": "ibkr_customer_agreement_3203"}, {"doc_key": "ibkr_commissions_fees"}]
     },
     {
@@ -5156,6 +5158,28 @@
         {"doc_key": "pmus_portfolio_openapi", "from": "Get user's current account balances including buying power, asset values, and pending transactions", "through": "Get user's current account balances including buying power, asset values, and pending transactions"},
         {"doc_key": "pmus_portfolio_openapi", "from": "Get activities for a user including trades, position resolutions, and account balance changes", "through": "Get activities for a user including trades, position resolutions, and account balance changes"},
         {"doc_key": "pmus_participant_agreement_2026_08_06_pdf"}
+      ]
+    },
+    {
+      "kind": "keeper",
+      "registry": "kalshi credential",
+      "party": {"registry": "party", "code": "kalshi"},
+      "why": "Kalshi's portfolio API states the member's own settlements and deposits, and Kalshi's rulebook makes Kalshi the exchange and clearing organization that holds the member's account: so what Kalshi's channels state of the member a key acts for, across its subaccounts, is the keeper's own record of it.",
+      "by": [
+        {"doc_key": "kalshi_rest_get_settlements", "from": "summary: Get Settlements", "through": "operationId: GetSettlements"},
+        {"doc_key": "kalshi_rest_get_deposits", "from": "summary: Get Deposits", "through": "operationId: GetDeposits"},
+        {"doc_key": "kalshi_rulebook_v1_32_pdf"}
+      ]
+    },
+    {
+      "kind": "keeper",
+      "registry": "kalshi subaccount",
+      "party": {"registry": "party", "code": "kalshi"},
+      "why": "Kalshi's portfolio API states a member's balance for the requested subaccount and each fill with the subaccount it was booked to, and Kalshi's rulebook makes Kalshi the exchange and clearing organization that holds the account: so what Kalshi's channels state of one subaccount of the member a key acts for is the keeper's own record of it.",
+      "by": [
+        {"doc_key": "kalshi_rest_get_balance", "from": "summary: Get Balance", "through": "operationId: GetBalance"},
+        {"doc_key": "kalshi_rest_get_fills", "from": "summary: Get Fills", "through": "operationId: GetFills"},
+        {"doc_key": "kalshi_rulebook_v1_32_pdf"}
       ]
     }
   ],

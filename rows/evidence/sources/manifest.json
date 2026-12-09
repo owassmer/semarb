@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 135,
-  "total_bytes": 15980857,
+  "document_count": 137,
+  "total_bytes": 15994904,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -1624,6 +1624,30 @@
       "http_or_ftp_status": 200,
       "content_type": "text/html; charset=UTF-8",
       "bytes": 261440
+    },
+    {
+      "doc_key": "kalshi_rest_get_deposits",
+      "sha256": "c940e638a147656088c6d050ac21379bf0fd4b4b563681ab2feb520bbbb01a01",
+      "file": "c940e638a147656088c6d050ac21379bf0fd4b4b563681ab2feb520bbbb01a01.md",
+      "origin": "kalshi",
+      "issuer": "KalshiEX LLC",
+      "url": "https://docs.kalshi.com/api-reference/portfolio/get-deposits.md",
+      "fetched_utc": "2026-12-09T03:13:18.566830+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 6997
+    },
+    {
+      "doc_key": "kalshi_rest_get_withdrawals",
+      "sha256": "2d893e3d80c451fbe591a1921fd47e9168236e09a12da60ceda5364bc8186ae7",
+      "file": "2d893e3d80c451fbe591a1921fd47e9168236e09a12da60ceda5364bc8186ae7.md",
+      "origin": "kalshi",
+      "issuer": "KalshiEX LLC",
+      "url": "https://docs.kalshi.com/api-reference/portfolio/get-withdrawals.md",
+      "fetched_utc": "2026-12-09T03:13:21.541732+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 7050
     }
   ]
 }

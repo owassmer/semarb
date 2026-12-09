@@ -6069,6 +6069,622 @@
       "flow": {
         "kind": "received",
         "origin": "kalshi",
+        "channel": "external-api.kalshi.com/trade-api/v2/portfolio/deposits"
+      },
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_deposits.GetDeposits.200"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "400"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_deposits.GetDeposits.400"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "401"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_deposits.GetDeposits.401"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "500"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_deposits.GetDeposits.500"
+            }
+          }
+        ]
+      },
+      "servers": [
+        {
+          "transport": "HTTP/1.1 (RFC 9112), over TLS",
+          "scheme": "https",
+          "host": "external-api.kalshi.com",
+          "port": {
+            "number": 443,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ietf_rfc9110_http"
+                },
+                "version": "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a",
+                "span": {
+                  "start": 50992,
+                  "stop": 51303
+                }
+              }
+            ]
+          },
+          "basePath": "/trade-api/v2",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_markets"
+              },
+              "version": "64c9f1b97bf8783b93dd4d18c9709236c6ab4c8ea2c505a65c15115bf54bb6f9",
+              "span": {
+                "start": 0,
+                "stop": 26484
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "kalshi",
+        "channel": "external-api.kalshi.com/trade-api/v2/portfolio/deposits"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "httpExchange": false,
+      "telling": {
+        "kind": "row",
+        "row": "kalshi_rest_get_deposits.GetDeposits.request"
+      },
+      "servers": [
+        {
+          "transport": "HTTP/1.1 (RFC 9112), over TLS",
+          "scheme": "https",
+          "host": "external-api.kalshi.com",
+          "port": {
+            "number": 443,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ietf_rfc9110_http"
+                },
+                "version": "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a",
+                "span": {
+                  "start": 50992,
+                  "stop": 51303
+                }
+              }
+            ]
+          },
+          "basePath": "/trade-api/v2",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_markets"
+              },
+              "version": "64c9f1b97bf8783b93dd4d18c9709236c6ab4c8ea2c505a65c15115bf54bb6f9",
+              "span": {
+                "start": 0,
+                "stop": 26484
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "flow": {
+        "kind": "received",
+        "origin": "kalshi",
+        "channel": "api.elections.kalshi.com/trade-api/v2/portfolio/deposits"
+      },
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_deposits.GetDeposits.200"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "400"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_deposits.GetDeposits.400"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "401"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_deposits.GetDeposits.401"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "500"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_deposits.GetDeposits.500"
+            }
+          }
+        ]
+      },
+      "servers": [
+        {
+          "transport": "HTTP/1.1 (RFC 9112), over TLS",
+          "scheme": "https",
+          "host": "api.elections.kalshi.com",
+          "port": {
+            "number": 443,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ietf_rfc9110_http"
+                },
+                "version": "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a",
+                "span": {
+                  "start": 50992,
+                  "stop": 51303
+                }
+              }
+            ]
+          },
+          "basePath": "/trade-api/v2",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_markets"
+              },
+              "version": "64c9f1b97bf8783b93dd4d18c9709236c6ab4c8ea2c505a65c15115bf54bb6f9",
+              "span": {
+                "start": 0,
+                "stop": 26484
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "kalshi",
+        "channel": "api.elections.kalshi.com/trade-api/v2/portfolio/deposits"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "httpExchange": false,
+      "telling": {
+        "kind": "row",
+        "row": "kalshi_rest_get_deposits.GetDeposits.request"
+      },
+      "servers": [
+        {
+          "transport": "HTTP/1.1 (RFC 9112), over TLS",
+          "scheme": "https",
+          "host": "api.elections.kalshi.com",
+          "port": {
+            "number": 443,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ietf_rfc9110_http"
+                },
+                "version": "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a",
+                "span": {
+                  "start": 50992,
+                  "stop": 51303
+                }
+              }
+            ]
+          },
+          "basePath": "/trade-api/v2",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_markets"
+              },
+              "version": "64c9f1b97bf8783b93dd4d18c9709236c6ab4c8ea2c505a65c15115bf54bb6f9",
+              "span": {
+                "start": 0,
+                "stop": 26484
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "flow": {
+        "kind": "received",
+        "origin": "kalshi",
+        "channel": "external-api.kalshi.com/trade-api/v2/portfolio/withdrawals"
+      },
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_withdrawals.GetWithdrawals.200"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "400"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_withdrawals.GetWithdrawals.400"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "401"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_withdrawals.GetWithdrawals.401"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "500"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_withdrawals.GetWithdrawals.500"
+            }
+          }
+        ]
+      },
+      "servers": [
+        {
+          "transport": "HTTP/1.1 (RFC 9112), over TLS",
+          "scheme": "https",
+          "host": "external-api.kalshi.com",
+          "port": {
+            "number": 443,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ietf_rfc9110_http"
+                },
+                "version": "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a",
+                "span": {
+                  "start": 50992,
+                  "stop": 51303
+                }
+              }
+            ]
+          },
+          "basePath": "/trade-api/v2",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_markets"
+              },
+              "version": "64c9f1b97bf8783b93dd4d18c9709236c6ab4c8ea2c505a65c15115bf54bb6f9",
+              "span": {
+                "start": 0,
+                "stop": 26484
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "kalshi",
+        "channel": "external-api.kalshi.com/trade-api/v2/portfolio/withdrawals"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "httpExchange": false,
+      "telling": {
+        "kind": "row",
+        "row": "kalshi_rest_get_withdrawals.GetWithdrawals.request"
+      },
+      "servers": [
+        {
+          "transport": "HTTP/1.1 (RFC 9112), over TLS",
+          "scheme": "https",
+          "host": "external-api.kalshi.com",
+          "port": {
+            "number": 443,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ietf_rfc9110_http"
+                },
+                "version": "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a",
+                "span": {
+                  "start": 50992,
+                  "stop": 51303
+                }
+              }
+            ]
+          },
+          "basePath": "/trade-api/v2",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_markets"
+              },
+              "version": "64c9f1b97bf8783b93dd4d18c9709236c6ab4c8ea2c505a65c15115bf54bb6f9",
+              "span": {
+                "start": 0,
+                "stop": 26484
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "flow": {
+        "kind": "received",
+        "origin": "kalshi",
+        "channel": "api.elections.kalshi.com/trade-api/v2/portfolio/withdrawals"
+      },
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "httpExchange": true,
+      "telling": {
+        "kind": "byToken",
+        "path": [
+          {
+            "key": "status"
+          }
+        ],
+        "kinds": [
+          {
+            "token": {
+              "kind": "number",
+              "value": "200"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_withdrawals.GetWithdrawals.200"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "400"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_withdrawals.GetWithdrawals.400"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "401"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_withdrawals.GetWithdrawals.401"
+            }
+          },
+          {
+            "token": {
+              "kind": "number",
+              "value": "500"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi_rest_get_withdrawals.GetWithdrawals.500"
+            }
+          }
+        ]
+      },
+      "servers": [
+        {
+          "transport": "HTTP/1.1 (RFC 9112), over TLS",
+          "scheme": "https",
+          "host": "api.elections.kalshi.com",
+          "port": {
+            "number": 443,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ietf_rfc9110_http"
+                },
+                "version": "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a",
+                "span": {
+                  "start": 50992,
+                  "stop": 51303
+                }
+              }
+            ]
+          },
+          "basePath": "/trade-api/v2",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_markets"
+              },
+              "version": "64c9f1b97bf8783b93dd4d18c9709236c6ab4c8ea2c505a65c15115bf54bb6f9",
+              "span": {
+                "start": 0,
+                "stop": 26484
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "flow": {
+        "kind": "sent",
+        "origin": "kalshi",
+        "channel": "api.elections.kalshi.com/trade-api/v2/portfolio/withdrawals"
+      },
+      "party": {
+        "registry": "party",
+        "code": "desk"
+      },
+      "grammar": "kalshi/trade-api/v2",
+      "httpExchange": false,
+      "telling": {
+        "kind": "row",
+        "row": "kalshi_rest_get_withdrawals.GetWithdrawals.request"
+      },
+      "servers": [
+        {
+          "transport": "HTTP/1.1 (RFC 9112), over TLS",
+          "scheme": "https",
+          "host": "api.elections.kalshi.com",
+          "port": {
+            "number": 443,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ietf_rfc9110_http"
+                },
+                "version": "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a",
+                "span": {
+                  "start": 50992,
+                  "stop": 51303
+                }
+              }
+            ]
+          },
+          "basePath": "/trade-api/v2",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_markets"
+              },
+              "version": "64c9f1b97bf8783b93dd4d18c9709236c6ab4c8ea2c505a65c15115bf54bb6f9",
+              "span": {
+                "start": 0,
+                "stop": 26484
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "flow": {
+        "kind": "received",
+        "origin": "kalshi",
         "channel": "external-api.kalshi.com/trade-api/v2/portfolio/events/orders"
       },
       "party": {
@@ -78573,6 +79189,3265 @@
                                   "exponents": {
                                     "kind": "none"
                                   }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "absent"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "status",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "headers",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "any"
+                },
+                "why": "HTTP transport response headers"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "body",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "code",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "message",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "details",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "oas_3_0_3"
+                    },
+                    "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                    "span": {
+                      "start": 92433,
+                      "stop": 92666
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi_rest_get_deposits.GetDeposits.request"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "external-api.kalshi.com/trade-api/v2/portfolio/deposits",
+        "api.elections.kalshi.com/trade-api/v2/portfolio/deposits"
+      ],
+      "schemaSource": {
+        "kind": "openapi_request",
+        "docKey": "kalshi_rest_get_deposits"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_deposits"
+          },
+          "version": "c940e638a147656088c6d050ac21379bf0fd4b4b563681ab2feb520bbbb01a01",
+          "span": {
+            "start": 309,
+            "stop": 6880
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "carries",
+              "key": "record",
+              "coordinate": {
+                "kind": "record"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "method",
+              "presence": "always",
+              "shape": {
+                "kind": "token",
+                "read": {
+                  "label": "method",
+                  "kind": "keyOf",
+                  "registry": "kalshi.method",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "text",
+                        "value": "GET"
+                      },
+                      "symbol": "GET"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
+              }
+            },
+            {
+              "kind": "of",
+              "key": "path",
+              "presence": "always",
+              "shape": {
+                "kind": "tuple",
+                "parts": [
+                  {
+                    "kind": "token",
+                    "read": {
+                      "label": "0",
+                      "kind": "keyOf",
+                      "registry": "kalshi.path",
+                      "table": [
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "trade-api"
+                          },
+                          "symbol": "trade-api"
+                        }
+                      ]
+                    },
+                    "also": [],
+                    "unsaid": null
+                  },
+                  {
+                    "kind": "token",
+                    "read": {
+                      "label": "1",
+                      "kind": "keyOf",
+                      "registry": "kalshi.path",
+                      "table": [
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "v2"
+                          },
+                          "symbol": "v2"
+                        }
+                      ]
+                    },
+                    "also": [],
+                    "unsaid": null
+                  },
+                  {
+                    "kind": "token",
+                    "read": {
+                      "label": "2",
+                      "kind": "keyOf",
+                      "registry": "kalshi.path",
+                      "table": [
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "portfolio"
+                          },
+                          "symbol": "portfolio"
+                        }
+                      ]
+                    },
+                    "also": [],
+                    "unsaid": null
+                  },
+                  {
+                    "kind": "token",
+                    "read": {
+                      "label": "3",
+                      "kind": "keyOf",
+                      "registry": "kalshi.path",
+                      "table": [
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "deposits"
+                          },
+                          "symbol": "deposits"
+                        }
+                      ]
+                    },
+                    "also": [],
+                    "unsaid": null
+                  }
+                ]
+              }
+            },
+            {
+              "kind": "of",
+              "key": "query",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "limit",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "numeral",
+                            "written": "text",
+                            "exponents": {
+                              "kind": "none"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "cursor",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi request"
+        },
+        "step": {
+          "registry": "kalshi request",
+          "code": "GetDeposits"
+        },
+        "account": null,
+        "authenticated": true,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi_rest_get_deposits.GetDeposits.200"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "external-api.kalshi.com/trade-api/v2/portfolio/deposits",
+        "api.elections.kalshi.com/trade-api/v2/portfolio/deposits"
+      ],
+      "schemaSource": {
+        "kind": "openapi",
+        "docKey": "kalshi_rest_get_deposits"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_deposits"
+          },
+          "version": "c940e638a147656088c6d050ac21379bf0fd4b4b563681ab2feb520bbbb01a01",
+          "span": {
+            "start": 309,
+            "stop": 6880
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "request",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "record",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "method",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "method",
+                        "kind": "keyOf",
+                        "registry": "kalshi.method",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "GET"
+                            },
+                            "symbol": "GET"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "path",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "0",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "trade-api"
+                                },
+                                "symbol": "trade-api"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "1",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "v2"
+                                },
+                                "symbol": "v2"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "2",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "portfolio"
+                                },
+                                "symbol": "portfolio"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "3",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "deposits"
+                                },
+                                "symbol": "deposits"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "query",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "limit",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "tuple",
+                            "parts": [
+                              {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "numeral",
+                                  "written": "text",
+                                  "exponents": {
+                                    "kind": "none"
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "cursor",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "tuple",
+                            "parts": [
+                              {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "absent"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "status",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "headers",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "any"
+                },
+                "why": "HTTP transport response headers"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "body",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "deposits",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "object",
+                          "members": [
+                            {
+                              "kind": "of",
+                              "key": "id",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "status",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "token",
+                                "read": {
+                                  "label": "status",
+                                  "kind": "keyOf",
+                                  "registry": "kalshi.status",
+                                  "table": [
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "pending"
+                                      },
+                                      "symbol": "pending"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "applied"
+                                      },
+                                      "symbol": "applied"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "failed"
+                                      },
+                                      "symbol": "failed"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "returned"
+                                      },
+                                      "symbol": "returned"
+                                    }
+                                  ]
+                                },
+                                "also": [],
+                                "unsaid": null
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "type",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "token",
+                                "read": {
+                                  "label": "type",
+                                  "kind": "keyOf",
+                                  "registry": "kalshi.type",
+                                  "table": [
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "ach"
+                                      },
+                                      "symbol": "ach"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "wire"
+                                      },
+                                      "symbol": "wire"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "crypto"
+                                      },
+                                      "symbol": "crypto"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "debit"
+                                      },
+                                      "symbol": "debit"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "apm"
+                                      },
+                                      "symbol": "apm"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "bank_transfer"
+                                      },
+                                      "symbol": "bank_transfer"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "cash_voucher"
+                                      },
+                                      "symbol": "cash_voucher"
+                                    }
+                                  ]
+                                },
+                                "also": [],
+                                "unsaid": null
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "amount_cents",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "numeral",
+                                  "written": "number",
+                                  "exponents": {
+                                    "kind": "none"
+                                  }
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "fee_cents",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "numeral",
+                                  "written": "number",
+                                  "exponents": {
+                                    "kind": "none"
+                                  }
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "created_ts",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "numeral",
+                                  "written": "number",
+                                  "exponents": {
+                                    "kind": "none"
+                                  }
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "finalized_ts",
+                              "presence": "mayBeLeftOutOrNull",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "numeral",
+                                  "written": "number",
+                                  "exponents": {
+                                    "kind": "none"
+                                  }
+                                }
+                              }
+                            }
+                          ],
+                          "additional": {
+                            "kind": "unread",
+                            "by": {
+                              "source": {
+                                "registry": "source",
+                                "code": "oas_3_0_3"
+                              },
+                              "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                              "span": {
+                                "start": 92433,
+                                "stop": 92666
+                              }
+                            }
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "cursor",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "oas_3_0_3"
+                    },
+                    "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                    "span": {
+                      "start": 92433,
+                      "stop": 92666
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi_rest_get_deposits.GetDeposits.400"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "external-api.kalshi.com/trade-api/v2/portfolio/deposits",
+        "api.elections.kalshi.com/trade-api/v2/portfolio/deposits"
+      ],
+      "schemaSource": {
+        "kind": "openapi",
+        "docKey": "kalshi_rest_get_deposits"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_deposits"
+          },
+          "version": "c940e638a147656088c6d050ac21379bf0fd4b4b563681ab2feb520bbbb01a01",
+          "span": {
+            "start": 309,
+            "stop": 6880
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "request",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "record",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "method",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "method",
+                        "kind": "keyOf",
+                        "registry": "kalshi.method",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "GET"
+                            },
+                            "symbol": "GET"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "path",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "0",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "trade-api"
+                                },
+                                "symbol": "trade-api"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "1",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "v2"
+                                },
+                                "symbol": "v2"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "2",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "portfolio"
+                                },
+                                "symbol": "portfolio"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "3",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "deposits"
+                                },
+                                "symbol": "deposits"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "query",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "limit",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "tuple",
+                            "parts": [
+                              {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "numeral",
+                                  "written": "text",
+                                  "exponents": {
+                                    "kind": "none"
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "cursor",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "tuple",
+                            "parts": [
+                              {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "absent"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "status",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "headers",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "any"
+                },
+                "why": "HTTP transport response headers"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "body",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "code",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "message",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "details",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "oas_3_0_3"
+                    },
+                    "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                    "span": {
+                      "start": 92433,
+                      "stop": 92666
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi_rest_get_deposits.GetDeposits.401"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "external-api.kalshi.com/trade-api/v2/portfolio/deposits",
+        "api.elections.kalshi.com/trade-api/v2/portfolio/deposits"
+      ],
+      "schemaSource": {
+        "kind": "openapi",
+        "docKey": "kalshi_rest_get_deposits"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_deposits"
+          },
+          "version": "c940e638a147656088c6d050ac21379bf0fd4b4b563681ab2feb520bbbb01a01",
+          "span": {
+            "start": 309,
+            "stop": 6880
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "request",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "record",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "method",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "method",
+                        "kind": "keyOf",
+                        "registry": "kalshi.method",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "GET"
+                            },
+                            "symbol": "GET"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "path",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "0",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "trade-api"
+                                },
+                                "symbol": "trade-api"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "1",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "v2"
+                                },
+                                "symbol": "v2"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "2",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "portfolio"
+                                },
+                                "symbol": "portfolio"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "3",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "deposits"
+                                },
+                                "symbol": "deposits"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "query",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "limit",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "tuple",
+                            "parts": [
+                              {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "numeral",
+                                  "written": "text",
+                                  "exponents": {
+                                    "kind": "none"
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "cursor",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "tuple",
+                            "parts": [
+                              {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "absent"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "status",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "headers",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "any"
+                },
+                "why": "HTTP transport response headers"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "body",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "code",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "message",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "details",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "oas_3_0_3"
+                    },
+                    "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                    "span": {
+                      "start": 92433,
+                      "stop": 92666
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi_rest_get_deposits.GetDeposits.500"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "external-api.kalshi.com/trade-api/v2/portfolio/deposits",
+        "api.elections.kalshi.com/trade-api/v2/portfolio/deposits"
+      ],
+      "schemaSource": {
+        "kind": "openapi",
+        "docKey": "kalshi_rest_get_deposits"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_deposits"
+          },
+          "version": "c940e638a147656088c6d050ac21379bf0fd4b4b563681ab2feb520bbbb01a01",
+          "span": {
+            "start": 309,
+            "stop": 6880
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "request",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "record",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "method",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "method",
+                        "kind": "keyOf",
+                        "registry": "kalshi.method",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "GET"
+                            },
+                            "symbol": "GET"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "path",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "0",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "trade-api"
+                                },
+                                "symbol": "trade-api"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "1",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "v2"
+                                },
+                                "symbol": "v2"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "2",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "portfolio"
+                                },
+                                "symbol": "portfolio"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "3",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "deposits"
+                                },
+                                "symbol": "deposits"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "query",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "limit",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "tuple",
+                            "parts": [
+                              {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "numeral",
+                                  "written": "text",
+                                  "exponents": {
+                                    "kind": "none"
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "cursor",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "tuple",
+                            "parts": [
+                              {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "absent"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "status",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "headers",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "any"
+                },
+                "why": "HTTP transport response headers"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "body",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "code",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "message",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "details",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "oas_3_0_3"
+                    },
+                    "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                    "span": {
+                      "start": 92433,
+                      "stop": 92666
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi_rest_get_withdrawals.GetWithdrawals.request"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "external-api.kalshi.com/trade-api/v2/portfolio/withdrawals",
+        "api.elections.kalshi.com/trade-api/v2/portfolio/withdrawals"
+      ],
+      "schemaSource": {
+        "kind": "openapi_request",
+        "docKey": "kalshi_rest_get_withdrawals"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_withdrawals"
+          },
+          "version": "2d893e3d80c451fbe591a1921fd47e9168236e09a12da60ceda5364bc8186ae7",
+          "span": {
+            "start": 318,
+            "stop": 6933
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "carries",
+              "key": "record",
+              "coordinate": {
+                "kind": "record"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "method",
+              "presence": "always",
+              "shape": {
+                "kind": "token",
+                "read": {
+                  "label": "method",
+                  "kind": "keyOf",
+                  "registry": "kalshi.method",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "text",
+                        "value": "GET"
+                      },
+                      "symbol": "GET"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
+              }
+            },
+            {
+              "kind": "of",
+              "key": "path",
+              "presence": "always",
+              "shape": {
+                "kind": "tuple",
+                "parts": [
+                  {
+                    "kind": "token",
+                    "read": {
+                      "label": "0",
+                      "kind": "keyOf",
+                      "registry": "kalshi.path",
+                      "table": [
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "trade-api"
+                          },
+                          "symbol": "trade-api"
+                        }
+                      ]
+                    },
+                    "also": [],
+                    "unsaid": null
+                  },
+                  {
+                    "kind": "token",
+                    "read": {
+                      "label": "1",
+                      "kind": "keyOf",
+                      "registry": "kalshi.path",
+                      "table": [
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "v2"
+                          },
+                          "symbol": "v2"
+                        }
+                      ]
+                    },
+                    "also": [],
+                    "unsaid": null
+                  },
+                  {
+                    "kind": "token",
+                    "read": {
+                      "label": "2",
+                      "kind": "keyOf",
+                      "registry": "kalshi.path",
+                      "table": [
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "portfolio"
+                          },
+                          "symbol": "portfolio"
+                        }
+                      ]
+                    },
+                    "also": [],
+                    "unsaid": null
+                  },
+                  {
+                    "kind": "token",
+                    "read": {
+                      "label": "3",
+                      "kind": "keyOf",
+                      "registry": "kalshi.path",
+                      "table": [
+                        {
+                          "token": {
+                            "kind": "text",
+                            "value": "withdrawals"
+                          },
+                          "symbol": "withdrawals"
+                        }
+                      ]
+                    },
+                    "also": [],
+                    "unsaid": null
+                  }
+                ]
+              }
+            },
+            {
+              "kind": "of",
+              "key": "query",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "limit",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "numeral",
+                            "written": "text",
+                            "exponents": {
+                              "kind": "none"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "cursor",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "notHeld",
+                          "form": {
+                            "kind": "text"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi request"
+        },
+        "step": {
+          "registry": "kalshi request",
+          "code": "GetWithdrawals"
+        },
+        "account": null,
+        "authenticated": true,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi_rest_get_withdrawals.GetWithdrawals.200"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "external-api.kalshi.com/trade-api/v2/portfolio/withdrawals",
+        "api.elections.kalshi.com/trade-api/v2/portfolio/withdrawals"
+      ],
+      "schemaSource": {
+        "kind": "openapi",
+        "docKey": "kalshi_rest_get_withdrawals"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_withdrawals"
+          },
+          "version": "2d893e3d80c451fbe591a1921fd47e9168236e09a12da60ceda5364bc8186ae7",
+          "span": {
+            "start": 318,
+            "stop": 6933
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "request",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "record",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "method",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "method",
+                        "kind": "keyOf",
+                        "registry": "kalshi.method",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "GET"
+                            },
+                            "symbol": "GET"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "path",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "0",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "trade-api"
+                                },
+                                "symbol": "trade-api"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "1",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "v2"
+                                },
+                                "symbol": "v2"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "2",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "portfolio"
+                                },
+                                "symbol": "portfolio"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "3",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "withdrawals"
+                                },
+                                "symbol": "withdrawals"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "query",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "limit",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "tuple",
+                            "parts": [
+                              {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "numeral",
+                                  "written": "text",
+                                  "exponents": {
+                                    "kind": "none"
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "cursor",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "tuple",
+                            "parts": [
+                              {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "absent"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "status",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "headers",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "any"
+                },
+                "why": "HTTP transport response headers"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "body",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "withdrawals",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "object",
+                          "members": [
+                            {
+                              "kind": "of",
+                              "key": "id",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "status",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "token",
+                                "read": {
+                                  "label": "status",
+                                  "kind": "keyOf",
+                                  "registry": "kalshi.status",
+                                  "table": [
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "pending"
+                                      },
+                                      "symbol": "pending"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "applied"
+                                      },
+                                      "symbol": "applied"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "failed"
+                                      },
+                                      "symbol": "failed"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "returned"
+                                      },
+                                      "symbol": "returned"
+                                    }
+                                  ]
+                                },
+                                "also": [],
+                                "unsaid": null
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "type",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "token",
+                                "read": {
+                                  "label": "type",
+                                  "kind": "keyOf",
+                                  "registry": "kalshi.type",
+                                  "table": [
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "ach"
+                                      },
+                                      "symbol": "ach"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "wire"
+                                      },
+                                      "symbol": "wire"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "crypto"
+                                      },
+                                      "symbol": "crypto"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "debit"
+                                      },
+                                      "symbol": "debit"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "apm"
+                                      },
+                                      "symbol": "apm"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "bank_transfer"
+                                      },
+                                      "symbol": "bank_transfer"
+                                    }
+                                  ]
+                                },
+                                "also": [],
+                                "unsaid": null
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "amount_cents",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "numeral",
+                                  "written": "number",
+                                  "exponents": {
+                                    "kind": "none"
+                                  }
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "fee_cents",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "numeral",
+                                  "written": "number",
+                                  "exponents": {
+                                    "kind": "none"
+                                  }
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "created_ts",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "numeral",
+                                  "written": "number",
+                                  "exponents": {
+                                    "kind": "none"
+                                  }
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "finalized_ts",
+                              "presence": "mayBeLeftOutOrNull",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "numeral",
+                                  "written": "number",
+                                  "exponents": {
+                                    "kind": "none"
+                                  }
+                                }
+                              }
+                            }
+                          ],
+                          "additional": {
+                            "kind": "unread",
+                            "by": {
+                              "source": {
+                                "registry": "source",
+                                "code": "oas_3_0_3"
+                              },
+                              "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                              "span": {
+                                "start": 92433,
+                                "stop": 92666
+                              }
+                            }
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "cursor",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "oas_3_0_3"
+                    },
+                    "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                    "span": {
+                      "start": 92433,
+                      "stop": 92666
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi_rest_get_withdrawals.GetWithdrawals.400"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "external-api.kalshi.com/trade-api/v2/portfolio/withdrawals",
+        "api.elections.kalshi.com/trade-api/v2/portfolio/withdrawals"
+      ],
+      "schemaSource": {
+        "kind": "openapi",
+        "docKey": "kalshi_rest_get_withdrawals"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_withdrawals"
+          },
+          "version": "2d893e3d80c451fbe591a1921fd47e9168236e09a12da60ceda5364bc8186ae7",
+          "span": {
+            "start": 318,
+            "stop": 6933
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "request",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "record",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "method",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "method",
+                        "kind": "keyOf",
+                        "registry": "kalshi.method",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "GET"
+                            },
+                            "symbol": "GET"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "path",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "0",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "trade-api"
+                                },
+                                "symbol": "trade-api"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "1",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "v2"
+                                },
+                                "symbol": "v2"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "2",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "portfolio"
+                                },
+                                "symbol": "portfolio"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "3",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "withdrawals"
+                                },
+                                "symbol": "withdrawals"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "query",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "limit",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "tuple",
+                            "parts": [
+                              {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "numeral",
+                                  "written": "text",
+                                  "exponents": {
+                                    "kind": "none"
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "cursor",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "tuple",
+                            "parts": [
+                              {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "absent"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "status",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "headers",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "any"
+                },
+                "why": "HTTP transport response headers"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "body",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "code",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "message",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "details",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "oas_3_0_3"
+                    },
+                    "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                    "span": {
+                      "start": 92433,
+                      "stop": 92666
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi_rest_get_withdrawals.GetWithdrawals.401"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "external-api.kalshi.com/trade-api/v2/portfolio/withdrawals",
+        "api.elections.kalshi.com/trade-api/v2/portfolio/withdrawals"
+      ],
+      "schemaSource": {
+        "kind": "openapi",
+        "docKey": "kalshi_rest_get_withdrawals"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_withdrawals"
+          },
+          "version": "2d893e3d80c451fbe591a1921fd47e9168236e09a12da60ceda5364bc8186ae7",
+          "span": {
+            "start": 318,
+            "stop": 6933
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "request",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "record",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "method",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "method",
+                        "kind": "keyOf",
+                        "registry": "kalshi.method",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "GET"
+                            },
+                            "symbol": "GET"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "path",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "0",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "trade-api"
+                                },
+                                "symbol": "trade-api"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "1",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "v2"
+                                },
+                                "symbol": "v2"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "2",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "portfolio"
+                                },
+                                "symbol": "portfolio"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "3",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "withdrawals"
+                                },
+                                "symbol": "withdrawals"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "query",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "limit",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "tuple",
+                            "parts": [
+                              {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "numeral",
+                                  "written": "text",
+                                  "exponents": {
+                                    "kind": "none"
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "cursor",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "tuple",
+                            "parts": [
+                              {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "absent"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "absent"
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "status",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "headers",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "any"
+                },
+                "why": "HTTP transport response headers"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "body",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "code",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "message",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "details",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "oas_3_0_3"
+                    },
+                    "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                    "span": {
+                      "start": 92433,
+                      "stop": 92666
+                    }
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi_rest_get_withdrawals.GetWithdrawals.500"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "external-api.kalshi.com/trade-api/v2/portfolio/withdrawals",
+        "api.elections.kalshi.com/trade-api/v2/portfolio/withdrawals"
+      ],
+      "schemaSource": {
+        "kind": "openapi",
+        "docKey": "kalshi_rest_get_withdrawals"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_withdrawals"
+          },
+          "version": "2d893e3d80c451fbe591a1921fd47e9168236e09a12da60ceda5364bc8186ae7",
+          "span": {
+            "start": 318,
+            "stop": 6933
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "request",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "record",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "method",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "method",
+                        "kind": "keyOf",
+                        "registry": "kalshi.method",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "GET"
+                            },
+                            "symbol": "GET"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "path",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "tuple",
+                      "parts": [
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "0",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "trade-api"
+                                },
+                                "symbol": "trade-api"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "1",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "v2"
+                                },
+                                "symbol": "v2"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "2",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "portfolio"
+                                },
+                                "symbol": "portfolio"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        },
+                        {
+                          "kind": "token",
+                          "read": {
+                            "label": "3",
+                            "kind": "keyOf",
+                            "registry": "kalshi.path",
+                            "table": [
+                              {
+                                "token": {
+                                  "kind": "text",
+                                  "value": "withdrawals"
+                                },
+                                "symbol": "withdrawals"
+                              }
+                            ]
+                          },
+                          "also": [],
+                          "unsaid": null
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "query",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "limit",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "tuple",
+                            "parts": [
+                              {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "numeral",
+                                  "written": "text",
+                                  "exponents": {
+                                    "kind": "none"
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "cursor",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "tuple",
+                            "parts": [
+                              {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
                                 }
                               }
                             ]
@@ -269298,6 +273173,92 @@
           }
         }
       ]
+    },
+    {
+      "kind": "keeper",
+      "registry": "kalshi credential",
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "by": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_settlements"
+          },
+          "version": "8140d947572931a06bb430e02655a5b6bed85af65f2ae48553ba6090931b7cd0",
+          "span": {
+            "start": 2390,
+            "stop": 2934
+          }
+        },
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_deposits"
+          },
+          "version": "c940e638a147656088c6d050ac21379bf0fd4b4b563681ab2feb520bbbb01a01",
+          "span": {
+            "start": 2032,
+            "stop": 2154
+          }
+        },
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rulebook_v1_32_pdf"
+          },
+          "version": "707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259",
+          "span": {
+            "start": 0,
+            "stop": 1890515
+          }
+        }
+      ]
+    },
+    {
+      "kind": "keeper",
+      "registry": "kalshi subaccount",
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "by": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_balance"
+          },
+          "version": "fa02669178986e2d3769c0c597db2ccb8dc497cc70b82b92952ab63f6b3ed9bb",
+          "span": {
+            "start": 3082,
+            "stop": 4394
+          }
+        },
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rest_get_fills"
+          },
+          "version": "fa4e329ec098d8fbd73b3f475cece2cb533113c8b2d5e93625bd4d77ac1516e3",
+          "span": {
+            "start": 2510,
+            "stop": 3197
+          }
+        },
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rulebook_v1_32_pdf"
+          },
+          "version": "707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259",
+          "span": {
+            "start": 0,
+            "stop": 1890515
+          }
+        }
+      ]
     }
   ],
   "terms": {
@@ -269988,6 +273949,54 @@
                 }
               }
             ]
+          },
+          {
+            "step": {
+              "registry": "kalshi request",
+              "code": "GetDeposits"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "kalshi_rest_get_deposits"
+                },
+                "version": "c940e638a147656088c6d050ac21379bf0fd4b4b563681ab2feb520bbbb01a01",
+                "span": {
+                  "start": 309,
+                  "stop": 6880
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "kalshi request",
+              "code": "GetWithdrawals"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "kalshi_rest_get_withdrawals"
+                },
+                "version": "2d893e3d80c451fbe591a1921fd47e9168236e09a12da60ceda5364bc8186ae7",
+                "span": {
+                  "start": 318,
+                  "stop": 6933
+                }
+              }
+            ]
           }
         ],
         "passages": [
@@ -270110,6 +274119,28 @@
             "span": {
               "start": 664,
               "stop": 12153
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_rest_get_deposits"
+            },
+            "version": "c940e638a147656088c6d050ac21379bf0fd4b4b563681ab2feb520bbbb01a01",
+            "span": {
+              "start": 309,
+              "stop": 6880
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_rest_get_withdrawals"
+            },
+            "version": "2d893e3d80c451fbe591a1921fd47e9168236e09a12da60ceda5364bc8186ae7",
+            "span": {
+              "start": 318,
+              "stop": 6933
             }
           }
         ]
