@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 138,
-  "total_bytes": 16007527,
+  "document_count": 142,
+  "total_bytes": 16145375,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -1660,6 +1660,54 @@
       "http_or_ftp_status": 200,
       "content_type": "text/markdown; charset=utf-8",
       "bytes": 12623
+    },
+    {
+      "doc_key": "kalshi_cfb_rest_passthrough",
+      "sha256": "a8925316af2028733f13ae9ccb21ef129e1ab284b3bc82e41cf6d561e80e6096",
+      "file": "a8925316af2028733f13ae9ccb21ef129e1ab284b3bc82e41cf6d561e80e6096.md",
+      "origin": "kalshi",
+      "issuer": "KalshiEX LLC",
+      "url": "https://docs.kalshi.com/cfbenchmarks/rest-passthrough.md",
+      "fetched_utc": "2026-12-09T05:43:27.679049+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 6117
+    },
+    {
+      "doc_key": "pmus_crypto_faqs",
+      "sha256": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931",
+      "file": "ca2f795f5a12bda02d8eebe6822d2e57f92aebf961ef90cbcf683b1ce3f70931.md",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US / QCX",
+      "url": "https://docs.polymarket.us/faqs/crypto-faqs.md",
+      "fetched_utc": "2026-12-09T05:43:30.286195+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 8891
+    },
+    {
+      "doc_key": "pmus_crypto_schema",
+      "sha256": "5e968e66b55b4a394551c9cbbeff3370cc9664b644c071b60cf54f67378f7fe5",
+      "file": "5e968e66b55b4a394551c9cbbeff3370cc9664b644c071b60cf54f67378f7fe5.md",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US / QCX",
+      "url": "https://docs.polymarket.us/trader-guide/crypto-schema.md",
+      "fetched_utc": "2026-12-09T05:43:32.801991+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 21243
+    },
+    {
+      "doc_key": "pmus_changelog",
+      "sha256": "528a393cbe0ae7a42e4299dc34a70d01086f4b5b853b75acc798746a6cff595f",
+      "file": "528a393cbe0ae7a42e4299dc34a70d01086f4b5b853b75acc798746a6cff595f.md",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US / QCX",
+      "url": "https://docs.polymarket.us/changelog.md",
+      "fetched_utc": "2026-12-09T05:43:35.060582+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 101597
     }
   ]
 }
