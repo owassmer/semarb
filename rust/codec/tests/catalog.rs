@@ -2360,3 +2360,38 @@ fn a_page_as_wide_as_its_writer_makes_it_is_read_on_a_small_stack() {
     assert!(given.0 > 0, "the balance change gives an entry");
     assert_eq!(given.1, WIDE * given.0);
 }
+
+/// Kalshi pages its markets and its events by a cursor, as its own documents state it: the first
+/// request leaves the cursor out, each later one takes it from the previous reply's body, and the
+/// list has ended where the returned cursor is empty. Its series list, one reply whole, states
+/// none.
+#[test]
+fn kalshi_s_lists_page_by_the_cursor_their_replies_return() {
+    use codec::rows_description::{Ends, Takes, TakesFrom};
+    let catalog = full_catalog();
+    let keys =
+        |words: &[&str]| -> Vec<String> { words.iter().map(|word| (*word).to_owned()).collect() };
+    for (request, reply) in [
+        (
+            "kalshi_rest_get_markets.GetMarkets.request",
+            "kalshi_rest_get_markets.GetMarkets.200",
+        ),
+        (
+            "kalshi_rest_get_events.GetEvents.request",
+            "kalshi_rest_get_events.GetEvents.200",
+        ),
+    ] {
+        let stated = [Takes {
+            path: keys(&["query", "cursor"]),
+            from: TakesFrom::Cursor {
+                row: reply.to_owned(),
+                path: keys(&["body", "cursor"]),
+                ends: Ends::Empty,
+            },
+        }];
+        assert_eq!(catalog.takes(request), &stated, "{request}");
+    }
+    assert!(catalog
+        .takes("kalshi_rest_get_series.GetSeriesList.request")
+        .is_empty());
+}

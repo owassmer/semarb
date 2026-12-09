@@ -180,6 +180,44 @@ pub struct RowMeta {
     /// How the elements of each list of table values in the message are asked, where the row is
     /// one the desk sends: none for a row the desk receives.
     pub asked: Vec<AskedPlace>,
+    /// Where the values of the message's places come from, where the row is one the desk sends
+    /// and the catalog states it: none for a row the desk receives.
+    pub takes: Vec<Takes>,
+}
+
+/// A place of a message the desk sends whose value comes from somewhere the catalog states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Takes {
+    /// The place, as the path of keys the row's shape resolves.
+    pub path: Vec<String>,
+    /// Where its value comes from.
+    pub from: TakesFrom,
+}
+
+/// Where the value at a place of a sent message comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TakesFrom {
+    /// A cursor: left out of the first request of a list, and each later request's taken from
+    /// the previous reply, of row `row` at the path of keys `path`; the list ends as `ends`
+    /// says.
+    Cursor {
+        row: String,
+        path: Vec<String>,
+        ends: Ends,
+    },
+}
+
+/// How a list paged by a cursor states its end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ends {
+    /// The returned cursor is empty.
+    Empty,
+    /// The reply returns no cursor.
+    Absent,
+    /// The returned cursor is empty, or the reply returns none.
+    EmptyOrAbsent,
+    /// A flag of the reply, at the path of keys `path`, holds `is`.
+    Flag { path: Vec<String>, is: bool },
 }
 
 /// How the elements of a list in a message the desk sends are asked at the venue.
@@ -264,6 +302,10 @@ impl LoadedCatalog {
                 Some(Node::Null) | None => Vec::new(),
                 Some(an) => parse_asked(an, &format!("{rp}.asked"))?,
             };
+            let takes = match opt_member(rm, "takes", &rp)? {
+                Some(Node::Null) | None => Vec::new(),
+                Some(tn) => parse_takes(tn, &format!("{rp}.takes"))?,
+            };
             if row_index_by_id.insert(row_id.clone(), idx).is_some() {
                 return Err(DescriptionError::new(
                     &rp,
@@ -282,6 +324,7 @@ impl LoadedCatalog {
                 fixtures: fx_list,
                 labels,
                 asked,
+                takes,
             });
         }
 
@@ -395,6 +438,19 @@ impl LoadedCatalog {
             .iter()
             .find(|stated| stated.place == place)
             .map(|stated| stated.elements)
+    }
+
+    /// Where the values of row `row_id`'s places come from, as the catalog states it: none for a
+    /// row it states nothing of, or does not hold.
+    pub fn takes(&self, row_id: &str) -> &[Takes] {
+        match self
+            .row_index_by_id
+            .get(row_id)
+            .and_then(|at| self.rows.get(*at))
+        {
+            Some(row) => &row.takes,
+            None => &[],
+        }
     }
 
     /// Borrow the validated [`exact::evidence::Descriptions`].
@@ -999,6 +1055,114 @@ fn parse_asked(node: &Node, path: &str) -> Result<Vec<AskedPlace>, DescriptionEr
         }
         parse_citations(by, &format!("{ap}.by"))?;
         out.push(AskedPlace { place, elements });
+    }
+    Ok(out)
+}
+
+/// A path of keys as a catalog writes it, `[{key}, ...]`: a place in a message reached by
+/// members' keys alone.
+fn parse_key_path(node: &Node, path: &str) -> Result<Vec<String>, DescriptionError> {
+    let steps = expect_array(node, path)?;
+    if steps.is_empty() {
+        return Err(DescriptionError::new(
+            path,
+            "a place is a path of at least one key",
+        ));
+    }
+    let mut keys = Vec::with_capacity(steps.len());
+    for (i, step) in steps.iter().enumerate() {
+        let sp = format!("{path}[{i}]");
+        let sm = expect_object(step, &sp)?;
+        keys.push(req_str(sm, "key", &sp)?.to_owned());
+    }
+    Ok(keys)
+}
+
+/// Where the values of a sent row's places come from: each entry a place, its kind, where its
+/// value is taken, how the list it pages ends, and the passages that state it, at least one; no
+/// two entries at one place.
+fn parse_takes(node: &Node, path: &str) -> Result<Vec<Takes>, DescriptionError> {
+    let arr = expect_array(node, path)?;
+    let mut out: Vec<Takes> = Vec::with_capacity(arr.len());
+    for (i, tn) in arr.iter().enumerate() {
+        let tp = format!("{path}[{i}]");
+        let tm = expect_object(tn, &tp)?;
+        let place = parse_key_path(req_member(tm, "path", &tp)?, &format!("{tp}.path"))?;
+        if out.iter().any(|stated| stated.path == place) {
+            return Err(DescriptionError::new(
+                &tp,
+                "two entries state where the value at one place comes from",
+            ));
+        }
+        match req_str(tm, "first", &tp)? {
+            "leftOut" => {}
+            other => {
+                return Err(DescriptionError::new(
+                    format!("{tp}.first"),
+                    format!("a cursor's first request leaves it out, not {other:?}"),
+                ))
+            }
+        }
+        let source = req_member(tm, "from", &tp)?;
+        let sm = expect_object(source, &format!("{tp}.from"))?;
+        let row = req_str(sm, "row", &format!("{tp}.from"))?.to_owned();
+        let from_path = parse_key_path(
+            req_member(sm, "path", &format!("{tp}.from"))?,
+            &format!("{tp}.from.path"),
+        )?;
+        let em = expect_object(req_member(tm, "ends", &tp)?, &format!("{tp}.ends"))?;
+        let ends = match req_str(em, "kind", &format!("{tp}.ends"))? {
+            "empty" => Ends::Empty,
+            "absent" => Ends::Absent,
+            "emptyOrAbsent" => Ends::EmptyOrAbsent,
+            "flag" => Ends::Flag {
+                path: parse_key_path(
+                    req_member(em, "path", &format!("{tp}.ends"))?,
+                    &format!("{tp}.ends.path"),
+                )?,
+                is: match req_member(em, "is", &format!("{tp}.ends"))? {
+                    Node::Flag { value } => *value,
+                    Node::Object { .. }
+                    | Node::Array { .. }
+                    | Node::Text { .. }
+                    | Node::Number { .. }
+                    | Node::Null => {
+                        return Err(DescriptionError::new(
+                            format!("{tp}.ends.is"),
+                            "a flag that ends a list holds true or false",
+                        ))
+                    }
+                },
+            },
+            other => {
+                return Err(DescriptionError::new(
+                    format!("{tp}.ends.kind"),
+                    format!("a list ends empty, absent, emptyOrAbsent or by a flag, not {other:?}"),
+                ))
+            }
+        };
+        let from = match req_str(tm, "kind", &tp)? {
+            "cursor" => TakesFrom::Cursor {
+                row,
+                path: from_path,
+                ends,
+            },
+            other => {
+                return Err(DescriptionError::new(
+                    format!("{tp}.kind"),
+                    format!("no reader takes a value of kind {other:?}"),
+                ))
+            }
+        };
+        let by = req_array(tm, "by", &tp)?;
+        if by.is_empty() {
+            return Err(DescriptionError::new(
+                format!("{tp}.by"),
+                "where a value comes from cites the passage that states it",
+            ));
+        }
+        parse_citations(by, &format!("{tp}.by"))?;
+        out.push(Takes { path: place, from });
     }
     Ok(out)
 }

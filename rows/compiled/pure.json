@@ -99257,7 +99257,59 @@
         "side": null,
         "fields": [],
         "terms": []
-      }
+      },
+      "takes": [
+        {
+          "path": [
+            {
+              "key": "query"
+            },
+            {
+              "key": "cursor"
+            }
+          ],
+          "kind": "cursor",
+          "from": {
+            "row": "kalshi_rest_get_markets.GetMarkets.200",
+            "path": [
+              {
+                "key": "body"
+              },
+              {
+                "key": "cursor"
+              }
+            ]
+          },
+          "first": "leftOut",
+          "ends": {
+            "kind": "empty"
+          },
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_markets"
+              },
+              "version": "64c9f1b97bf8783b93dd4d18c9709236c6ab4c8ea2c505a65c15115bf54bb6f9",
+              "span": {
+                "start": 9119,
+                "stop": 9275
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_markets"
+              },
+              "version": "64c9f1b97bf8783b93dd4d18c9709236c6ab4c8ea2c505a65c15115bf54bb6f9",
+              "span": {
+                "start": 6963,
+                "stop": 7052
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "rowId": {
@@ -103168,7 +103220,59 @@
         "side": null,
         "fields": [],
         "terms": []
-      }
+      },
+      "takes": [
+        {
+          "path": [
+            {
+              "key": "query"
+            },
+            {
+              "key": "cursor"
+            }
+          ],
+          "kind": "cursor",
+          "from": {
+            "row": "kalshi_rest_get_events.GetEvents.200",
+            "path": [
+              {
+                "key": "body"
+              },
+              {
+                "key": "cursor"
+              }
+            ]
+          },
+          "first": "leftOut",
+          "ends": {
+            "kind": "empty"
+          },
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_events"
+              },
+              "version": "ae2e5c48aa60ea58fcbc0f1cf588d1492737df8ae7560b950e331f5184d0d091",
+              "span": {
+                "start": 3029,
+                "stop": 3218
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_events"
+              },
+              "version": "ae2e5c48aa60ea58fcbc0f1cf588d1492737df8ae7560b950e331f5184d0d091",
+              "span": {
+                "start": 6606,
+                "stop": 6690
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "rowId": {

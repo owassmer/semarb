@@ -70,7 +70,7 @@ ORIGIN_LISTS = (
     "draws",
     "folds",
 )
-ORIGIN_MAPS = ("asked", "channelServers")
+ORIGIN_MAPS = ("asked", "channelServers", "takes")
 SHARED_SECTIONS = ("schemaVersion", "dialects", "queryListsAsked")
 
 
@@ -129,6 +129,13 @@ def load_sources(directory: pathlib.Path) -> tuple[dict[str, Any], dict[str, str
             if row_id in merged["asked"]:
                 raise ValueError(f"{path}: how {row_id!r} asks its lists is stated twice")
             merged["asked"][row_id] = entries
+            asked_by[row_id] = origin
+        for row_id, entries in held.get("takes", {}).items():
+            if row_id in merged["takes"]:
+                raise ValueError(f"{path}: where {row_id!r} takes its values from is stated twice")
+            if asked_by.get(row_id, origin) != origin:
+                raise ValueError(f"{path}: {row_id!r} is stated in two origins' sources")
+            merged["takes"][row_id] = entries
             asked_by[row_id] = origin
     if shared is None:
         raise ValueError(f"{directory}: no shared.json")
@@ -2731,6 +2738,122 @@ def stated_asking(
     return asked_rows
 
 
+# The kinds of place a request's value is taken for, as the sources state them; each kind joins
+# once its reader exists (a selector of a registry's key, a universe token, a time bound, a value
+# from a prior reply of another kind than a cursor).
+TAKES_KINDS = ("cursor",)
+# How a list paged by a cursor states its end: by the returned cursor being empty, being absent,
+# or either.
+TAKES_ENDS = ("empty", "absent", "emptyOrAbsent")
+
+
+def shape_member_at(shape: dict[str, Any], keys: list[str]) -> dict[str, Any] | None:
+    """The member a row's shape holds at a path of keys, each step a member of an object; none
+    where a step names no member."""
+    member = None
+    for key in keys:
+        if shape.get("kind") != "object":
+            return None
+        member = next(
+            (m for m in shape.get("members", []) if m.get("kind") == "of" and m.get("key") == key),
+            None,
+        )
+        if member is None:
+            return None
+        shape = member["shape"]
+    return member
+
+
+def stated_takes(
+    sources_cfg: dict[str, Any],
+    manifest: dict[str, Any],
+    requests: dict[str, Any],
+    row_objs: dict[str, dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Where the values of each request row's members come from, as the sources state it, a list
+    per row with one entry per place. A cursor (`kind: cursor`) is left out of the first request
+    (`first: leftOut`), takes each later request's value from a place of the previous reply (`from`:
+    a reply row on the request's own channel and a place its shape holds), and ends the list as
+    the venue says (`ends`: `empty`, `absent`, `emptyOrAbsent`, or `{place, is}`, a flag of the
+    reply). Each entry cites its passages. Refused: a row the desk does not send, a place its shape
+    does not hold as a member that may be left out, two entries at one place, a kind with no
+    reader, a reply row that is not on the request's channel or is a request, a reply place its
+    shape does not hold, and an entry that cites nothing. Each place is compiled as the path of
+    keys the row's shape resolves."""
+    stated = sources_cfg.get("takes", {})
+    unknown = sorted(set(stated) - set(requests))
+    if unknown:
+        raise ValueError(f"where values come from is stated for no row the desk sends: {', '.join(unknown)}")
+    takes_rows: dict[str, list[dict[str, Any]]] = {}
+    for rid in sorted(stated):
+        entries = stated[rid]
+        if not isinstance(entries, list) or not entries:
+            raise ValueError(f"{rid}: where its values come from is a list of entries, one per place")
+        seen: set[str] = set()
+        compiled: list[dict[str, Any]] = []
+        for entry in entries:
+            unread = sorted(set(entry) - {"place", "kind", "from", "first", "ends", "why", "by"})
+            if unread:
+                raise ValueError(f"{rid}: members no reader reads: {unread}")
+            place = entry["place"]
+            if place in seen:
+                raise ValueError(f"{rid}: two entries state where the value at {place} comes from")
+            seen.add(place)
+            if entry["kind"] not in TAKES_KINDS:
+                raise ValueError(f"{rid}: {place}: no reader takes a value of kind {entry['kind']!r}")
+            keys = place.split(".")
+            member = shape_member_at(row_objs[rid]["group"]["shape"], keys)
+            if member is None or member.get("presence") != "mayBeLeftOut":
+                raise ValueError(f"{rid}: {place} is no member of its shape that may be left out")
+            source = entry["from"]
+            unread = sorted(set(source) - {"row", "place"})
+            if unread:
+                raise ValueError(f"{rid}: {place}: its source has members no reader reads: {unread}")
+            reply = source["row"]
+            if reply not in row_objs or reply in requests:
+                raise ValueError(f"{rid}: {place}: {reply!r} is no reply row")
+            if not set(row_objs[reply]["channels"]) & set(row_objs[rid]["channels"]):
+                raise ValueError(f"{rid}: {place}: {reply!r} is on none of the request's channels")
+            reply_keys = source["place"].split(".")
+            if shape_member_at(row_objs[reply]["group"]["shape"], reply_keys) is None:
+                raise ValueError(f"{rid}: {place}: {reply!r} holds no member at {source['place']}")
+            if entry["first"] != "leftOut":
+                raise ValueError(f"{rid}: {place}: a cursor's first request leaves it out, not {entry['first']!r}")
+            ends = entry["ends"]
+            if isinstance(ends, str):
+                if ends not in TAKES_ENDS:
+                    raise ValueError(f"{rid}: {place}: a list ends {TAKES_ENDS} or by a flag, not {ends!r}")
+                compiled_ends: dict[str, Any] = {"kind": ends}
+            else:
+                unread = sorted(set(ends) - {"place", "is"})
+                if unread:
+                    raise ValueError(f"{rid}: {place}: its end has members no reader reads: {unread}")
+                flag_keys = ends["place"].split(".")
+                if shape_member_at(row_objs[reply]["group"]["shape"], flag_keys) is None:
+                    raise ValueError(f"{rid}: {place}: {reply!r} holds no flag at {ends['place']}")
+                if not isinstance(ends["is"], bool):
+                    raise ValueError(f"{rid}: {place}: a flag that ends a list holds true or false, not {ends['is']!r}")
+                compiled_ends = {
+                    "kind": "flag",
+                    "path": [{"key": key} for key in flag_keys],
+                    "is": ends["is"],
+                }
+            if not entry.get("by"):
+                raise ValueError(f"{rid}: {place}: where its value comes from cites no passage")
+            compiled.append(
+                {
+                    "path": [{"key": key} for key in keys],
+                    "kind": entry["kind"],
+                    "from": {"row": reply, "path": [{"key": key} for key in reply_keys]},
+                    "first": "leftOut",
+                    "ends": compiled_ends,
+                    "by": [resolve_citation_spec(manifest, spec) for spec in entry["by"]],
+                }
+            )
+        takes_rows[rid] = compiled
+    return takes_rows
+
+
 def compile_catalog(
     mode: str,
     sources_dir: pathlib.Path,
@@ -2940,6 +3063,8 @@ def compile_catalog(
         row_objs[rid]["request"] = request
     for rid, asked in stated_asking(sources_cfg, manifest, requests, row_objs).items():
         row_objs[rid]["asked"] = asked
+    for rid, takes in stated_takes(sources_cfg, manifest, requests, row_objs).items():
+        row_objs[rid]["takes"] = takes
 
     return {
         "schema": "semarb.establishes.v6",

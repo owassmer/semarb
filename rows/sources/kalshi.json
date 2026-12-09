@@ -2915,6 +2915,58 @@
       }
     ]
   },
+  "takes": {
+    "kalshi_rest_get_markets.GetMarkets.request": [
+      {
+        "place": "query.cursor",
+        "kind": "cursor",
+        "from": {
+          "row": "kalshi_rest_get_markets.GetMarkets.200",
+          "place": "body.cursor"
+        },
+        "first": "leftOut",
+        "ends": "empty",
+        "why": "Kalshi pages its markets by a cursor: the first request leaves it out, each later one carries the cursor the previous response returned, exactly as returned, and the list has ended when the returned cursor is empty.",
+        "by": [
+          {
+            "doc_key": "kalshi_rest_get_markets",
+            "from": "Pagination cursor. Use the cursor value returned from the previous",
+            "through": "page."
+          },
+          {
+            "doc_key": "kalshi_rest_get_markets",
+            "start": 6963,
+            "stop": 7052
+          }
+        ]
+      }
+    ],
+    "kalshi_rest_get_events.GetEvents.request": [
+      {
+        "place": "query.cursor",
+        "kind": "cursor",
+        "from": {
+          "row": "kalshi_rest_get_events.GetEvents.200",
+          "place": "body.cursor"
+        },
+        "first": "leftOut",
+        "ends": "empty",
+        "why": "Kalshi pages its events by a cursor: the first request leaves it out, each later one carries the cursor the previous response returned, and the returned cursor is empty when there are no more results.",
+        "by": [
+          {
+            "doc_key": "kalshi_rest_get_events",
+            "from": "Parameter to specify the pagination cursor. Use the cursor value",
+            "through": "Leave empty for the first page."
+          },
+          {
+            "doc_key": "kalshi_rest_get_events",
+            "from": "Pagination cursor for the next page. Empty if there are no more",
+            "through": "results."
+          }
+        ]
+      }
+    ]
+  },
   "channelServers": {
     "kalshi|kalshi/trade-api/ws/v2": [
       {
