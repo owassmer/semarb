@@ -1915,13 +1915,18 @@ def server_urls(doc: Any, doc_key: str, manifest: dict[str, dict[str, Any]]) -> 
     return out
 
 
-# The transports whose places a publisher states as a host and a port, with no URL: an API socket.
-SOCKET_TRANSPORTS = {"TWS API socket"}
+# The transports whose places a publisher states as a host and a port, with no URL, in
+# codec::transport's own names, each by the protocol its units travel over: an API socket over
+# TCP, and NTP's datagrams over UDP.
+SOCKET_TRANSPORTS = {
+    "TWS API socket": "tcp",
+    "NTPv4 datagram (RFC 5905), over UDP": "udp",
+}
 
 
 def socket_server(manifest: dict[str, dict[str, Any]], spec: dict[str, Any]) -> dict[str, Any]:
-    """A server its publisher states as a host and a port, with no URL (IBKR's gateway socket): a
-    plain TCP socket, its host and port both resting on `by`."""
+    """A server its publisher states as a host and a port, with no URL (IBKR's gateway socket, an
+    NTP server): a socket of its transport's protocol, its host and port both resting on `by`."""
     if spec.get("transport") not in SOCKET_TRANSPORTS:
         raise ValueError(f"{spec}: a server with no URL is a socket of {sorted(SOCKET_TRANSPORTS)}")
     if not spec.get("by"):
@@ -1929,7 +1934,7 @@ def socket_server(manifest: dict[str, dict[str, Any]], spec: dict[str, Any]) -> 
     cited = [resolve_citation_spec(manifest, each) for each in spec["by"]]
     return {
         "transport": spec["transport"],
-        "scheme": "tcp",
+        "scheme": SOCKET_TRANSPORTS[spec["transport"]],
         "host": spec["host"],
         "port": {"number": spec["port"], "by": copy.deepcopy(cited)},
         "basePath": "",

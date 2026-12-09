@@ -24,10 +24,11 @@ fn no_hosts() -> BTreeMap<String, Vec<String>> {
     BTreeMap::new()
 }
 
-/// A read goes to the one server its channel is served at; Kalshi's socket, served at two of
-/// Kalshi's production servers, goes to the one the run names, and opens nothing where the run
-/// names none; a channel no archived document places yet opens nothing; and a name for a server the
-/// catalog does not state the channel is served at, Kalshi's demo among them, is refused by name.
+/// A read goes to the one server its channel is served at, an NTP exchange to the one time server
+/// Cloudflare names on the port RFC 5905 assigns; Kalshi's socket, served at two of Kalshi's
+/// production servers, goes to the one the run names, and opens nothing where the run names none;
+/// a channel no archived document places yet opens nothing; and a name for a server the catalog
+/// does not state the channel is served at, Kalshi's demo among them, is refused by name.
 #[test]
 fn a_channel_goes_where_the_catalog_serves_it_and_among_several_where_the_run_names() {
     let channels = channels();
@@ -53,7 +54,13 @@ fn a_channel_goes_where_the_catalog_serves_it_and_among_several_where_the_run_na
             target: "/trade-api/ws/v2".to_owned(),
         })
     );
-    assert_eq!(endpoint("cloudflare_ntp", "ntp/v4"), None);
+    assert_eq!(
+        endpoint("cloudflare_ntp", "ntp/v4"),
+        Some(Endpoint::Ntp {
+            connect: "time.cloudflare.com:123".to_owned(),
+        })
+    );
+    assert_eq!(endpoint("pyth", "hermes.pyth.network/v2/price_feeds"), None);
     let unnamed = served(&channels, &BTreeMap::new(), &no_hosts()).unwrap();
     assert_eq!(unnamed("kalshi", KALSHI_SOCKET), None);
     assert_eq!(unnamed("kalshi", KALSHI_BALANCE), None);

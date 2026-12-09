@@ -128,5 +128,26 @@
         }
       ]
     }
-  ]
+  ],
+  "channelServers": {
+    "cloudflare_ntp|ntp/v4": [
+      {
+        "transport": "NTPv4 datagram (RFC 5905), over UDP",
+        "host": "time.cloudflare.com",
+        "port": 123,
+        "by": [
+          {
+            "doc_key": "cloudflare_ntp_usage",
+            "from": "To use our NTP server, change the time configuration in your device to point to `time.cloudflare.com`.",
+            "through": "To use our NTP server, change the time configuration in your device to point to `time.cloudflare.com`."
+          },
+          {
+            "doc_key": "ietf_rfc5905_ntpv4",
+            "from": "| PORT      | 123   | NTP port number                  |",
+            "through": "| PORT      | 123   | NTP port number                  |"
+          }
+        ]
+      }
+    ]
+  }
 }

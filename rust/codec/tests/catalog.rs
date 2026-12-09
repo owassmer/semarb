@@ -254,7 +254,6 @@ fn every_channel_is_served_where_its_publisher_places_it() {
             "hermes.pyth.network/v2/price_feeds",
             "kalshi.predictions.sbe.v1",
             "kalshi.predictions.sbe.v1;use_yes_price=true",
-            "ntp/v4",
         ]
     );
     for meta in &catalog.channels {

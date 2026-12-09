@@ -188,7 +188,65 @@
           }
         ]
       },
-      "servers": [],
+      "servers": [
+        {
+          "transport": "NTPv4 datagram (RFC 5905), over UDP",
+          "scheme": "udp",
+          "host": "time.cloudflare.com",
+          "port": {
+            "number": 123,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "cloudflare_ntp_usage"
+                },
+                "version": "29064ce88cb9112b4da96b6e25083afe44656cf3a6934336e43d2cf1a30ea607",
+                "span": {
+                  "start": 1207,
+                  "stop": 1309
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ietf_rfc5905_ntpv4"
+                },
+                "version": "8b7abd903c60202e2953ee012fefa6916666c3b0c71825c748cdd262024fb268",
+                "span": {
+                  "start": 45175,
+                  "stop": 45231
+                }
+              }
+            ]
+          },
+          "basePath": "",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "cloudflare_ntp_usage"
+              },
+              "version": "29064ce88cb9112b4da96b6e25083afe44656cf3a6934336e43d2cf1a30ea607",
+              "span": {
+                "start": 1207,
+                "stop": 1309
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "ietf_rfc5905_ntpv4"
+              },
+              "version": "8b7abd903c60202e2953ee012fefa6916666c3b0c71825c748cdd262024fb268",
+              "span": {
+                "start": 45175,
+                "stop": 45231
+              }
+            }
+          ]
+        }
+      ],
       "representationOf": null
     },
     {
@@ -2769,7 +2827,65 @@
         "kind": "row",
         "row": "ntp.v4.client.ntp_v4_client_datagram"
       },
-      "servers": [],
+      "servers": [
+        {
+          "transport": "NTPv4 datagram (RFC 5905), over UDP",
+          "scheme": "udp",
+          "host": "time.cloudflare.com",
+          "port": {
+            "number": 123,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "cloudflare_ntp_usage"
+                },
+                "version": "29064ce88cb9112b4da96b6e25083afe44656cf3a6934336e43d2cf1a30ea607",
+                "span": {
+                  "start": 1207,
+                  "stop": 1309
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ietf_rfc5905_ntpv4"
+                },
+                "version": "8b7abd903c60202e2953ee012fefa6916666c3b0c71825c748cdd262024fb268",
+                "span": {
+                  "start": 45175,
+                  "stop": 45231
+                }
+              }
+            ]
+          },
+          "basePath": "",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "cloudflare_ntp_usage"
+              },
+              "version": "29064ce88cb9112b4da96b6e25083afe44656cf3a6934336e43d2cf1a30ea607",
+              "span": {
+                "start": 1207,
+                "stop": 1309
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "ietf_rfc5905_ntpv4"
+              },
+              "version": "8b7abd903c60202e2953ee012fefa6916666c3b0c71825c748cdd262024fb268",
+              "span": {
+                "start": 45175,
+                "stop": 45231
+              }
+            }
+          ]
+        }
+      ],
       "representationOf": null
     },
     {
