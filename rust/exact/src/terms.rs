@@ -1180,19 +1180,21 @@ fn covered(schedules: &[ScheduleWritten], protocol: &Protocol) -> bool {
 }
 
 /// Terms with these draws, where no fault was found in them; none where one was. It stands outside
-/// `impl Terms`, since inside it the model Aeneas writes reads `None` as `Terms::none`.
+/// `impl Terms`, since inside it the model Aeneas writes reads `None` as `Terms::none`. Its terms
+/// are named `stated`, since a parameter named `terms` would shadow the module's own namespace in
+/// that model, and `terms.DrawWritten` would be read as a field of the parameter.
 fn terms_with_draws_unless(
     fault: Option<Fault>,
-    terms: Terms,
+    stated: Terms,
     draws: Vec<DrawWritten>,
 ) -> Option<Terms> {
     match fault {
         Some(_) => None,
         None => Some(Terms {
-            protocols: terms.protocols,
-            schedules: terms.schedules,
-            pay: terms.pay,
-            fill_pay: terms.fill_pay,
+            protocols: stated.protocols,
+            schedules: stated.schedules,
+            pay: stated.pay,
+            fill_pay: stated.fill_pay,
             draws,
         }),
     }
