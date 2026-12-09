@@ -85696,10 +85696,15 @@
                     "key": "ticker",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "text"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "market",
+                        "kind": "key",
+                        "registry": "kalshi market",
+                        "written": "text"
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -85707,10 +85712,15 @@
                     "key": "client_order_id",
                     "presence": "mayBeLeftOut",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "text"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "client_order",
+                        "kind": "key",
+                        "registry": "kalshi client order",
+                        "written": "text"
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -85720,23 +85730,22 @@
                     "shape": {
                       "kind": "token",
                       "read": {
-                        "label": "side",
-                        "kind": "keyOf",
-                        "registry": "kalshi.side",
+                        "label": "order_side",
+                        "kind": "sideOf",
                         "table": [
                           {
                             "token": {
                               "kind": "text",
                               "value": "bid"
                             },
-                            "symbol": "bid"
+                            "symbol": "buy"
                           },
                           {
                             "token": {
                               "kind": "text",
                               "value": "ask"
                             },
-                            "symbol": "ask"
+                            "symbol": "sell"
                           }
                         ]
                       },
@@ -85749,10 +85758,31 @@
                     "key": "count",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "text"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "count",
+                        "kind": "number",
+                        "written": "text",
+                        "exponents": {
+                          "kind": "none"
+                        },
+                        "scale": {
+                          "num": "1",
+                          "den": "1"
+                        },
+                        "measure": {
+                          "kind": "subjectNamed",
+                          "quantity": {
+                            "kind": "stated",
+                            "code": {
+                              "registry": "quantity",
+                              "code": "count"
+                            }
+                          }
+                        }
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -85760,10 +85790,31 @@
                     "key": "price",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "text"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "price",
+                        "kind": "number",
+                        "written": "text",
+                        "exponents": {
+                          "kind": "none"
+                        },
+                        "scale": {
+                          "num": "1",
+                          "den": "1"
+                        },
+                        "measure": {
+                          "kind": "subjectNamed",
+                          "quantity": {
+                            "kind": "stated",
+                            "code": {
+                              "registry": "quantity",
+                              "code": "price"
+                            }
+                          }
+                        }
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -85888,14 +85939,15 @@
                     "key": "subaccount",
                     "presence": "mayBeLeftOut",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "numeral",
-                        "written": "number",
-                        "exponents": {
-                          "kind": "none"
-                        }
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "order_subaccount",
+                        "kind": "key",
+                        "registry": "kalshi subaccount number",
+                        "written": "number"
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -85937,7 +85989,72 @@
         },
         "instants": []
       },
-      "outputs": []
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "step": {
+          "registry": "kalshi order",
+          "code": "create"
+        },
+        "account": {
+          "kind": "parts",
+          "registry": "kalshi subaccount",
+          "parts": [
+            {
+              "kind": "credential",
+              "registry": "kalshi credential"
+            },
+            {
+              "kind": "at",
+              "key": "order_subaccount"
+            }
+          ]
+        },
+        "authenticated": true,
+        "listing": {
+          "kind": "at",
+          "key": "market"
+        },
+        "interest": {
+          "kind": "at",
+          "key": "client_order"
+        },
+        "side": {
+          "kind": "at",
+          "side": "order_side"
+        },
+        "fields": [
+          {
+            "quantity": {
+              "kind": "stated",
+              "code": {
+                "registry": "quantity",
+                "code": "count"
+              }
+            },
+            "value": {
+              "kind": "input",
+              "binding": "count"
+            }
+          },
+          {
+            "quantity": {
+              "kind": "stated",
+              "code": {
+                "registry": "quantity",
+                "code": "price"
+              }
+            },
+            "value": {
+              "kind": "input",
+              "binding": "price"
+            }
+          }
+        ]
+      }
     },
     {
       "rowId": {
@@ -90505,10 +90622,15 @@
                     "unsaid": null
                   },
                   {
-                    "kind": "notHeld",
-                    "form": {
-                      "kind": "text"
-                    }
+                    "kind": "token",
+                    "read": {
+                      "label": "venue_order",
+                      "kind": "key",
+                      "registry": "kalshi order",
+                      "written": "text"
+                    },
+                    "also": [],
+                    "unsaid": null
                   }
                 ]
               }
@@ -90528,14 +90650,15 @@
                       "kind": "tuple",
                       "parts": [
                         {
-                          "kind": "notHeld",
-                          "form": {
-                            "kind": "numeral",
-                            "written": "text",
-                            "exponents": {
-                              "kind": "none"
-                            }
-                          }
+                          "kind": "token",
+                          "read": {
+                            "label": "cancel_subaccount",
+                            "kind": "key",
+                            "registry": "kalshi subaccount number",
+                            "written": "text"
+                          },
+                          "also": [],
+                          "unsaid": null
                         }
                       ]
                     }
@@ -90568,10 +90691,15 @@
                       "kind": "tuple",
                       "parts": [
                         {
-                          "kind": "notHeld",
-                          "form": {
-                            "kind": "text"
-                          }
+                          "kind": "token",
+                          "read": {
+                            "label": "cancel_market",
+                            "kind": "key",
+                            "registry": "kalshi market",
+                            "written": "text"
+                          },
+                          "also": [],
+                          "unsaid": null
                         }
                       ]
                     }
@@ -90589,7 +90717,42 @@
         },
         "instants": []
       },
-      "outputs": []
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "step": {
+          "registry": "kalshi order",
+          "code": "cancel"
+        },
+        "account": {
+          "kind": "parts",
+          "registry": "kalshi subaccount",
+          "parts": [
+            {
+              "kind": "credential",
+              "registry": "kalshi credential"
+            },
+            {
+              "kind": "at",
+              "key": "cancel_subaccount"
+            }
+          ]
+        },
+        "authenticated": true,
+        "listing": {
+          "kind": "at",
+          "key": "cancel_market"
+        },
+        "interest": {
+          "kind": "at",
+          "key": "venue_order"
+        },
+        "side": null,
+        "fields": []
+      }
     },
     {
       "rowId": {

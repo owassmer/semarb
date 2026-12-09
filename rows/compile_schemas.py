@@ -2158,6 +2158,7 @@ def requests_and_terms(
     manifest: dict[str, dict[str, Any]],
     sent_rows: set[str],
     passages_by_row: dict[str, list[dict[str, Any]]],
+    with_meaning: bool,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any], list[str]]:
     """What each sent row's frames ask of their origin (the row's `request`), the protocols their
     steps are of, and the schedules that close what those steps are charged.
@@ -2192,6 +2193,23 @@ def requests_and_terms(
                 raise ValueError(f"{name}: its state {state['code']!r} is stated twice, differently")
         return name, found
 
+    # The operations that perform a step of a protocol the sources state whole, each by the row of
+    # its request, with the slots that name what the step acts on.
+    performed: dict[str, tuple[str, str, dict[str, Any]]] = {}
+    for stated in sources_cfg.get("protocols", []):
+        name = f"{stated['origin']} {stated['kind']}"
+        for written in stated["steps"]:
+            for operation in written.get("operations", []):
+                unread = sorted(set(operation) - {"row", "request"})
+                if unread:
+                    raise ValueError(f"{name}: an operation stated with members no reader reads: {unread}")
+                if operation["row"] in performed:
+                    raise ValueError(f"{operation['row']}: performs two steps")
+                performed[operation["row"]] = (name, written["step"], operation["request"])
+    unsent = sorted(set(performed) - sent_rows)
+    if unsent:
+        raise ValueError(f"a step is performed by rows the desk sends on no channel: {unsent}")
+
     for rspec in sources_cfg["rows"]:
         rid = rspec["rowId"]
         if rid not in sent_rows:
@@ -2220,7 +2238,30 @@ def requests_and_terms(
             doc, _ = store.load_doc(sch["doc_key"])
             op = doc["paths"][sch["openapi_path"]][sch["method"].lower()]
             if sch["method"].upper() not in SAFE_METHODS:
-                notes.append(f"not actable: {rid}: {sch['method'].upper()} acts, and no protocol of its interest is stated")
+                if rid not in performed:
+                    notes.append(f"not actable: {rid}: {sch['method'].upper()} acts, and no protocol of its interest is stated")
+                    continue
+                # The operation performs a step of a protocol stated whole: its request names the
+                # protocol and the step, and what the step acts on, by the slots stated for it.
+                if not with_meaning:
+                    # What the step acts on is read by the row's meaning, which a catalog of the
+                    # publishers' schemas alone does not hold.
+                    notes.append(f"not actable: {rid}: what its step acts on is read by meaning")
+                    continue
+                name, step_code, slots = performed[rid]
+                unread = sorted(set(slots) - {"account", "listing", "interest", "side", "fields"})
+                if unread:
+                    raise ValueError(f"{rid}: request slots no reader reads: {unread}")
+                requests[rid] = {
+                    "protocol": code_of("protocol", name),
+                    "step": code_of(name, step_code),
+                    "account": copy.deepcopy(slots.get("account")),
+                    "authenticated": requires_key(doc, op, rspec.get("apiUncredentialed", {})),
+                    "listing": copy.deepcopy(slots.get("listing")),
+                    "interest": copy.deepcopy(slots.get("interest")),
+                    "side": copy.deepcopy(slots.get("side")),
+                    "fields": copy.deepcopy(slots.get("fields", [])),
+                }
                 continue
             kind, states, step, before, after = "request", ANSWERED, op["operationId"], None, "answered"
             uncredentialed = rspec.get("apiUncredentialed", {})
@@ -2288,7 +2329,7 @@ def requests_and_terms(
             raise ValueError(f"{name}: a protocol stated whole cites the passages that state its states")
         steps: dict[str, Any] = {}
         for written in stated["steps"]:
-            unread = sorted(set(written) - {"step", "from", "to", "effect", "why", "by"})
+            unread = sorted(set(written) - {"step", "from", "to", "effect", "why", "by", "operations"})
             if unread:
                 raise ValueError(f"{name}: a step stated with members no reader reads: {unread}")
             if written["effect"] not in ("informs", "acts", "moves"):
@@ -2680,7 +2721,9 @@ def compile_catalog(
     sent_rows = {
         row for ch in channels_out if ch["flow"]["kind"] == "sent" for row in rows_told(ch["telling"])
     }
-    requests, terms, notes = requests_and_terms(sources_cfg, store, manifest, sent_rows, passages_by_row)
+    requests, terms, notes = requests_and_terms(
+        sources_cfg, store, manifest, sent_rows, passages_by_row, mode == "full"
+    )
     for line in notes:
         print(line, file=sys.stderr)
     for rid, request in requests.items():

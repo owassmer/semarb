@@ -187,7 +187,16 @@ fn witness(shape: &Value, side: Side, at: &mut Place, told: &[(Place, Value)]) -
             at.pop();
             Node::Array { items: vec![item] }
         }
-        Some("token") => token_node(&shape["read"]["table"][0]["token"]),
+        // A token read by a table is its table's first; one read without a table (a key, a
+        // number) is a value in the form its reading is written in.
+        Some("token") => match shape["read"]["table"].as_array() {
+            Some(table) => token_node(&table[0]["token"]),
+            None => match shape["read"]["written"].as_str() {
+                Some("number") => node_number_bytes(b"1"),
+                Some("text") => node_text(b"1"),
+                other => panic!("a token read without a table, written as {other:?}"),
+            },
+        },
         Some("notHeld") => match shape["form"]["kind"].as_str() {
             Some("text") | Some("any") => node_text(STRESS.as_bytes()),
             Some("numeral") => match shape["form"]["written"].as_str() {

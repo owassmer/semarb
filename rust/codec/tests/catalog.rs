@@ -647,19 +647,21 @@ fn every_request_states_whether_it_is_authenticated() {
         };
         stated.insert(code, authenticated);
     }
-    assert_eq!(stated.len(), 107, "requests");
+    assert_eq!(stated.len(), 109, "requests");
     assert_eq!(
         stated
             .values()
             .filter(|authenticated| **authenticated)
             .count(),
-        50,
+        52,
         "authenticated requests"
     );
     for (row, expected) in [
         ("kalshi_rest_get_balance.GetBalance.request", true),
         ("kalshi_rest_get_order.GetOrder.request", true),
         ("kalshi_rest_get_deposits.GetDeposits.request", true),
+        ("kalshi_rest_create_order_v2.CreateOrderV2.request", true),
+        ("kalshi_rest_cancel_order_v2.CancelOrderV2.request", true),
         ("kalshi_rest_get_markets.GetMarkets.request", false),
         (
             "pmus_portfolio_openapi.AccountService_GetAccountBalances.request",
