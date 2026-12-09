@@ -3478,6 +3478,7 @@ fn breaks(rule: Rule) -> &'static str {
         Rule::CoveredTwice => "is covered more than once, by two schedules or twice by one",
         Rule::NoSuchStep => "is on no step the terms state",
         Rule::PastItsInputs => "reads past the inputs it names",
+        Rule::StateTwiceInAStep => "names one state twice among those it leaves or reaches",
         Rule::ReachesNoState => "reaches no state",
         Rule::LeavesATerminalState => "leaves a terminal state",
     }

@@ -2358,6 +2358,8 @@ def requests_and_terms(
             code = step["step"]["code"]
             if any(state not in codes for state in step["from"] + step["to"]):
                 raise ValueError(f"{name}: the step {code!r} is between states it does not state")
+            if len(set(step["from"])) != len(step["from"]) or len(set(step["to"])) != len(step["to"]):
+                raise ValueError(f"{name}: the step {code!r} names one state twice among those it leaves or reaches")
             if not step["to"]:
                 raise ValueError(f"{name}: the step {code!r} reaches no state")
             if any(state in terminal for state in step["from"]):

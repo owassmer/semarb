@@ -163,6 +163,8 @@ pub enum Rule {
     Uncited,
     /// A step leaves or reaches a state its protocol does not state.
     NotItsProtocolsState,
+    /// A step names one state twice among those it leaves, or among those it reaches.
+    StateTwiceInAStep,
     /// A step reaches no state.
     ReachesNoState,
     /// A step leaves a terminal state.
@@ -300,6 +302,22 @@ fn all_its_states(states: &[StateWritten], these: &[Text]) -> bool {
         i += 1;
     }
     all
+}
+
+/// Whether one state is named twice among these.
+fn names_a_state_twice(these: &[Text]) -> bool {
+    let mut twice = false;
+    let mut i: usize = 0;
+    while i < these.len() {
+        let mut j: usize = 0;
+        while j < i {
+            let same = these[j].is(these[i].bytes());
+            twice = either(twice, same);
+            j += 1;
+        }
+        i += 1;
+    }
+    twice
 }
 
 /// Whether the protocol states this state, and states it terminal.
@@ -457,6 +475,7 @@ fn protocol_rule(twice: bool, cited: bool) -> Option<Rule> {
 /// protocol's, whether it reaches one, and whether it leaves a terminal one.
 struct Between {
     of_its_states: bool,
+    each_once: bool,
     reaches: bool,
     leaves_terminal: bool,
 }
@@ -467,6 +486,8 @@ fn step_rule(twice: bool, between: Between, named: bool, cited: bool) -> Option<
         Some(Rule::SaidTwice)
     } else if !between.of_its_states {
         Some(Rule::NotItsProtocolsState)
+    } else if !between.each_once {
+        Some(Rule::StateTwiceInAStep)
     } else if !between.reaches {
         Some(Rule::ReachesNoState)
     } else if between.leaves_terminal {
@@ -526,6 +547,10 @@ fn step_fault(written: &ProtocolWritten, protocol: usize, at: usize) -> Option<F
     let reached = all_its_states(&written.states, &step.to);
     let between = Between {
         of_its_states: both(left, reached),
+        each_once: !either(
+            names_a_state_twice(&step.from),
+            names_a_state_twice(&step.to),
+        ),
         reaches: !step.to.is_empty(),
         leaves_terminal: any_terminal(&written.states, &step.from),
     };

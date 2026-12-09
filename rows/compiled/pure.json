@@ -278160,7 +278160,7 @@
           {
             "step": {
               "registry": "kalshi order",
-              "code": "expire"
+              "code": "venue cancel"
             },
             "from": [
               "resting"
@@ -278181,6 +278181,28 @@
                 "span": {
                   "start": 5995,
                   "stop": 6057
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "kalshi_rest_create_order_v2"
+                },
+                "version": "5971c797b0ffaf00ac4a9e3d678d2bb19d1b8202e89a8050b99ab9e8c461f514",
+                "span": {
+                  "start": 7544,
+                  "stop": 7686
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "kalshi_rest_create_order_v2"
+                },
+                "version": "5971c797b0ffaf00ac4a9e3d678d2bb19d1b8202e89a8050b99ab9e8c461f514",
+                "span": {
+                  "start": 11790,
+                  "stop": 11861
                 }
               }
             ]
@@ -278262,6 +278284,28 @@
             "span": {
               "start": 5995,
               "stop": 6057
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_rest_create_order_v2"
+            },
+            "version": "5971c797b0ffaf00ac4a9e3d678d2bb19d1b8202e89a8050b99ab9e8c461f514",
+            "span": {
+              "start": 7544,
+              "stop": 7686
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_rest_create_order_v2"
+            },
+            "version": "5971c797b0ffaf00ac4a9e3d678d2bb19d1b8202e89a8050b99ab9e8c461f514",
+            "span": {
+              "start": 11790,
+              "stop": 11861
             }
           }
         ]

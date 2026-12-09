@@ -1125,8 +1125,8 @@ mod tests {
         admits, custody_from, custody_to, instruction_from, instruction_to, lasts, within, Attempt,
         Claim, Custody, Deadline, Holding, Instruction, Intent, Returned, Tie, Why, Withhold,
     };
-    use crate::amount::ScalarExpr;
     use crate::amount::Rounding;
+    use crate::amount::ScalarExpr;
     use crate::description::{Citation, Code};
     use crate::evidence::BootClock;
     use crate::history::{DeskEntry, NamedNumber};
@@ -1480,6 +1480,10 @@ mod tests {
         strays[0].steps[0].to = vec![held("closed")];
         let stray_state = step_fault(Rule::NotItsProtocolsState);
         assert!(fault_of(strays, Vec::new(), Vec::new()) == Some(stray_state));
+        let mut repeated = protocols();
+        repeated[0].steps[0].to = vec![held("answered"), held("answered")];
+        let named_twice = step_fault(Rule::StateTwiceInAStep);
+        assert!(fault_of(repeated, Vec::new(), Vec::new()) == Some(named_twice));
         let mut nowhere = protocols();
         nowhere[0].steps[0].to = Vec::new();
         let reaches_none = step_fault(Rule::ReachesNoState);
