@@ -46,9 +46,9 @@ use exact::terms::Terms;
 use exact::text::Text;
 use exact::view::{writers, Desk, View};
 use intake::door::{INSTRUCTS_ON, SENDS_ON};
-use intake::fold::{Fold, NotACatalog, NotTaken, Took};
-use tape::directory::{self, Delivered, Delivery, Reader};
-use tape::receipt::{self, Clock, Feed, Polled, Receipt, Settings, Shut, Tape};
+use intake::fold::{Fold, NotACatalog, NotOwn, NotTaken, Own, Took};
+use tape::directory::Delivered;
+use tape::receipt::{self, Clock, Receipt, Settings, Shut, Tape};
 use tape::record::{Cut, Run};
 use tape::submission::Submissions;
 
@@ -68,14 +68,12 @@ pub fn view(descriptions: Descriptions, terms: Terms) -> View {
 pub enum Stopped {
     /// The tape could not be taken, or takes nothing more.
     Tape(Shut),
-    /// The tape before the run could not be read.
-    Read(directory::Error),
     /// The catalog's bytes are no catalog the door reads a tape by.
     Catalog(NotACatalog),
+    /// The fold of the run's own tape could not be opened.
+    Own(NotOwn),
     /// The fold took a record no further.
     Fold(NotTaken),
-    /// The tape before the run gave no more at this place, short of the run's beginning.
-    Short { reached: u64, beginning: u64 },
     /// The desk's submissions could not be taken.
     Submissions(io::Error),
 }
@@ -84,14 +82,9 @@ impl fmt::Display for Stopped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Stopped::Tape(shut) => write!(f, "the tape: {shut}"),
-            Stopped::Read(error) => write!(f, "the tape before this run: {error}"),
             Stopped::Catalog(error) => write!(f, "{error}"),
+            Stopped::Own(not_own) => write!(f, "the fold of this run's tape: {not_own}"),
             Stopped::Fold(not_taken) => write!(f, "the fold took a record no further: {not_taken}"),
-            Stopped::Short { reached, beginning } => write!(
-                f,
-                "the tape before this run gave no more at record {reached}, short of the run's \
-                 beginning at {beginning}"
-            ),
             Stopped::Submissions(error) => write!(f, "the desk's submissions: {error}"),
         }
     }
@@ -102,9 +95,8 @@ impl std::error::Error for Stopped {}
 /// One run of the custodian: its tape, taken for it, and its fold, at the record it has reached.
 pub struct Custodian {
     tape: Tape,
-    receipt: Receipt,
-    feed: Feed,
-    fold: Fold,
+    /// The fold of the run's own tape, which holds the tape's way in with it.
+    own: Own,
     submissions: Submissions,
     /// How many records the fold has taken, which is the place of the next it takes.
     taken: Arc<AtomicU64>,
@@ -122,7 +114,7 @@ impl Custodian {
         clock: Clock,
         catalog: &[u8],
     ) -> Result<Custodian, Stopped> {
-        let mut fold = Fold::of_catalog(catalog, view).map_err(Stopped::Catalog)?;
+        let fold = Fold::of_catalog(catalog, view).map_err(Stopped::Catalog)?;
         let fed = Settings {
             feeds: 1,
             ..settings.clone()
@@ -130,33 +122,14 @@ impl Custodian {
         let (tape, mut feeds) =
             receipt::open(directory, &fed, run, clock).map_err(Stopped::Tape)?;
         let feed = feeds.pop().expect("a tape opened with one feed gives one");
-        let receipt = tape.receipt();
-        let beginning = receipt.run().0 .0;
-        let mut reader = Reader::open(directory);
-        let mut next = 0;
-        while next < beginning {
-            match reader.next_delivered().map_err(Stopped::Read)? {
-                Delivery::Record(delivered) => {
-                    fold.take(&delivered).map_err(Stopped::Fold)?;
-                    next = delivered.record.seq.0 + 1;
-                }
-                Delivery::Marked { .. } => {}
-                Delivery::End(_) => {
-                    return Err(Stopped::Short {
-                        reached: next,
-                        beginning,
-                    })
-                }
-            }
-        }
+        let own = Own::open(&tape, feed, fold).map_err(Stopped::Own)?;
+        let beginning = own.receipt().run().0 .0;
         let submissions = tape
             .take_submissions(vec![INSTRUCTS_ON.to_owned()])
             .map_err(Stopped::Submissions)?;
         Ok(Custodian {
             tape,
-            receipt,
-            feed,
-            fold,
+            own,
             submissions,
             taken: Arc::new(AtomicU64::new(beginning)),
         })
@@ -164,31 +137,38 @@ impl Custodian {
 
     /// The way in to the run's tape, to be cloned to each thread that hands records over.
     pub fn receipt(&self) -> Receipt {
-        self.receipt.clone()
+        self.own.receipt().clone()
+    }
+
+    /// The fold of the run's own tape: what a right to send is made of, with a tie's witness.
+    pub fn own(&self) -> &Own {
+        &self.own
     }
 
     /// The view after every record the fold has taken.
     pub fn view(&self) -> &View {
-        self.fold.view()
+        self.own.view()
     }
 
     /// The next record the run hands over, waiting for it, and what it came to in the fold. None
     /// once the tape is closed and every record taken.
     pub fn take_next(&mut self) -> Option<Result<(Delivered, Took), Stopped>> {
-        let delivered = self.feed.next()?;
-        Some(self.take(delivered))
+        let taken = self.own.take_next()?;
+        Some(self.counted(taken))
     }
 
     /// The next record the run has handed over, if one waits, and what it came to in the fold.
     pub fn take_waiting(&mut self) -> Option<Result<(Delivered, Took), Stopped>> {
-        match self.feed.poll() {
-            Polled::Record(delivered) => Some(self.take(delivered)),
-            Polled::Nothing | Polled::Closed => None,
-        }
+        let taken = self.own.take_waiting()?;
+        Some(self.counted(taken))
     }
 
-    fn take(&mut self, delivered: Delivered) -> Result<(Delivered, Took), Stopped> {
-        let took = self.fold.take(&delivered).map_err(Stopped::Fold)?;
+    /// A record the fold took, counted for the watch.
+    fn counted(
+        &self,
+        taken: Result<(Delivered, Took), NotTaken>,
+    ) -> Result<(Delivered, Took), Stopped> {
+        let (delivered, took) = taken.map_err(Stopped::Fold)?;
         self.taken
             .store(delivered.record.seq.0 + 1, Ordering::SeqCst);
         Ok((delivered, took))
@@ -197,7 +177,7 @@ impl Custodian {
     /// A watch on this run's fold, which calls `end` once a record handed over has waited `bound`
     /// without the fold taking it ([`Watchdog`]).
     pub fn watch(&self, bound: Duration, end: impl FnOnce() + Send + 'static) -> Watchdog {
-        Watchdog::start(self.receipt.clone(), self.taken.clone(), bound, end)
+        Watchdog::start(self.receipt(), self.taken.clone(), bound, end)
     }
 
     /// End the run: take no more submissions, and close the tape, the writer saying it stopped.

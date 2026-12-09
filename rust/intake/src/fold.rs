@@ -21,7 +21,8 @@ use exact::num::{Cmp, Mag};
 use exact::schema::Digest;
 use exact::terms::Terms;
 use exact::view::{Advanced, Applied, Gave, View};
-use tape::directory::Delivered;
+use tape::directory::{self, Delivered, Delivery, Reader};
+use tape::receipt::{Feed, Polled, Receipt, Tape};
 
 use crate::door::{Carried, Custody, Door, NotOfItsGrammar, Passed, Refused};
 
@@ -103,6 +104,119 @@ impl fmt::Display for NotACatalog {
 }
 
 impl std::error::Error for NotACatalog {}
+
+/// Why the fold of a writer's own tape could not be opened.
+#[derive(Debug)]
+pub enum NotOwn {
+    /// The feed is of another tape.
+    NotItsFeed,
+    /// The fold has taken records already, so its view is of some prefix other than this tape's.
+    NotEmpty,
+    /// The tape before the writer's beginning could not be read.
+    Read(directory::Error),
+    /// The fold took a record of the tape before the writer no further.
+    Fold(NotTaken),
+    /// The tape before the writer gave no more at this place, short of the writer's beginning.
+    Short { reached: u64, beginning: u64 },
+}
+
+impl fmt::Display for NotOwn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NotOwn::NotItsFeed => write!(f, "the feed is of another tape"),
+            NotOwn::NotEmpty => write!(f, "the fold has taken records of another prefix"),
+            NotOwn::Read(error) => write!(f, "the tape before the writer: {error}"),
+            NotOwn::Fold(not_taken) => write!(f, "the tape before the writer: {not_taken}"),
+            NotOwn::Short { reached, beginning } => write!(
+                f,
+                "the tape before the writer gave no more at record {reached}, short of its \
+                 beginning at {beginning}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NotOwn {}
+
+/// The fold of a writer's own tape: every record before the writer's beginning, read through the
+/// tape's own reader, then each of the writer's own records from its feed the moment it is handed
+/// over. It is opened from the tape itself, a feed of that tape, and a fold that has taken
+/// nothing, so its view is of the receipt's tape and of no other: what the custodian's right to
+/// send is made of ([`crate::sink::Right::of`]), which no fold supplied beside a receipt can be.
+pub struct Own {
+    receipt: Receipt,
+    feed: Feed,
+    fold: Fold,
+}
+
+impl Own {
+    /// The fold of a tape's own writer: the tape's way in, its feed, and the fold, which reads
+    /// every record before the writer's beginning now and takes the writer's own from the feed.
+    pub fn open(tape: &Tape, feed: Feed, mut fold: Fold) -> Result<Own, NotOwn> {
+        let receipt = tape.receipt();
+        if !feed.is_of(&receipt) {
+            return Err(NotOwn::NotItsFeed);
+        }
+        if !fold.view().next().is_zero() {
+            return Err(NotOwn::NotEmpty);
+        }
+        let beginning = receipt.run().0 .0;
+        let mut reader = Reader::open(tape.directory());
+        let mut next = 0;
+        while next < beginning {
+            match reader.next_delivered().map_err(NotOwn::Read)? {
+                Delivery::Record(delivered) => {
+                    fold.take(&delivered).map_err(NotOwn::Fold)?;
+                    next = delivered.record.seq.0 + 1;
+                }
+                Delivery::Marked { .. } => {}
+                Delivery::End(_) => {
+                    return Err(NotOwn::Short {
+                        reached: next,
+                        beginning,
+                    })
+                }
+            }
+        }
+        Ok(Own {
+            receipt,
+            feed,
+            fold,
+        })
+    }
+
+    /// The way in to the tape this is the fold of.
+    pub fn receipt(&self) -> &Receipt {
+        &self.receipt
+    }
+
+    /// The view after every record taken.
+    pub fn view(&self) -> &View {
+        self.fold.view()
+    }
+
+    /// The fold itself, for the right made of it.
+    pub(crate) fn fold(&self) -> &Fold {
+        &self.fold
+    }
+
+    /// The writer's next record, waiting for it, and what it came to. None once the tape is closed
+    /// and every record taken.
+    pub fn take_next(&mut self) -> Option<Result<(Delivered, Took), NotTaken>> {
+        let delivered = self.feed.next()?;
+        Some(self.fold.take(&delivered).map(|took| (delivered, took)))
+    }
+
+    /// The writer's next record, if one waits, and what it came to.
+    pub fn take_waiting(&mut self) -> Option<Result<(Delivered, Took), NotTaken>> {
+        match self.feed.poll() {
+            Polled::Record(delivered) => {
+                Some(self.fold.take(&delivered).map(|took| (delivered, took)))
+            }
+            Polled::Nothing | Polled::Closed => None,
+        }
+    }
+}
 
 /// The door and the view, at the record the fold has reached.
 pub struct Fold {

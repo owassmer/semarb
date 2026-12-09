@@ -658,6 +658,13 @@ impl Iterator for Feed {
     }
 }
 
+impl Feed {
+    /// Whether this is a feed of the tape this receipt is the way in to.
+    pub fn is_of(&self, receipt: &Receipt) -> bool {
+        Arc::ptr_eq(&self.shared, &receipt.shared)
+    }
+}
+
 impl Drop for Feed {
     /// A consumer that has gone takes nothing more, and no hold waits for it.
     fn drop(&mut self) {
@@ -675,6 +682,13 @@ pub struct Tape {
     directory: PathBuf,
     receipt: Receipt,
     writer: JoinHandle<Result<Cut, Arc<directory::Error>>>,
+}
+
+impl Tape {
+    /// The directory the tape is the tape of.
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
 }
 
 /// Open the tape of a directory for one writer at receipt. The writer's beginning is its first

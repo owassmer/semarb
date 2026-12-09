@@ -37,11 +37,11 @@ use exact::schema::Digest;
 use exact::text::Text;
 use exact::tree::Node;
 use tape::gate::Gate;
-use tape::receipt::{Receipt, Synced};
+use tape::receipt::Synced;
 use tape::record::{Stamp, StreamId};
 
 use crate::door::clock_of;
-use crate::fold::Fold;
+use crate::fold::Own;
 use crate::statement;
 
 /// The custodian's statement that an act goes under a key of the venue's, where the act has one:
@@ -164,13 +164,31 @@ fn utf8(text: &Text) -> Result<String, NoRight> {
 }
 
 impl Right {
-    /// The right to send the act a synced tie made eligible, made of the witness and the
-    /// custodian's own fold alone: where `tie` witnesses a record of this receipt's tape, the fold
-    /// has taken that record, and its view keeps the act tied at that place as eligible. The right
-    /// carries that act as the view keeps it, with the grammar the fold's catalog describes its
-    /// channel's sent units in, and its deadline is judged on the clock of the receipt's own run,
-    /// which wrote the tie.
-    pub fn of(tie: Synced, receipt: &Receipt, fold: &Fold) -> Result<Right, Unmade> {
+    /// The right to send the act a synced tie made eligible, made of the witness and the fold of
+    /// the custodian's own tape alone ([`Own`]), which holds its tape's way in and its fold
+    /// together, so no fold of another tape can meet this tape's witness: where `tie` witnesses a
+    /// record of that tape, the fold has taken that record, and its view keeps the act tied at
+    /// that place as eligible. The right carries that act as the view keeps it, with the grammar
+    /// the fold's catalog describes its channel's sent units in, and its deadline is judged on the
+    /// clock of the tape's own run, which wrote the tie.
+    ///
+    /// A fold given beside a way in, which could be of another tape, makes no right:
+    ///
+    /// ```compile_fail
+    /// fn right(witness: tape::receipt::Synced, fold: &intake::fold::Fold) {
+    ///     let _ = intake::sink::Right::of(witness, fold);
+    /// }
+    /// ```
+    ///
+    /// The fold of the tape's own writer does:
+    ///
+    /// ```no_run
+    /// fn right(witness: tape::receipt::Synced, own: &intake::fold::Own) {
+    ///     let _ = intake::sink::Right::of(witness, own);
+    /// }
+    /// ```
+    pub fn of(tie: Synced, own: &Own) -> Result<Right, Unmade> {
+        let (receipt, fold) = (own.receipt(), own.fold());
         let record = tie.record();
         if !tie.witnesses(receipt, record) {
             return unmade(NoRight::NotWitnessed, tie);

@@ -1,41 +1,54 @@
 //! The sink on a live tape. The right to enter an act's write is made only of the witness that a
-//! tie is with the drive on this very tape and the custodian's own fold, which keeps the act tied
-//! at the witness's place as eligible, and the right is that act as the view keeps it. It permits
-//! the write at a reading within the act's deadline and withholds it at a reading past it; a
-//! transport that cannot enter the write withholds it with its reason; and an act outside the
+//! tie is with the drive on this very tape and the fold of that tape's own writer, which keeps the
+//! act tied at the witness's place as eligible, and the right is that act as the view keeps it. It
+//! permits the write at a reading within the act's deadline and withholds it at a reading past it;
+//! a transport that cannot enter the write withholds it with its reason; and an act outside the
 //! run's scope is withheld without asking any transport. The kernel's fold judges every use the
 //! custodian states to be the one the right permits.
 
 mod common;
 
 use std::fs;
-use std::path::Path;
 
 use codec::encode::Bound;
 use common::{
-    a_fetch, a_fetch_under, carrying, clock, deliveries, folded, full, run, scratch, settings,
-    stated_on, ANOTHER_KEY, KEY,
+    a_fetch, a_fetch_under, carrying, catalog, clock, deliveries, desk_view, folded, full, run,
+    scratch, settings, stated_on, ANOTHER_KEY, KEY,
 };
 use exact::instruct::{instruction_from, Standing};
 use exact::opt::Opt;
 use exact::tree::Node;
-use intake::door::{INSTRUCTS_ON, SENDS_ON};
-use intake::fold::Fold;
+use intake::door::{Door, INSTRUCTS_ON, SENDS_ON};
+use intake::fold::{Fold, NotOwn, Own};
 use intake::sink::{self, NoRight, Right, Unmade, Withheld};
 use intake::statement;
 use tape::gate::Gate;
-use tape::receipt::{self, Receipt, Synced};
+use tape::receipt::{self, Settings, Tape};
 use tape::record::{Run, Seq, Stamp, StreamId};
 
-/// The custodian's own fold of its tape, through every record a reader is given now.
-fn fold_of(directory: &Path) -> Fold {
-    folded(&full(), &deliveries(directory)).0
+/// The settings of a tape opened with one feed, for its own writer's fold.
+fn fed() -> Settings {
+    Settings {
+        feeds: 1,
+        ..settings()
+    }
 }
 
-/// The right to send the act a synced tie names, as the custodian makes it from its own fold of
-/// its tape.
-fn right(tie: Synced, receipt: &Receipt, directory: &Path) -> Result<Right, Unmade> {
-    Right::of(tie, receipt, &fold_of(directory))
+/// A tape of a directory, opened for a run, with the fold of its own writer under the committed
+/// catalog, which has read every record before the run.
+fn opened(directory: &std::path::Path, run: Run) -> (Tape, Own) {
+    let (tape, mut feeds) = receipt::open(directory, &fed(), run, clock()).unwrap();
+    let full = full();
+    let fold = Fold::new(Door::new(catalog(&full)), desk_view(&full));
+    let own = Own::open(&tape, feeds.pop().unwrap(), fold).unwrap();
+    (tape, own)
+}
+
+/// Every record the writer has handed over, taken by its own fold.
+fn caught_up(own: &mut Own) {
+    while let Some(taken) = own.take_waiting() {
+        taken.unwrap();
+    }
 }
 
 /// Why a witness made no right.
@@ -71,73 +84,111 @@ fn at(monotonic_ns: u64) -> Stamp {
     }
 }
 
-/// A right is made of the witness that a tie is with the drive on this very tape and the
-/// custodian's own fold alone, and it is the act the fold's view keeps tied at the witness's
+/// A right is made of the witness that a tie is with the drive on this very tape and the fold of
+/// that tape's own writer alone, and it is the act the fold's view keeps tied at the witness's
 /// place. A fold that has not yet taken the tie makes none yet, and gives the witness back to ask
-/// again once it has. A witness of another tape makes none, so neither does a tape read again,
-/// which holds no witness at all. The witness of a record that tied nothing makes none, whatever
-/// is tied elsewhere; and a tie that spent its act makes none either. (A tie past its act's
-/// deadline on the deadline's own clock spends the act, which is then over and goes, so nothing
-/// stays tied at its place. An act stays spent, tied at the tie's place, where a run on another
-/// host ties it, whose reading proves nothing of the deadline over.)
+/// again once it has. The witness of another tape makes none, even of a tape of the same shape,
+/// whose first run tied the same read at the same place, so neither does a tape read again, which
+/// holds no witness at all. The witness of a record that tied nothing makes none, whatever is tied
+/// elsewhere; and a tie that spent its act makes none either. (A tie past its act's deadline on
+/// the deadline's own clock spends the act, which is then over and goes, so nothing stays tied at
+/// its place. An act stays spent, tied at the tie's place, where a run on another host ties it,
+/// whose reading proves nothing of the deadline over.)
 #[test]
-fn a_right_is_made_of_this_tape_s_witness_and_the_custodian_s_own_fold() {
+fn a_right_is_made_of_this_tape_s_witness_and_its_own_writer_s_fold() {
     let directory = scratch("sink-made");
     let elsewhere = scratch("sink-elsewhere");
     let clock = clock();
-    let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
-    let receipt = tape.receipt();
+    let (tape, mut own) = opened(&directory, run());
+    let receipt = own.receipt().clone();
     let (other, _) = receipt::open(&elsewhere, &settings(), run(), clock.clone()).unwrap();
 
     let later = a_fetch("boot", 1_000_000_000_000);
     let later_bytes = statement::bytes_of(&later);
     let later_id = statement::identity(&later_bytes);
-    receipt.state(INSTRUCTS_ON, later_bytes, clock()).unwrap();
-    let behind = fold_of(&directory);
+    receipt
+        .state(INSTRUCTS_ON, later_bytes.clone(), clock())
+        .unwrap();
     let tied = receipt
         .state_synced(SENDS_ON, sink::tie(later_id.clone(), Opt::None))
         .unwrap();
     // A fold that has not taken the tie makes no right yet, and gives the witness back.
-    let unmade = match Right::of(tied, &receipt, &behind) {
+    let unmade = match Right::of(tied, &own) {
         Ok(_) => panic!("a fold behind the tie made a right"),
         Err(unmade) => unmade,
     };
     assert_eq!(unmade.why, NoRight::NotYetTaken);
-    let fold = fold_of(&directory);
+    caught_up(&mut own);
+    // A tape of the same shape: its first run ties the same read at the same place. Its witness
+    // meets this tape's own fold, and makes no right.
+    other
+        .receipt()
+        .state(INSTRUCTS_ON, later_bytes, clock())
+        .unwrap();
     let foreign = other
         .receipt()
         .state_synced(SENDS_ON, sink::tie(later_id, Opt::None))
         .unwrap();
-    assert_eq!(
-        why(Right::of(foreign, &receipt, &fold)),
-        NoRight::NotWitnessed
-    );
-    let made = Right::of(unmade.witness, &receipt, &fold).unwrap();
+    assert_eq!(foreign.record(), unmade.witness.record());
+    assert_eq!(why(Right::of(foreign, &own)), NoRight::NotWitnessed);
+    let made = Right::of(unmade.witness, &own).unwrap();
     assert!(is_of(&made, &later));
 
     // The witness of a record that tied nothing: the run's statement of what it carries.
     let carried = receipt.state_synced(SENDS_ON, carrying(KEY)).unwrap();
-    assert_eq!(why(right(carried, &receipt, &directory)), NoRight::NotTied);
+    caught_up(&mut own);
+    assert_eq!(why(Right::of(carried, &own)), NoRight::NotTied);
     // A tie that spent its act: the act is admitted on this run's clock, and a run on another
     // host ties it, whose reading cannot be within the act's deadline.
     let crossing = statement::bytes_of(&a_fetch("boot", 1_000_000_000_000_000));
     let crossing_id = statement::identity(&crossing);
     receipt.state(INSTRUCTS_ON, crossing, clock()).unwrap();
-    drop(made);
+    drop((made, own));
     tape.close().unwrap();
     let on_another_host = Run {
         host: "another host".to_owned(),
         ..run()
     };
-    let (tape, _) = receipt::open(&directory, &settings(), on_another_host, clock.clone()).unwrap();
-    let receipt = tape.receipt();
-    let spent = receipt
+    let (tape, mut own) = opened(&directory, on_another_host);
+    let spent = own
+        .receipt()
         .state_synced(SENDS_ON, sink::tie(crossing_id, Opt::None))
         .unwrap();
-    assert_eq!(
-        why(right(spent, &receipt, &directory)),
-        NoRight::NotEligible
-    );
+    caught_up(&mut own);
+    assert_eq!(why(Right::of(spent, &own)), NoRight::NotEligible);
+    drop(own);
+    tape.close().unwrap();
+    other.close().unwrap();
+    for directory in [directory, elsewhere] {
+        fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+/// The fold of a writer's own tape is opened only from that tape's own feed and a fold that has
+/// taken nothing: a feed of another tape is refused, and so is a fold that has taken records of
+/// some prefix, either of which would let a view of another tape meet this tape's witnesses.
+#[test]
+fn a_writer_s_own_fold_is_opened_only_of_its_own_tape() {
+    let directory = scratch("own-opened");
+    let elsewhere = scratch("own-elsewhere");
+    let (tape, mut feeds) = receipt::open(&directory, &fed(), run(), clock()).unwrap();
+    let (other, mut other_feeds) = receipt::open(&elsewhere, &fed(), run(), clock()).unwrap();
+    let full = full();
+    let fresh = || Fold::new(Door::new(catalog(&full)), desk_view(&full));
+    assert!(matches!(
+        Own::open(&tape, other_feeds.pop().unwrap(), fresh()),
+        Err(NotOwn::NotItsFeed)
+    ));
+    // A fold that has taken the other tape's beginning, which a sync puts before a mark.
+    other.receipt().sync().unwrap();
+    let mut taken = fresh();
+    for delivered in deliveries(&elsewhere) {
+        taken.take(&delivered).unwrap();
+    }
+    assert!(matches!(
+        Own::open(&tape, feeds.pop().unwrap(), taken),
+        Err(NotOwn::NotEmpty)
+    ));
     tape.close().unwrap();
     other.close().unwrap();
     for directory in [directory, elsewhere] {
@@ -153,8 +204,8 @@ fn a_right_is_made_of_this_tape_s_witness_and_the_custodian_s_own_fold() {
 fn each_right_is_the_act_its_own_tie_made_eligible() {
     let directory = scratch("sink-own");
     let clock = clock();
-    let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
-    let receipt = tape.receipt();
+    let (tape, mut own) = opened(&directory, run());
+    let receipt = own.receipt().clone();
     let acts = [
         a_fetch_under("boot", 1_000_000_000_000, KEY),
         a_fetch_under("boot", 1_000_000_000_001, KEY),
@@ -170,12 +221,12 @@ fn each_right_is_the_act_its_own_tie_made_eligible() {
                 .unwrap(),
         );
     }
-    let fold = fold_of(&directory);
-    let second = Right::of(witnesses.pop().unwrap(), &receipt, &fold).unwrap();
-    let first = Right::of(witnesses.pop().unwrap(), &receipt, &fold).unwrap();
+    caught_up(&mut own);
+    let second = Right::of(witnesses.pop().unwrap(), &own).unwrap();
+    let first = Right::of(witnesses.pop().unwrap(), &own).unwrap();
     assert!(is_of(&first, &acts[0]) && !is_of(&first, &acts[1]));
     assert!(is_of(&second, &acts[1]) && !is_of(&second, &acts[0]));
-    drop((first, second));
+    drop((first, second, own));
     tape.close().unwrap();
     fs::remove_dir_all(&directory).unwrap();
 }
@@ -190,8 +241,8 @@ fn each_right_is_the_act_its_own_tie_made_eligible() {
 fn every_use_the_custodian_states_is_the_one_the_right_permits() {
     let directory = scratch("sink-uses");
     let clock = clock();
-    let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
-    let receipt = tape.receipt();
+    let (tape, mut own) = opened(&directory, run());
+    let receipt = own.receipt().clone();
     // The run carries PMUS under the test's key. Four acts: three due long after, and one due by
     // reading 6,000,000 of the run's clock; the third goes under a key the run does not hold.
     receipt.state(SENDS_ON, carrying(KEY), clock()).unwrap();
@@ -211,7 +262,8 @@ fn every_use_the_custodian_states_is_the_one_the_right_permits() {
         let tied = receipt
             .state_synced(SENDS_ON, sink::tie(id.clone(), Opt::None))
             .unwrap();
-        rights.push(right(tied, &receipt, &directory).unwrap());
+        caught_up(&mut own);
+        rights.push(Right::of(tied, &own).unwrap());
     }
     let [sent, unready, unscoped, late]: [Right; 4] = match rights.try_into() {
         Ok(four) => four,
@@ -237,6 +289,7 @@ fn every_use_the_custodian_states_is_the_one_the_right_permits() {
     receipt
         .state(SENDS_ON, refused.statement(), clock())
         .unwrap();
+    drop(own);
     tape.close().unwrap();
 
     let (fold, count) = folded(&full(), &deliveries(&directory));
