@@ -3236,6 +3236,75 @@ fn fills_reproduced(
 /// account's dollars, and every fill's count is a whole number of the least fill they state, a
 /// hundredth of a contract; of a tenth, 188 are.
 #[test]
+fn kalshi_s_series_name_their_contract_terms_and_its_filing_as_documents_by_their_urls() {
+    let catalog = full_catalog();
+    let channel = "external-api.kalshi.com/trade-api/v2/series";
+    let fixture: serde_json::Value = serde_json::from_slice(
+        &fs::read(root().join("rows/evidence/fixtures/kalshi/catalog/rest_series_list.json"))
+            .expect("the series list"),
+    )
+    .expect("JSON");
+    let bytes = serde_json::to_vec(&fixture["payload"]).expect("a payload");
+    let body = body_of(&catalog, "kalshi", channel, &bytes);
+    let got = received(
+        &catalog,
+        "kalshi",
+        channel,
+        exchange("/trade-api/v2/series", &[], body),
+        Opt::None,
+    );
+    let Establishes::What { assertions } = got else {
+        panic!("{}", said(&got));
+    };
+    let source = |params: &[Param], name: &str| -> Option<(Vec<u8>, Vec<u8>)> {
+        match term(params, name) {
+            Some(ParamValue::Source { source }) => {
+                Some((source.id().registry().to_vec(), source.id().code().to_vec()))
+            }
+            Some(_) | None => None,
+        }
+    };
+    let stated = fixture["payload"]["series"]
+        .as_array()
+        .expect("the series list holds series");
+    let mut checked = 0;
+    for series in stated {
+        let ticker = series["ticker"].as_str().expect("a series' ticker");
+        let params = assertions
+            .iter()
+            .find_map(|assertion| match &assertion.occurrence().written {
+                Written::Venue {
+                    listing,
+                    entry: VenueEntry::ListingTerms { params, .. },
+                } if listing.id().code() == ticker.as_bytes() => Some(params.clone()),
+                Written::Venue { .. }
+                | Written::Publisher { .. }
+                | Written::Power { .. }
+                | Written::Rail { .. }
+                | Written::Keeper { .. }
+                | Written::Issuer { .. }
+                | Written::Parties { .. } => None,
+            })
+            .expect("each series states its terms");
+        for (field, name) in [
+            ("contract_terms_url", "contract terms"),
+            ("contract_url", "contract filing"),
+        ] {
+            let url = series[field]
+                .as_str()
+                .expect("Kalshi's Series requires each URL");
+            assert_eq!(
+                source(&params, name),
+                Some((b"url".to_vec(), url.as_bytes().to_vec())),
+                "{ticker}'s {name} is the document its {field} names, by the URL whole"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "the series list names documents");
+}
+
+#[test]
 fn kalshi_s_fills_are_charged_by_their_series_fee_through_the_order_s_fold() {
     let catalog = full_catalog();
     let terms = catalog.terms();

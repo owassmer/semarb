@@ -1,7 +1,9 @@
 {
-  "why": "A Kalshi series as its Series schema states it, wherever a reply carries one (GetSeriesList's list, GetSeries' series): its fee structure and multiplier, the terms every event and market of it is under unless an event's override stands over them, at the instant it was last updated.",
+  "why": "A Kalshi series as its Series schema states it, wherever a reply carries one (GetSeriesList's list, GetSeries' series): its fee structure and multiplier, the terms every event and market of it is under unless an event's override stands over them, and the two documents it names, the current terms of its contract (ContractTermsUrl) and the original filing of that contract (ContractUrl), each a source named by its URL whole, at the instant it was last updated.",
   "fields": {
     "ticker": {"kind": "token", "read": {"label": "series", "kind": "key", "registry": "kalshi series", "written": "text"}},
+    "contract_terms_url": {"kind": "token", "read": {"label": "contract_terms", "kind": "key", "registry": "url", "written": "text"}},
+    "contract_url": {"kind": "token", "read": {"label": "contract_filing", "kind": "key", "registry": "url", "written": "text"}},
     "fee_type": {"kind": "token", "read": {"label": "fee_type"}},
     "fee_multiplier": {"kind": "token", "read": {"label": "fee_multiplier", "kind": "number", "written": "number", "exponents": {"kind": "upTo", "greatest": 308}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "fee multiplier"}}}}}
   },
@@ -21,7 +23,9 @@
       "valid": null,
       "written": {"kind": "venue", "listing": {"kind": "at", "key": "series"}, "entry": {"kind": "listingTerms", "params": [
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "fee formula"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "fee_type"}}},
-        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "fee multiplier"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "fee_multiplier"}}}
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "fee multiplier"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "fee_multiplier"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "contract terms"}}, "value": {"kind": "source", "source": {"kind": "at", "key": "contract_terms"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "contract filing"}}, "value": {"kind": "source", "source": {"kind": "at", "key": "contract_filing"}}}
       ], "legs": null, "tradingState": null}}
     }
   ]

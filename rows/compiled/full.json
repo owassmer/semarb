@@ -140690,10 +140690,15 @@
                           "key": "contract_url",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "contract_filing",
+                              "kind": "key",
+                              "registry": "url",
+                              "written": "text"
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -140701,10 +140706,15 @@
                           "key": "contract_terms_url",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "contract_terms",
+                              "kind": "key",
+                              "registry": "url",
+                              "written": "text"
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -141202,6 +141212,38 @@
                     "value": {
                       "kind": "input",
                       "binding": "fee_multiplier"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "contract terms"
+                    }
+                  },
+                  "value": {
+                    "kind": "source",
+                    "source": {
+                      "kind": "at",
+                      "key": "contract_terms"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "contract filing"
+                    }
+                  },
+                  "value": {
+                    "kind": "source",
+                    "source": {
+                      "kind": "at",
+                      "key": "contract_filing"
                     }
                   }
                 }
@@ -142551,10 +142593,15 @@
                               "key": "contract_url",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "contract_filing",
+                                  "kind": "key",
+                                  "registry": "url",
+                                  "written": "text"
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -142562,10 +142609,15 @@
                               "key": "contract_terms_url",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "contract_terms",
+                                  "kind": "key",
+                                  "registry": "url",
+                                  "written": "text"
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -143068,6 +143120,38 @@
                     "value": {
                       "kind": "input",
                       "binding": "fee_multiplier"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "contract terms"
+                    }
+                  },
+                  "value": {
+                    "kind": "source",
+                    "source": {
+                      "kind": "at",
+                      "key": "contract_terms"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "contract filing"
+                    }
+                  },
+                  "value": {
+                    "kind": "source",
+                    "source": {
+                      "kind": "at",
+                      "key": "contract_filing"
                     }
                   }
                 }
