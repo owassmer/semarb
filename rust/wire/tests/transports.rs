@@ -14,11 +14,15 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use codec::encode::Bound;
 use codec::http1::{head_end, request_head, response_head};
+use codec::marker::Marker;
 use codec::transport::{
     self, BacklogInterval, BodyEnd, Endpoints, PartialUnit, PeerOutcome, PeerVerification,
     TransferEnd, PART_BYTES,
 };
+use codec::tree::{member, node_number_bytes, node_text, Node};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use rustls::crypto::aws_lc_rs;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -30,6 +34,8 @@ use tape::record::{Digest, Record, Run, Stamp, StreamId, What, Why};
 use wire::auth::{Header, RedactedCredential};
 use wire::gate::{Attempted, NotEntered, Sent, Write};
 use wire::poll::WakeablePoll;
+use wire::ring::Ring;
+use wire::sign::KeyText;
 use wire::tls::{Peer, TrustStore};
 use wire::{ftp, http1, ntp, tws, ws, Opening};
 
@@ -212,11 +218,65 @@ fn absent(records: &[Record], secret: &[u8]) {
     }
 }
 
-// --- the gate ------------------------------------------------------------------------------------
+// --- the right -----------------------------------------------------------------------------------
 
-/// A right that permits or withholds as the test states, giving back its reading.
+/// The origin the reference peers stand for.
+const ORIGIN: &str = "test-origin";
+
+/// The grammar of a request's body: JSON, read back unchanged.
+const REQUESTS: &str = codec::kalshi_rest_v2::GRAMMAR;
+
+/// The grammar of a message the desk sends on a stream: JSON, read back unchanged.
+const MESSAGES: &str = codec::kalshi_ws_v2::GRAMMAR;
+
+/// The command that opens a transfer: its verb and its argument.
+fn command(verb: &str, argument: &str) -> Node {
+    Node::Object {
+        members: vec![
+            member(b"verb", node_text(verb.as_bytes())),
+            member(b"argument", node_text(argument.as_bytes())),
+        ],
+    }
+}
+
+/// A message the desk sends: a command, by its name.
+fn message(cmd: &str) -> Node {
+    Node::Object {
+        members: vec![member(b"cmd", node_text(cmd.as_bytes()))],
+    }
+}
+
+/// A right that permits or withholds as the test states, giving back its reading, bound to an
+/// act: a frame in a sent grammar, to an origin on a channel, under a key or none.
 struct Right {
     permits: bool,
+    act: Node,
+    grammar: &'static str,
+    origin: &'static str,
+    channel: &'static str,
+    credential: Option<String>,
+}
+
+impl Bound for Right {
+    fn act(&self) -> &Node {
+        &self.act
+    }
+
+    fn grammar(&self) -> &str {
+        self.grammar
+    }
+
+    fn origin(&self) -> &str {
+        self.origin
+    }
+
+    fn channel(&self) -> &str {
+        self.channel
+    }
+
+    fn credential(&self) -> Option<&str> {
+        self.credential.as_deref()
+    }
 }
 
 impl Gate for Right {
@@ -236,12 +296,60 @@ impl Gate for Right {
     }
 }
 
-fn permitted() -> Right {
-    Right { permits: true }
+/// The right to an act on a channel of the test's origin, under no key, which permits.
+fn permitted(channel: &'static str, grammar: &'static str, act: Node) -> Right {
+    Right {
+        permits: true,
+        act,
+        grammar,
+        origin: ORIGIN,
+        channel,
+        credential: None,
+    }
 }
 
-fn refused() -> Right {
-    Right { permits: false }
+/// The same right, which withholds at its reading.
+fn refused(channel: &'static str, grammar: &'static str, act: Node) -> Right {
+    Right {
+        permits: false,
+        ..permitted(channel, grammar, act)
+    }
+}
+
+/// A request: its method, its path's segments, each key of its query with its values, and its
+/// body where it has one.
+fn request(method: &str, path: &[&str], query: &[(&str, &[&str])], body: Option<Node>) -> Node {
+    let texts = |items: &[&str]| Node::Array {
+        items: items
+            .iter()
+            .map(|item| node_text(item.as_bytes()))
+            .collect(),
+    };
+    let mut members = vec![
+        member(b"method", node_text(method.as_bytes())),
+        member(b"path", texts(path)),
+        member(
+            b"query",
+            Node::Object {
+                members: query
+                    .iter()
+                    .map(|(key, values)| member(key.as_bytes(), texts(values)))
+                    .collect(),
+            },
+        ),
+    ];
+    if let Some(body) = body {
+        members.push(member(b"body", body));
+    }
+    Node::Object { members }
+}
+
+/// A right withheld before its write was entered: the transport's words for why.
+fn unready(sent: Sent<Stamp, &'static str>) -> &'static str {
+    match sent {
+        Err(NotEntered::Unready { withheld }) => withheld,
+        Ok(_) | Err(NotEntered::Refused { .. }) => panic!("the transport withheld it"),
+    }
 }
 
 /// An act whose write was entered and returned: its permit's reading, `r1`, and `r2`.
@@ -290,7 +398,7 @@ fn secs(count: u64) -> Duration {
 
 fn opening(channel: &'static str) -> Opening<'static> {
     Opening {
-        origin: "test-origin",
+        origin: ORIGIN,
         channel,
         endpoint: "loopback",
     }
@@ -435,8 +543,9 @@ fn an_http_exchange_is_on_the_tape_as_it_arrived() {
         let mut tls = accept_tls(&listener, &config);
         let mut carry = Vec::new();
         let first = read_head_from(&mut tls, &mut carry);
-        // The credential reaches the socket, and the transport states the codings it reads.
-        assert_eq!(field(&first, "x-api-key").unwrap(), "REAL_API_SECRET_123");
+        // The key's identifier reaches the socket, and the transport states the codings it reads.
+        assert_eq!(field(&first, "x-pm-access-key").unwrap(), "pm-key-id");
+        assert!(field(&first, "x-pm-signature").is_some());
         assert_eq!(field(&first, "accept-encoding").unwrap(), "gzip, deflate");
         assert_eq!(field(&first, "content-length"), None);
         tls.write_all(
@@ -445,14 +554,17 @@ fn an_http_exchange_is_on_the_tape_as_it_arrived() {
         )
         .unwrap();
         tls.flush().unwrap();
-        read_head_from(&mut tls, &mut carry);
+        let second = read_head_from(&mut tls, &mut carry);
+        assert_eq!(field(&second, "x-pm-access-key").unwrap(), "pm-key-id");
         tls.write_all(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
               5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Check: yes\r\n\r\n",
         )
         .unwrap();
         tls.flush().unwrap();
-        read_head_from(&mut tls, &mut carry);
+        // An act that names no key goes unsigned, though a key is held for its origin.
+        let third = read_head_from(&mut tls, &mut carry);
+        assert_eq!(field(&third, "x-pm-access-key"), None);
         tls.write_all(b"HTTP/1.1 200 OK\r\n\r\nclose-body").unwrap();
         tls.conn.send_close_notify();
         tls.flush().unwrap();
@@ -465,36 +577,44 @@ fn an_http_exchange_is_on_the_tape_as_it_arrived() {
         trust: &certs.trust,
         connect_timeout: secs(5),
     };
+    // A key held for PMUS, whose scheme signs a request with it.
+    let mut ring = Ring::new();
+    let seed = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
+    ring.hold("polymarket-us", KeyText::Ed25519Seed(&seed), "pm-key-id")
+        .unwrap();
+    let key = ring.holdings().next().unwrap().fingerprint().to_owned();
     let mut connection = http1::Connection::connect(
         &tape.receipt(),
-        &opening("http/api"),
+        &Opening {
+            origin: "polymarket-us",
+            channel: "http/api",
+            endpoint: "loopback",
+        },
         &peer,
         "localhost",
         Some(secs(5)),
     )
     .unwrap();
     let stream = connection.stream().unwrap();
-    let request = |target: &str, headers: Vec<Header>| http1::Request {
-        method: "GET".to_owned(),
-        target: target.to_owned(),
-        headers,
-        body: Vec::new(),
+    // Two acts under one key, each selecting its own account, and one under none.
+    let act = |account: Option<&'static str>| {
+        let act = match account {
+            Some(account) => request("GET", &["v1", "a"], &[("account", &[account][..])], None),
+            None => request("GET", &["v1", "close"], &[], None),
+        };
+        Right {
+            credential: account.map(|_| key.clone()),
+            origin: "polymarket-us",
+            ..permitted("http/api", REQUESTS, act)
+        }
     };
-    let secret = Header::secret(
-        "X-API-Key",
-        RedactedCredential::secret("API-KEY", "v1", true, "REAL_API_SECRET_123"),
-    );
-    let prepared = connection
-        .prepare(&request("/v1/a?b=c", vec![secret]))
-        .unwrap();
-    let readings = whole(connection.send(permitted(), prepared));
+    let readings = whole(connection.send(act(Some("1")), &ring));
     let answer = connection.receive().unwrap();
     assert_eq!(answer.status, 200);
     assert_eq!(answer.end, BodyEnd::StatedLength(5));
     assert!(answer.reusable);
 
-    let prepared = connection.prepare(&request("/v1/b", Vec::new())).unwrap();
-    whole(connection.send(permitted(), prepared));
+    whole(connection.send(act(Some("2")), &ring));
     let answer = connection.receive().unwrap();
     assert_eq!(
         answer.end,
@@ -504,10 +624,7 @@ fn an_http_exchange_is_on_the_tape_as_it_arrived() {
         }
     );
 
-    let prepared = connection
-        .prepare(&request("/v1/close", Vec::new()))
-        .unwrap();
-    whole(connection.send(permitted(), prepared));
+    whole(connection.send(act(None), &ring));
     let answer = connection.receive().unwrap();
     assert_eq!(answer.end, BodyEnd::ConnectionClose { total_bytes: 10 });
     assert!(!answer.reusable);
@@ -515,7 +632,7 @@ fn an_http_exchange_is_on_the_tape_as_it_arrived() {
     server.join().unwrap();
 
     let records = tape.close_and_read_all();
-    absent(&records, b"REAL_API_SECRET_123");
+    absent(&records, b"pm-key-id");
     absent(&records, b"COOKIE_SECRET");
     let frames = frames(&records, stream);
     use transport::http1::*;
@@ -529,24 +646,30 @@ fn an_http_exchange_is_on_the_tape_as_it_arrived() {
     assert_eq!(verification.presented_chain_der[0], certs.leaf);
     assert!(matches!(verification.outcome, PeerOutcome::Verified { .. }));
 
-    // The requests: each the act's bytes, each credential as its marker.
+    // The requests: each its own act's bytes, each credential as its marker, and the signed two
+    // each naming the key its act went under, with its own act's selection.
     let requests = units(&frames, Dir::Out, REQUEST_PART, REQUEST_END);
     assert_eq!(requests.len(), 3);
     stamped(&requests[0], &frames, REQUEST_PART, readings);
-    let first = &requests[0].0;
-    let head = request_head(&first[..head_end(first).unwrap()]).unwrap();
+    let heads: Vec<_> = requests
+        .iter()
+        .map(|(bytes, _)| request_head(&bytes[..head_end(bytes).unwrap()]).unwrap())
+        .collect();
+    let targets: Vec<&str> = heads.iter().map(|head| head.target.as_str()).collect();
+    assert_eq!(targets, ["/v1/a?account=1", "/v1/a?account=2", "/v1/close"]);
+    let keys_named = |head: &codec::http1::RequestHead| -> Vec<String> {
+        head.headers
+            .iter()
+            .filter_map(|(_, value)| Marker::read(value.as_bytes()))
+            .filter_map(|marker| marker.key())
+            .collect()
+    };
+    assert_eq!(keys_named(&heads[0]), vec![key.clone()]);
+    assert_eq!(keys_named(&heads[1]), vec![key.clone()]);
     assert_eq!(
-        (head.method.as_str(), head.target.as_str()),
-        ("GET", "/v1/a?b=c")
-    );
-    assert_eq!(
-        head.headers,
+        heads[2].headers,
         vec![
             ("Host".to_owned(), "localhost".to_owned()),
-            (
-                "X-API-Key".to_owned(),
-                "<redacted scheme=API-KEY version=v1 reusable=true wire_len=19>".to_owned()
-            ),
             ("Accept-Encoding".to_owned(), "gzip, deflate".to_owned()),
         ]
     );
@@ -642,40 +765,44 @@ fn an_http_request_leaves_only_under_its_gate() {
         )
         .unwrap()
     };
-    let request = |target: &str| http1::Request {
-        method: "POST".to_owned(),
-        target: target.to_owned(),
-        headers: Vec::new(),
-        body: b"{\"qty\":1}".to_vec(),
+    let order = |target: &str| {
+        let body = Node::Object {
+            members: vec![member(b"qty", node_number_bytes(b"1"))],
+        };
+        request("POST", &["v1", target], &[], Some(body))
     };
+    let ring = Ring::new();
     let mut connection = connect();
     let first = connection.stream().unwrap();
 
-    // A request that states a field the transport states is refused before it is prepared.
-    let mut hosted = request("/v1/x");
-    hosted.headers.push(Header::plain("Host", "elsewhere"));
-    assert!(matches!(
-        connection.prepare(&hosted),
-        Err(http1::Error::Request(_))
+    // Withheld before the right is asked, with no byte on the wire or the tape: an act on
+    // another channel than the connection's, an act under a key the ring does not hold, and an
+    // act that is no request.
+    unready(connection.send(permitted("http/elsewhere", REQUESTS, order("x")), &ring));
+    let unheld = Right {
+        credential: Some("ab".repeat(32)),
+        ..permitted("http/orders", REQUESTS, order("x"))
+    };
+    unready(connection.send(unheld, &ring));
+    unready(connection.send(
+        permitted("http/orders", REQUESTS, node_text(b"no request")),
+        &ring,
     ));
-
     // Refused at its reading: no byte leaves, and nothing is on the tape.
-    let prepared = connection.prepare(&request("/v1/refused")).unwrap();
-    match connection.send(refused(), prepared) {
+    match connection.send(refused("http/orders", REQUESTS, order("refused")), &ring) {
         Err(NotEntered::Refused { withheld, .. }) => assert_eq!(withheld, "refused at its reading"),
         Ok(_) | Err(NotEntered::Unready { .. }) => panic!("the gate refused it"),
     }
-    let prepared = connection.prepare(&request("/v1/permitted")).unwrap();
-    whole(connection.send(permitted(), prepared));
+    whole(connection.send(
+        permitted("http/orders", REQUESTS, order("permitted")),
+        &ring,
+    ));
     // While a response is awaited, the connection cannot carry another request: the transport
     // withholds the right.
-    let prepared = connection.prepare(&request("/v1/early")).unwrap();
-    match connection.send(permitted(), prepared) {
-        Err(NotEntered::Unready { withheld, .. }) => {
-            assert_eq!(withheld, "withheld by the transport")
-        }
-        Ok(_) | Err(NotEntered::Refused { .. }) => panic!("the transport withheld it"),
-    }
+    assert_eq!(
+        unready(connection.send(permitted("http/orders", REQUESTS, order("early")), &ring)),
+        "withheld by the transport"
+    );
     assert_eq!(connection.receive().unwrap().status, 200);
 
     // Kept between exchanges, the connection is probed when it is taken again: the origin closed
@@ -697,8 +824,7 @@ fn an_http_request_leaves_only_under_its_gate() {
     // A body that ends before its stated length is a fault, at the extent observed.
     let mut connection = connect();
     let second = connection.stream().unwrap();
-    let prepared = connection.prepare(&request("/v1/short")).unwrap();
-    whole(connection.send(permitted(), prepared));
+    whole(connection.send(permitted("http/orders", REQUESTS, order("short")), &ring));
     assert!(matches!(connection.receive(), Err(http1::Error::Fault(_))));
     server.join().unwrap();
 
@@ -717,6 +843,7 @@ fn an_http_request_leaves_only_under_its_gate() {
         head.headers,
         vec![
             ("Host".to_owned(), "localhost".to_owned()),
+            ("Content-Type".to_owned(), "application/json".to_owned()),
             ("Accept-Encoding".to_owned(), "gzip, deflate".to_owned()),
             ("Content-Length".to_owned(), "9".to_owned()),
         ]
@@ -857,7 +984,10 @@ fn a_websocket_message_is_on_the_tape_in_parts_and_its_end() {
         tls.write_all(&burst).unwrap();
         tls.flush().unwrap();
         assert_eq!(read_client_frame(&mut tls), (0xa, b"keepalive".to_vec()));
-        assert_eq!(read_client_frame(&mut tls), (0x1, b"ack".to_vec()));
+        assert_eq!(
+            read_client_frame(&mut tls),
+            (0x1, br#"{"cmd":"ack"}"#.to_vec())
+        );
         // A message larger than a part; a code point cut between two frames; then bytes that
         // are not UTF-8.
         tls.write_all(&server_frame(true, 0x2, &big_server))
@@ -895,6 +1025,7 @@ fn a_websocket_message_is_on_the_tape_in_parts_and_its_end() {
             headers: &headers,
             subprotocols: &[],
         },
+        None,
     )
     .unwrap();
     let stream = connection.stream().unwrap();
@@ -927,8 +1058,7 @@ fn a_websocket_message_is_on_the_tape_in_parts_and_its_end() {
     assert!(started.elapsed() < secs(1));
     waker.join().unwrap();
 
-    let prepared = connection.prepare(ws::Message::text("ack")).unwrap();
-    let readings = whole(connection.send(permitted(), prepared));
+    let readings = whole(connection.send(permitted("ws/test", MESSAGES, message("ack"))));
     let mut after = Vec::new();
     let failure = loop {
         match connection.recv() {
@@ -990,7 +1120,7 @@ fn a_websocket_message_is_on_the_tape_in_parts_and_its_end() {
     assert_eq!(sent.len(), 1);
     assert_eq!(
         (sent[0].0.as_slice(), sent[0].1.bytes.as_slice()),
-        (b"ack".as_slice(), [OPCODE_TEXT].as_slice())
+        (br#"{"cmd":"ack"}"#.as_slice(), [OPCODE_TEXT].as_slice())
     );
     stamped(&sent[0], &frames, MESSAGE_PART, readings);
 
@@ -1054,6 +1184,7 @@ fn a_websocket_upgrade_is_held_to_rfc_6455() {
                 headers: &[],
                 subprotocols,
             },
+            None,
         )
     };
     match connect(&[]) {
@@ -1140,15 +1271,12 @@ fn a_close_handshake_ends_the_stream_by_the_origin() {
             headers: &[],
             subprotocols: &[],
         },
+        None,
     )
     .unwrap();
     let stream = connection.stream().unwrap();
     assert_eq!(connection.recv().unwrap(), ws::Event::Close);
-    let prepared = connection.prepare(ws::Message::text("late")).unwrap();
-    assert!(matches!(
-        connection.send(permitted(), prepared),
-        Err(NotEntered::Unready { .. })
-    ));
+    unready(connection.send(permitted("ws/close", MESSAGES, message("late"))));
     assert!(matches!(connection.recv(), Err(ws::Error::Closed)));
     server.join().unwrap();
     let records = tape.close_and_read_all();
@@ -1211,7 +1339,6 @@ fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
         sock.write_all(&tws_unit(b"15\x001\x00DUR416015\x00"))
             .unwrap();
         sock.write_all(&tws_unit(&big_server)).unwrap();
-        assert_eq!(read_tws_unit(&mut sock), b"49\x001\x00");
         // Half of a unit's length, and the session closes.
         sock.write_all(&[0, 0]).unwrap();
     });
@@ -1240,8 +1367,6 @@ fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
             whole_units += 1;
         }
     }
-    let prepared = session.prepare(b"49\x001\x00".to_vec()).unwrap();
-    let readings = whole(session.send(permitted(), prepared));
     assert!(matches!(session.recv(), Err(tws::Error::Fault(_))));
     server.join().unwrap();
 
@@ -1267,9 +1392,9 @@ fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
     assert!(of_kind(&frames, Dir::In, UNIT_PART)
         .iter()
         .all(|part| part.bytes.len() <= PART_BYTES));
-    let sent = units(&frames, Dir::Out, UNIT_PART, UNIT_END);
-    assert_eq!(sent.len(), 1);
-    stamped(&sent[0], &frames, UNIT_PART, readings);
+    // No row describes what the desk sends on a session, so codec writes none of it, and the
+    // session sends nothing but its opening and its start.
+    assert!(units(&frames, Dir::Out, UNIT_PART, UNIT_END).is_empty());
     let fault =
         PartialUnit::decode(&of_kind(&frames, Dir::In, PARTIAL_OR_MALFORMED)[0].bytes).unwrap();
     assert_eq!(fault.reason, "the session closed within a unit's length");
@@ -1357,8 +1482,14 @@ fn an_ftp_transfer_is_on_the_tape_with_its_command() {
     )
     .unwrap();
     let stream = session.stream().unwrap();
-    let prepared = session.prepare("RETR /fprf/csv/test.csv").unwrap();
-    let readings = whole(session.send(permitted(), prepared));
+    let transfer = |verb: &str, argument: &str| {
+        permitted(
+            "cmegroup/fprf-ftp",
+            codec::catalog_sources::GRAMMAR_CME_FTP,
+            command(verb, argument),
+        )
+    };
+    let readings = whole(session.send(transfer("RETR", "/fprf/csv/test.csv")));
     assert_eq!(
         session.receive().unwrap(),
         TransferEnd::Completed {
@@ -1366,8 +1497,7 @@ fn an_ftp_transfer_is_on_the_tape_with_its_command() {
             reply_code: 226
         }
     );
-    let prepared = session.prepare("NLST /fprf/missing").unwrap();
-    whole(session.send(permitted(), prepared));
+    whole(session.send(transfer("NLST", "/fprf/missing")));
     assert_eq!(
         session.receive().unwrap(),
         TransferEnd::NotCompleted {
@@ -1467,11 +1597,14 @@ fn an_ntp_datagram_is_on_the_tape_whole() {
     let stream = exchange.stream().unwrap();
     let mut datagram = [0u8; 48];
     datagram[0] = 0x23;
+    // The act: the client's datagram as codec reads it.
+    let grammar = codec::primary_sources::GRAMMAR_NTP_V4;
+    let act = codec::project_grammar_node(grammar, &datagram).unwrap();
     assert!(matches!(
-        exchange.send(refused(), &datagram),
+        exchange.send(refused("ntp/v4", grammar, act.clone())),
         Err(NotEntered::Refused { .. })
     ));
-    let readings = whole(exchange.send(permitted(), &datagram));
+    let readings = whole(exchange.send(permitted("ntp/v4", grammar, act)));
     exchange.receive().unwrap();
     exchange.end().unwrap();
     server.join().unwrap();

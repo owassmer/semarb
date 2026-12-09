@@ -250,6 +250,8 @@ struct Shared {
     appended: AtomicU64,
     clock: Clock,
     hold_bytes: u64,
+    /// The run this writer is, as its beginning states it.
+    run: Run,
 }
 
 /// What a record counts for against the bound of a hold.
@@ -390,6 +392,13 @@ impl Receipt {
     /// This writer's name on the tape.
     pub fn run(&self) -> RunId {
         self.run
+    }
+
+    /// The run this writer is, as its beginning states it: its process, its binary, and the host,
+    /// boot and clock every record it writes is stamped on. A reader delivers each of its records
+    /// with this run as its writer.
+    pub fn writer(&self) -> &Run {
+        &self.shared.run
     }
 
     /// The current tape sequence cut (the index the next handed-over record will take).
@@ -659,7 +668,7 @@ pub fn open(
     let appender =
         Appender::open(directory, settings.level, settings.segment_bytes).map_err(failed)?;
     let name = RunId(appender.next());
-    let beginning = appender.beginning(run);
+    let beginning = appender.beginning(run.clone());
     // What is live where the writer's beginning stands: each feed reads the first record it is
     // fed against it.
     let at_beginning = appender.live().clone();
@@ -690,6 +699,7 @@ pub fn open(
         appended: AtomicU64::new(0),
         clock,
         hold_bytes: settings.hold_bytes,
+        run,
     });
     let feeds = queues
         .into_iter()

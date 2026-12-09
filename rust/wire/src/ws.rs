@@ -11,15 +11,19 @@
 //!   fails at the first invalid byte, with the parts before it on the tape.
 //! - A control frame is whole by its length, at most 125 bytes. A ping is answered with a pong at
 //!   once, and an origin's close with the desk's side's close.
-//! - A data message the desk sends is an act: it enters the wire under a gate ([`crate::gate`]).
+//! - A data message the desk sends is an act: it enters the wire only under its right
+//!   ([`Connection::send`], on the path [`crate::gate`] states), the act the right is bound to,
+//!   written as a text message for this stream by [`codec::encode`], under the key the
+//!   connection's upgrade went under.
 
 use std::fmt;
 use std::io::{self, Write as _};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use aws_lc_rs::digest::{digest, SHA1_FOR_LEGACY_USE_ONLY};
 use base64::Engine as _;
+use codec::encode::{self, Bound};
 use codec::http1::{response_head, ResponseHead};
 use codec::transport::ws::{
     ADDRESSES, BACKLOG, CLOSE, MESSAGE_END, MESSAGE_PART, OPCODE_BINARY, OPCODE_TEXT,
@@ -39,6 +43,7 @@ use crate::gate::{self, Sent, Unit};
 use crate::head::{read_head, HeadFault, HeadKinds};
 use crate::poll::{Ready, WakeablePoll};
 use crate::recording::{Opening, Recording};
+use crate::ring::Held;
 use crate::tls::{connect_tls, Peer};
 
 /// RFC 6455 section 1.3.
@@ -57,7 +62,8 @@ const PROTOCOL_ERROR: u16 = 1002;
 const INVALID_PAYLOAD: u16 = 1007;
 
 /// What an upgrade asks for: the target and the `Host` it names, the subprotocols it offers, and
-/// each further header (a credential as its marker on the tape).
+/// each further header of its own. The fields that authenticate it are made as it is written,
+/// under the key the connection goes under ([`Connection::connect`]).
 #[derive(Debug, Clone, Copy)]
 pub struct Upgrade<'a> {
     pub host: &'a str,
@@ -80,44 +86,6 @@ impl Opcode {
             Opcode::Binary => OPCODE_BINARY,
         }
     }
-}
-
-/// A data message the desk sends: its type, and its payload as the socket receives it and as the
-/// tape holds it, a credential in it as its marker on the tape.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Message {
-    pub opcode: Opcode,
-    pub wire: Vec<u8>,
-    pub tape: Vec<u8>,
-}
-
-impl Message {
-    /// A text message with no credential in it.
-    pub fn text(text: impl Into<String>) -> Self {
-        let bytes = text.into().into_bytes();
-        Self {
-            opcode: Opcode::Text,
-            wire: bytes.clone(),
-            tape: bytes,
-        }
-    }
-
-    /// A binary message with no credential in it.
-    pub fn binary(bytes: Vec<u8>) -> Self {
-        Self {
-            opcode: Opcode::Binary,
-            wire: bytes.clone(),
-            tape: bytes,
-        }
-    }
-}
-
-/// A message prepared for the connection: its frame for the socket, masked, and its payload for
-/// the tape.
-pub struct Prepared {
-    opcode: u8,
-    frame: Vec<u8>,
-    tape: Vec<u8>,
 }
 
 /// What one read of the stream brought, already on the tape.
@@ -206,6 +174,13 @@ pub struct Connection {
     protocol: Option<String>,
     endpoints: Endpoints,
     peer_verification: PeerVerification,
+    /// The origin and the channel the connection's stream was opened for: the only acts it
+    /// carries.
+    origin: String,
+    channel: String,
+    /// The key the upgrade went under, by its credential, or none: every act on the connection
+    /// goes under it.
+    credential: Option<String>,
 }
 
 /// `Sec-WebSocket-Accept` for a key (RFC 6455 section 1.3).
@@ -347,12 +322,15 @@ fn utf8_so_far(carry: &mut Vec<u8>, bytes: &[u8]) -> bool {
 impl Connection {
     /// Open a stream, connect to the peer, and upgrade the connection: the connection's addresses,
     /// the peer's verification, the upgrade request and the upgrade response's head go on the tape
-    /// before any frame is read.
+    /// before any frame is read. Where the connection goes under a key, the upgrade is signed with
+    /// it as it is written, and every act on the connection goes under that key; where it goes
+    /// under none, the upgrade is unsigned and so is every act on it.
     pub fn connect(
         receipt: &Receipt,
         opening: &Opening<'_>,
         peer: &Peer<'_>,
         upgrade: &Upgrade<'_>,
+        signer: Option<&Held>,
     ) -> Result<Self, Error> {
         let mut recording = Recording::open(receipt, opening, TRANSPORT)?;
         let mut tls = match connect_tls(peer) {
@@ -378,7 +356,28 @@ impl Connection {
             return Err(Error::Connect(reason));
         }
         let key = base64::engine::general_purpose::STANDARD.encode(key);
-        let (wire, tape) = upgrade_request(upgrade, &key);
+        let signed = match signer {
+            Some(held) => {
+                match held.headers("GET", upgrade.host, upgrade.target, SystemTime::now()) {
+                    Ok(signed) => signed,
+                    Err(error) => {
+                        let reason = format!("signing the upgrade: {error}");
+                        recording.end(Why::Failed(reason.clone()))?;
+                        return Err(Error::Connect(reason));
+                    }
+                }
+            }
+            None => Vec::new(),
+        };
+        let mut headers = upgrade.headers.to_vec();
+        headers.extend(signed);
+        let (wire, tape) = upgrade_request(
+            &Upgrade {
+                headers: &headers,
+                ..*upgrade
+            },
+            &key,
+        );
         if let Err(error) = tls
             .stream
             .write_all(&wire)
@@ -429,6 +428,9 @@ impl Connection {
                             protocol,
                             endpoints: tls.endpoints,
                             peer_verification: tls.peer_verification,
+                            origin: opening.origin.to_owned(),
+                            channel: opening.channel.to_owned(),
+                            credential: signer.map(|held| held.fingerprint().to_owned()),
                         })
                     }
                 },
@@ -471,44 +473,55 @@ impl Connection {
         poll.wait(&self.tls.sock, timeout)
     }
 
-    /// Prepare a message: its frame, masked with a fresh key (RFC 6455 section 5.3). A text
-    /// message is UTF-8.
-    pub fn prepare(&self, message: Message) -> Result<Prepared, Error> {
-        if message.opcode == Opcode::Text && std::str::from_utf8(&message.wire).is_err() {
-            return Err(Error::Request("a text message is not UTF-8".to_owned()));
-        }
-        let mask = masking_key().map_err(Error::Request)?;
-        Ok(Prepared {
-            opcode: message.opcode.byte(),
-            frame: client_frame(message.opcode.byte(), &message.wire, mask),
-            tape: message.tape,
-        })
-    }
-
-    /// Put a prepared message on the wire under the gate. Where the connection cannot carry it
-    /// (its stream has ended, or either side has closed), the right is withheld.
-    pub fn send<G: Gate>(&mut self, gate: G, prepared: Prepared) -> Sent<G::Permit, G::Withheld> {
+    /// Put an act on the wire under its right, as a text message: the act the right is bound to,
+    /// written for this stream by [`codec::encode`] and masked with a fresh key (RFC 6455 section
+    /// 5.3). The right is withheld before any byte is written where the connection cannot carry
+    /// the act (its stream has ended, or either side has closed), where the act is not to this
+    /// connection's origin on its channel, where it goes under another key than the connection's
+    /// upgrade went under (or under one where the upgrade went under none), and where it does not
+    /// encode as a message.
+    pub fn send<R: Gate + Bound>(&mut self, right: R) -> Sent<R::Permit, R::Withheld> {
         if !self.recording.is_open() {
-            return Err(gate::unready(gate, "the connection's stream has ended"));
+            return Err(gate::unready(right, "the connection's stream has ended"));
         }
         if self.closed_here || self.closed_there {
-            return Err(gate::unready(gate, "the WebSocket is closing"));
+            return Err(gate::unready(right, "the WebSocket is closing"));
         }
-        let Prepared {
-            opcode,
-            frame,
-            tape,
-        } = prepared;
+        if let Some(reason) = gate::not_of(&right, &self.origin, &self.channel) {
+            return Err(gate::unready(right, reason));
+        }
+        if right.credential() != self.credential.as_deref() {
+            return Err(gate::unready(
+                right,
+                "the act goes under another key than the connection's upgrade went under",
+            ));
+        }
+        let text = match encode::unit(TRANSPORT, right.grammar(), right.act()) {
+            Ok(encode::Unit::Text(text)) => text,
+            Ok(
+                encode::Unit::Http { .. } | encode::Unit::Datagram(_) | encode::Unit::Command(_),
+            ) => return Err(gate::unready(right, "the act is no message")),
+            Err(refusal) => {
+                let reason = format!("the act does not encode as a message: {refusal}");
+                return Err(gate::unready(right, reason));
+            }
+        };
+        let mask = match masking_key() {
+            Ok(mask) => mask,
+            Err(reason) => return Err(gate::unready(right, reason)),
+        };
+        let opcode = Opcode::Text.byte();
+        let frame = client_frame(opcode, text.as_bytes(), mask);
         let tls = &mut self.tls;
         gate::attempt(
-            gate,
+            right,
             &mut self.recording,
             Unit {
                 part: MESSAGE_PART,
                 end: MESSAGE_END,
                 end_bytes: vec![opcode],
             },
-            &tape,
+            text.as_bytes(),
             || {
                 tls.write_all(&frame)?;
                 tls.flush()

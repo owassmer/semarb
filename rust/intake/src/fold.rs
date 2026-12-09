@@ -140,6 +140,11 @@ impl Fold {
         Ok(Fold::new(door, view(descriptions, terms)))
     }
 
+    /// The door the fold reads its tape through.
+    pub fn door(&self) -> &Door {
+        &self.door
+    }
+
     /// The view after every record taken.
     pub fn view(&self) -> &View {
         self.view

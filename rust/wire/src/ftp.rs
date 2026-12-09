@@ -17,6 +17,7 @@ use std::io::{self, Read as _, Write as _};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::Duration;
 
+use codec::encode::{self, Bound};
 use codec::transport::ftp::{
     ADDRESSES, CONTROL_RECEIVED_PART, CONTROL_SENT, DATA_ADDRESSES, DATA_END, DATA_PART,
     PARTIAL_OR_MALFORMED, TRANSFER_COMMAND_END, TRANSFER_COMMAND_PART, TRANSPORT,
@@ -54,7 +55,7 @@ pub struct Timeouts {
 }
 
 /// A transfer prepared: its command line, and the data connection opened for it.
-pub struct Prepared {
+struct Prepared {
     line: Vec<u8>,
     data: TcpStream,
 }
@@ -159,6 +160,9 @@ pub struct Session {
     timeouts: Timeouts,
     /// The data connection of the transfer in flight.
     data: Option<TcpStream>,
+    /// The origin and the channel the session's stream was opened for: the only acts it carries.
+    origin: String,
+    channel: String,
 }
 
 impl Session {
@@ -197,6 +201,8 @@ impl Session {
             peer: peer.ip(),
             timeouts,
             data: None,
+            origin: opening.origin.to_owned(),
+            channel: opening.channel.to_owned(),
         };
         session.expect("the greeting", &[220])?;
         session.command(&format!("USER {}\r\n", login.user), None)?;
@@ -227,7 +233,7 @@ impl Session {
 
     /// Prepare a transfer opened by `command` (`RETR` or `NLST` and its argument): `EPSV`, then
     /// the data connection to the port its reply names.
-    pub fn prepare(&mut self, command: &str) -> Result<Prepared, Error> {
+    fn prepare(&mut self, command: &str) -> Result<Prepared, Error> {
         if !self.recording.is_open() {
             return Err(Error::Ended);
         }
@@ -270,16 +276,43 @@ impl Session {
         })
     }
 
-    /// Put a prepared transfer's command on the wire under the gate. Where the session's stream
-    /// has ended, the right is withheld.
-    pub fn send<G: Gate>(&mut self, gate: G, prepared: Prepared) -> Sent<G::Permit, G::Withheld> {
+    /// Put a transfer's command on the wire under its right: the act the right is bound to,
+    /// written for this stream by [`codec::encode`], after `EPSV` and the data connection to the
+    /// port its reply names, so every wait comes before the right is asked. The right is withheld
+    /// before the command's bytes are written where the session's stream has ended, where the act
+    /// is not to this session's origin on its channel, where it names a key (the session logged in
+    /// when it opened), where it does not encode as a command, and where the transfer cannot be
+    /// prepared.
+    pub fn send<R: Gate + Bound>(&mut self, right: R) -> Sent<R::Permit, R::Withheld> {
         if !self.recording.is_open() {
-            return Err(gate::unready(gate, "the session's stream has ended"));
+            return Err(gate::unready(right, "the session's stream has ended"));
         }
-        let Prepared { line, data } = prepared;
+        if let Some(reason) = gate::not_of(&right, &self.origin, &self.channel) {
+            return Err(gate::unready(right, reason));
+        }
+        if right.credential().is_some() {
+            return Err(gate::unready(
+                right,
+                "a transfer's command goes under no key: the session logged in when it opened",
+            ));
+        }
+        let command = match encode::unit(TRANSPORT, right.grammar(), right.act()) {
+            Ok(encode::Unit::Command(command)) => command,
+            Ok(encode::Unit::Http { .. } | encode::Unit::Text(_) | encode::Unit::Datagram(_)) => {
+                return Err(gate::unready(right, "the act is no command"))
+            }
+            Err(refusal) => {
+                let reason = format!("the act does not encode as a command: {refusal}");
+                return Err(gate::unready(right, reason));
+            }
+        };
+        let Prepared { line, data } = match self.prepare(&command) {
+            Ok(prepared) => prepared,
+            Err(error) => return Err(gate::unready(right, error.to_string())),
+        };
         let control = &mut self.control;
         let sent = gate::attempt(
-            gate,
+            right,
             &mut self.recording,
             Unit {
                 part: TRANSFER_COMMAND_PART,

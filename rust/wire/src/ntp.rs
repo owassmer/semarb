@@ -14,6 +14,7 @@ use std::io;
 use std::net::{ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
+use codec::encode::{self, Bound};
 use codec::transport::ntp::{
     ADDRESSES, CLIENT_DATAGRAM, CLIENT_DATAGRAM_END, DATAGRAM_BYTES, SERVER_DATAGRAM, TRANSPORT,
 };
@@ -81,6 +82,9 @@ fn connected(peer_addr: &str, timeout: Duration) -> io::Result<(UdpSocket, Endpo
 pub struct Exchange {
     sock: UdpSocket,
     recording: Recording,
+    /// The origin and the channel the exchange's stream was opened for: the only acts it carries.
+    origin: String,
+    channel: String,
 }
 
 impl Exchange {
@@ -103,7 +107,12 @@ impl Exchange {
             }
         };
         recording.received_now(ADDRESSES, endpoints.encode())?;
-        Ok(Self { sock, recording })
+        Ok(Self {
+            sock,
+            recording,
+            origin: opening.origin.to_owned(),
+            channel: opening.channel.to_owned(),
+        })
     }
 
     /// The exchange's stream on the tape, while it is open.
@@ -111,15 +120,34 @@ impl Exchange {
         self.recording.name()
     }
 
-    /// Send the client's datagram under the gate. Where the stream has ended, the right is
-    /// withheld.
-    pub fn send<G: Gate>(&mut self, gate: G, datagram: &[u8]) -> Sent<G::Permit, G::Withheld> {
+    /// Send the client's datagram under its right: the act the right is bound to, written for this
+    /// stream by [`codec::encode`]. The right is withheld before any byte is written where the
+    /// stream has ended, where the act is not to this exchange's origin on its channel, where it
+    /// names a key, which a time server takes none of, and where it does not encode as a datagram.
+    pub fn send<R: Gate + Bound>(&mut self, right: R) -> Sent<R::Permit, R::Withheld> {
         if !self.recording.is_open() {
-            return Err(gate::unready(gate, "the exchange's stream has ended"));
+            return Err(gate::unready(right, "the exchange's stream has ended"));
         }
+        if let Some(reason) = gate::not_of(&right, &self.origin, &self.channel) {
+            return Err(gate::unready(right, reason));
+        }
+        if right.credential().is_some() {
+            return Err(gate::unready(right, "a time server takes no key"));
+        }
+        let datagram = match encode::unit(TRANSPORT, right.grammar(), right.act()) {
+            Ok(encode::Unit::Datagram(datagram)) => datagram,
+            Ok(encode::Unit::Http { .. } | encode::Unit::Text(_) | encode::Unit::Command(_)) => {
+                return Err(gate::unready(right, "the act is no datagram"))
+            }
+            Err(refusal) => {
+                let reason = format!("the act does not encode as a datagram: {refusal}");
+                return Err(gate::unready(right, reason));
+            }
+        };
+        let datagram = datagram.as_slice();
         let sock = &self.sock;
         gate::attempt(
-            gate,
+            right,
             &mut self.recording,
             Unit {
                 part: CLIENT_DATAGRAM,

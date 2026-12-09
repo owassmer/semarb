@@ -49,6 +49,24 @@ pub enum Unit {
     Command(String),
 }
 
+/// An act bound to the one right that may send it: what a transport writes, and the only thing it
+/// writes, under that right. The transport encodes the act itself, for its own stream, with
+/// [`unit`]: so the unit that reaches the wire is the act the right is of, written for the
+/// transport it goes on, and nothing a caller prepared beside it.
+pub trait Bound {
+    /// The act: a tree in the grammar of what the desk sends on its channel, as the kernel keeps it.
+    fn act(&self) -> &Node;
+    /// The grammar of what the desk sends on the act's channel, as the catalog describes it.
+    fn grammar(&self) -> &str;
+    /// The origin the act is to, by its name in the catalog.
+    fn origin(&self) -> &str;
+    /// The channel the act goes on.
+    fn channel(&self) -> &str;
+    /// The credential the act goes under: the SHA-256 of its key's SubjectPublicKeyInfo in
+    /// lowercase hex, or none for an act that goes under no key.
+    fn credential(&self) -> Option<&str>;
+}
+
 /// The unit an act is, for a stream over `transport` whose channel's sent units are in
 /// `grammar`; refused where its unit would not read back as exactly the act.
 pub fn unit(transport: &str, grammar: &str, act: &Node) -> Result<Unit, Refusal> {

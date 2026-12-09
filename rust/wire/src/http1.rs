@@ -3,9 +3,11 @@
 //! One connection carries one exchange at a time: a request the desk sent, then the response
 //! that answers it. Its frames are those of [`codec::transport::http1`].
 //!
-//! - A request is prepared first ([`Connection::prepare`]): its bytes for the socket, and for the
-//!   tape with each credential as its marker. It enters the wire under a gate
-//!   ([`Connection::send`], on the path [`crate::gate`] states): its parts are stamped with the
+//! - A request enters the wire only under its right ([`Connection::send`], on the path
+//!   [`crate::gate`] states): the request the right's act is, written for this connection by
+//!   [`codec::encode`], with the fields that authenticate it under the key the act names, made
+//!   just before the write is asked for, and none where it names none. Its bytes go to the socket
+//!   and to the tape, each credential on the tape as its marker; its parts are stamped with the
 //!   reading the gate permitted it at, and its end with the reading after the write returned.
 //! - The response's head is handed to the tape line by line as its lines arrive, each credential's
 //!   value as its marker, then the head's end. An interim (1xx) response is a head alone, and the
@@ -20,8 +22,9 @@ use std::fmt;
 use std::io::{self, Write as _};
 use std::net::TcpStream;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use codec::encode::{self, Bound};
 use codec::http1::{body_framing, response_head, BodyFraming, ACCEPTED_CODINGS};
 use codec::transport::http1::{
     ADDRESSES, BODY_END, BODY_PART, PARTIAL_OR_MALFORMED, PEER_VERIFICATION, REQUEST_END,
@@ -38,21 +41,22 @@ use crate::buffer::Buffer;
 use crate::gate::{self, Sent, Unit, Write};
 use crate::head::{read_head, HeadFault, HeadKinds};
 use crate::recording::{Opening, Recording};
+use crate::ring::Ring;
 use crate::tls::{connect_tls, Peer};
 
 /// An HTTP/1.1 request: its method, its target, its header fields and its body. The transport
 /// states `Host`, `Accept-Encoding` and `Content-Length` itself.
-#[derive(Debug, Clone)]
-pub struct Request {
-    pub method: String,
-    pub target: String,
-    pub headers: Vec<Header>,
-    pub body: Vec<u8>,
+struct Request {
+    method: String,
+    target: String,
+    headers: Vec<Header>,
+    /// Its body, where it has one.
+    body: Option<Vec<u8>>,
 }
 
 /// A request prepared for a connection: its method, and its bytes for the socket and for the
 /// tape, each credential as its marker on the tape.
-pub struct Prepared {
+struct Prepared {
     method: String,
     wire: Vec<u8>,
     tape: Vec<u8>,
@@ -125,6 +129,10 @@ pub struct Connection {
     recording: Recording,
     buffer: Buffer,
     host: String,
+    /// The origin and the channel the connection's stream was opened for: the only acts it
+    /// carries.
+    origin: String,
+    channel: String,
     /// The method of the request whose response is still to be read.
     asked: Option<String>,
     endpoints: Endpoints,
@@ -172,6 +180,8 @@ impl Connection {
             recording,
             buffer: Buffer::default(),
             host: host.to_owned(),
+            origin: opening.origin.to_owned(),
+            channel: opening.channel.to_owned(),
             asked: None,
             endpoints: tls.endpoints,
             peer_verification: tls.peer_verification,
@@ -200,7 +210,7 @@ impl Connection {
     /// Prepare a request for this connection: its request line, `Host`, the request's fields,
     /// the content codings the reader decodes, its length where it has a body or its method gives
     /// one meaning, then its body.
-    pub fn prepare(&self, request: &Request) -> Result<Prepared, Error> {
+    fn prepare(&self, request: &Request) -> Result<Prepared, Error> {
         for header in &request.headers {
             if TRANSPORT_FIELDS
                 .iter()
@@ -236,16 +246,21 @@ impl Connection {
             tape.extend_from_slice(line.as_bytes());
         };
         both(&format!("Accept-Encoding: {ACCEPTED_CODINGS}\r\n"));
-        let states_length = !request.body.is_empty()
-            || METHODS_WITH_CONTENT
+        let length = match &request.body {
+            Some(body) => Some(body.len()),
+            None => METHODS_WITH_CONTENT
                 .iter()
-                .any(|method| request.method == *method);
-        if states_length {
-            both(&format!("Content-Length: {}\r\n", request.body.len()));
+                .any(|method| request.method == *method)
+                .then_some(0),
+        };
+        if let Some(length) = length {
+            both(&format!("Content-Length: {length}\r\n"));
         }
         both("\r\n");
-        wire.extend_from_slice(&request.body);
-        tape.extend_from_slice(&request.body);
+        if let Some(body) = &request.body {
+            wire.extend_from_slice(body);
+            tape.extend_from_slice(body);
+        }
         Ok(Prepared {
             method: request.method.clone(),
             wire,
@@ -253,22 +268,82 @@ impl Connection {
         })
     }
 
-    /// Put a prepared request on the wire under the gate. Where the connection cannot carry it
-    /// (its stream has ended, or a response is still awaited), the right is withheld.
-    pub fn send<G: Gate>(&mut self, gate: G, prepared: Prepared) -> Sent<G::Permit, G::Withheld> {
+    /// Put an act on the wire under its right: the request the right's act is, written for this
+    /// connection by [`codec::encode`], with the fields that authenticate it under the key the act
+    /// names, made by the ring's key for the act's origin just before the write is asked for. An
+    /// act that names no key goes unsigned, whatever the ring holds. The right is withheld before
+    /// any byte is written where the connection cannot carry the act (its stream has ended, or a
+    /// response is still awaited), where the act is not to this connection's origin on its channel,
+    /// where it names a key the ring does not hold for its origin, where it does not encode as a
+    /// request, and where its fields cannot be signed.
+    pub fn send<R: Gate + Bound>(&mut self, right: R, ring: &Ring) -> Sent<R::Permit, R::Withheld> {
         if !self.recording.is_open() {
-            return Err(gate::unready(gate, "the connection's stream has ended"));
+            return Err(gate::unready(right, "the connection's stream has ended"));
         }
         if self.asked.is_some() {
             return Err(gate::unready(
-                gate,
+                right,
                 "the response to the request before is still to be read",
             ));
         }
-        let Prepared { method, wire, tape } = prepared;
+        if let Some(reason) = gate::not_of(&right, &self.origin, &self.channel) {
+            return Err(gate::unready(right, reason));
+        }
+        let signer = match right.credential() {
+            Some(credential) => match ring.signer(right.origin(), credential) {
+                Some(held) => Some(held),
+                None => {
+                    let reason = format!(
+                        "no key is held for {} under the credential {credential}",
+                        right.origin()
+                    );
+                    return Err(gate::unready(right, reason));
+                }
+            },
+            None => None,
+        };
+        let (method, target, fields, body) =
+            match encode::unit(TRANSPORT, right.grammar(), right.act()) {
+                Ok(encode::Unit::Http {
+                    method,
+                    target,
+                    fields,
+                    body,
+                }) => (method, target, fields, body),
+                Ok(
+                    encode::Unit::Text(_) | encode::Unit::Datagram(_) | encode::Unit::Command(_),
+                ) => return Err(gate::unready(right, "the act is no request")),
+                Err(refusal) => {
+                    let reason = format!("the act does not encode as a request: {refusal}");
+                    return Err(gate::unready(right, reason));
+                }
+            };
+        let mut headers: Vec<Header> = fields
+            .into_iter()
+            .map(|(name, value)| Header::plain(name, value))
+            .collect();
+        if let Some(held) = signer {
+            match held.headers(&method, &self.host, &target, SystemTime::now()) {
+                Ok(signed) => headers.extend(signed),
+                Err(error) => {
+                    let reason = format!("signing the request: {error}");
+                    return Err(gate::unready(right, reason));
+                }
+            }
+        }
+        let request = Request {
+            method,
+            target,
+            headers,
+            body,
+        };
+        let Prepared { method, wire, tape } = match self.prepare(&request) {
+            Ok(prepared) => prepared,
+            Err(error) => return Err(gate::unready(right, error.to_string())),
+        };
         let tls = &mut self.tls;
         let sent = gate::attempt(
-            gate,
+            right,
             &mut self.recording,
             Unit {
                 part: REQUEST_PART,

@@ -1,16 +1,20 @@
 //! The sink: the custodian's side of an act, from its tie to what became of its write.
 //!
 //! The custodian enters the write of an act's bytes only under a right, and the right is made
-//! here of three things and nothing else: the witness that the act's tie is with the drive
+//! here of two things and nothing else: the witness that a tie is with the drive
 //! (`tape::receipt::Synced`), which only the live appender makes and which is bound to its tape and
-//! its record; the custodian's own fold's verdict on that very record, that the tie made the act
-//! eligible by a deadline; and the clock of the run that wrote the tie, on which the deadline is
-//! judged. A tape read again holds no witness, so replay never makes a right; and since the
-//! witness is the tying run's, so is the right, as the kernel counts a use only from the run that
-//! tied the act.
+//! its record; and the custodian's own fold of its tape, which has taken that record and keeps the
+//! act tied at its place, eligible. The right is that act as the view keeps it, and nothing a
+//! caller names beside it: its frame, the origin and channel it goes to, the key it goes under,
+//! and its deadline, judged on the clock of the run that wrote the tie. That run is the receipt's
+//! own, since a witness is of a record the receipt's writer handed over, and the kernel counts a
+//! use only from the run that tied the act. A tape read again holds no witness, so replay never
+//! makes a right.
 //!
-//! The right is a [`Gate`], spent by value by one of its uses. The transport reads its clock after
-//! its last wait (`r1`) and asks: the right permits the write where `r1` is within the deadline, on
+//! The right is a [`Gate`], spent by value by one of its uses, bound to its act ([`Bound`]): a
+//! transport takes the right alone and writes the act it carries for its own stream, so no unit
+//! reaches the wire but the one the tie made eligible. The transport reads its clock after its
+//! last wait (`r1`) and asks: the right permits the write where `r1` is within the deadline, on
 //! the deadline's clock, and withholds it otherwise. Or the transport finds it cannot enter the
 //! write, and withholds the right with its reason. Or the custodian spends it without asking any
 //! transport, where the act is outside what its run carries. Whatever comes back is the
@@ -21,23 +25,23 @@
 
 use std::fmt;
 
+use codec::encode::Bound;
 use exact::evidence::BootClock;
 use exact::instruct::{
-    custody_to, within, Attempt, Custody, Deadline, Returned, Tie, Why, Withhold,
+    custody_to, within, Attempt, Custody, Deadline, Returned, Standing, Tie, Why, Withhold,
 };
 use exact::name::Scoped;
-use exact::num::Mag;
+use exact::num::{Cmp, Mag};
 use exact::opt::Opt;
 use exact::schema::Digest;
 use exact::text::Text;
-use exact::view::{Gave, Verdict};
-use tape::directory::Delivered;
+use exact::tree::Node;
 use tape::gate::Gate;
 use tape::receipt::{Receipt, Synced};
 use tape::record::{Stamp, StreamId};
 
 use crate::door::clock_of;
-use crate::fold::Took;
+use crate::fold::Fold;
 use crate::statement;
 
 /// The custodian's statement that an act goes under a key of the venue's, where the act has one:
@@ -74,7 +78,8 @@ fn hex(instruction: &Digest) -> String {
         .collect()
 }
 
-/// The right to enter the write of one act's bytes, spent by one use.
+/// The right to enter the write of one act's bytes, spent by one use, and the act it is the right
+/// of, as the custodian's own view keeps it.
 pub struct Right {
     /// The witness that the act's tie is with the drive. It goes with the right.
     _tie: Synced,
@@ -82,65 +87,150 @@ pub struct Right {
     deadline: Deadline,
     /// The clock of the run that wrote the tie, on which the deadline is judged.
     clock: BootClock,
+    /// The act's frame, in the grammar of what the desk sends on its channel.
+    act: Node,
+    grammar: String,
+    origin: String,
+    channel: String,
+    credential: Option<String>,
 }
 
-/// Why a tie gives no right.
+/// Why a witness gives no right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoRight {
-    /// The witness is not of this record of the receipt's tape.
+    /// The witness is of another tape than the receipt's.
     NotWitnessed,
-    /// The fold did not take the record as a tie that made its act eligible.
+    /// The fold has not yet taken the record the witness is of. The right is made once it has.
+    NotYetTaken,
+    /// The view keeps no act as tied by the record at the witness's place.
+    NotTied,
+    /// The act tied there is not eligible: its tie came past its deadline, or its right was used.
     NotEligible,
+    /// The view keeps the act as tied by another run than the receipt's: the fold is not of the
+    /// receipt's tape.
+    NotThisRun,
+    /// The fold's catalog describes nothing the desk sends on the act's channel: its door and its
+    /// view were not made of one catalog.
+    NotDescribed,
 }
 
 impl fmt::Display for NoRight {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            NoRight::NotWitnessed => {
-                write!(f, "the witness is not of this record of the receipt's tape")
+            NoRight::NotWitnessed => write!(f, "the witness is of another tape than the receipt's"),
+            NoRight::NotYetTaken => {
+                write!(f, "the fold has not yet taken the record the witness is of")
             }
-            NoRight::NotEligible => {
-                write!(
-                    f,
-                    "the fold did not take the record as a tie that made its act eligible"
-                )
-            }
+            NoRight::NotTied => write!(
+                f,
+                "the view keeps no act as tied by the record at the witness's place"
+            ),
+            NoRight::NotEligible => write!(f, "the act tied there is not eligible"),
+            NoRight::NotThisRun => write!(f, "the act tied there was tied by another run"),
+            NoRight::NotDescribed => write!(
+                f,
+                "the fold's catalog describes nothing the desk sends on the act's channel"
+            ),
         }
     }
 }
 
 impl std::error::Error for NoRight {}
 
+/// A witness that made no right, given back with why: the witness is the custodian's only way to
+/// the right, so a fold that has not yet taken its tie makes the right once it has.
+pub struct Unmade {
+    pub why: NoRight,
+    pub witness: Synced,
+}
+
+impl fmt::Debug for Unmade {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Unmade")
+            .field("why", &self.why)
+            .finish_non_exhaustive()
+    }
+}
+
+/// No right, for this reason, and the witness back.
+fn unmade(why: NoRight, witness: Synced) -> Result<Right, Unmade> {
+    Err(Unmade { why, witness })
+}
+
+/// A name the kernel holds as bytes, as the text it is: a name that is not text names nothing the
+/// catalog describes.
+fn utf8(text: &Text) -> Result<String, NoRight> {
+    String::from_utf8(text.bytes().to_vec()).map_err(|_| NoRight::NotDescribed)
+}
+
 impl Right {
-    /// The right to send the act a tie names: where `tie` witnesses, on this receipt's tape, the
-    /// very record `delivered` is, and the custodian's own fold took that record as a tie that made
-    /// its act eligible. Its deadline is judged on the clock of the run that wrote the tie.
-    pub fn of(
-        tie: Synced,
-        receipt: &Receipt,
-        delivered: &Delivered,
-        took: &Took,
-    ) -> Result<Right, NoRight> {
-        if !tie.witnesses(receipt, delivered.record.seq) {
-            return Err(NoRight::NotWitnessed);
+    /// The right to send the act a synced tie made eligible, made of the witness and the
+    /// custodian's own fold alone: where `tie` witnesses a record of this receipt's tape, the fold
+    /// has taken that record, and its view keeps the act tied at that place as eligible. The right
+    /// carries that act as the view keeps it, with the grammar the fold's catalog describes its
+    /// channel's sent units in, and its deadline is judged on the clock of the receipt's own run,
+    /// which wrote the tie.
+    pub fn of(tie: Synced, receipt: &Receipt, fold: &Fold) -> Result<Right, Unmade> {
+        let record = tie.record();
+        if !tie.witnesses(receipt, record) {
+            return unmade(NoRight::NotWitnessed, tie);
         }
-        let Took::Gave {
-            gave:
-                Gave::Tied {
-                    tie: stated,
-                    verdict: Verdict::Eligible { deadline },
-                },
-            ..
-        } = took
-        else {
-            return Err(NoRight::NotEligible);
+        let view = fold.view();
+        let place = Mag::from_u64(record.0);
+        match place.compare(view.next()) {
+            Cmp::Less => {}
+            Cmp::Equal | Cmp::Greater => return unmade(NoRight::NotYetTaken, tie),
+        }
+        let Some(instruction) = view.tied_at(&place) else {
+            return unmade(NoRight::NotTied, tie);
+        };
+        let Some(entry) = view.act(&instruction) else {
+            return unmade(NoRight::NotTied, tie);
+        };
+        if entry.standing() != Standing::Eligible {
+            return unmade(NoRight::NotEligible, tie);
+        }
+        // A witness is of a record its receipt's own run handed over, so of the custodian's own
+        // fold of its own tape this holds by construction; it refuses a fold of another tape.
+        let tied_by_this_run = match entry.tied() {
+            Opt::Some { value } => value.run == Mag::from_u64(receipt.run().0 .0),
+            Opt::None => false,
+        };
+        if !tied_by_this_run {
+            return unmade(NoRight::NotThisRun, tie);
+        }
+        let act = entry.act();
+        let named = utf8(&act.origin).and_then(|origin| {
+            let channel = utf8(&act.channel)?;
+            let credential = match &act.credential {
+                Opt::Some { value } => Some(utf8(value)?),
+                Opt::None => None,
+            };
+            Ok((origin, channel, credential))
+        });
+        let (origin, channel, credential) = match named {
+            Ok(named) => named,
+            Err(why) => return unmade(why, tie),
+        };
+        let Some(grammar) = fold.door().sent_grammar(&origin, &channel) else {
+            return unmade(NoRight::NotDescribed, tie);
         };
         Ok(Right {
             _tie: tie,
-            instruction: stated.instruction.clone(),
-            deadline: deadline.clone(),
-            clock: clock_of(&delivered.writer),
+            instruction,
+            deadline: entry.deadline().clone(),
+            clock: clock_of(receipt.writer()),
+            act: act.frame.clone(),
+            grammar: grammar.to_owned(),
+            origin,
+            channel,
+            credential,
         })
+    }
+
+    /// The act's identity: the SHA-256 of the bytes of the instruction that asked for it.
+    pub fn instruction(&self) -> &Digest {
+        &self.instruction
     }
 
     /// Spend the right without asking any transport, where the act is outside what this run
@@ -255,6 +345,28 @@ impl Withheld {
                 },
             ),
         }
+    }
+}
+
+impl Bound for Right {
+    fn act(&self) -> &Node {
+        &self.act
+    }
+
+    fn grammar(&self) -> &str {
+        &self.grammar
+    }
+
+    fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    fn channel(&self) -> &str {
+        &self.channel
+    }
+
+    fn credential(&self) -> Option<&str> {
+        self.credential.as_deref()
     }
 }
 

@@ -10,7 +10,9 @@
 //!   once written. The session is then ready.
 //! - A unit's bytes are handed over as they arrive, in parts no larger than the read buffer, then
 //!   its end. Nothing caps a unit: its length is its own, up to the 32 bits that state it.
-//! - A unit the desk sends is an act: it enters the wire under a gate ([`crate::gate`]).
+//! - A unit the desk sends would be an act, which enters the wire only under its right, written by
+//!   [`codec::encode`]; no row describes a TWS session's sent units yet, so codec writes none, and
+//!   a session sends nothing but its own opening and start until one does.
 
 use std::fmt;
 use std::io::{self, Write as _};
@@ -22,13 +24,11 @@ use codec::transport::tws::{
     UNIT_PART,
 };
 use codec::transport::Endpoints;
-use tape::gate::Gate;
 use tape::receipt::{Receipt, Shut};
 use tape::record::{StreamId, Why};
 
 use crate::backlog::{socket_pending_bytes, Backlog};
 use crate::buffer::Buffer;
-use crate::gate::{self, Sent, Unit};
 use crate::poll::{Ready, WakeablePoll};
 use crate::recording::{Opening, Recording};
 use crate::tls::connect_tcp_with_timeout;
@@ -52,13 +52,6 @@ pub enum Event {
     Part,
     /// A unit is whole.
     Unit,
-}
-
-/// A unit prepared for the session: its length-prefixed bytes for the socket, and its bytes for
-/// the tape.
-pub struct Prepared {
-    wire: Vec<u8>,
-    tape: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -212,39 +205,6 @@ impl Connection {
             });
         }
         poll.wait(&self.sock, timeout)
-    }
-
-    /// Prepare a unit: its length, then its bytes.
-    pub fn prepare(&self, unit: Vec<u8>) -> Result<Prepared, Error> {
-        let length = u32::try_from(unit.len())
-            .map_err(|_| Error::Request("a unit is longer than 32 bits state".to_owned()))?;
-        let mut wire = length.to_be_bytes().to_vec();
-        wire.extend_from_slice(&unit);
-        Ok(Prepared { wire, tape: unit })
-    }
-
-    /// Put a prepared unit on the wire under the gate. Where the session's stream has ended, the
-    /// right is withheld.
-    pub fn send<G: Gate>(&mut self, gate: G, prepared: Prepared) -> Sent<G::Permit, G::Withheld> {
-        if !self.recording.is_open() {
-            return Err(gate::unready(gate, "the session's stream has ended"));
-        }
-        let Prepared { wire, tape } = prepared;
-        let sock = &mut self.sock;
-        gate::attempt(
-            gate,
-            &mut self.recording,
-            Unit {
-                part: UNIT_PART,
-                end: UNIT_END,
-                end_bytes: Vec::new(),
-            },
-            &tape,
-            || {
-                sock.write_all(&wire)?;
-                sock.flush()
-            },
-        )
     }
 
     /// Read until one thing has arrived and is on the tape: a part of a unit, or a unit's end.
