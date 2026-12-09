@@ -313,7 +313,13 @@
       "received": {
         "tell": [
           "type"
-        ]
+        ],
+        "deeper": {
+          "market_lifecycle_v2": [
+            "msg",
+            "event_type"
+          ]
+        }
       },
       "sent": {
         "tell": [
@@ -728,6 +734,20 @@
     }
   ],
   "writers": [
+    {
+      "kind": "power",
+      "registry": "kalshi market",
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "why": "Kalshi's rulebook gives Kalshi the power to fix each contract's payout: it determines the Market Outcome from the Expiration Value, determines the payouts itself where the Payout Criterion cannot, and on the Settlement Date has the Settlement Value paid to the in-the-money positions. So what Kalshi's channels state of a market's determination and settlement is the holder of that power writing it.",
+      "by": [
+        {
+          "doc_key": "kalshi_rulebook_v1_32_pdf"
+        }
+      ]
+    },
     {
       "kind": "keeper",
       "registry": "kalshi credential",

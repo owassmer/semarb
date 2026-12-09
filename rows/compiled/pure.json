@@ -48387,8 +48387,97 @@
               "value": "market_lifecycle_v2"
             },
             "telling": {
-              "kind": "row",
-              "row": "kalshi.ws_v2.market_lifecycle_v2"
+              "kind": "byToken",
+              "path": [
+                {
+                  "key": "msg"
+                },
+                {
+                  "key": "event_type"
+                }
+              ],
+              "kinds": [
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "created"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_lifecycle_v2.created"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "deactivated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_lifecycle_v2.deactivated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "activated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_lifecycle_v2.activated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "close_date_updated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_lifecycle_v2.close_date_updated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "determined"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_lifecycle_v2.determined"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "settled"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_lifecycle_v2.settled"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "price_level_structure_updated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_lifecycle_v2.price_level_structure_updated"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "metadata_updated"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "kalshi.ws_v2.market_lifecycle_v2.metadata_updated"
+                  }
+                }
+              ]
             }
           },
           {
@@ -666839,7 +666928,7 @@
     {
       "rowId": {
         "registry": "semarb.rows",
-        "code": "kalshi.ws_v2.market_lifecycle_v2"
+        "code": "kalshi.ws_v2.market_lifecycle_v2.created"
       },
       "origin": "kalshi",
       "channels": [
@@ -667218,10 +667307,7 @@
                     "key": "event_type",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "text"
-                      }
+                      "kind": "telling"
                     }
                   },
                   {
@@ -667399,6 +667485,3843 @@
                           }
                         },
                         "instants": []
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "json_schema_draft_07_validation"
+                    },
+                    "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                    "span": {
+                      "start": 28644,
+                      "stop": 29280
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sending_ts_ms",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "unread",
+            "by": {
+              "source": {
+                "registry": "source",
+                "code": "json_schema_draft_07_validation"
+              },
+              "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+              "span": {
+                "start": 28644,
+                "stop": 29280
+              }
+            }
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi.ws_v2.market_lifecycle_v2.deactivated"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi3",
+        "docKey": "kalshi_asyncapi"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_asyncapi"
+          },
+          "version": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39",
+          "span": {
+            "start": 0,
+            "stop": 262371
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sid",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "seq",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "msg",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "market_ticker",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "exchange_index",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "open_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "close_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "determination_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "settled_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "result",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "settlement_value",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "is_deactivated",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "flag"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "additional_metadata",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "name",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "yes_sub_title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "no_sub_title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "rules_primary",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "rules_secondary",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "can_close_early",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "flag"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "event_ticker",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "expected_expiration_ts",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "none"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "strike_type",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "floor_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "upTo",
+                                "greatest": 308
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "cap_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "upTo",
+                                "greatest": 308
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "custom_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "any"
+                            },
+                            "why": "schema declares free-form object with no properties"
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "unread",
+                        "by": {
+                          "source": {
+                            "registry": "source",
+                            "code": "json_schema_draft_07_validation"
+                          },
+                          "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                          "span": {
+                            "start": 28644,
+                            "stop": 29280
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "event_type",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "telling"
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "price_level_structure",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "price_level_structure",
+                        "kind": "keyOf",
+                        "registry": "kalshi.price_level_structure",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "banded_centi_cent"
+                            },
+                            "symbol": "banded_centi_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": ""
+                            },
+                            "symbol": ""
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "linear_cent"
+                            },
+                            "symbol": "linear_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "deci_cent"
+                            },
+                            "symbol": "deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "tapered_deci_cent"
+                            },
+                            "symbol": "tapered_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_whole_edge_half_cent"
+                            },
+                            "symbol": "center_whole_edge_half_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_whole_edge_quint_cent"
+                            },
+                            "symbol": "center_whole_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_half_cent"
+                            },
+                            "symbol": "center_half_edge_half_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_quint_cent"
+                            },
+                            "symbol": "center_half_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_deci_cent"
+                            },
+                            "symbol": "center_half_edge_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_quint_edge_quint_cent"
+                            },
+                            "symbol": "center_quint_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_quint_edge_deci_cent"
+                            },
+                            "symbol": "center_quint_edge_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_centi_edge_centi_cent"
+                            },
+                            "symbol": "center_centi_edge_centi_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_deci_edge_centi_cent"
+                            },
+                            "symbol": "center_deci_edge_centi_cent"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "price_ranges",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "object",
+                          "members": [
+                            {
+                              "kind": "of",
+                              "key": "start",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "end",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "step",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            }
+                          ],
+                          "additional": {
+                            "kind": "unread",
+                            "by": {
+                              "source": {
+                                "registry": "source",
+                                "code": "json_schema_draft_07_validation"
+                              },
+                              "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                              "span": {
+                                "start": 28644,
+                                "stop": 29280
+                              }
+                            }
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "json_schema_draft_07_validation"
+                    },
+                    "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                    "span": {
+                      "start": 28644,
+                      "stop": 29280
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sending_ts_ms",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "unread",
+            "by": {
+              "source": {
+                "registry": "source",
+                "code": "json_schema_draft_07_validation"
+              },
+              "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+              "span": {
+                "start": 28644,
+                "stop": 29280
+              }
+            }
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi.ws_v2.market_lifecycle_v2.activated"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi3",
+        "docKey": "kalshi_asyncapi"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_asyncapi"
+          },
+          "version": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39",
+          "span": {
+            "start": 0,
+            "stop": 262371
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sid",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "seq",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "msg",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "market_ticker",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "exchange_index",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "open_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "close_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "determination_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "settled_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "result",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "settlement_value",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "is_deactivated",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "flag"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "additional_metadata",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "name",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "yes_sub_title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "no_sub_title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "rules_primary",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "rules_secondary",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "can_close_early",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "flag"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "event_ticker",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "expected_expiration_ts",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "none"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "strike_type",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "floor_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "upTo",
+                                "greatest": 308
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "cap_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "upTo",
+                                "greatest": 308
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "custom_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "any"
+                            },
+                            "why": "schema declares free-form object with no properties"
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "unread",
+                        "by": {
+                          "source": {
+                            "registry": "source",
+                            "code": "json_schema_draft_07_validation"
+                          },
+                          "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                          "span": {
+                            "start": 28644,
+                            "stop": 29280
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "event_type",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "telling"
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "price_level_structure",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "price_level_structure",
+                        "kind": "keyOf",
+                        "registry": "kalshi.price_level_structure",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "banded_centi_cent"
+                            },
+                            "symbol": "banded_centi_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": ""
+                            },
+                            "symbol": ""
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "linear_cent"
+                            },
+                            "symbol": "linear_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "deci_cent"
+                            },
+                            "symbol": "deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "tapered_deci_cent"
+                            },
+                            "symbol": "tapered_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_whole_edge_half_cent"
+                            },
+                            "symbol": "center_whole_edge_half_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_whole_edge_quint_cent"
+                            },
+                            "symbol": "center_whole_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_half_cent"
+                            },
+                            "symbol": "center_half_edge_half_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_quint_cent"
+                            },
+                            "symbol": "center_half_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_deci_cent"
+                            },
+                            "symbol": "center_half_edge_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_quint_edge_quint_cent"
+                            },
+                            "symbol": "center_quint_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_quint_edge_deci_cent"
+                            },
+                            "symbol": "center_quint_edge_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_centi_edge_centi_cent"
+                            },
+                            "symbol": "center_centi_edge_centi_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_deci_edge_centi_cent"
+                            },
+                            "symbol": "center_deci_edge_centi_cent"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "price_ranges",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "object",
+                          "members": [
+                            {
+                              "kind": "of",
+                              "key": "start",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "end",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "step",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            }
+                          ],
+                          "additional": {
+                            "kind": "unread",
+                            "by": {
+                              "source": {
+                                "registry": "source",
+                                "code": "json_schema_draft_07_validation"
+                              },
+                              "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                              "span": {
+                                "start": 28644,
+                                "stop": 29280
+                              }
+                            }
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "json_schema_draft_07_validation"
+                    },
+                    "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                    "span": {
+                      "start": 28644,
+                      "stop": 29280
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sending_ts_ms",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "unread",
+            "by": {
+              "source": {
+                "registry": "source",
+                "code": "json_schema_draft_07_validation"
+              },
+              "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+              "span": {
+                "start": 28644,
+                "stop": 29280
+              }
+            }
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi.ws_v2.market_lifecycle_v2.close_date_updated"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi3",
+        "docKey": "kalshi_asyncapi"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_asyncapi"
+          },
+          "version": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39",
+          "span": {
+            "start": 0,
+            "stop": 262371
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sid",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "seq",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "msg",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "market_ticker",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "exchange_index",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "open_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "close_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "determination_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "settled_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "result",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "settlement_value",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "is_deactivated",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "flag"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "additional_metadata",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "name",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "yes_sub_title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "no_sub_title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "rules_primary",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "rules_secondary",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "can_close_early",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "flag"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "event_ticker",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "expected_expiration_ts",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "none"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "strike_type",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "floor_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "upTo",
+                                "greatest": 308
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "cap_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "upTo",
+                                "greatest": 308
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "custom_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "any"
+                            },
+                            "why": "schema declares free-form object with no properties"
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "unread",
+                        "by": {
+                          "source": {
+                            "registry": "source",
+                            "code": "json_schema_draft_07_validation"
+                          },
+                          "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                          "span": {
+                            "start": 28644,
+                            "stop": 29280
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "event_type",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "telling"
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "price_level_structure",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "price_level_structure",
+                        "kind": "keyOf",
+                        "registry": "kalshi.price_level_structure",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "banded_centi_cent"
+                            },
+                            "symbol": "banded_centi_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": ""
+                            },
+                            "symbol": ""
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "linear_cent"
+                            },
+                            "symbol": "linear_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "deci_cent"
+                            },
+                            "symbol": "deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "tapered_deci_cent"
+                            },
+                            "symbol": "tapered_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_whole_edge_half_cent"
+                            },
+                            "symbol": "center_whole_edge_half_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_whole_edge_quint_cent"
+                            },
+                            "symbol": "center_whole_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_half_cent"
+                            },
+                            "symbol": "center_half_edge_half_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_quint_cent"
+                            },
+                            "symbol": "center_half_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_deci_cent"
+                            },
+                            "symbol": "center_half_edge_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_quint_edge_quint_cent"
+                            },
+                            "symbol": "center_quint_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_quint_edge_deci_cent"
+                            },
+                            "symbol": "center_quint_edge_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_centi_edge_centi_cent"
+                            },
+                            "symbol": "center_centi_edge_centi_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_deci_edge_centi_cent"
+                            },
+                            "symbol": "center_deci_edge_centi_cent"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "price_ranges",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "object",
+                          "members": [
+                            {
+                              "kind": "of",
+                              "key": "start",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "end",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "step",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            }
+                          ],
+                          "additional": {
+                            "kind": "unread",
+                            "by": {
+                              "source": {
+                                "registry": "source",
+                                "code": "json_schema_draft_07_validation"
+                              },
+                              "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                              "span": {
+                                "start": 28644,
+                                "stop": 29280
+                              }
+                            }
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "json_schema_draft_07_validation"
+                    },
+                    "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                    "span": {
+                      "start": 28644,
+                      "stop": 29280
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sending_ts_ms",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "unread",
+            "by": {
+              "source": {
+                "registry": "source",
+                "code": "json_schema_draft_07_validation"
+              },
+              "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+              "span": {
+                "start": 28644,
+                "stop": 29280
+              }
+            }
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi.ws_v2.market_lifecycle_v2.determined"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi3",
+        "docKey": "kalshi_asyncapi"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_asyncapi"
+          },
+          "version": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39",
+          "span": {
+            "start": 0,
+            "stop": 262371
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sid",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "seq",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "msg",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "market_ticker",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "exchange_index",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "open_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "close_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "determination_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "settled_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "result",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "settlement_value",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "is_deactivated",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "flag"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "additional_metadata",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "name",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "yes_sub_title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "no_sub_title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "rules_primary",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "rules_secondary",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "can_close_early",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "flag"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "event_ticker",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "expected_expiration_ts",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "none"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "strike_type",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "floor_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "upTo",
+                                "greatest": 308
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "cap_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "upTo",
+                                "greatest": 308
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "custom_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "any"
+                            },
+                            "why": "schema declares free-form object with no properties"
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "unread",
+                        "by": {
+                          "source": {
+                            "registry": "source",
+                            "code": "json_schema_draft_07_validation"
+                          },
+                          "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                          "span": {
+                            "start": 28644,
+                            "stop": 29280
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "event_type",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "telling"
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "price_level_structure",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "price_level_structure",
+                        "kind": "keyOf",
+                        "registry": "kalshi.price_level_structure",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "banded_centi_cent"
+                            },
+                            "symbol": "banded_centi_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": ""
+                            },
+                            "symbol": ""
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "linear_cent"
+                            },
+                            "symbol": "linear_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "deci_cent"
+                            },
+                            "symbol": "deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "tapered_deci_cent"
+                            },
+                            "symbol": "tapered_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_whole_edge_half_cent"
+                            },
+                            "symbol": "center_whole_edge_half_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_whole_edge_quint_cent"
+                            },
+                            "symbol": "center_whole_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_half_cent"
+                            },
+                            "symbol": "center_half_edge_half_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_quint_cent"
+                            },
+                            "symbol": "center_half_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_deci_cent"
+                            },
+                            "symbol": "center_half_edge_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_quint_edge_quint_cent"
+                            },
+                            "symbol": "center_quint_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_quint_edge_deci_cent"
+                            },
+                            "symbol": "center_quint_edge_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_centi_edge_centi_cent"
+                            },
+                            "symbol": "center_centi_edge_centi_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_deci_edge_centi_cent"
+                            },
+                            "symbol": "center_deci_edge_centi_cent"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "price_ranges",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "object",
+                          "members": [
+                            {
+                              "kind": "of",
+                              "key": "start",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "end",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "step",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            }
+                          ],
+                          "additional": {
+                            "kind": "unread",
+                            "by": {
+                              "source": {
+                                "registry": "source",
+                                "code": "json_schema_draft_07_validation"
+                              },
+                              "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                              "span": {
+                                "start": 28644,
+                                "stop": 29280
+                              }
+                            }
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "json_schema_draft_07_validation"
+                    },
+                    "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                    "span": {
+                      "start": 28644,
+                      "stop": 29280
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sending_ts_ms",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "unread",
+            "by": {
+              "source": {
+                "registry": "source",
+                "code": "json_schema_draft_07_validation"
+              },
+              "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+              "span": {
+                "start": 28644,
+                "stop": 29280
+              }
+            }
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi.ws_v2.market_lifecycle_v2.settled"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi3",
+        "docKey": "kalshi_asyncapi"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_asyncapi"
+          },
+          "version": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39",
+          "span": {
+            "start": 0,
+            "stop": 262371
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sid",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "seq",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "msg",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "market_ticker",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "exchange_index",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "open_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "close_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "determination_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "settled_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "result",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "settlement_value",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "is_deactivated",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "flag"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "additional_metadata",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "name",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "yes_sub_title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "no_sub_title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "rules_primary",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "rules_secondary",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "can_close_early",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "flag"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "event_ticker",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "expected_expiration_ts",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "none"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "strike_type",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "floor_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "upTo",
+                                "greatest": 308
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "cap_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "upTo",
+                                "greatest": 308
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "custom_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "any"
+                            },
+                            "why": "schema declares free-form object with no properties"
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "unread",
+                        "by": {
+                          "source": {
+                            "registry": "source",
+                            "code": "json_schema_draft_07_validation"
+                          },
+                          "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                          "span": {
+                            "start": 28644,
+                            "stop": 29280
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "event_type",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "telling"
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "price_level_structure",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "price_level_structure",
+                        "kind": "keyOf",
+                        "registry": "kalshi.price_level_structure",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "banded_centi_cent"
+                            },
+                            "symbol": "banded_centi_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": ""
+                            },
+                            "symbol": ""
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "linear_cent"
+                            },
+                            "symbol": "linear_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "deci_cent"
+                            },
+                            "symbol": "deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "tapered_deci_cent"
+                            },
+                            "symbol": "tapered_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_whole_edge_half_cent"
+                            },
+                            "symbol": "center_whole_edge_half_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_whole_edge_quint_cent"
+                            },
+                            "symbol": "center_whole_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_half_cent"
+                            },
+                            "symbol": "center_half_edge_half_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_quint_cent"
+                            },
+                            "symbol": "center_half_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_deci_cent"
+                            },
+                            "symbol": "center_half_edge_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_quint_edge_quint_cent"
+                            },
+                            "symbol": "center_quint_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_quint_edge_deci_cent"
+                            },
+                            "symbol": "center_quint_edge_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_centi_edge_centi_cent"
+                            },
+                            "symbol": "center_centi_edge_centi_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_deci_edge_centi_cent"
+                            },
+                            "symbol": "center_deci_edge_centi_cent"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "price_ranges",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "object",
+                          "members": [
+                            {
+                              "kind": "of",
+                              "key": "start",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "end",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "step",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            }
+                          ],
+                          "additional": {
+                            "kind": "unread",
+                            "by": {
+                              "source": {
+                                "registry": "source",
+                                "code": "json_schema_draft_07_validation"
+                              },
+                              "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                              "span": {
+                                "start": 28644,
+                                "stop": 29280
+                              }
+                            }
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "json_schema_draft_07_validation"
+                    },
+                    "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                    "span": {
+                      "start": 28644,
+                      "stop": 29280
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sending_ts_ms",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "unread",
+            "by": {
+              "source": {
+                "registry": "source",
+                "code": "json_schema_draft_07_validation"
+              },
+              "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+              "span": {
+                "start": 28644,
+                "stop": 29280
+              }
+            }
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi.ws_v2.market_lifecycle_v2.price_level_structure_updated"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi3",
+        "docKey": "kalshi_asyncapi"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_asyncapi"
+          },
+          "version": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39",
+          "span": {
+            "start": 0,
+            "stop": 262371
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sid",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "seq",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "msg",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "market_ticker",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "exchange_index",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "open_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "close_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "determination_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "settled_ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "result",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "settlement_value",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "is_deactivated",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "flag"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "additional_metadata",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "name",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "yes_sub_title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "no_sub_title",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "rules_primary",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "rules_secondary",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "can_close_early",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "flag"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "event_ticker",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "expected_expiration_ts",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "none"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "strike_type",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "text"
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "floor_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "upTo",
+                                "greatest": 308
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "cap_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "numeral",
+                              "written": "number",
+                              "exponents": {
+                                "kind": "upTo",
+                                "greatest": 308
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "custom_strike",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "notHeld",
+                            "form": {
+                              "kind": "any"
+                            },
+                            "why": "schema declares free-form object with no properties"
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "unread",
+                        "by": {
+                          "source": {
+                            "registry": "source",
+                            "code": "json_schema_draft_07_validation"
+                          },
+                          "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                          "span": {
+                            "start": 28644,
+                            "stop": 29280
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "event_type",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "telling"
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "price_level_structure",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "price_level_structure",
+                        "kind": "keyOf",
+                        "registry": "kalshi.price_level_structure",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "banded_centi_cent"
+                            },
+                            "symbol": "banded_centi_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": ""
+                            },
+                            "symbol": ""
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "linear_cent"
+                            },
+                            "symbol": "linear_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "deci_cent"
+                            },
+                            "symbol": "deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "tapered_deci_cent"
+                            },
+                            "symbol": "tapered_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_whole_edge_half_cent"
+                            },
+                            "symbol": "center_whole_edge_half_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_whole_edge_quint_cent"
+                            },
+                            "symbol": "center_whole_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_half_cent"
+                            },
+                            "symbol": "center_half_edge_half_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_quint_cent"
+                            },
+                            "symbol": "center_half_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_half_edge_deci_cent"
+                            },
+                            "symbol": "center_half_edge_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_quint_edge_quint_cent"
+                            },
+                            "symbol": "center_quint_edge_quint_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_quint_edge_deci_cent"
+                            },
+                            "symbol": "center_quint_edge_deci_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_centi_edge_centi_cent"
+                            },
+                            "symbol": "center_centi_edge_centi_cent"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "center_deci_edge_centi_cent"
+                            },
+                            "symbol": "center_deci_edge_centi_cent"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "price_ranges",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "object",
+                          "members": [
+                            {
+                              "kind": "of",
+                              "key": "start",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "end",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            },
+                            {
+                              "kind": "of",
+                              "key": "step",
+                              "presence": "always",
+                              "shape": {
+                                "kind": "notHeld",
+                                "form": {
+                                  "kind": "text"
+                                }
+                              }
+                            }
+                          ],
+                          "additional": {
+                            "kind": "unread",
+                            "by": {
+                              "source": {
+                                "registry": "source",
+                                "code": "json_schema_draft_07_validation"
+                              },
+                              "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                              "span": {
+                                "start": 28644,
+                                "stop": 29280
+                              }
+                            }
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "json_schema_draft_07_validation"
+                    },
+                    "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+                    "span": {
+                      "start": 28644,
+                      "stop": 29280
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sending_ts_ms",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "unread",
+            "by": {
+              "source": {
+                "registry": "source",
+                "code": "json_schema_draft_07_validation"
+              },
+              "version": "e9fc6c7fe25cd39b475b8f9bc3aa43d6b84771dcedd448d1b4aa95683fda45ea",
+              "span": {
+                "start": 28644,
+                "stop": 29280
+              }
+            }
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi.ws_v2.market_lifecycle_v2.metadata_updated"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi3",
+        "docKey": "kalshi_asyncapi"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_asyncapi"
+          },
+          "version": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39",
+          "span": {
+            "start": 0,
+            "stop": 262371
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sid",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "seq",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "msg",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "event_type",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "telling"
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "market_ticker",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
                       }
                     }
                   },
@@ -684584,6 +688507,27 @@
     }
   ],
   "writers": [
+    {
+      "kind": "power",
+      "registry": "kalshi market",
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "by": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rulebook_v1_32_pdf"
+          },
+          "version": "707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259",
+          "span": {
+            "start": 0,
+            "stop": 1890515
+          }
+        }
+      ]
+    },
     {
       "kind": "keeper",
       "registry": "kalshi credential",

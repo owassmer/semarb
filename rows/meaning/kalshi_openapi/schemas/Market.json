@@ -30,7 +30,9 @@
       {"token": {"kind": "text", "value": "floor"}, "symbol": "floor"}
     ]}},
     "settlement_floor_dollars": {"kind": "token", "read": {"label": "settlement_floor", "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "settlement floor"}}}}},
-    "price_level_structure": {"kind": "token", "read": {"label": "price_level_structure", "kind": "key", "registry": "kalshi price level structure", "written": "text"}}
+    "price_level_structure": {"kind": "token", "read": {"label": "price_level_structure", "kind": "key", "registry": "kalshi price level structure", "written": "text"}},
+    "settlement_value_dollars": {"kind": "token", "read": {"label": "settlement_value", "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": {"kind": "count"}}}},
+    "result": {"kind": "token", "read": {"label": "result", "kind": "text"}}
   },
   "instants": {
     "": [
@@ -38,10 +40,23 @@
       {"label": "market_open", "clock": {"registry": "clock", "code": "kalshi"}, "precision": {"stepNs": 1000}, "made": {"kind": "slicedDateTime", "path": "open_time"}},
       {"label": "market_close", "clock": {"registry": "clock", "code": "kalshi"}, "precision": {"stepNs": 1000}, "made": {"kind": "slicedDateTime", "path": "close_time"}},
       {"label": "market_expected_expiration", "clock": {"registry": "clock", "code": "kalshi"}, "precision": {"stepNs": 1000}, "made": {"kind": "slicedDateTime", "path": "expected_expiration_time"}},
-      {"label": "market_latest_expiration", "clock": {"registry": "clock", "code": "kalshi"}, "precision": {"stepNs": 1000}, "made": {"kind": "slicedDateTime", "path": "latest_expiration_time"}}
+      {"label": "market_latest_expiration", "clock": {"registry": "clock", "code": "kalshi"}, "precision": {"stepNs": 1000}, "made": {"kind": "slicedDateTime", "path": "latest_expiration_time"}},
+      {"label": "market_settled", "clock": {"registry": "clock", "code": "kalshi"}, "precision": {"stepNs": 1000}, "made": {"kind": "slicedDateTime", "path": "settlement_ts"}}
     ]
   },
   "outputs": [
+    {
+      "why": "A settled market's payout, fixed by Kalshi: what one YES contract is paid, in dollars, stated once the market is settled (settlement_ts is filled only for settled markets), so the fix is final; the result is kept as Kalshi labels it, and how the value was arrived at is unsaid.",
+      "by": [
+        {"doc_key": "kalshi_openapi", "from": "    Market:", "through": "Timestamp when the market was settled."},
+        {"doc_key": "kalshi_rulebook_v1_32_pdf"}
+      ],
+      "at": "",
+      "condition": {"kind": "both", "left": {"kind": "said", "place": "market_settled"}, "right": {"kind": "said", "place": "settlement_value"}},
+      "key": {"registry": "kalshi settlement value", "first": "market", "more": [], "at": "market_settled", "seq": null},
+      "valid": "market_settled",
+      "written": {"kind": "power", "agreement": {"kind": "at", "key": "market"}, "provision": {"source": {"kind": "at", "key": "market"}, "locator": {"kind": "stated", "stated": "settlement"}}, "entry": {"kind": "fix", "value": {"kind": "input", "binding": "settlement_value"}, "inUnit": {"numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": {"kind": "count"}}, "basis": null, "preliminary": {"kind": "stated", "flag": false}, "revises": null, "resultLabel": {"kind": "at", "at": "result"}}}
+    },
     {
       "by": [
         {"doc_key": "kalshi_openapi", "from": "    Market:", "through": "x-omitempty: false"}

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use codec::rows_description::{Asked, LoadedCatalog};
 use exact::cumulative::{cumulative, Cumulative};
 use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading, Stamp, Writer};
-use exact::history::{DeskEntry, KeeperEntry, Side, VenueEntry, Written};
+use exact::history::{DeskEntry, ExerciseEntry, KeeperEntry, Side, VenueEntry, Written};
 use exact::name::{Agreement, Asset, Protocol, Role};
 use exact::num::{Int, Mag, Part, PosMag, PosQ, Sign, Q};
 use exact::opt::Opt;
@@ -398,7 +398,7 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     // request as its operation states it, every operation of the archived API documents at
     // every exchange instance they state, PMUS's four events reads among them, and every
     // stream's commands and subscriptions, Coinbase's subscribe and unsubscribe each its own
-    // row, Kalshi's socket's every command from its AsyncAPI document); and 1338 rows.
+    // row, Kalshi's socket's every command from its AsyncAPI document); and 1345 rows.
     let flows = |kind: &str| {
         catalog
             .channels
@@ -416,8 +416,9 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     // Kalshi's socket compiled whole from its AsyncAPI document: 39 kinds of message it sends and
     // 29 commands the desk does, in place of the rows transcribed from its pages and the commands
     // of two scales; and Kalshi's REST compiled whole from its OpenAPI document, every one of its
-    // 147 operations in both directions.
-    assert_eq!(catalog.rows.len(), 1338);
+    // 147 operations in both directions; its market lifecycle told one step deeper, by the event
+    // each message is of, eight rows in place of one.
+    assert_eq!(catalog.rows.len(), 1345);
     // The channels whose sent side is not yet described, by name: no stream on them can be
     // read, and that is stated here so that it is seen when it changes.
     let mut unsent: Vec<&str> = catalog
@@ -2347,6 +2348,94 @@ fn keep_kalshi(kept: &mut KalshiKept, catalog: &LoadedCatalog, captured: &Captur
             | KeeperEntry::Entitlement { .. } => {}
         }
     }
+}
+
+/// Kalshi fixes each settled market's payout, as the member's settlements read states it: what
+/// one YES contract is paid, in dollars per contract, at the instant the market was settled and
+/// payouts were processed, so the fix is final, with its result as Kalshi labels it and its basis
+/// unsaid, filed as the power over the market (Kalshi's, under its rulebook) writing it. On the 89
+/// settlements of 3 December 2026 each gives one fix: 20 markets paid $1.0000 a YES contract and
+/// resolved yes, 69 paid $0.0000 and resolved no, a payout of zero being stated and not left out;
+/// KXETH15M-26DEC031515-15, the market of the desk's order filled 10.37 of 11, paid $1 at
+/// 20:15:04.157402 UTC.
+#[test]
+fn kalshi_fixes_each_settled_market_s_payout() {
+    let catalog = full_catalog();
+    let mut fixes: BTreeMap<String, (Q, bool, String)> = BTreeMap::new();
+    let channel = "external-api.kalshi.com/trade-api/v2/portfolio/settlements";
+    for captured in kalshi_capture().iter().filter(|c| c.channel == channel) {
+        let body = body_of(&catalog, "kalshi", &captured.channel, &captured.bytes);
+        let got = received(
+            &catalog,
+            "kalshi",
+            &captured.channel,
+            exchange(&captured.target, &[], body),
+            Opt::Some {
+                value: Text::from_bytes(KALSHI_KEY.as_bytes()),
+            },
+        );
+        let Establishes::What { assertions } = got else {
+            panic!("{}: {}", captured.file, said(&got));
+        };
+        for assertion in &assertions {
+            let occurrence = assertion.occurrence();
+            let Written::Power {
+                agreement,
+                entry:
+                    ExerciseEntry::Fix {
+                        value,
+                        basis,
+                        preliminary,
+                        result_label,
+                        ..
+                    },
+                ..
+            } = &occurrence.written
+            else {
+                continue;
+            };
+            assert_eq!(
+                utf8(occurrence.key.id.registry()),
+                "kalshi settlement value"
+            );
+            assert_eq!(utf8(agreement.id().registry()), "kalshi market");
+            assert!(matches!(basis, Opt::None), "no basis is stated");
+            let Opt::Some {
+                value: is_preliminary,
+            } = preliminary
+            else {
+                panic!("a settlement says its payout was processed");
+            };
+            let Opt::Some { value: label } = result_label else {
+                panic!("a settlement states its market's result");
+            };
+            fixes.insert(
+                utf8(agreement.id().code()),
+                (value.clone(), !*is_preliminary, utf8(label.bytes())),
+            );
+        }
+    }
+    assert_eq!(fixes.len(), 89, "a fix for each settled market");
+    assert!(
+        fixes.values().all(|(_, final_, _)| *final_),
+        "each is final"
+    );
+    let one = q(Sign::Pos, 1, 1);
+    let paid: Vec<&String> = fixes
+        .iter()
+        .filter(|(_, (value, _, label))| *value == one && label == "yes")
+        .map(|(market, _)| market)
+        .collect();
+    let nothing = fixes
+        .values()
+        .filter(|(value, _, label)| value.is_zero() && label == "no")
+        .count();
+    assert_eq!(
+        (paid.len(), nothing),
+        (20, 69),
+        "paid $1 and yes, or $0 and no"
+    );
+    assert!(paid.contains(&&"KXETH15M-26DEC031515-15".to_owned()));
 }
 
 /// Kalshi's account, read from Kalshi's own replies, ties over its window to the balance Kalshi

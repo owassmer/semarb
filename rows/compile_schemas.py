@@ -2135,14 +2135,43 @@ def generated_asyncapis(
         if stray:
             raise ValueError(f"{dk}: embedded JSON stated for kinds it sends none of: {stray}")
         kinds = []
+        # A kind the document's messages share a type for, told apart one step deeper by the values
+        # each admits at the entry's path for it (`received.deeper`), is one row for each value.
+        received_deeper = entry["received"].get("deeper", {})
+        stray = sorted(set(received_deeper) - set(received))
+        if stray:
+            raise ValueError(f"{dk}: told deeper for kinds it sends none of: {stray}")
+        told: list[tuple[str, str, list[str], list[dict[str, Any]], list[str]]] = []
         for value, names in received.items():
-            row_id = f"{prefix}.{value}"
+            steps = received_deeper.get(value)
+            if steps is None:
+                told.append((value, f"{prefix}.{value}", names, [], []))
+                continue
+            split: dict[str, list[str]] = {}
+            for name in names:
+                inner_values = path_values(payloads[name], steps)
+                if inner_values is None:
+                    raise ValueError(f"{dk} {name}: admits no value at {'.'.join(steps)}, where {value} is told apart")
+                for inner in inner_values:
+                    split.setdefault(inner, []).append(name)
+            for inner, held in split.items():
+                told.append((value, f"{prefix}.{value}.{inner}", held, [{"path": steps, "value": inner}], steps))
+        deeper_kinds: dict[str, list[dict[str, Any]]] = {}
+        for value, row_id, names, restrict, steps in told:
+            if len(names) > 1:
+                print(f"merged: {row_id}: {', '.join(names)} (no component of theirs is held by the row)", file=sys.stderr)
             merged = merge_variants([payloads[n] for n in names])
             row: dict[str, Any] = {
                 "rowId": row_id,
                 "origin": entry["origin"],
                 "channels": [channel],
-                "schema": {"source": "asyncapi3", "doc_key": dk, "messages": names, "direction": "received"},
+                "schema": {
+                    "source": "asyncapi3",
+                    "doc_key": dk,
+                    "messages": names,
+                    "direction": "received",
+                    "restrict": restrict,
+                },
                 "additional": {"kind": "absent"},
                 "fixtures": [],
                 # Where the entry states the places its grammar slices, those; and otherwise where
@@ -2156,12 +2185,25 @@ def generated_asyncapis(
                         if text_at(merged, step_path(spec["path"]))
                     }
                 ),
-                "operation": (f"{dk}#operations/{value}", "message"),
+                "operation": (f"{dk}#operations/{row_id[len(prefix) + 1:]}", "message"),
             }
             if value in embedded:
                 row["embeddedJson"] = copy.deepcopy(embedded[value])
             rows.append(row)
-            kinds.append({"token": {"kind": "text", "value": value}, "telling": {"kind": "row", "row": row_id}})
+            if not steps:
+                kinds.append({"token": {"kind": "text", "value": value}, "telling": {"kind": "row", "row": row_id}})
+                continue
+            if value not in deeper_kinds:
+                deeper_kinds[value] = []
+                kinds.append(
+                    {
+                        "token": {"kind": "text", "value": value},
+                        "telling": {"kind": "byToken", "path": [telling_segment(s) for s in steps], "kinds": deeper_kinds[value]},
+                    }
+                )
+            deeper_kinds[value].append(
+                {"token": {"kind": "text", "value": restrict[0]["value"]}, "telling": {"kind": "row", "row": row_id}}
+            )
         channels.append(
             {
                 "flow": {"kind": "received", "origin": entry["origin"], "channel": channel},
@@ -3227,6 +3269,8 @@ def licensed_outputs(
         if not output.get("by"):
             raise ValueError(f"{row_id}: outputs[{at}] cites no passage that licenses it (`by`)")
         out = copy.deepcopy(output)
+        # Why an output is stated is for its reader, in the sources; the catalog holds what it says.
+        out.pop("why", None)
         out["by"] = [resolve_citation_spec(manifest, spec) for spec in out["by"]]
         changes = out.get("changes")
         if changes is not None:
