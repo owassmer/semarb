@@ -207,6 +207,12 @@ pub enum ParamValue {
     Agreement {
         agreement: Agreement,
     },
+    /// A document the listing's terms name, by its name: a series' contract terms, the filing
+    /// that certifies its product. A document is a source, whose versions are read; it is no
+    /// agreement the listing is under.
+    Source {
+        source: Source,
+    },
 }
 
 /// A parameter of an agreement: the quantity it is, by name, and what it holds.

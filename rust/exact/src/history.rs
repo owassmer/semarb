@@ -385,6 +385,10 @@ pub enum IssuerEntry {
         version: SourceVersion,
         effective_at: UtcInstant,
     },
+    /// A version a host served: the bytes its reply held, at the reply's instant. A fetch states
+    /// what was being served then, and not when that version took effect; a later fetch serving
+    /// other bytes is how an amendment shows.
+    Served { version: SourceVersion },
 }
 
 /// What the parties to an agreement write.

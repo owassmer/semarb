@@ -1098,6 +1098,12 @@ fn value_of(slot: &ValueSlot, env: &[Values]) -> Option<ParamValue> {
             }),
             None => None,
         },
+        ValueSlot::Source { source } => match code_of_name(source, env) {
+            Some(code) => Some(ParamValue::Source {
+                source: Source::of(code),
+            }),
+            None => None,
+        },
     }
 }
 

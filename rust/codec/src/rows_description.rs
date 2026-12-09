@@ -3535,6 +3535,13 @@ fn parse_value_slot(
                 &format!("{path}.agreement"),
             )?,
         }),
+        "source" => Ok(ValueSlot::Source {
+            source: parse_name_slot(
+                req_member(m, "source", path)?,
+                env,
+                &format!("{path}.source"),
+            )?,
+        }),
         other => Err(DescriptionError::new(
             format!("{path}.kind"),
             format!("unknown ValueSlot kind {other:?}"),

@@ -528,6 +528,9 @@ fn param_names<'a>(params: &'a [exact::schema::Param], out: &mut Vec<(&'a [u8], 
                 out.push((quantity.id().registry(), quantity.id().code()));
             }
             ParamValue::Asset { asset } => out.push((asset.id().registry(), asset.id().code())),
+            ParamValue::Source { source } => {
+                out.push((source.id().registry(), source.id().code()));
+            }
             ParamValue::Scalar { .. }
             | ParamValue::Instant { .. }
             | ParamValue::Flag { .. }

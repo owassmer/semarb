@@ -837,6 +837,7 @@ fn a_kalshi_create_asks_its_order_s_terms() {
                 | ParamValue::Instant { .. }
                 | ParamValue::Asset { .. }
                 | ParamValue::Agreement { .. }
+                | ParamValue::Source { .. }
                 | ParamValue::Legs { .. } => panic!("a create's term is a quantity or a flag"),
             };
             (
@@ -895,6 +896,7 @@ fn names(value: Option<&ParamValue>, registry: &str, code: &str) -> bool {
             | ParamValue::Asset { .. }
             | ParamValue::Flag { .. }
             | ParamValue::Agreement { .. }
+            | ParamValue::Source { .. }
             | ParamValue::Legs { .. },
         )
         | None => false,
@@ -911,6 +913,7 @@ fn under(value: Option<&ParamValue>, code: &str) -> bool {
             | ParamValue::Asset { .. }
             | ParamValue::Flag { .. }
             | ParamValue::Quantity { .. }
+            | ParamValue::Source { .. }
             | ParamValue::Legs { .. },
         )
         | None => false,

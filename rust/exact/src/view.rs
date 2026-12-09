@@ -4444,7 +4444,8 @@ fn named_with(so_far: Named, param: &Param) -> Named {
         | ParamValue::Asset { asset: _ }
         | ParamValue::Quantity { quantity: _ }
         | ParamValue::Flag { value: _ }
-        | ParamValue::Legs { items: _ } => so_far,
+        | ParamValue::Legs { items: _ }
+        | ParamValue::Source { source: _ } => so_far,
     }
 }
 
@@ -6513,6 +6514,13 @@ fn same_written(asked: &Opt<Text>, expected: &Opt<Text>) -> bool {
     }
 }
 
+/// Whether a page is of a list: its reply row and its selection.
+fn of_the_list(page: &Page, row: usize, selection: &Node) -> bool {
+    let of_the_row = page.row == row;
+    let of_the_selection = page.selection == *selection;
+    both(of_the_row, of_the_selection)
+}
+
 /// A chain's first page's record, where a page goes on it.
 fn first_where(goes: bool, first: &Mag) -> Opt<Mag> {
     if goes {
@@ -6558,7 +6566,7 @@ fn chained(
 ) -> Chained {
     if from < pages.len() {
         let page = &pages[from];
-        if page.row != row || page.selection != *selection {
+        if !of_the_list(page, row, selection) {
             return chained(pages, row, selection, from + 1, chain, found);
         }
         match goes_on(page, &chain) {
@@ -6736,7 +6744,7 @@ fn year_of_two_digits(two_digits: &Mag, now: &Mag) -> Option<Mag> {
 fn year_named(members: &[Member], written: &Mag) -> Option<Mag> {
     match number_under(members, b"year") {
         Some(year) => Some(year),
-        None => match number_under(members, "yy".as_bytes()) {
+        None => match number_under(members, b"twoDigitYear") {
             Some(two_digits) => match year_of(written) {
                 Some(now) => year_of_two_digits(&two_digits, &now),
                 None => None,
@@ -8042,12 +8050,12 @@ mod answer_tests {
         );
         let four = wait_of(Some(&date("year", "1994")), &origin, &written);
         assert!(until(&four) == the_sixth_of_november(1994));
-        let past = wait_of(Some(&date("yy", "94")), &origin, &written);
+        let past = wait_of(Some(&date("twoDigitYear", "94")), &origin, &written);
         assert!(
             until(&past) == the_sixth_of_november(1994),
             "2094 would be more than fifty years ahead of 2026"
         );
-        let ahead = wait_of(Some(&date("yy", "30")), &origin, &written);
+        let ahead = wait_of(Some(&date("twoDigitYear", "30")), &origin, &written);
         assert!(until(&ahead) == the_sixth_of_november(2030));
         assert!(wait_of(Some(&text("soon")), &origin, &written) == Wait::Unread);
         let twice = Node::Array {

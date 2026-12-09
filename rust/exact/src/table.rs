@@ -198,6 +198,7 @@ macro_rules! issuer_entries {
                 => IssuerEntry::VersionIssued { version, effective_at };
             Withdrawn { version: version, effective_at: instant }
                 => IssuerEntry::Withdrawn { version, effective_at };
+            Served { version: version } => IssuerEntry::Served { version };
         }
     };
 }
