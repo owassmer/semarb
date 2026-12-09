@@ -804,5 +804,31 @@ theorem censoring_brier_bracket_sound {n_res n_cens : Nat}
   · exact div_le_div_of_nonneg_right (by dsimp only [sumAll]; linarith) (le_of_lt htot_pos)
   · exact div_le_div_of_nonneg_right (by dsimp only [sumAll]; linarith) (le_of_lt htot_pos)
 
+/-- The half-Brier loss against the revealed grade, in the affine form used to evaluate
+the range of losses across the unresolved grades of a frozen forecast. -/
+theorem half_brier_by_grade {m : Nat} (p : Fin m → ℚ) (g : Fin m) :
+    (∑ i, (p i - if i = g then 1 else 0) ^ 2) / 2 =
+      (1 + ∑ i, (p i) ^ 2) / 2 - p g := by
+  have inner : ∀ i, (p i - if i = g then 1 else 0) ^ 2 =
+      (p i) ^ 2 + if i = g then 1 - 2 * p g else 0 := by
+    intro i
+    by_cases h : i = g
+    · subst i
+      simp only [ite_true]
+      ring
+    · simp [h]
+  simp only [inner, Finset.sum_add_distrib, Finset.sum_ite_eq', Finset.mem_univ, ite_true]
+  ring
+
+/-- Individual outward loss bounds enclose the full cohort mean, even when unresolved
+outcomes are coupled. -/
+theorem payout_grade_cohort_enclosure {n : Nat} (low realized high : Fin n → ℚ)
+    (bounds : ∀ i, low i ≤ realized i ∧ realized i ≤ high i) :
+    (∑ i, low i) / (n : ℚ) ≤ (∑ i, realized i) / (n : ℚ) ∧
+      (∑ i, realized i) / (n : ℚ) ≤ (∑ i, high i) / (n : ℚ) := by
+  have hn : (0 : ℚ) ≤ n := by positivity
+  exact ⟨div_le_div_of_nonneg_right (Finset.sum_le_sum fun i _ => (bounds i).1) hn,
+    div_le_div_of_nonneg_right (Finset.sum_le_sum fun i _ => (bounds i).2) hn⟩
+
 end World
 end SemArb
