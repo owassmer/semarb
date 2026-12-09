@@ -259,6 +259,21 @@ fn same_code(left: &Code, right: &Code) -> bool {
     both(registry, code)
 }
 
+/// The first place where something holds, as places are taken in order: the place found so far,
+/// or this one where it holds here and none was found before.
+fn first_place(found: Opt<usize>, here: bool, at: usize) -> Opt<usize> {
+    match found {
+        Opt::Some { value } => Opt::Some { value },
+        Opt::None => {
+            if here {
+                Opt::Some { value: at }
+            } else {
+                Opt::None
+            }
+        }
+    }
+}
+
 // What an amount reads.
 
 fn gather_inputs(expr: &ScalarExpr<PayInput>, read: &mut Vec<PayInput>) {
@@ -566,23 +581,42 @@ fn fixes_rule(basis: &BasisWritten, params: usize, constants: usize) -> Option<R
     }
 }
 
+/// The rule a basis breaks, where it breaks one: it was said before, cites nothing, reads past its
+/// product's inputs, or what it fixes breaks one.
+fn basis_rule(twice: bool, cited: bool, within: bool, fixes: Option<Rule>) -> Option<Rule> {
+    if twice {
+        Some(Rule::SaidTwice)
+    } else if !cited {
+        Some(Rule::Uncited)
+    } else if !within {
+        Some(Rule::PastItsInputs)
+    } else {
+        fixes
+    }
+}
+
 fn basis_fault(written: &ProductWritten, product: usize, at: usize) -> Option<Fault> {
     let basis = &written.bases[at];
     let twice = basis_before(&written.bases, at, basis.basis);
     let cited = !basis.passages.is_empty();
     let params = written.params.len();
-    let rule = if twice {
-        Some(Rule::SaidTwice)
-    } else if !cited {
-        Some(Rule::Uncited)
-    } else if !when_within(&basis.when, params) {
-        Some(Rule::PastItsInputs)
-    } else {
-        fixes_rule(basis, params, written.constants.len())
-    };
-    match rule {
+    let within = when_within(&basis.when, params);
+    let fixes = fixes_rule(basis, params, written.constants.len());
+    match basis_rule(twice, cited, within, fixes) {
         Some(rule) => Some(Fault::Basis { product, at, rule }),
         None => None,
+    }
+}
+
+/// The rule a form breaks, where it breaks one: it was said before, or reads past its product's
+/// inputs.
+fn form_rule(twice: bool, within: bool) -> Option<Rule> {
+    if twice {
+        Some(Rule::SaidTwice)
+    } else if within {
+        None
+    } else {
+        Some(Rule::PastItsInputs)
     }
 }
 
@@ -593,15 +627,16 @@ fn form_fault(written: &ProductWritten, product: usize, at: usize) -> Option<Fau
     let constants = written.constants.len();
     let yes_within = reads_within(&form.yes, params, constants);
     let no_within = reads_within(&form.no, params, constants);
-    let rule = if twice {
-        Some(Rule::SaidTwice)
-    } else if both(yes_within, no_within) {
-        None
-    } else {
-        Some(Rule::PastItsInputs)
-    };
-    match rule {
+    match form_rule(twice, both(yes_within, no_within)) {
         Some(rule) => Some(Fault::Form { product, at, rule }),
+        None => None,
+    }
+}
+
+/// The fault of the product at `at` itself, where it breaks a rule.
+fn product_own_fault(at: usize, rule: Option<Rule>) -> Option<Fault> {
+    match rule {
+        Some(rule) => Some(Fault::Product { at, rule }),
         None => None,
     }
 }
@@ -614,10 +649,7 @@ fn product_fault(products: &[ProductWritten], at: usize) -> Option<Fault> {
     let cited = !written.passages.is_empty();
     let formed = !written.forms.is_empty();
     let nominal = has_nominal_release(&written.bases);
-    let mut found = match product_rule(twice, cited, formed, nominal) {
-        Some(rule) => Some(Fault::Product { at, rule }),
-        None => None,
-    };
+    let mut found = product_own_fault(at, product_rule(twice, cited, formed, nominal));
     let mut i: usize = 0;
     while i < written.params.len() {
         found = or_first(found, param_fault(written, at, i));
@@ -677,14 +709,17 @@ impl Payouts {
 
     /// The product of this code, where one is in force.
     pub fn product(&self, code: &Code) -> Option<&ProductWritten> {
+        let mut found: Opt<usize> = Opt::None;
         let mut i: usize = 0;
         while i < self.products.len() {
-            if same_code(&self.products[i].product, code) {
-                return Some(&self.products[i]);
-            }
+            let here = same_code(&self.products[i].product, code);
+            found = first_place(found, here, i);
             i += 1;
         }
-        None
+        match found {
+            Opt::Some { value } => Some(&self.products[value]),
+            Opt::None => None,
+        }
     }
 }
 
@@ -924,6 +959,31 @@ fn gathered(found: &[Comparison], a: &ScalarExpr<PayInput>, b: &ScalarExpr<PayIn
     is
 }
 
+/// The comparison of `a` with `b`, where it is not among those gathered.
+fn new_comparison(
+    found: &[Comparison],
+    a: &ScalarExpr<PayInput>,
+    b: &ScalarExpr<PayInput>,
+) -> Opt<Comparison> {
+    if gathered(found, a, b) {
+        Opt::None
+    } else {
+        Opt::Some {
+            value: Comparison {
+                a: a.clone(),
+                b: b.clone(),
+            },
+        }
+    }
+}
+
+/// The comparisons gathered, with one more where there is one.
+fn push_comparison(found: &mut Vec<Comparison>, new: Opt<Comparison>) {
+    if let Opt::Some { value } = new {
+        found.push(value);
+    }
+}
+
 /// Every comparison an amount chooses by, each once: those of its choices, and not those inside
 /// what a choice compares, which are part of what it compares.
 fn gather(expr: &ScalarExpr<PayInput>, found: &mut Vec<Comparison>) {
@@ -958,12 +1018,8 @@ fn gather(expr: &ScalarExpr<PayInput>, found: &mut Vec<Comparison>) {
             when_le,
             otherwise,
         } => {
-            if !gathered(found, a, b) {
-                found.push(Comparison {
-                    a: ScalarExpr::clone(a),
-                    b: ScalarExpr::clone(b),
-                });
-            }
+            let new = new_comparison(found, a, b);
+            push_comparison(found, new);
             gather(when_le, found);
             gather(otherwise, found);
         }
@@ -988,16 +1044,18 @@ fn way_of(
     a: &ScalarExpr<PayInput>,
     b: &ScalarExpr<PayInput>,
 ) -> Option<bool> {
+    let mut found: Opt<usize> = Opt::None;
     let mut i: usize = 0;
     while i < assigned.len() {
         let same_a = assigned[i].a == *a;
         let same_b = assigned[i].b == *b;
-        if both(same_a, same_b) {
-            return Some(assigned[i].le);
-        }
+        found = first_place(found, both(same_a, same_b), i);
         i += 1;
     }
-    None
+    match found {
+        Opt::Some { value } => Some(assigned[value].le),
+        Opt::None => None,
+    }
 }
 
 /// The most comparisons the law decides an amount by, and the most deadlines of one underlying it
@@ -1101,8 +1159,61 @@ pub fn complement(form: &FormWritten, constants: &[ConstantWritten]) -> Compleme
     gather(&form.yes, &mut found);
     gather(&form.no, &mut found);
     if found.len() > MOST_COMPARISONS {
-        return Complement::Unshown;
+        Complement::Unshown
+    } else {
+        by_cases(form, constants, &found)
     }
+}
+
+/// What the assignments of a form's comparisons read so far come to together: none read yet,
+/// one total, or not one total.
+enum Totals {
+    NoneYet,
+    One { total: Q },
+    NotOne,
+}
+
+/// What a form's two sides together pay under the assignment numbered `n` of its comparisons,
+/// where both are read.
+fn assignment_sum(
+    form: &FormWritten,
+    found: &[Comparison],
+    n: usize,
+    reading: &Reading,
+) -> Option<Q> {
+    let assigned = assign(found, n);
+    let yes = paid(&chosen(&form.yes, &assigned), reading);
+    let no = paid(&chosen(&form.no, &assigned), reading);
+    match yes {
+        None => None,
+        Some(yes) => match no {
+            None => None,
+            Some(no) => Some(yes.add(&no)),
+        },
+    }
+}
+
+/// The totals once one more assignment's sum is read.
+fn with_assignment(totals: Totals, sum: Option<Q>) -> Totals {
+    match totals {
+        Totals::NotOne => Totals::NotOne,
+        Totals::NoneYet => match sum {
+            Some(total) => Totals::One { total },
+            None => Totals::NotOne,
+        },
+        Totals::One { total } => match sum {
+            Some(sum) => match total.compare(&sum) {
+                Cmp::Equal => Totals::One { total },
+                Cmp::Less | Cmp::Greater => Totals::NotOne,
+            },
+            None => Totals::NotOne,
+        },
+    }
+}
+
+/// What a form's two sides together pay, decided by cases over every assignment of the
+/// comparisons they choose by.
+fn by_cases(form: &FormWritten, constants: &[ConstantWritten], found: &[Comparison]) -> Complement {
     let none_said: Vec<Said> = Vec::new();
     let reading = Reading {
         settling: Settling::Barred,
@@ -1110,31 +1221,16 @@ pub fn complement(form: &FormWritten, constants: &[ConstantWritten]) -> Compleme
         constants,
     };
     let count = assignments(found.len());
-    let mut total: Opt<Q> = Opt::None;
+    let mut totals = Totals::NoneYet;
     let mut n: usize = 0;
     while n < count {
-        let assigned = assign(&found, n);
-        let yes = paid(&chosen(&form.yes, &assigned), &reading);
-        let no = paid(&chosen(&form.no, &assigned), &reading);
-        let sum = match yes {
-            None => return Complement::Unshown,
-            Some(yes) => match no {
-                None => return Complement::Unshown,
-                Some(no) => yes.add(&no),
-            },
-        };
-        total = match total {
-            Opt::None => Opt::Some { value: sum },
-            Opt::Some { value } => match value.compare(&sum) {
-                Cmp::Equal => Opt::Some { value },
-                Cmp::Less | Cmp::Greater => return Complement::Unshown,
-            },
-        };
+        let sum = assignment_sum(form, found, n, &reading);
+        totals = with_assignment(totals, sum);
         n += 1;
     }
-    match total {
-        Opt::Some { value } => Complement::Holds { total: value },
-        Opt::None => Complement::Unshown,
+    match totals {
+        Totals::One { total } => Complement::Holds { total },
+        Totals::NoneYet | Totals::NotOne => Complement::Unshown,
     }
 }
 
@@ -1180,12 +1276,13 @@ pub enum Held {
     No,
 }
 
-/// A position on a listing: the listing, as its venue names it; its product; the form the
-/// listing names by its place among the product's; the side held; and each of the product's
-/// parameters, by its place, as the tape says it.
-pub struct Position<'p> {
+/// A position on a listing: the listing, as its venue names it; its product, by its place among
+/// the products the positions are read with; the form the listing names, by its place among the
+/// product's; the side held; and each of the product's parameters, by its place, as the tape says
+/// it.
+pub struct Position {
     pub listing: Code,
-    pub product: &'p ProductWritten,
+    pub product: usize,
     pub form: usize,
     pub held: Held,
     pub said: Vec<Said>,
@@ -1311,8 +1408,10 @@ const MOST_WORLDS: usize = 4096;
 const MOST_CELLS: usize = 4096;
 
 /// The amount a position's side is paid, where its form is there.
-fn side_of<'p>(position: &Position<'p>) -> Option<&'p ScalarExpr<PayInput>> {
-    let product: &'p ProductWritten = position.product;
+fn side_of<'p>(
+    product: &'p ProductWritten,
+    position: &Position,
+) -> Option<&'p ScalarExpr<PayInput>> {
     if position.form < product.forms.len() {
         let form = &product.forms[position.form];
         match position.held {
@@ -1414,16 +1513,21 @@ enum Resolved {
 impl Named {
     /// The place of an underlying among those named, putting it last where it is new.
     fn underlying(&mut self, of: UnderlyingOf, period: Text) -> usize {
+        let mut found: Opt<usize> = Opt::None;
         let mut i: usize = 0;
         while i < self.underlyings.len() {
-            if is_underlying_of(&self.underlyings[i], &of, &period) {
-                return i;
-            }
+            let here = is_underlying_of(&self.underlyings[i], &of, &period);
+            found = first_place(found, here, i);
             i += 1;
         }
-        self.underlyings.push(Underlying { of, period });
-        self.deadlines.push(Vec::new());
-        self.underlyings.len() - 1
+        match found {
+            Opt::Some { value } => value,
+            Opt::None => {
+                self.underlyings.push(Underlying { of, period });
+                self.deadlines.push(Vec::new());
+                self.underlyings.len() - 1
+            }
+        }
     }
 
     /// The place of the deadline the position at `position` names at the parameter at `param`,
@@ -1431,33 +1535,56 @@ impl Named {
     /// listing name one deadline at one parameter.
     fn deadline(&mut self, underlying: usize, position: usize, param: usize) -> usize {
         let listing = self.listing_of[position];
-        let listing_of = &self.listing_of;
-        let named = &mut self.deadlines[underlying];
-        let mut i: usize = 0;
-        while i < named.len() {
-            let same_listing = listing_of[named[i].position] == listing;
-            if both(same_listing, named[i].param == param) {
-                return i;
+        match deadline_named(
+            &self.deadlines[underlying],
+            &self.listing_of,
+            listing,
+            param,
+        ) {
+            Opt::Some { value } => value,
+            Opt::None => {
+                self.deadlines[underlying].push(Deadline { position, param });
+                self.deadlines[underlying].len() - 1
             }
-            i += 1;
         }
-        named.push(Deadline { position, param });
-        named.len() - 1
     }
 
     /// The place of a listing among those named, putting it last where it is new.
     fn listing(&mut self, listing: &Code) -> usize {
+        let mut found: Opt<usize> = Opt::None;
         let mut i: usize = 0;
         while i < self.listings.len() {
-            if same_code(&self.listings[i], listing) {
-                return i;
-            }
+            let here = same_code(&self.listings[i], listing);
+            found = first_place(found, here, i);
             i += 1;
         }
-        self.listings.push(listing.clone());
-        self.reviewable.push(false);
-        self.listings.len() - 1
+        match found {
+            Opt::Some { value } => value,
+            Opt::None => {
+                self.listings.push(listing.clone());
+                self.reviewable.push(false);
+                self.listings.len() - 1
+            }
+        }
     }
+}
+
+/// The place, among the deadlines named of an underlying, of the one the listing at `listing`
+/// names at the parameter at `param`, where it is named.
+fn deadline_named(
+    named: &[Deadline],
+    listing_of: &[usize],
+    listing: usize,
+    param: usize,
+) -> Opt<usize> {
+    let mut found: Opt<usize> = Opt::None;
+    let mut i: usize = 0;
+    while i < named.len() {
+        let same_listing = listing_of[named[i].position] == listing;
+        found = first_place(found, both(same_listing, named[i].param == param), i);
+        i += 1;
+    }
+    found
 }
 
 fn release_of(of: &QuantityRef) -> UnderlyingOf {
@@ -1528,6 +1655,7 @@ fn period_for(position: &Position, when: &When) -> Option<Text> {
 fn name_pays_on(
     named: &mut Named,
     position: &Position,
+    product: &Code,
     basis: &BasisWritten,
     condition: &Resolved,
 ) -> Option<Opt<usize>> {
@@ -1545,7 +1673,7 @@ fn name_pays_on(
             Some(period) => Some(Opt::Some {
                 value: named.underlying(
                     UnderlyingOf::Fixed {
-                        product: position.product.product.clone(),
+                        product: product.clone(),
                         basis: basis.basis,
                     },
                     period,
@@ -1560,7 +1688,76 @@ fn name_pays_on(
     }
 }
 
-fn name_all(positions: &[Position]) -> Option<Named> {
+/// A basis of a position as the facts name it: its condition, and the underlying it pays on where
+/// it pays on one; none where the tape does not say what they turn on.
+fn name_basis(
+    named: &mut Named,
+    position: &Position,
+    at: usize,
+    product: &Code,
+    basis: &BasisWritten,
+) -> Option<(Resolved, Opt<usize>)> {
+    match name_when(named, position, at, &basis.when) {
+        None => None,
+        Some(resolved) => match name_pays_on(named, position, product, basis, &resolved) {
+            Some(pays) => Some((resolved, pays)),
+            None => None,
+        },
+    }
+}
+
+/// Each basis of the position at `at`, a position on a listing of `product`, as the facts name it,
+/// where the tape says what each turns on.
+fn name_bases(
+    named: &mut Named,
+    product: &ProductWritten,
+    position: &Position,
+    at: usize,
+) -> Option<(Vec<Resolved>, Vec<Opt<usize>>)> {
+    let mut conditions: Vec<Resolved> = Vec::new();
+    let mut pays_on: Vec<Opt<usize>> = Vec::new();
+    let mut said = true;
+    let mut b: usize = 0;
+    while b < product.bases.len() {
+        match name_basis(named, position, at, &product.product, &product.bases[b]) {
+            Some((condition, pays)) => {
+                conditions.push(condition);
+                pays_on.push(pays);
+            }
+            None => said = false,
+        }
+        b += 1;
+    }
+    if said {
+        Some((conditions, pays_on))
+    } else {
+        None
+    }
+}
+
+/// Whether each position names a product among `count` products.
+fn products_known(count: usize, positions: &[Position]) -> bool {
+    let mut known = true;
+    let mut i: usize = 0;
+    while i < positions.len() {
+        let this = positions[i].product < count;
+        known = both(known, this);
+        i += 1;
+    }
+    known
+}
+
+/// What the positions turn on, named once each, where each names a product among `products` and
+/// the tape says what each turns on.
+fn name_all(products: &[ProductWritten], positions: &[Position]) -> Option<Named> {
+    if products_known(products.len(), positions) {
+        named_in(products, positions)
+    } else {
+        None
+    }
+}
+
+fn named_in(products: &[ProductWritten], positions: &[Position]) -> Option<Named> {
     let mut named = Named {
         underlyings: Vec::new(),
         deadlines: Vec::new(),
@@ -1576,35 +1773,33 @@ fn name_all(positions: &[Position]) -> Option<Named> {
         named.listing_of.push(listing);
         i += 1;
     }
+    let mut said = true;
     let mut p: usize = 0;
     while p < positions.len() {
-        let bases = &positions[p].product.bases;
-        let mut conditions: Vec<Resolved> = Vec::new();
-        let mut pays_on: Vec<Opt<usize>> = Vec::new();
-        let mut b: usize = 0;
-        while b < bases.len() {
-            match name_when(&mut named, &positions[p], p, &bases[b].when) {
-                Some(resolved) => {
-                    match name_pays_on(&mut named, &positions[p], &bases[b], &resolved) {
-                        Some(line) => pays_on.push(line),
-                        None => return None,
-                    }
-                    conditions.push(resolved);
-                }
-                None => return None,
+        match name_bases(
+            &mut named,
+            &products[positions[p].product],
+            &positions[p],
+            p,
+        ) {
+            Some((conditions, pays_on)) => {
+                named.conditions.push(conditions);
+                named.pays_on.push(pays_on);
             }
-            b += 1;
+            None => said = false,
         }
-        named.conditions.push(conditions);
-        named.pays_on.push(pays_on);
         p += 1;
     }
-    Some(named)
+    if said {
+        Some(named)
+    } else {
+        None
+    }
 }
 
-/// How the deadlines named of an underlying order its release: by their instants, each deadline at the place of
-/// its instant among the distinct ones; or not at all, where one is not said as an instant or two
-/// cannot be told apart in order.
+/// How the deadlines named of an underlying order its release: by their instants, each deadline
+/// at the place of its instant among the distinct ones; or not at all, where one is not said as an
+/// instant or two cannot be told apart in order.
 enum Order {
     Sorted { place: Vec<usize>, distinct: usize },
     Unsorted,
@@ -1615,6 +1810,7 @@ enum Order {
 fn with_instant(sorted: &[UtcInstant], at: &UtcInstant) -> Option<Vec<UtcInstant>> {
     let mut out: Vec<UtcInstant> = Vec::new();
     let mut placed = false;
+    let mut ordered = true;
     let mut i: usize = 0;
     while i < sorted.len() {
         if sorted[i] == *at {
@@ -1629,55 +1825,93 @@ fn with_instant(sorted: &[UtcInstant], at: &UtcInstant) -> Option<Vec<UtcInstant
             }
             out.push(sorted[i].clone());
         } else {
-            return None;
+            ordered = false;
         }
         i += 1;
     }
     if !placed {
         out.push(at.clone());
     }
-    Some(out)
+    if ordered {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 fn place_among(sorted: &[UtcInstant], at: &UtcInstant) -> usize {
+    let mut found: Opt<usize> = Opt::None;
     let mut i: usize = 0;
     while i < sorted.len() {
-        if sorted[i] == *at {
-            return i;
-        }
+        let here = sorted[i] == *at;
+        found = first_place(found, here, i);
         i += 1;
     }
-    sorted.len()
+    match found {
+        Opt::Some { value } => value,
+        Opt::None => sorted.len(),
+    }
 }
 
-fn order_of(positions: &[Position], deadlines: &[Deadline]) -> Order {
+/// The instants of deadlines, where the tape says each as one.
+fn instants_of(positions: &[Position], deadlines: &[Deadline]) -> Option<Vec<UtcInstant>> {
     let mut instants: Vec<UtcInstant> = Vec::new();
+    let mut said = true;
     let mut i: usize = 0;
     while i < deadlines.len() {
         match instant_of(&positions[deadlines[i].position], deadlines[i].param) {
             Some(at) => instants.push(at),
-            None => return Order::Unsorted,
+            None => said = false,
         }
         i += 1;
     }
+    if said {
+        Some(instants)
+    } else {
+        None
+    }
+}
+
+/// The distinct instants among these, in order, where each two can be told apart in order.
+fn distinct_in_order(instants: &[UtcInstant]) -> Option<Vec<UtcInstant>> {
     let mut sorted: Vec<UtcInstant> = Vec::new();
+    let mut ordered = true;
     let mut j: usize = 0;
     while j < instants.len() {
         match with_instant(&sorted, &instants[j]) {
             Some(more) => sorted = more,
-            None => return Order::Unsorted,
+            None => ordered = false,
         }
         j += 1;
     }
+    if ordered {
+        Some(sorted)
+    } else {
+        None
+    }
+}
+
+/// The place of each instant among the distinct instants in order.
+fn places_among(sorted: &[UtcInstant], instants: &[UtcInstant]) -> Vec<usize> {
     let mut place: Vec<usize> = Vec::new();
     let mut k: usize = 0;
     while k < instants.len() {
-        place.push(place_among(&sorted, &instants[k]));
+        place.push(place_among(sorted, &instants[k]));
         k += 1;
     }
-    Order::Sorted {
-        place,
-        distinct: sorted.len(),
+    place
+}
+
+fn order_of(positions: &[Position], deadlines: &[Deadline]) -> Order {
+    match instants_of(positions, deadlines) {
+        None => Order::Unsorted,
+        Some(instants) => match distinct_in_order(&instants) {
+            None => Order::Unsorted,
+            Some(sorted) => Order::Sorted {
+                place: places_among(&sorted, &instants),
+                distinct: sorted.len(),
+            },
+        },
     }
 }
 
@@ -1780,29 +2014,31 @@ fn facts_of(named: &Named, orders: &[Order], n: usize) -> Facts {
 /// How many worlds there are, where it is no more than the law reads.
 fn world_count(named: &Named, orders: &[Order]) -> Option<usize> {
     let mut count: usize = 1;
+    let mut within = true;
     let mut l: usize = 0;
     while l < named.underlyings.len() {
         let deadlines = named.deadlines[l].len();
-        if deadlines > MOST_COMPARISONS {
-            return None;
-        }
-        count *= underlying_radix(&named.underlyings[l], deadlines, &orders[l]);
-        if count > MOST_WORLDS {
-            return None;
+        if both(within, deadlines <= MOST_COMPARISONS) {
+            count *= underlying_radix(&named.underlyings[l], deadlines, &orders[l]);
+            within = count <= MOST_WORLDS;
+        } else {
+            within = false;
         }
         l += 1;
     }
     let mut i: usize = 0;
     while i < named.reviewable.len() {
-        if named.reviewable[i] {
+        if both(within, named.reviewable[i]) {
             count *= 2;
-            if count > MOST_WORLDS {
-                return None;
-            }
+            within = count <= MOST_WORLDS;
         }
         i += 1;
     }
-    Some(count)
+    if within {
+        Some(count)
+    } else {
+        None
+    }
 }
 
 fn released_in(facts: &Facts, underlying: usize, by: &Opt<usize>) -> bool {
@@ -1822,14 +2058,17 @@ fn holds(facts: &Facts, condition: &Resolved) -> bool {
 
 /// The first basis of a position whose condition holds in a world.
 fn fate_of(facts: &Facts, conditions: &[Resolved]) -> Fate {
+    let mut found: Opt<usize> = Opt::None;
     let mut b: usize = 0;
     while b < conditions.len() {
-        if holds(facts, &conditions[b]) {
-            return Fate::Basis { at: b };
-        }
+        let here = holds(facts, &conditions[b]);
+        found = first_place(found, here, b);
         b += 1;
     }
-    Fate::Unresolved
+    match found {
+        Opt::Some { value } => Fate::Basis { at: value },
+        Opt::None => Fate::Unresolved,
+    }
 }
 
 fn is_the_settled(expr: &ScalarExpr<TheSettled>) -> bool {
@@ -1977,6 +2216,32 @@ fn only_compared(expr: &ScalarExpr<TheSettled>) -> bool {
     }
 }
 
+/// The value a choice compares the settled value with, where it compares it whole, on one side,
+/// with what reads it not on the other.
+fn threshold_of(a: &ScalarExpr<TheSettled>, b: &ScalarExpr<TheSettled>) -> Opt<Q> {
+    let nowhere = At { settled: Q::zero() };
+    let a_alone = both(is_the_settled(a), !reads_the_settled(b));
+    let b_alone = both(is_the_settled(b), !reads_the_settled(a));
+    if a_alone {
+        Opt::Some {
+            value: b.eval(&nowhere),
+        }
+    } else if b_alone {
+        Opt::Some {
+            value: a.eval(&nowhere),
+        }
+    } else {
+        Opt::None
+    }
+}
+
+/// The thresholds found, with one more where there is one.
+fn push_threshold(found: &mut Vec<Q>, value: Opt<Q>) {
+    if let Opt::Some { value } = value {
+        found.push(value);
+    }
+}
+
 /// Every value an amount compares the settled value with, where it compares it whole with what
 /// reads it not: the thresholds at which what it is paid may change.
 fn thresholds(expr: &ScalarExpr<TheSettled>, found: &mut Vec<Q>) {
@@ -2011,14 +2276,7 @@ fn thresholds(expr: &ScalarExpr<TheSettled>, found: &mut Vec<Q>) {
             when_le,
             otherwise,
         } => {
-            let nowhere = At { settled: Q::zero() };
-            let a_is = is_the_settled(a);
-            let b_is = is_the_settled(b);
-            if both(a_is, !reads_the_settled(b)) {
-                found.push(b.eval(&nowhere));
-            } else if both(b_is, !reads_the_settled(a)) {
-                found.push(a.eval(&nowhere));
-            }
+            push_threshold(found, threshold_of(a, b));
             thresholds(when_le, found);
             thresholds(otherwise, found);
         }
@@ -2069,37 +2327,35 @@ struct Cut {
     point: Q,
 }
 
-/// The intervals an underlying's thresholds cut it into, in order: below the least, each threshold
-/// alone, between each two, and above the greatest; the whole line where there is none.
-fn cuts(found: &[Q]) -> Vec<Cut> {
+/// Values in ascending order, each once.
+fn ascending(found: &[Q]) -> Vec<Q> {
     let mut sorted: Vec<Q> = Vec::new();
     let mut i: usize = 0;
     while i < found.len() {
         sorted = with_value(&sorted, &found[i]);
         i += 1;
     }
+    sorted
+}
+
+/// The intervals an underlying's thresholds cut it into, in order: below the least, each
+/// threshold alone, between each two, and above the greatest; the whole line where there is none.
+fn cuts(found: &[Q]) -> Vec<Cut> {
+    let sorted = ascending(found);
     let mut out: Vec<Cut> = Vec::new();
-    if sorted.is_empty() {
-        out.push(Cut {
-            interval: Interval {
-                low: End::Unbounded,
-                high: End::Unbounded,
-            },
-            point: Q::zero(),
-        });
-        return out;
-    }
-    out.push(Cut {
-        interval: Interval {
-            low: End::Unbounded,
-            high: End::Open {
-                value: sorted[0].clone(),
-            },
-        },
-        point: sorted[0].sub(&Q::one()),
-    });
     let mut j: usize = 0;
     while j < sorted.len() {
+        if j == 0 {
+            out.push(Cut {
+                interval: Interval {
+                    low: End::Unbounded,
+                    high: End::Open {
+                        value: sorted[0].clone(),
+                    },
+                },
+                point: sorted[0].sub(&Q::one()),
+            });
+        }
         out.push(Cut {
             interval: Interval {
                 low: End::Closed {
@@ -2123,32 +2379,41 @@ fn cuts(found: &[Q]) -> Vec<Cut> {
                 },
                 point: sorted[j].add(&sorted[j + 1]).scaled(Sign::Pos, &half()),
             });
+        } else {
+            out.push(Cut {
+                interval: Interval {
+                    low: End::Open {
+                        value: sorted[j].clone(),
+                    },
+                    high: End::Unbounded,
+                },
+                point: sorted[j].add(&Q::one()),
+            });
         }
         j += 1;
     }
-    let last = &sorted[sorted.len() - 1];
-    out.push(Cut {
-        interval: Interval {
-            low: End::Open {
-                value: last.clone(),
+    if sorted.is_empty() {
+        out.push(Cut {
+            interval: Interval {
+                low: End::Unbounded,
+                high: End::Unbounded,
             },
-            high: End::Unbounded,
-        },
-        point: last.add(&Q::one()),
-    });
+            point: Q::zero(),
+        });
+    }
     out
 }
 
 /// A position's side read with the settled value as its input, where its form is there and it
 /// reads the settled value only by comparing it.
-fn read_side(position: &Position) -> Option<ScalarExpr<TheSettled>> {
-    match side_of(position) {
+fn read_side(product: &ProductWritten, position: &Position) -> Option<ScalarExpr<TheSettled>> {
+    match side_of(product, position) {
         None => None,
         Some(side) => {
             let reading = Reading {
                 settling: Settling::Input,
                 said: &position.said,
-                constants: &position.product.constants,
+                constants: &product.constants,
             };
             match read_in(side, &reading) {
                 None => None,
@@ -2165,11 +2430,15 @@ fn read_side(position: &Position) -> Option<ScalarExpr<TheSettled>> {
 }
 
 /// What a listing's venue determines on a basis, where its amounts are read.
-fn determination_of(position: &Position, basis: &BasisWritten) -> Option<Determination> {
+fn determination_of(
+    product: &ProductWritten,
+    position: &Position,
+    basis: &BasisWritten,
+) -> Option<Determination> {
     let reading = Reading {
         settling: Settling::Barred,
         said: &position.said,
-        constants: &position.product.constants,
+        constants: &product.constants,
     };
     match &basis.fixes {
         Fixes::Pays { least, most, sum } => {
@@ -2202,28 +2471,38 @@ fn determination_of(position: &Position, basis: &BasisWritten) -> Option<Determi
 
 /// The place of a listing's determination among a world's, putting it last where it is new.
 fn determined(found: &mut Vec<Determination>, determination: Determination) -> usize {
+    let mut place: Opt<usize> = Opt::None;
     let mut i: usize = 0;
     while i < found.len() {
-        if same_code(&found[i].listing, &determination.listing) {
-            return i;
-        }
+        let here = same_code(&found[i].listing, &determination.listing);
+        place = first_place(place, here, i);
         i += 1;
     }
-    found.push(determination);
-    found.len() - 1
+    match place {
+        Opt::Some { value } => value,
+        Opt::None => {
+            found.push(determination);
+            found.len() - 1
+        }
+    }
 }
 
 /// The place of an underlying among those paid on in a world, putting it last where it is new.
 fn paid_underlying(underlyings: &mut Vec<usize>, underlying: usize) -> usize {
+    let mut place: Opt<usize> = Opt::None;
     let mut i: usize = 0;
     while i < underlyings.len() {
-        if underlyings[i] == underlying {
-            return i;
-        }
+        let here = underlyings[i] == underlying;
+        place = first_place(place, here, i);
         i += 1;
     }
-    underlyings.push(underlying);
-    underlyings.len() - 1
+    match place {
+        Opt::Some { value } => value,
+        Opt::None => {
+            underlyings.push(underlying);
+            underlyings.len() - 1
+        }
+    }
 }
 
 /// How a position is paid in a world: on an underlying's value, by its side read on it; on a
@@ -2239,153 +2518,326 @@ enum Way {
     Unresolved,
 }
 
-/// What the positions are paid under one world's facts, where it is shown.
-fn world_of(positions: &[Position], named: &Named, facts: Facts) -> Option<World> {
-    let mut fates: Vec<Fate> = Vec::new();
-    let mut owed: Vec<Opt<Owed>> = Vec::new();
-    let mut underlyings: Vec<usize> = Vec::new();
-    let mut determinations: Vec<Determination> = Vec::new();
-    let mut ways: Vec<Way> = Vec::new();
+/// How the positions are paid in a world, and what that names: each position's basis, when its
+/// cash is owed and how it is paid, and the underlyings and the determinations it is paid on.
+struct Ways {
+    fates: Vec<Fate>,
+    owed: Vec<Opt<Owed>>,
+    underlyings: Vec<usize>,
+    determinations: Vec<Determination>,
+    ways: Vec<Way>,
+    /// Whether every position's way so far is read.
+    read: bool,
+}
+
+/// How a position is paid, given the underlying its basis pays on where it pays on one, its side
+/// read and its listing's determination where each is read; naming the underlying or the
+/// determination it is paid on; none where what it is paid on is not read.
+fn way_from(
+    pays_on: Opt<usize>,
+    side: Option<ScalarExpr<TheSettled>>,
+    determination: Option<Determination>,
+    underlyings: &mut Vec<usize>,
+    determinations: &mut Vec<Determination>,
+) -> Option<Way> {
+    match pays_on {
+        Opt::Some { value } => match side {
+            Some(side) => Some(Way::OnUnderlying {
+                underlying: paid_underlying(underlyings, value),
+                side,
+            }),
+            None => None,
+        },
+        Opt::None => match determination {
+            Some(found) => Some(Way::Determined {
+                at: determined(determinations, found),
+            }),
+            None => None,
+        },
+    }
+}
+
+/// How the position at `p` is paid on its product's basis at `at`, naming the underlying or the
+/// determination it is paid on; none where its side or its determination is not read.
+fn way_on_basis(
+    products: &[ProductWritten],
+    positions: &[Position],
+    named: &Named,
+    p: usize,
+    at: usize,
+    underlyings: &mut Vec<usize>,
+    determinations: &mut Vec<Determination>,
+) -> Option<Way> {
+    let product = &products[positions[p].product];
+    let side = read_side(product, &positions[p]);
+    let determination = determination_of(product, &positions[p], &product.bases[at]);
+    way_from(
+        named.pays_on[p][at].clone(),
+        side,
+        determination,
+        underlyings,
+        determinations,
+    )
+}
+
+/// A way read, or a position unresolved where it is not.
+fn way_or_unresolved(way: Option<Way>) -> Way {
+    match way {
+        Some(way) => way,
+        None => Way::Unresolved,
+    }
+}
+
+/// The ways read so far, with the position at `p` paid on its product's basis at `at`.
+fn with_basis(
+    mut so_far: Ways,
+    products: &[ProductWritten],
+    positions: &[Position],
+    named: &Named,
+    p: usize,
+    at: usize,
+) -> Ways {
+    so_far.owed.push(Opt::Some {
+        value: products[positions[p].product].bases[at].owed.clone(),
+    });
+    let way = way_on_basis(
+        products,
+        positions,
+        named,
+        p,
+        at,
+        &mut so_far.underlyings,
+        &mut so_far.determinations,
+    );
+    so_far.read = both(so_far.read, way.is_some());
+    so_far.ways.push(way_or_unresolved(way));
+    so_far
+}
+
+/// The ways read so far, with the position at `p` as one world's facts pay it.
+fn with_position(
+    mut so_far: Ways,
+    products: &[ProductWritten],
+    positions: &[Position],
+    named: &Named,
+    facts: &Facts,
+    p: usize,
+) -> Ways {
+    let fate = fate_of(facts, &named.conditions[p]);
+    so_far.fates.push(fate);
+    match fate {
+        Fate::Unresolved => {
+            so_far.owed.push(Opt::None);
+            so_far.ways.push(Way::Unresolved);
+            so_far
+        }
+        Fate::Basis { at } => with_basis(so_far, products, positions, named, p, at),
+    }
+}
+
+/// How the positions are paid under one world's facts, where every position's way is read.
+fn ways_of(
+    products: &[ProductWritten],
+    positions: &[Position],
+    named: &Named,
+    facts: &Facts,
+) -> Option<Ways> {
+    let mut so_far = Ways {
+        fates: Vec::new(),
+        owed: Vec::new(),
+        underlyings: Vec::new(),
+        determinations: Vec::new(),
+        ways: Vec::new(),
+        read: true,
+    };
     let mut p: usize = 0;
     while p < positions.len() {
-        let fate = fate_of(&facts, &named.conditions[p]);
-        fates.push(fate);
-        match fate {
-            Fate::Unresolved => {
-                owed.push(Opt::None);
-                ways.push(Way::Unresolved);
-            }
-            Fate::Basis { at } => {
-                let basis = &positions[p].product.bases[at];
-                owed.push(Opt::Some {
-                    value: basis.owed.clone(),
-                });
-                match named.pays_on[p][at] {
-                    Opt::Some { value } => match read_side(&positions[p]) {
-                        Some(side) => ways.push(Way::OnUnderlying {
-                            underlying: paid_underlying(&mut underlyings, value),
-                            side,
-                        }),
-                        None => return None,
-                    },
-                    Opt::None => match determination_of(&positions[p], basis) {
-                        Some(found) => ways.push(Way::Determined {
-                            at: determined(&mut determinations, found),
-                        }),
-                        None => return None,
-                    },
-                }
-            }
-        }
+        so_far = with_position(so_far, products, positions, named, facts, p);
         p += 1;
     }
+    if so_far.read {
+        Some(so_far)
+    } else {
+        None
+    }
+}
+
+/// The intervals each underlying a world pays on is cut into by the thresholds its positions
+/// compare it with; none where the cells they make number more than the law reads.
+fn cuts_of(ways: &Ways) -> Option<Vec<Vec<Cut>>> {
     let mut found: Vec<Vec<Q>> = Vec::new();
     let mut l: usize = 0;
-    while l < underlyings.len() {
+    while l < ways.underlyings.len() {
         found.push(Vec::new());
         l += 1;
     }
     let mut q: usize = 0;
-    while q < ways.len() {
-        match &ways[q] {
+    while q < ways.ways.len() {
+        match &ways.ways[q] {
             Way::OnUnderlying { underlying, side } => thresholds(side, &mut found[*underlying]),
             Way::Determined { at: _ } => {}
             Way::Unresolved => {}
         }
         q += 1;
     }
-    let mut cut_underlyings: Vec<Vec<Cut>> = Vec::new();
+    let mut cut: Vec<Vec<Cut>> = Vec::new();
     let mut count: usize = 1;
+    let mut within = true;
     let mut m: usize = 0;
     while m < found.len() {
         let these = cuts(&found[m]);
-        count *= these.len();
-        if count > MOST_CELLS {
-            return None;
+        if within {
+            count *= these.len();
+            within = count <= MOST_CELLS;
         }
-        cut_underlyings.push(these);
+        cut.push(these);
+        m += 1;
+    }
+    if within {
+        Some(cut)
+    } else {
+        None
+    }
+}
+
+/// What a position is paid by how it is paid, at the values a cell takes of the underlyings.
+fn paid_by(way: &Way, held: Held, points: &[Q]) -> Paid {
+    match way {
+        Way::OnUnderlying { underlying, side } => Paid::Exact {
+            value: side.eval(&At {
+                settled: points[*underlying].clone(),
+            }),
+        },
+        Way::Determined { at } => Paid::Determined { at: *at, held },
+        Way::Unresolved => Paid::Unresolved,
+    }
+}
+
+/// The cell numbered `n` of a world: each underlying's interval as the digits of `n` choose it,
+/// and what each position is paid there.
+fn cell_numbered(positions: &[Position], ways: &Ways, cut: &[Vec<Cut>], n: usize) -> Cell {
+    let mut rest = n;
+    let mut intervals: Vec<Interval> = Vec::new();
+    let mut points: Vec<Q> = Vec::new();
+    let mut c: usize = 0;
+    while c < cut.len() {
+        let which = rest % cut[c].len();
+        rest /= cut[c].len();
+        intervals.push(cut[c][which].interval.clone());
+        points.push(cut[c][which].point.clone());
+        c += 1;
+    }
+    let mut paid: Vec<Paid> = Vec::new();
+    let mut r: usize = 0;
+    while r < ways.ways.len() {
+        paid.push(paid_by(&ways.ways[r], positions[r].held, &points));
+        r += 1;
+    }
+    Cell { intervals, paid }
+}
+
+/// Every cell of a world: one for each choice of one interval of each underlying it pays on.
+fn cells_of(positions: &[Position], ways: &Ways, cut: &[Vec<Cut>]) -> Vec<Cell> {
+    let mut count: usize = 1;
+    let mut m: usize = 0;
+    while m < cut.len() {
+        count *= cut[m].len();
         m += 1;
     }
     let mut cells: Vec<Cell> = Vec::new();
     let mut n: usize = 0;
     while n < count {
-        let mut rest = n;
-        let mut intervals: Vec<Interval> = Vec::new();
-        let mut points: Vec<Q> = Vec::new();
-        let mut c: usize = 0;
-        while c < cut_underlyings.len() {
-            let which = rest % cut_underlyings[c].len();
-            rest /= cut_underlyings[c].len();
-            intervals.push(cut_underlyings[c][which].interval.clone());
-            points.push(cut_underlyings[c][which].point.clone());
-            c += 1;
-        }
-        let mut paid_here: Vec<Paid> = Vec::new();
-        let mut r: usize = 0;
-        while r < ways.len() {
-            paid_here.push(match &ways[r] {
-                Way::OnUnderlying { underlying, side } => Paid::Exact {
-                    value: side.eval(&At {
-                        settled: points[*underlying].clone(),
-                    }),
-                },
-                Way::Determined { at } => Paid::Determined {
-                    at: *at,
-                    held: positions[r].held,
-                },
-                Way::Unresolved => Paid::Unresolved,
-            });
-            r += 1;
-        }
-        cells.push(Cell {
-            intervals,
-            paid: paid_here,
-        });
+        cells.push(cell_numbered(positions, ways, cut, n));
         n += 1;
     }
-    Some(World {
-        ever: facts.ever,
-        by: facts.by,
-        reviewed: facts.reviewed,
-        fates,
-        owed,
-        underlyings,
-        determinations,
-        cells,
-    })
+    cells
 }
 
-/// Every world the facts the positions turn on allow, and what the positions are paid in each,
-/// cell by cell, as the head of this module says; or that they are not shown.
-pub fn worlds(positions: &[Position]) -> Worlds {
-    let named = match name_all(positions) {
-        Some(named) => named,
-        None => return Worlds::Unshown,
-    };
+/// What the positions are paid under one world's facts, where it is shown.
+fn world_of(
+    products: &[ProductWritten],
+    positions: &[Position],
+    named: &Named,
+    facts: Facts,
+) -> Option<World> {
+    match ways_of(products, positions, named, &facts) {
+        None => None,
+        Some(ways) => match cuts_of(&ways) {
+            None => None,
+            Some(cut) => {
+                let cells = cells_of(positions, &ways, &cut);
+                Some(World {
+                    ever: facts.ever,
+                    by: facts.by,
+                    reviewed: facts.reviewed,
+                    fates: ways.fates,
+                    owed: ways.owed,
+                    underlyings: ways.underlyings,
+                    determinations: ways.determinations,
+                    cells,
+                })
+            }
+        },
+    }
+}
+
+/// How each underlying's deadlines order its release.
+fn orders_of(positions: &[Position], named: &Named) -> Vec<Order> {
     let mut orders: Vec<Order> = Vec::new();
     let mut l: usize = 0;
     while l < named.underlyings.len() {
         orders.push(order_of(positions, &named.deadlines[l]));
         l += 1;
     }
-    let count = match world_count(&named, &orders) {
-        Some(count) => count,
-        None => return Worlds::Unshown,
-    };
+    orders
+}
+
+/// Each of the `count` worlds, where every one is shown.
+fn every_world(
+    products: &[ProductWritten],
+    positions: &[Position],
+    named: &Named,
+    orders: &[Order],
+    count: usize,
+) -> Option<Vec<World>> {
     let mut worlds: Vec<World> = Vec::new();
+    let mut shown = true;
     let mut n: usize = 0;
     while n < count {
-        match world_of(positions, &named, facts_of(&named, &orders, n)) {
+        match world_of(products, positions, named, facts_of(named, orders, n)) {
             Some(world) => worlds.push(world),
-            None => return Worlds::Unshown,
+            None => shown = false,
         }
         n += 1;
     }
-    Worlds::Shown {
-        underlyings: named.underlyings,
-        deadlines: named.deadlines,
-        listings: named.listings,
-        worlds,
+    if shown {
+        Some(worlds)
+    } else {
+        None
+    }
+}
+
+/// Every world the facts the positions turn on allow, and what the positions are paid in each,
+/// cell by cell, as the head of this module says; or that they are not shown, which includes a
+/// position naming no product among `products`.
+pub fn worlds(products: &[ProductWritten], positions: &[Position]) -> Worlds {
+    match name_all(products, positions) {
+        None => Worlds::Unshown,
+        Some(named) => {
+            let orders = orders_of(positions, &named);
+            match world_count(&named, &orders) {
+                None => Worlds::Unshown,
+                Some(count) => match every_world(products, positions, &named, &orders, count) {
+                    None => Worlds::Unshown,
+                    Some(every) => Worlds::Shown {
+                        underlyings: named.underlyings,
+                        deadlines: named.deadlines,
+                        listings: named.listings,
+                        worlds: every,
+                    },
+                },
+            }
+        }
     }
 }
 
@@ -2457,9 +2909,17 @@ fn determined_range(determination: &Determination, yes: &Q, no: &Q) -> Option<Sp
 /// `determinations`, the position at each place held in the size at that place of `sizes`: an
 /// exact amount times its size, and each determination's sides as `determined_range` says.
 pub fn together(cell: &Cell, determinations: &[Determination], sizes: &[Q]) -> Together {
-    if sizes.len() != cell.paid.len() {
-        return Together::Unshown;
+    if sizes.len() == cell.paid.len() {
+        sized_together(cell, determinations, sizes)
+    } else {
+        Together::Unshown
     }
+}
+
+/// What positions held in sizes, one for each, are paid together in a cell: not shown where a
+/// position is paid on a determination the world does not have, or a determination's range is
+/// empty; else not yet where one is unresolved; else from the least to the most.
+fn sized_together(cell: &Cell, determinations: &[Determination], sizes: &[Q]) -> Together {
     let mut exact = Q::zero();
     let mut yes: Vec<Q> = Vec::new();
     let mut no: Vec<Q> = Vec::new();
@@ -2469,6 +2929,8 @@ pub fn together(cell: &Cell, determinations: &[Determination], sizes: &[Q]) -> T
         no.push(Q::zero());
         d += 1;
     }
+    let mut unshown = false;
+    let mut unresolved = false;
     let mut p: usize = 0;
     while p < cell.paid.len() {
         match &cell.paid[p] {
@@ -2480,10 +2942,10 @@ pub fn together(cell: &Cell, determinations: &[Determination], sizes: &[Q]) -> T
                         Held::No => no[*at] = no[*at].add(&sizes[p]),
                     }
                 } else {
-                    return Together::Unshown;
+                    unshown = true;
                 }
             }
-            Paid::Unresolved => return Together::Unresolved,
+            Paid::Unresolved => unresolved = true,
         }
         p += 1;
     }
@@ -2496,11 +2958,17 @@ pub fn together(cell: &Cell, determinations: &[Determination], sizes: &[Q]) -> T
                 least = least.add(&span.least);
                 most = most.add(&span.most);
             }
-            None => return Together::Unshown,
+            None => unshown = true,
         }
         k += 1;
     }
-    Together::Within { least, most }
+    if unshown {
+        Together::Unshown
+    } else if unresolved {
+        Together::Unresolved
+    } else {
+        Together::Within { least, most }
+    }
 }
 
 #[cfg(test)]
@@ -2836,14 +3304,14 @@ mod tests {
         assert!(pays(&yoycpi(), 0, &unsaid, &at_threshold).is_none());
     }
 
-    fn kalshi_position<'p>(
-        product: &'p ProductWritten,
+    fn kalshi_position(
+        product: usize,
         listing: &str,
         held: Held,
         percent: &str,
         month: &str,
         deadline: Said,
-    ) -> Position<'p> {
+    ) -> Position {
         Position {
             listing: code("kalshi market", listing),
             product,
@@ -2859,12 +3327,7 @@ mod tests {
         }
     }
 
-    fn forecastex_position<'p>(
-        product: &'p ProductWritten,
-        held: Held,
-        threshold: Said,
-        month: &str,
-    ) -> Position<'p> {
+    fn forecastex_position(product: usize, held: Held, threshold: Said, month: &str) -> Position {
         Position {
             listing: code("forecastex contract", "CPIY_1126_3.7"),
             product,
@@ -2904,7 +3367,8 @@ mod tests {
         }
     }
 
-    /// The world where every line is released by every deadline and no listing is reviewed.
+    /// The world where every underlying is released by every deadline and no listing is
+    /// reviewed.
     fn released_unreviewed(found: &[World]) -> &World {
         found
             .iter()
@@ -2918,21 +3382,20 @@ mod tests {
 
     #[test]
     fn kalshi_yes_and_forecastex_no_pay_one_dollar_where_bls_releases_the_month_in_time() {
-        let kalshi = yoycpi();
-        let forecastex = cpiy(above(0));
+        let products = [yoycpi(), cpiy(above(0))];
         let yes = kalshi_position(
-            &kalshi,
+            0,
             "KXCPIYOY-26NOV-T3.7",
             Held::Yes,
             "3.7",
             "2026-11",
             instant(1_000),
         );
-        let no = forecastex_position(&forecastex, Held::No, number("3.7"), "2026-11");
-        let found = worlds(&[yes, no]);
+        let no = forecastex_position(1, Held::No, number("3.7"), "2026-11");
+        let found = worlds(&products, &[yes, no]);
         let all = shown(&found);
-        // One line, BLS's November, released by Kalshi's deadline, after it, or never; each of the
-        // two listings reviewed or not.
+        // One underlying, BLS's release for November, by Kalshi's deadline, after it, or never;
+        // each of the two listings reviewed or not.
         assert_eq!(all.len(), 12);
         let in_time = released_unreviewed(all);
         assert!(
@@ -2946,8 +3409,8 @@ mod tests {
                     value: end_of_day(1, "America/New_York")
                 })
         );
-        // Released after Kalshi's deadline: Kalshi on its formula's value, a line of its own;
-        // ForecastEx on the release.
+        // Released after Kalshi's deadline: Kalshi on its formula's value, an underlying of its
+        // own; ForecastEx on the release.
         let late = all
             .iter()
             .find(|world| world.ever[0] && !world.by[0][0] && world.reviewed.iter().all(|r| !*r))
@@ -2977,9 +3440,9 @@ mod tests {
 
     #[test]
     fn both_sides_of_one_listing_share_its_review_and_its_formula() {
-        let kalshi = yoycpi();
+        let products = [yoycpi(), cpiy(above(0))];
         let yes = kalshi_position(
-            &kalshi,
+            0,
             "KXCPIYOY-26NOV-T3.7",
             Held::Yes,
             "3.7",
@@ -2987,14 +3450,14 @@ mod tests {
             instant(1_000),
         );
         let no = kalshi_position(
-            &kalshi,
+            0,
             "KXCPIYOY-26NOV-T3.7",
             Held::No,
             "3.7",
             "2026-11",
             instant(1_000),
         );
-        let found = worlds(&[yes, no]);
+        let found = worlds(&products, &[yes, no]);
         let all = shown(&found);
         // One listing: reviewed or not, never one side without the other; and in every world the
         // two sides pay the settlement value together, review and formula included.
@@ -3008,7 +3471,7 @@ mod tests {
         // can be met apart, and a world paying one side on the release and the other on the
         // formula.
         let yes_unsaid = kalshi_position(
-            &kalshi,
+            0,
             "KXCPIYOY-26NOV-T3.7",
             Held::Yes,
             "3.7",
@@ -3016,24 +3479,23 @@ mod tests {
             Said::Unsaid,
         );
         let no_unsaid = kalshi_position(
-            &kalshi,
+            0,
             "KXCPIYOY-26NOV-T3.7",
             Held::No,
             "3.7",
             "2026-11",
             Said::Unsaid,
         );
-        let unsaid = worlds(&[yes_unsaid, no_unsaid]);
+        let unsaid = worlds(&products, &[yes_unsaid, no_unsaid]);
         assert_eq!(shown(&unsaid).len(), 6);
         for world in shown(&unsaid) {
             assert!(total(world) == Some((Q::one(), Q::one())));
         }
         // Control: ForecastEx's review states no sum, so both sides of one of its listings,
         // reviewed, are paid from nothing to two dollars.
-        let forecastex = cpiy(above(0));
-        let fx_yes = forecastex_position(&forecastex, Held::Yes, number("3.7"), "2026-11");
-        let fx_no = forecastex_position(&forecastex, Held::No, number("3.7"), "2026-11");
-        let fx = worlds(&[fx_yes, fx_no]);
+        let fx_yes = forecastex_position(1, Held::Yes, number("3.7"), "2026-11");
+        let fx_no = forecastex_position(1, Held::No, number("3.7"), "2026-11");
+        let fx = worlds(&products, &[fx_yes, fx_no]);
         let reviewed = shown(&fx)
             .iter()
             .find(|world| world.reviewed[0])
@@ -3043,13 +3505,13 @@ mod tests {
 
     #[test]
     fn a_release_is_one_instant_so_deadlines_in_order_cut_time_once() {
-        // Two Kalshi months of one product would name two lines; two listings of one month with
-        // deadlines a day apart name one line and two deadlines. In order, released by the first,
-        // between the two, after both, or never: four, where every combination met and missed
-        // would give five.
-        let kalshi = yoycpi();
+        // Two Kalshi months of one product would name two underlyings; two listings of one month
+        // with deadlines a day apart name one underlying and two deadlines. In order, released by
+        // the first, between the two, after both, or never: four, where every combination met and
+        // missed would give five.
+        let products = [yoycpi()];
         let early = kalshi_position(
-            &kalshi,
+            0,
             "KXCPIYOY-26NOV-T3.7",
             Held::Yes,
             "3.7",
@@ -3057,14 +3519,14 @@ mod tests {
             instant(1_000),
         );
         let late = kalshi_position(
-            &kalshi,
+            0,
             "KXCPIYOY-26NOV-T3.8",
             Held::No,
             "3.8",
             "2026-11",
             instant(90_000),
         );
-        let found = worlds(&[early, late]);
+        let found = worlds(&products, &[early, late]);
         let all = shown(&found);
         let unreviewed: Vec<&World> = all
             .iter()
@@ -3077,7 +3539,7 @@ mod tests {
         // Control: deadlines the tape has not said cannot be put in order, so every combination of
         // them met and missed is given.
         let early_unsaid = kalshi_position(
-            &kalshi,
+            0,
             "KXCPIYOY-26NOV-T3.7",
             Held::Yes,
             "3.7",
@@ -3085,14 +3547,14 @@ mod tests {
             Said::Unsaid,
         );
         let late_unsaid = kalshi_position(
-            &kalshi,
+            0,
             "KXCPIYOY-26NOV-T3.8",
             Held::No,
             "3.8",
             "2026-11",
             Said::Unsaid,
         );
-        let unordered = worlds(&[early_unsaid, late_unsaid]);
+        let unordered = worlds(&products, &[early_unsaid, late_unsaid]);
         let unordered_unreviewed = shown(&unordered)
             .iter()
             .filter(|world| world.reviewed.iter().all(|r| !*r))
@@ -3102,49 +3564,58 @@ mod tests {
 
     #[test]
     fn the_comparator_and_the_tape_decide_the_cells() {
-        let kalshi = yoycpi();
-        let yes = kalshi_position(
-            &kalshi,
-            "KXCPIYOY-26NOV-T3.7",
-            Held::Yes,
-            "3.7",
-            "2026-11",
-            instant(1_000),
-        );
         // Control: ForecastEx's question asked "at least", so its no is paid only below 3.7. At a
         // print of 3.7 neither side is paid.
         let at_least = (
             if_le(param(0), settled(), dollar(), nothing()),
             if_le(param(0), settled(), nothing(), dollar()),
         );
-        let forecastex = cpiy(at_least);
-        let no = forecastex_position(&forecastex, Held::No, number("3.7"), "2026-11");
-        let found = worlds(&[yes, no]);
+        let products = [yoycpi(), cpiy(at_least), cpiy(above(0))];
+        let yes = kalshi_position(
+            0,
+            "KXCPIYOY-26NOV-T3.7",
+            Held::Yes,
+            "3.7",
+            "2026-11",
+            instant(1_000),
+        );
+        let no = forecastex_position(1, Held::No, number("3.7"), "2026-11");
+        let found = worlds(&products, &[yes, no]);
         assert!(total(released_unreviewed(shown(&found))) == Some((Q::zero(), Q::one())));
         // A threshold the tape has not said: not shown.
-        let strict = cpiy(above(0));
-        let unsaid = forecastex_position(&strict, Held::No, Said::Unsaid, "2026-11");
+        let unsaid = forecastex_position(2, Held::No, Said::Unsaid, "2026-11");
         let kalshi_again = kalshi_position(
-            &kalshi,
+            0,
             "KXCPIYOY-26NOV-T3.7",
             Held::Yes,
             "3.7",
             "2026-11",
             instant(1_000),
         );
-        assert!(matches!(worlds(&[kalshi_again, unsaid]), Worlds::Unshown));
-        // Two months: two lines, each released or not on its own, so no cell pays both on one
-        // value.
-        let october = forecastex_position(&strict, Held::No, number("3.7"), "2026-10");
+        assert!(matches!(
+            worlds(&products, &[kalshi_again, unsaid]),
+            Worlds::Unshown
+        ));
+        // Two months: two underlyings, each released or not on its own, so no cell pays both on
+        // one value. And a position naming no product among those given: not shown.
+        let stray = Position {
+            listing: code("forecastex contract", "CPIY_1126_3.7"),
+            product: 3,
+            form: 0,
+            held: Held::No,
+            said: vec![number("3.7"), words("2026-11")],
+        };
+        assert!(matches!(worlds(&products, &[stray]), Worlds::Unshown));
+        let october = forecastex_position(2, Held::No, number("3.7"), "2026-10");
         let kalshi_third = kalshi_position(
-            &kalshi,
+            0,
             "KXCPIYOY-26NOV-T3.7",
             Held::Yes,
             "3.7",
             "2026-11",
             instant(1_000),
         );
-        let apart = worlds(&[kalshi_third, october]);
+        let apart = worlds(&products, &[kalshi_third, october]);
         let both_released = released_unreviewed(shown(&apart));
         assert_eq!(both_released.underlyings.len(), 2);
         assert!(total(both_released) == Some((Q::zero(), decimal("2"))));
