@@ -16,8 +16,10 @@
 //! stream it was asked on ends.
 //!
 //! A read's frame is built from its row: every member the row says is always there; a member with
-//! one value in its table, that value; a member with several, each in turn, one act for each; a
-//! number the row leaves free, one; the tape's own places left to the tape. A list of table values
+//! one value in its table, that value; a member with several, each in turn, one act for each; and
+//! each place that carries one of the act's own coordinates left out, for whoever writes it (the
+//! tape its record, the custodian its count on the connection and the instant it departs, the
+//! signer its token). A list of table values
 //! is asked as its row says the venue takes it: apart, each element an act of its own (a socket's
 //! subscription, one act for each channel its table names), or together, every value of its table
 //! in the table's order as one act (IBKR's account summary, every tag in one request). A list whose
@@ -41,9 +43,6 @@ use exact::text::Text;
 use exact::tree::{Member, Node};
 
 use crate::fold::NotACatalog;
-
-/// The most acts one row gives, its members' values taken in every combination.
-const MOST: usize = 64;
 
 /// What an act leaves open at its origin once it is taken, as its step's protocol states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,8 +107,8 @@ enum Unstated {
     Value,
     /// How the elements of the list at this place are asked at the venue.
     Asking(String),
-    /// That its members' values make no more acts in their combinations than one row gives.
-    Combinations,
+    /// Its members' values make more acts in their combinations than a machine word counts.
+    Uncountable,
 }
 
 impl fmt::Display for Unstated {
@@ -120,9 +119,9 @@ impl fmt::Display for Unstated {
                 f,
                 "it does not say how the elements of its list at {place} are asked"
             ),
-            Unstated::Combinations => write!(
+            Unstated::Uncountable => write!(
                 f,
-                "its members' values make more than {MOST} acts in their combinations"
+                "its members' values make more acts in their combinations than a machine word counts"
             ),
         }
     }
@@ -325,16 +324,15 @@ fn holds(frame: &Node, marks: &[Mark]) -> bool {
 }
 
 /// Every combination of one value from each list, in order: refused where one list is empty, and
-/// where there would be more than [`MOST`].
+/// where their count passes what a machine word counts.
 fn combinations(lists: Vec<Vec<Node>>) -> Result<Vec<Vec<Node>>, Unstated> {
     let mut all: Vec<Vec<Node>> = vec![Vec::new()];
     for list in lists {
         if list.is_empty() {
             return Err(Unstated::Value);
         }
-        let count = all.len().checked_mul(list.len());
-        if count.is_none_or(|count| count > MOST) {
-            return Err(Unstated::Combinations);
+        if all.len().checked_mul(list.len()).is_none() {
+            return Err(Unstated::Uncountable);
         }
         all = all
             .into_iter()
@@ -503,12 +501,9 @@ fn values(
                 Ok(tokens)
             }
         }
-        Some("notHeld") => match member(shape, "form").and_then(|form| text(form, "kind")) {
-            Some("numeral") => Ok(vec![Node::Number {
-                bytes: Text::from_bytes(b"1"),
-            }]),
-            Some(_) | None => Err(Unstated::Value),
-        },
+        // A part the row says the desk does not hold (`notHeld`) has no value the catalog states,
+        // whatever its form, and neither has a shape of any kind not read above: its read waits for
+        // a value a record of the tape gives.
         Some(_) | None => Err(Unstated::Value),
     }
 }
@@ -733,4 +728,176 @@ fn derived(
         }
     }
     Ok(recording)
+}
+
+/// What the custodian writes at a place an act's frame leaves out, as the place's row says the
+/// place carries it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writes {
+    /// The act's number among the units its stream carries, counted from 1 on each stream: a
+    /// command's id at a venue that answers a command under the number it was sent with.
+    Count,
+    /// The instant the unit departs, by the host's clock, as NTP's 64-bit timestamp (RFC 5905
+    /// section 6).
+    DepartureNtp64,
+    /// The instruction's identity, the SHA-256 of its bytes, as 64 lowercase hexadecimal digits.
+    IdentityLowerHex,
+}
+
+/// A place of the root of an act's unit that the custodian writes, by its key, and what it writes
+/// there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Carried {
+    pub key: String,
+    pub writes: Writes,
+}
+
+/// Why the places of an act are not told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Untold {
+    /// The catalog describes nothing the desk sends on the act's channel.
+    NoChannel,
+    /// The channel's telling tells the act's frame as none of its rows.
+    NoRow,
+    /// The channel's telling tells the act's frame as more than one row.
+    Rows(Vec<String>),
+}
+
+impl fmt::Display for Untold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Untold::NoChannel => {
+                write!(f, "the catalog describes nothing sent on the act's channel")
+            }
+            Untold::NoRow => write!(f, "the act's channel tells its frame as none of its rows"),
+            Untold::Rows(rows) => write!(
+                f,
+                "the act's channel tells its frame as more than one row: {}",
+                rows.join(", ")
+            ),
+        }
+    }
+}
+
+/// One row a sent channel's telling leads to: its code, every way the telling leads to it, and the
+/// places of its root that the custodian writes.
+struct Told {
+    row: String,
+    ways: Vec<Vec<Mark>>,
+    carried: Vec<Carried>,
+}
+
+/// The places of a row's root that carry one of the act's coordinates the custodian writes: a
+/// count, a departure or an identity. The tape writes the record, and the signer the credential's
+/// token, so neither is the custodian's. None where the row's statement of a coordinate is not one
+/// of the forms these are.
+fn carried_by(row: &Node) -> Option<Vec<Carried>> {
+    let shape = member(row, "group").and_then(|group| member(group, "shape"))?;
+    let mut carried = Vec::new();
+    for stated in items(shape, "members") {
+        if text(stated, "kind") != Some("carries") {
+            continue;
+        }
+        let key = text(stated, "key")?;
+        let coordinate = member(stated, "coordinate")?;
+        let form = || member(coordinate, "form").and_then(|form| text(form, "kind"));
+        let writes = match text(coordinate, "kind")? {
+            "record" | "credential" => continue,
+            "sequence" => Writes::Count,
+            "departure" => match form()? {
+                "ntp64" => Writes::DepartureNtp64,
+                _ => return None,
+            },
+            "identity" => match form()? {
+                "lowerHex" => Writes::IdentityLowerHex,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        carried.push(Carried {
+            key: key.to_owned(),
+            writes,
+        });
+    }
+    Some(carried)
+}
+
+/// What the custodian writes into the acts of each channel the desk sends on: for every row each
+/// channel's telling leads to, the places of its root the custodian writes, as the catalog states
+/// them.
+pub struct Carrying {
+    channels: BTreeMap<(String, String), Vec<Told>>,
+}
+
+impl Carrying {
+    /// What the custodian writes into the acts of every sent channel a compiled catalog describes.
+    /// Refused where a row states a coordinate in a form the custodian does not write.
+    pub fn of(catalog: &[u8]) -> Result<Carrying, NotACatalog> {
+        let root = parse_json_node(catalog).map_err(|refusal| NotACatalog {
+            detail: format!("{refusal:?}"),
+        })?;
+        let rows: BTreeMap<&str, &Node> = items(&root, "rows")
+            .iter()
+            .filter_map(|row| Some((text(member(row, "rowId")?, "code")?, row)))
+            .collect();
+        let mut channels: BTreeMap<(String, String), Vec<Told>> = BTreeMap::new();
+        for channel in items(&root, "channels") {
+            let Some(flow) = member(channel, "flow") else {
+                continue;
+            };
+            if text(flow, "kind") != Some("sent") {
+                continue;
+            }
+            let (Some(origin), Some(name), Some(telling)) = (
+                text(flow, "origin"),
+                text(flow, "channel"),
+                member(channel, "telling"),
+            ) else {
+                continue;
+            };
+            let mut told: Vec<Told> = Vec::new();
+            for (code, marks) in routes(telling) {
+                if let Some(known) = told.iter_mut().find(|known| known.row == code) {
+                    known.ways.push(marks);
+                    continue;
+                }
+                let Some(row) = rows.get(code) else {
+                    continue;
+                };
+                let carried = carried_by(row).ok_or_else(|| NotACatalog {
+                    detail: format!(
+                        "the row {code} states a coordinate in a form the custodian does not write"
+                    ),
+                })?;
+                told.push(Told {
+                    row: code.to_owned(),
+                    ways: vec![marks],
+                    carried,
+                });
+            }
+            channels.insert((origin.to_owned(), name.to_owned()), told);
+        }
+        Ok(Carrying { channels })
+    }
+
+    /// The places the custodian writes into an act on a channel: those its row carries, its row
+    /// being the one row the channel's telling tells the act's frame as.
+    pub fn places(&self, origin: &str, channel: &str, frame: &Node) -> Result<&[Carried], Untold> {
+        let Some(told) = self.channels.get(&(origin.to_owned(), channel.to_owned())) else {
+            return Err(Untold::NoChannel);
+        };
+        let mut of: Vec<&Told> = told
+            .iter()
+            .filter(|row| row.ways.iter().any(|marks| holds(frame, marks)))
+            .collect();
+        match (of.pop(), of.is_empty()) {
+            (Some(row), true) => Ok(&row.carried),
+            (None, _) => Err(Untold::NoRow),
+            (Some(row), false) => {
+                let mut rows: Vec<String> = of.iter().map(|other| other.row.clone()).collect();
+                rows.push(row.row.clone());
+                Err(Untold::Rows(rows))
+            }
+        }
+    }
 }

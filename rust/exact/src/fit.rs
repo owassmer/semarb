@@ -716,10 +716,13 @@ fn unsaid_part(part: &Part, walking: Walking) -> Walking {
 }
 
 /// What a key that carries one of the act's coordinates binds where its frame leaves it out: the
-/// record, the sequence and the identity, each as not said. A credential's token binds nothing.
+/// record, the sequence, the departure and the identity, each as not said. A credential's token
+/// binds nothing.
 fn unsaid_carried(coordinate: Coordinate, walking: Walking) -> Walking {
     match coordinate {
-        Coordinate::Record | Coordinate::Sequence => with_count(walking, Opt::None),
+        Coordinate::Record | Coordinate::Sequence | Coordinate::Departure { form: _ } => {
+            with_count(walking, Opt::None)
+        }
         Coordinate::Identity { form: _ } => with_digest(walking, Opt::None),
         Coordinate::Credential => walking,
     }
@@ -740,12 +743,12 @@ fn keyed_digest(form: KeyForm, node: &Node) -> Option<Digest> {
 }
 
 /// What a key that carries one of the act's coordinates binds where its frame holds it: the
-/// record and the sequence, where each is a natural numeral, as a count; the identity, where it is
-/// in its key's form, as a digest. No tree holds a credential's token, so a frame that holds one
-/// is not as described.
+/// record, the sequence and the departure, where each is a natural numeral, as a count; the
+/// identity, where it is in its key's form, as a digest. No tree holds a credential's token, so a
+/// frame that holds one is not as described.
 fn fit_carried(coordinate: Coordinate, value: &Node, walking: Walking) -> Walked {
     match coordinate {
-        Coordinate::Record | Coordinate::Sequence => {
+        Coordinate::Record | Coordinate::Sequence | Coordinate::Departure { form: _ } => {
             match count(Written::Number, Exponents::None, value) {
                 Some(record) => bound(with_count(walking, Opt::Some { value: record })),
                 None => not_here(),

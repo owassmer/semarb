@@ -194,7 +194,8 @@ fn a_protocol_s_beginning_steps_are_taken_whatever_they_are_named() {
 /// IBKR takes an account summary's tags as one comma-separated list in one request, under a limit
 /// of two summaries at once, and its row says the list's elements are asked together: so the desk
 /// asks for the account's whole summary in one act, every tag of the table in the table's order,
-/// for the group "All".
+/// for the group "All". Its request id is no part of the act: the custodian writes it, a count on
+/// the session.
 #[test]
 fn a_list_asked_together_is_one_act_of_every_value_in_order() {
     let catalog = catalog();
@@ -214,7 +215,6 @@ fn a_list_asked_together_is_one_act_of_every_value_in_order() {
     assert_eq!(tags.len(), 31);
     let summary = object(vec![
         ("canonicalMsgId", number("62")),
-        ("reqId", number("1")),
         ("group", token("All")),
         ("tags", Node::Array { items: tags }),
     ]);
@@ -435,4 +435,100 @@ fn a_channel_served_nowhere_leaves_its_rows_out() {
         .left_out
         .iter()
         .any(|left| left.channel == BALANCES && left.why == "its channel states no server"));
+}
+
+/// NTP's client datagram, as RFC 4330 section 5 states a unicast client's request: LI 0, VN 4, Mode
+/// 3 and every other field 0, without the transmit timestamp, which the custodian writes as the
+/// datagram departs.
+fn client_datagram() -> Node {
+    let mut members = vec![
+        ("li", number("0")),
+        ("version", number("4")),
+        ("mode", number("3")),
+    ];
+    for zero in [
+        "stratum",
+        "poll",
+        "precision",
+        "rootDelay",
+        "rootDispersion",
+        "refId",
+        "referenceTs",
+        "originTs",
+        "receiveTs",
+    ] {
+        members.push((zero, number("0")));
+    }
+    object(members)
+}
+
+/// A number the catalog does not state is no part of any act: the desk asks the time server with
+/// every field of the client's datagram the catalog states, and leaves out a read whose number only
+/// a record of the tape can give, PMUS's market by its id, named as needing a value the catalog
+/// does not state.
+#[test]
+fn a_number_the_catalog_does_not_state_is_no_part_of_any_act() {
+    let catalog = catalog();
+    let ntp = recording::of(&catalog, "cloudflare_ntp", false).unwrap();
+    let act = find(&ntp, "ntp/v4", &client_datagram()).expect("the time server is asked");
+    assert_eq!(act.opens, Opens::Exchange);
+    assert_eq!(ntp.acts.len(), 1, "one datagram, every field stated");
+    let pmus = recording::of(&catalog, "polymarket-us", false).unwrap();
+    let by_id = "pmus_markets_openapi.MarketService_GetMarketsByID.request";
+    assert!(!pmus.acts.iter().any(|act| act.row == by_id));
+    assert!(pmus.left_out.contains(&LeftOut {
+        row: by_id.to_owned(),
+        channel: "gateway.polymarket.us/v1/market/id/{id}".to_owned(),
+        why: "it needs a value the catalog does not state".to_owned(),
+    }));
+}
+
+/// The custodian writes into each act the places its row carries, and those alone: Kalshi's socket
+/// command its number on the connection, IBKR's account summary its request id, NTP's datagram its
+/// transmit timestamp as it departs. A frame its channel tells as no row has no places told, and
+/// neither has a channel nothing is sent on.
+#[test]
+fn the_custodian_writes_into_each_act_the_places_its_row_carries() {
+    let catalog = catalog();
+    let carrying = recording::Carrying::of(&catalog).unwrap();
+    let place = |key: &str, writes: recording::Writes| {
+        vec![recording::Carried {
+            key: key.to_owned(),
+            writes,
+        }]
+    };
+    assert_eq!(
+        carrying.places("kalshi", SOCKET, &subscribe("ticker")),
+        Ok(place("id", recording::Writes::Count).as_slice())
+    );
+    assert_eq!(
+        carrying.places("cloudflare_ntp", "ntp/v4", &client_datagram()),
+        Ok(place("transmitTs", recording::Writes::DepartureNtp64).as_slice())
+    );
+    let ibkr = recording::of(&catalog, "ibkr", false).unwrap();
+    let summary = ibkr
+        .acts
+        .iter()
+        .find(|act| act.row == "ibkr.tws_proto.req_account_summary")
+        .expect("the account's summary is asked for");
+    assert_eq!(
+        carrying.places("ibkr", "ibkr/tws-api", &summary.frame),
+        Ok(place("reqId", recording::Writes::Count).as_slice())
+    );
+    assert_eq!(
+        carrying.places(
+            "kalshi",
+            SOCKET,
+            &object(vec![("cmd", token("a command Kalshi does not name"))])
+        ),
+        Err(recording::Untold::NoRow)
+    );
+    assert_eq!(
+        carrying.places(
+            "kalshi",
+            "a channel nothing is sent on",
+            &subscribe("ticker")
+        ),
+        Err(recording::Untold::NoChannel)
+    );
 }

@@ -22,7 +22,7 @@ use exact::decimal::{read as read_decimal, Exponents};
 use exact::description::{
     Additional, BasisAt, BasisSlot, Binding, Changes, Choice, Citation, Code, CodeSlot, Condition,
     Coordinate, CountAt, CountSlot, Description, DigestAt, Direction, DirectionAt,
-    ExerciseTemplate, ExtentSlot, FlagAt, FlagSlot, Form, Group, Instant, InstantAt,
+    ExerciseTemplate, ExtentSlot, FlagAt, FlagSlot, Form, Group, Instant, InstantAt, InstantForm,
     IssuerTemplate, KeeperTemplate, Key, KeyAt, KeyForm, KeyPart, LegSlots, Legs, LevelSlots,
     Levels, Made, Measure, NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output,
     ParamSlot, Part, PartiesTemplate, Place, Presence, ProvisionSlot, ReportTemplate, Request,
@@ -578,10 +578,13 @@ impl ScopeBuilder {
 
     /// A carried place, which takes its place among the group's bindings of its type as
     /// `exact::row::compile` counts them, and has no label, since nothing of the row reads it:
-    /// the record is a count, the identity a digest, and a credential's token is no binding.
+    /// the record, the sequence and the departure are counts, the identity a digest, and a
+    /// credential's token is no binding.
     fn add_carried(&mut self, coordinate: Coordinate) {
         match coordinate {
-            Coordinate::Record | Coordinate::Sequence => self.counts += 1,
+            Coordinate::Record | Coordinate::Sequence | Coordinate::Departure { form: _ } => {
+                self.counts += 1
+            }
             Coordinate::Identity { form: _ } => self.digests += 1,
             Coordinate::Credential => {}
         }
@@ -1561,9 +1564,24 @@ fn parse_coordinate(node: &Node, path: &str) -> Result<Coordinate, DescriptionEr
         }),
         "credential" => Ok(Coordinate::Credential),
         "sequence" => Ok(Coordinate::Sequence),
+        "departure" => Ok(Coordinate::Departure {
+            form: parse_instant_form(req_member(m, "form", path)?, &format!("{path}.form"))?,
+        }),
         other => Err(DescriptionError::new(
             format!("{path}.kind"),
             format!("unknown coordinate kind {other:?}"),
+        )),
+    }
+}
+
+/// How a protocol writes an instant, where a carried place holds one.
+fn parse_instant_form(node: &Node, path: &str) -> Result<InstantForm, DescriptionError> {
+    let m = expect_object(node, path)?;
+    match req_str(m, "kind", path)? {
+        "ntp64" => Ok(InstantForm::Ntp64),
+        other => Err(DescriptionError::new(
+            format!("{path}.kind"),
+            format!("unknown instant form {other:?}"),
         )),
     }
 }

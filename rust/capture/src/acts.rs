@@ -48,17 +48,20 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use codec::encode::Bound;
+use codec::encode::{Bound, Connection as Via};
 use exact::instruct::Word;
 use exact::opt::Opt;
 use exact::schema::Digest;
+use exact::text::Text;
+use exact::tree::{Member, Node};
 use exact::view::{Gave, Judged};
 use intake::door::SENDS_ON;
 use intake::fold::{Awaited, Own, Took};
+use intake::recording::{Carried, Carrying as Places, Writes};
 use intake::sink::{self, NoRight, Permitted, Right, Unmade, Withheld};
 use tape::directory::Grade;
 use tape::gate::Gate;
-use tape::receipt::{Receipt, Stopper, Synced, Waker};
+use tape::receipt::{Reading, Receipt, Stopper, Synced, Waker};
 use tape::record::{Cut, StreamId};
 use wire::gate::{NotEntered, Sent, Write};
 use wire::poll::{WakeHandle, WakeablePoll};
@@ -170,6 +173,9 @@ pub struct Carrying {
     /// whose effect outlives its sending goes only under a holding it names. A run started on no
     /// word carries no such act.
     pub word: Option<Word>,
+    /// The places of each act's unit that the custodian writes, as the catalog's rows carry them:
+    /// a count on the stream, the instant the unit departs, the instruction's identity.
+    pub places: Places,
 }
 
 /// The slot an owner holds its connection's socket in, for the stop to shut.
@@ -460,9 +466,163 @@ struct Owners {
     /// The sockets the stop shuts.
     sockets: Arc<Sockets>,
     tws: Option<TwsStart>,
+    /// The places of each act's unit the custodian writes.
+    places: Arc<Places>,
+}
+
+/// The seconds from NTP's prime epoch, 0h 1 January 1900 UTC, to the Unix epoch, 0h 1 January 1970
+/// UTC: 70 years of 365 days and 17 leap days (RFC 5905 section 6, Figure 4).
+const NTP_EPOCH_TO_UNIX: u64 = 2_208_988_800;
+
+/// Now, as NTP's 64-bit timestamp (RFC 5905 section 6): the seconds of the current era since
+/// NTP's prime epoch in the high 32 bits, and their fraction in units of 2^-32 s in the low 32
+/// bits. None where the host's clock reads before the Unix epoch.
+fn ntp64_now() -> Option<u64> {
+    let since = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(since) => since,
+        Err(_) => return None,
+    };
+    // The era's seconds are the seconds since the prime epoch modulo 2^32 (section 6).
+    let seconds = (since.as_secs() + NTP_EPOCH_TO_UNIX) & 0xffff_ffff;
+    let fraction = (u64::from(since.subsec_nanos()) << 32) / 1_000_000_000;
+    Some((seconds << 32) | fraction)
+}
+
+/// A right, with the act it is of as its unit carries it: each place its row says the custodian
+/// writes, written. It is spent as the right is: its permit and its withhold are the right's.
+struct Written {
+    right: Right,
+    act: Node,
+}
+
+impl Bound for Written {
+    fn act(&self) -> &Node {
+        &self.act
+    }
+
+    fn grammar(&self) -> &str {
+        self.right.grammar()
+    }
+
+    fn origin(&self) -> &str {
+        self.right.origin()
+    }
+
+    fn channel(&self) -> &str {
+        self.right.channel()
+    }
+
+    fn credential(&self) -> Option<&str> {
+        self.right.credential()
+    }
+
+    fn connection(&self) -> Via<'_> {
+        self.right.connection()
+    }
+}
+
+impl Gate for Written {
+    type Permit = Permitted;
+    type Withheld = Withheld;
+
+    fn permit(self, taken: Reading<'_>) -> Result<Permitted, Withheld> {
+        self.right.permit(taken)
+    }
+
+    fn withhold(self, reason: String) -> Withheld {
+        self.right.withhold(reason)
+    }
+}
+
+/// An object's members with one more at its end, where it holds none of that key.
+fn with_member(act: Node, key: &str, value: Node) -> Result<Node, Node> {
+    let Node::Object { mut members } = act else {
+        return Err(act);
+    };
+    if members
+        .iter()
+        .any(|member| member.key.bytes() == key.as_bytes())
+    {
+        return Err(Node::Object { members });
+    }
+    members.push(Member {
+        key: Text::from_bytes(key.as_bytes()),
+        value,
+    });
+    Ok(Node::Object { members })
+}
+
+/// An act with each place its row says the custodian writes, written: a count, the stream's next
+/// (`count` holds the last one written on the stream, none before its first); a departure, as
+/// `departure` reads the host's clock as it is written; an identity, `identity` in its form. Why
+/// not, where the act's frame is no object, already holds one of those places, or the clock reads
+/// before the Unix epoch.
+fn write_places(
+    act: &Node,
+    places: &[Carried],
+    count: &mut u64,
+    departure: impl Fn() -> Option<u64>,
+    identity: &Digest,
+) -> Result<Node, String> {
+    let mut act = act.clone();
+    for place in places {
+        let value = match place.writes {
+            Writes::Count => {
+                *count += 1;
+                Node::Number {
+                    bytes: Text::from_bytes(count.to_string().as_bytes()),
+                }
+            }
+            Writes::DepartureNtp64 => {
+                let Some(now) = departure() else {
+                    return Err("the host's clock reads before 1970".to_owned());
+                };
+                Node::Number {
+                    bytes: Text::from_bytes(now.to_string().as_bytes()),
+                }
+            }
+            Writes::IdentityLowerHex => Node::Text {
+                bytes: Text::of(identity.lower_hex()),
+            },
+        };
+        act = match with_member(act, &place.key, value) {
+            Ok(act) => act,
+            Err(_) => {
+                return Err(format!(
+                    "the act's frame is no object without {}, the place its row says the \
+                     custodian writes",
+                    place.key
+                ))
+            }
+        };
+    }
+    Ok(act)
 }
 
 impl Owners {
+    /// The right, with its act as its unit carries it: each place its row says the custodian
+    /// writes, written ([`write_places`]), its departure read from the host's clock now. Withheld,
+    /// with why, where the act's channel tells its frame as no one row, or the places cannot be
+    /// written.
+    fn written(&self, opening: &Opening<'_>, right: Right, count: &mut u64) -> Option<Written> {
+        let places = match self
+            .places
+            .places(opening.origin, opening.channel, right.act())
+        {
+            Ok(places) => places.to_vec(),
+            Err(untold) => {
+                self.withhold(right, untold.to_string());
+                return None;
+            }
+        };
+        match write_places(right.act(), &places, count, ntp64_now, right.instruction()) {
+            Ok(act) => Some(Written { right, act }),
+            Err(why) => {
+                self.withhold(right, why);
+                None
+            }
+        }
+    }
     /// Spend a right without a write, for this reason, and state it.
     fn withhold(&self, right: Right, reason: String) {
         stated(&self.receipt, right.withhold(reason).statement());
@@ -626,10 +786,12 @@ impl Socket<'_> {
     /// right. At the stop, the desk's side closes it (RFC 6455 section 7.1.2) and ends its stream.
     fn own(&self, owners: &Owners, given: &Receiver<Right>, poll: &WakeablePoll) {
         let mut connection: Option<ws::Connection> = None;
+        // The last count written on the connection's stream: none before its first command.
+        let mut count: u64 = 0;
         'run: loop {
             loop {
                 match given.try_recv() {
-                    Ok(right) => self.spend(owners, right, &mut connection),
+                    Ok(right) => self.spend(owners, right, &mut connection, &mut count),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => break 'run,
                 }
@@ -637,7 +799,7 @@ impl Socket<'_> {
             let Some(made) = connection.as_mut() else {
                 // With no connection open there is nothing to read: wait for the next right.
                 match given.recv() {
-                    Ok(right) => self.spend(owners, right, &mut connection),
+                    Ok(right) => self.spend(owners, right, &mut connection, &mut count),
                     Err(_) => break 'run,
                 }
                 continue;
@@ -671,8 +833,15 @@ impl Socket<'_> {
         }
     }
 
-    /// Spend a right on the connection, opening it first where none is open, and state its use.
-    fn spend(&self, owners: &Owners, right: Right, connection: &mut Option<ws::Connection>) {
+    /// Spend a right on the connection, opening it first where none is open, with the places its
+    /// row says the custodian writes written, and state its use.
+    fn spend(
+        &self,
+        owners: &Owners,
+        right: Right,
+        connection: &mut Option<ws::Connection>,
+        count: &mut u64,
+    ) {
         if owners.stopping() {
             owners.withhold(right, STOPPING.to_owned());
             return;
@@ -710,6 +879,8 @@ impl Socket<'_> {
                 return;
             };
             *connection = Some(made);
+            // A new connection is a new stream, whose commands are counted from its first.
+            *count = 0;
             right
         } else {
             right
@@ -717,8 +888,11 @@ impl Socket<'_> {
         let Some(made) = connection.as_mut() else {
             unreachable!("a connection was opened above");
         };
+        let Some(written) = owners.written(self.opening, right, count) else {
+            return;
+        };
         let stream = made.stream();
-        let sent = made.send(right);
+        let sent = made.send(written);
         stated(&owners.receipt, use_of(sent, stream));
     }
 }
@@ -757,17 +931,19 @@ impl Session<'_> {
     /// right; at the stop its stream ends.
     fn own(&self, owners: &Owners, given: &Receiver<Right>, poll: &WakeablePoll) {
         let mut connection: Option<tws::Connection> = None;
+        // The last count written on the session's stream: none before its first request.
+        let mut count: u64 = 0;
         'run: loop {
             loop {
                 match given.try_recv() {
-                    Ok(right) => self.spend(owners, right, &mut connection),
+                    Ok(right) => self.spend(owners, right, &mut connection, &mut count),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => break 'run,
                 }
             }
             let Some(made) = connection.as_mut() else {
                 match given.recv() {
-                    Ok(right) => self.spend(owners, right, &mut connection),
+                    Ok(right) => self.spend(owners, right, &mut connection, &mut count),
                     Err(_) => break 'run,
                 }
                 continue;
@@ -797,8 +973,15 @@ impl Session<'_> {
         }
     }
 
-    /// Spend a right on the session, opening it first where none is open, and state its use.
-    fn spend(&self, owners: &Owners, right: Right, connection: &mut Option<tws::Connection>) {
+    /// Spend a right on the session, opening it first where none is open, with the places its row
+    /// says the custodian writes written, and state its use.
+    fn spend(
+        &self,
+        owners: &Owners,
+        right: Right,
+        connection: &mut Option<tws::Connection>,
+        count: &mut u64,
+    ) {
         if owners.stopping() {
             owners.withhold(right, STOPPING.to_owned());
             return;
@@ -834,6 +1017,8 @@ impl Session<'_> {
                 return;
             };
             *connection = Some(made);
+            // A new session is a new stream, whose requests are counted from its first.
+            *count = 0;
             right
         } else {
             right
@@ -841,8 +1026,11 @@ impl Session<'_> {
         let Some(made) = connection.as_mut() else {
             unreachable!("a session was opened above");
         };
+        let Some(written) = owners.written(self.opening, right, count) else {
+            return;
+        };
         let stream = made.stream();
-        let sent = made.send(right);
+        let sent = made.send(written);
         stated(&owners.receipt, use_of(sent, stream));
     }
 }
@@ -860,6 +1048,8 @@ fn http(
     given: &Receiver<Right>,
 ) {
     let mut connection: Option<http1::Connection> = None;
+    // The last count written on the connection's stream: none before its first request.
+    let mut count: u64 = 0;
     for right in given {
         if owners.stopping() {
             owners.withhold(right, STOPPING.to_owned());
@@ -899,11 +1089,17 @@ fn http(
                     }
                     continue;
                 };
+                // A new connection is a new stream, whose requests are counted from its first.
+                count = 0;
                 (made, right)
             }
         };
+        let Some(written) = owners.written(opening, right, &mut count) else {
+            connection = Some(made);
+            continue;
+        };
         let stream = made.stream();
-        let sent = made.send(right, &owners.ring);
+        let sent = made.send(written, &owners.ring);
         let attempted = sent.is_ok();
         stated(&owners.receipt, use_of(sent, stream));
         // The answer is read once the use is stated, and the transport puts it on the stream. A
@@ -940,8 +1136,16 @@ fn exchanges(owners: &Owners, opening: &Opening<'_>, connect: &str, given: &Rece
                     continue;
                 }
             };
+        // Each exchange is a stream of its own, whose one datagram is its first.
+        let mut count: u64 = 0;
+        let Some(written) = owners.written(opening, right, &mut count) else {
+            match exchange.end() {
+                Ok(()) | Err(_) => {}
+            }
+            continue;
+        };
         let stream = exchange.stream();
-        let sent = exchange.send(right);
+        let sent = exchange.send(written);
         let attempted = sent.is_ok();
         stated(&owners.receipt, use_of(sent, stream));
         if attempted {
@@ -1077,6 +1281,7 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
         io_timeout,
         tws,
         word,
+        places,
     } = carrying;
     // Every scope the run carries, stated before any tie: each key it holds, under its origin, and
     // each origin it reads under no key; then the word it was started on, where it was started to
@@ -1146,6 +1351,7 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
             stopping: custodian.stopping.clone(),
             sockets: custodian.sockets.clone(),
             tws,
+            places: Arc::new(places),
         },
         open: BTreeMap::new(),
         waiting: BTreeMap::new(),
@@ -1305,7 +1511,122 @@ mod tests {
     use tape::receipt::{self, Clock, Settings};
     use tape::record::{Digest as Named, Run, Stamp};
 
-    use super::{is_next_valid_id, tied, Gathered};
+    use exact::tree::Member;
+    use intake::recording::{Carried, Writes};
+
+    use super::{is_next_valid_id, ntp64_now, tied, write_places, Gathered, NTP_EPOCH_TO_UNIX};
+
+    fn text(written: &str) -> exact::text::Text {
+        exact::text::Text::from_bytes(written.as_bytes())
+    }
+
+    /// An act's frame: an object of these keys, each holding a text.
+    fn frame(keys: &[&str]) -> exact::tree::Node {
+        exact::tree::Node::Object {
+            members: keys
+                .iter()
+                .map(|key| Member {
+                    key: text(key),
+                    value: exact::tree::Node::Text { bytes: text(key) },
+                })
+                .collect(),
+        }
+    }
+
+    /// What an object holds under a key, as the numeral or text it is.
+    fn at(node: &exact::tree::Node, key: &str) -> Option<String> {
+        let exact::tree::Node::Object { members } = node else {
+            return None;
+        };
+        members
+            .iter()
+            .find(|member| member.key.bytes() == key.as_bytes())
+            .and_then(|member| match &member.value {
+                exact::tree::Node::Number { bytes } | exact::tree::Node::Text { bytes } => {
+                    Some(String::from_utf8_lossy(bytes.bytes()).into_owned())
+                }
+                exact::tree::Node::Object { .. }
+                | exact::tree::Node::Array { .. }
+                | exact::tree::Node::Flag { .. }
+                | exact::tree::Node::Null => None,
+            })
+    }
+
+    /// Each place a row says the custodian writes is written into the act's unit: a count, one
+    /// more than the last written on its stream, at every act in turn; the departure as the clock
+    /// reads it; the instruction's identity as 64 lowercase hexadecimal digits. A frame that holds
+    /// such a place already is not written, and neither is one when the clock reads before 1970.
+    #[test]
+    fn the_custodian_writes_each_place_its_row_carries() {
+        let identity = Digest::from_bytes(&[0xab; 32]).expect("32 bytes are a digest");
+        let counted = [Carried {
+            key: "id".to_owned(),
+            writes: Writes::Count,
+        }];
+        let mut count = 0;
+        for expected in ["1", "2", "3"] {
+            let written = write_places(
+                &frame(&["cmd"]),
+                &counted,
+                &mut count,
+                || Some(7),
+                &identity,
+            )
+            .expect("the count is written");
+            assert_eq!(at(&written, "id").as_deref(), Some(expected));
+            assert_eq!(at(&written, "cmd").as_deref(), Some("cmd"));
+        }
+        let departing = [Carried {
+            key: "transmitTs".to_owned(),
+            writes: Writes::DepartureNtp64,
+        }];
+        let written = write_places(
+            &frame(&["li"]),
+            &departing,
+            &mut count,
+            || Some(42),
+            &identity,
+        )
+        .expect("the departure is written");
+        assert_eq!(at(&written, "transmitTs").as_deref(), Some("42"));
+        assert_eq!(count, 3, "a departure takes no count");
+        let named = [Carried {
+            key: "client_id".to_owned(),
+            writes: Writes::IdentityLowerHex,
+        }];
+        let written = write_places(&frame(&[]), &named, &mut count, || None, &identity)
+            .expect("the identity is written");
+        assert_eq!(at(&written, "client_id"), Some("ab".repeat(32)));
+        assert!(
+            write_places(&frame(&["id"]), &counted, &mut count, || None, &identity).is_err(),
+            "a frame that holds the place already was written over"
+        );
+        assert!(
+            write_places(&frame(&["li"]), &departing, &mut count, || None, &identity).is_err(),
+            "a departure was written with no reading of the clock"
+        );
+    }
+
+    /// The departure is NTP's 64-bit timestamp of now (RFC 5905 section 6): its high 32 bits the
+    /// seconds since 1900 in the current era, its low 32 bits their fraction.
+    #[test]
+    fn a_departure_is_now_as_ntp_writes_a_timestamp() {
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock is past 1970")
+            .as_secs();
+        let now = ntp64_now().expect("the clock is past 1970");
+        let after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock is past 1970")
+            .as_secs();
+        let seconds = now >> 32;
+        let era = |unix: u64| (unix + NTP_EPOCH_TO_UNIX) & 0xffff_ffff;
+        assert!(
+            era(before) <= seconds && seconds <= era(after),
+            "the timestamp's seconds are not now's"
+        );
+    }
 
     /// A batch of ties goes to the drive at the drive's own grade where the effect of any act in it
     /// outlives its sending, and at the process's where none does: each witness states the grade

@@ -152,13 +152,24 @@ fn an_instruction(origin: &str, channel: &str, server: &str, frame: Node, last: 
     statement::bytes_of(&instruction_to(&instruction))
 }
 
-/// The desk's instruction to ask the time server at this address for the time (the client's
-/// datagram, RFC 5905, as codec reads it). Distinct deadlines make distinct instructions.
+/// The desk's instruction to ask the time server at this address for the time: the client's
+/// datagram (RFC 4330 section 5: every field zero but LI 0, VN 4 and Mode 3), as codec reads it,
+/// without its transmit timestamp, the place the custodian writes as the datagram departs.
+/// Distinct deadlines make distinct instructions.
 fn an_ntp_read(peer: &str, last: u64) -> Vec<u8> {
     let mut datagram = [0u8; 48];
     datagram[0] = 0x23;
-    let frame =
+    let read =
         codec::project_grammar_node(codec::primary_sources::GRAMMAR_NTP_V4, &datagram).unwrap();
+    let Node::Object { members } = read else {
+        panic!("a datagram reads as an object");
+    };
+    let frame = Node::Object {
+        members: members
+            .into_iter()
+            .filter(|member| member.key.bytes() != b"transmitTs")
+            .collect(),
+    };
     an_instruction(NTP, NTP_CHANNEL, peer, frame, last)
 }
 
@@ -182,6 +193,7 @@ fn carrying(peer: &str, io_timeout: Duration) -> Carrying {
         io_timeout,
         tws: None,
         word: None,
+        places: intake::recording::Carrying::of(&catalog()).unwrap(),
     }
 }
 
@@ -945,6 +957,7 @@ fn a_stop_shuts_a_connection_whose_peer_keeps_sending() {
             io_timeout: Duration::from_millis(300),
             tws: None,
             word: None,
+            places: intake::recording::Carrying::of(&catalog).unwrap(),
         };
         thread::spawn(move || custodian.carry(carrying))
     };

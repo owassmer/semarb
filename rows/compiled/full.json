@@ -32554,18 +32554,10 @@
               }
             },
             {
-              "kind": "of",
+              "kind": "carries",
               "key": "reqId",
-              "presence": "always",
-              "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
-                  "written": "number",
-                  "exponents": {
-                    "kind": "none"
-                  }
-                }
+              "coordinate": {
+                "kind": "sequence"
               }
             },
             {
@@ -44543,18 +44535,18 @@
       ],
       "schemaSource": {
         "kind": "wire_schema",
-        "docKey": "ietf_rfc5905_ntpv4"
+        "docKey": "ietf_rfc4330_sntpv4"
       },
       "passages": [
         {
           "source": {
             "registry": "source",
-            "code": "ietf_rfc5905_ntpv4"
+            "code": "ietf_rfc4330_sntpv4"
           },
-          "version": "8b7abd903c60202e2953ee012fefa6916666c3b0c71825c748cdd262024fb268",
+          "version": "e0a5344883d62f9ff58a6cf3a44398bda097badd3013236fab47ea7fdc25bc33",
           "span": {
             "start": 0,
-            "stop": 241096
+            "stop": 67930
           }
         }
       ],
@@ -44568,14 +44560,23 @@
               "key": "li",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
-                  "written": "number",
-                  "exponents": {
-                    "kind": "none"
-                  }
-                }
+                "kind": "token",
+                "read": {
+                  "label": "li",
+                  "kind": "keyOf",
+                  "registry": "cloudflare_ntp.li",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "number",
+                        "value": "0"
+                      },
+                      "symbol": "0"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -44583,14 +44584,23 @@
               "key": "version",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
-                  "written": "number",
-                  "exponents": {
-                    "kind": "none"
-                  }
-                }
+                "kind": "token",
+                "read": {
+                  "label": "version",
+                  "kind": "keyOf",
+                  "registry": "cloudflare_ntp.version",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "number",
+                        "value": "4"
+                      },
+                      "symbol": "4"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -44598,14 +44608,23 @@
               "key": "mode",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
-                  "written": "number",
-                  "exponents": {
-                    "kind": "none"
-                  }
-                }
+                "kind": "token",
+                "read": {
+                  "label": "mode",
+                  "kind": "keyOf",
+                  "registry": "cloudflare_ntp.mode",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "number",
+                        "value": "3"
+                      },
+                      "symbol": "3"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -44613,14 +44632,23 @@
               "key": "stratum",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
-                  "written": "number",
-                  "exponents": {
-                    "kind": "none"
-                  }
-                }
+                "kind": "token",
+                "read": {
+                  "label": "stratum",
+                  "kind": "keyOf",
+                  "registry": "cloudflare_ntp.stratum",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "number",
+                        "value": "0"
+                      },
+                      "symbol": "0"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -44628,14 +44656,23 @@
               "key": "poll",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
-                  "written": "number",
-                  "exponents": {
-                    "kind": "none"
-                  }
-                }
+                "kind": "token",
+                "read": {
+                  "label": "poll",
+                  "kind": "keyOf",
+                  "registry": "cloudflare_ntp.poll",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "number",
+                        "value": "0"
+                      },
+                      "symbol": "0"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -44643,14 +44680,23 @@
               "key": "precision",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
-                  "written": "number",
-                  "exponents": {
-                    "kind": "none"
-                  }
-                }
+                "kind": "token",
+                "read": {
+                  "label": "precision",
+                  "kind": "keyOf",
+                  "registry": "cloudflare_ntp.precision",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "number",
+                        "value": "0"
+                      },
+                      "symbol": "0"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -44658,14 +44704,23 @@
               "key": "rootDelay",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
-                  "written": "number",
-                  "exponents": {
-                    "kind": "none"
-                  }
-                }
+                "kind": "token",
+                "read": {
+                  "label": "rootDelay",
+                  "kind": "keyOf",
+                  "registry": "cloudflare_ntp.rootDelay",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "number",
+                        "value": "0"
+                      },
+                      "symbol": "0"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -44673,14 +44728,23 @@
               "key": "rootDispersion",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
-                  "written": "number",
-                  "exponents": {
-                    "kind": "none"
-                  }
-                }
+                "kind": "token",
+                "read": {
+                  "label": "rootDispersion",
+                  "kind": "keyOf",
+                  "registry": "cloudflare_ntp.rootDispersion",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "number",
+                        "value": "0"
+                      },
+                      "symbol": "0"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -44688,14 +44752,23 @@
               "key": "refId",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
-                  "written": "number",
-                  "exponents": {
-                    "kind": "none"
-                  }
-                }
+                "kind": "token",
+                "read": {
+                  "label": "refId",
+                  "kind": "keyOf",
+                  "registry": "cloudflare_ntp.refId",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "number",
+                        "value": "0"
+                      },
+                      "symbol": "0"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -44703,14 +44776,23 @@
               "key": "referenceTs",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
-                  "written": "number",
-                  "exponents": {
-                    "kind": "none"
-                  }
-                }
+                "kind": "token",
+                "read": {
+                  "label": "referenceTs",
+                  "kind": "keyOf",
+                  "registry": "cloudflare_ntp.referenceTs",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "number",
+                        "value": "0"
+                      },
+                      "symbol": "0"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -44718,14 +44800,23 @@
               "key": "originTs",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
-                  "written": "number",
-                  "exponents": {
-                    "kind": "none"
-                  }
-                }
+                "kind": "token",
+                "read": {
+                  "label": "originTs",
+                  "kind": "keyOf",
+                  "registry": "cloudflare_ntp.originTs",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "number",
+                        "value": "0"
+                      },
+                      "symbol": "0"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -44733,28 +44824,32 @@
               "key": "receiveTs",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
-                  "written": "number",
-                  "exponents": {
-                    "kind": "none"
-                  }
-                }
+                "kind": "token",
+                "read": {
+                  "label": "receiveTs",
+                  "kind": "keyOf",
+                  "registry": "cloudflare_ntp.receiveTs",
+                  "table": [
+                    {
+                      "token": {
+                        "kind": "number",
+                        "value": "0"
+                      },
+                      "symbol": "0"
+                    }
+                  ]
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
-              "kind": "of",
+              "kind": "carries",
               "key": "transmitTs",
-              "presence": "always",
-              "shape": {
-                "kind": "notHeld",
+              "coordinate": {
+                "kind": "departure",
                 "form": {
-                  "kind": "numeral",
-                  "written": "number",
-                  "exponents": {
-                    "kind": "none"
-                  }
+                  "kind": "ntp64"
                 }
               }
             }
@@ -335718,12 +335813,12 @@
               {
                 "source": {
                   "registry": "source",
-                  "code": "ietf_rfc5905_ntpv4"
+                  "code": "ietf_rfc4330_sntpv4"
                 },
-                "version": "8b7abd903c60202e2953ee012fefa6916666c3b0c71825c748cdd262024fb268",
+                "version": "e0a5344883d62f9ff58a6cf3a44398bda097badd3013236fab47ea7fdc25bc33",
                 "span": {
                   "start": 0,
-                  "stop": 241096
+                  "stop": 67930
                 }
               },
               {
@@ -335744,12 +335839,12 @@
           {
             "source": {
               "registry": "source",
-              "code": "ietf_rfc5905_ntpv4"
+              "code": "ietf_rfc4330_sntpv4"
             },
-            "version": "8b7abd903c60202e2953ee012fefa6916666c3b0c71825c748cdd262024fb268",
+            "version": "e0a5344883d62f9ff58a6cf3a44398bda097badd3013236fab47ea7fdc25bc33",
             "span": {
               "start": 0,
-              "stop": 241096
+              "stop": 67930
             }
           },
           {

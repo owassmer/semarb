@@ -341,6 +341,8 @@ fn carry() -> Result<Cut, String> {
     let channels = LoadedCatalog::from_json_bytes(&catalog)
         .map_err(|error| error.to_string())?
         .channels;
+    // The places of each act's unit the custodian writes, as the catalog's rows carry them.
+    let places = intake::recording::Carrying::of(&catalog).map_err(|error| format!("{error:?}"))?;
     let connections = served(&channels, &arguments.servers, &arguments.hosts)
         .map_err(|error| error.to_string())?;
     for connection in &connections {
@@ -474,6 +476,7 @@ fn carry() -> Result<Cut, String> {
         io_timeout: Duration::from_secs(15),
         tws: arguments.tws,
         word: word.map(|(_, _, word)| word),
+        places,
     };
     let carried = custodian.carry(carrying).map_err(|error| error.to_string());
     drop(watch);

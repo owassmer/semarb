@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 369,
-  "total_bytes": 18638763,
+  "document_count": 370,
+  "total_bytes": 18706693,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -7162,6 +7162,18 @@
       "http_or_ftp_status": 200,
       "content_type": "text/markdown; charset=utf-8",
       "bytes": 23657
+    },
+    {
+      "doc_key": "ietf_rfc4330_sntpv4",
+      "sha256": "e0a5344883d62f9ff58a6cf3a44398bda097badd3013236fab47ea7fdc25bc33",
+      "file": "e0a5344883d62f9ff58a6cf3a44398bda097badd3013236fab47ea7fdc25bc33.txt",
+      "origin": "cloudflare_ntp",
+      "issuer": "IETF (RFC 4330)",
+      "url": "https://www.rfc-editor.org/rfc/rfc4330.txt",
+      "fetched_utc": "2026-12-09T17:06:45.826575+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/plain;charset=utf-8",
+      "bytes": 67930
     }
   ]
 }

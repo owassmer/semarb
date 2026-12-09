@@ -641,6 +641,19 @@ pub enum Coordinate {
     /// connection, which the custodian writes as it encodes the unit: the venue answers a command
     /// under the number it was sent with. A natural numeral there.
     Sequence,
+    /// The instant the unit departs, by the sending host's clock, in the protocol's form of a
+    /// timestamp, which the custodian writes as it sends the unit: an NTP client's transmit
+    /// timestamp, which its server copies into its reply so the reply can be matched to the
+    /// request it answers (RFC 4330 section 5). A natural numeral there.
+    Departure { form: InstantForm },
+}
+
+/// How a protocol writes an instant: the form a timestamp takes there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InstantForm {
+    /// NTP's 64-bit timestamp (RFC 5905 section 6): the seconds since 0h 1 January 1900 UTC in
+    /// its high 32 bits and their fraction in its low 32 bits, as one unsigned integer.
+    Ntp64,
 }
 
 /// How a protocol writes a key: the form a digest takes there.

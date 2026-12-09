@@ -497,7 +497,7 @@
       ]
     }
   },
-  "ibkr_tws_proto_req_account_summary": {"doc_key": "ibkr_tws_accounts_summary", "schema": {"type": "object", "properties": {"canonicalMsgId": {"type": "integer", "const": 62}, "reqId": {"type": "integer"}, "group": {"type": "string", "enum": ["All"]}, "tags": {"type": "array", "items": {"type": "string", "enum": ["AccountType", "NetLiquidation", "TotalCashValue", "SettledCash", "AccruedCash", "BuyingPower", "EquityWithLoanValue", "PreviousEquityWithLoanValue", "GrossPositionValue", "RegTEquity", "RegTMargin", "SMA", "InitMarginReq", "MaintMarginReq", "AvailableFunds", "ExcessLiquidity", "Cushion", "FullInitMarginReq", "FullMaintMarginReq", "FullAvailableFunds", "FullExcessLiquidity", "LookAheadNextChange", "LookAheadInitMarginReq", "LookAheadMaintMarginReq", "LookAheadAvailableFunds", "LookAheadExcessLiquidity", "HighestSeverity", "DayTradesRemaining", "Leverage", "$LEDGER", "$LEDGER:ALL"]}}}, "required": ["canonicalMsgId", "reqId", "group", "tags"], "additionalProperties": false}},
+  "ibkr_tws_proto_req_account_summary": {"doc_key": "ibkr_tws_accounts_summary", "schema": {"type": "object", "properties": {"canonicalMsgId": {"type": "integer", "const": 62}, "reqId": {"type": "integer", "_carries": {"kind": "sequence"}}, "group": {"type": "string", "enum": ["All"]}, "tags": {"type": "array", "items": {"type": "string", "enum": ["AccountType", "NetLiquidation", "TotalCashValue", "SettledCash", "AccruedCash", "BuyingPower", "EquityWithLoanValue", "PreviousEquityWithLoanValue", "GrossPositionValue", "RegTEquity", "RegTMargin", "SMA", "InitMarginReq", "MaintMarginReq", "AvailableFunds", "ExcessLiquidity", "Cushion", "FullInitMarginReq", "FullMaintMarginReq", "FullAvailableFunds", "FullExcessLiquidity", "LookAheadNextChange", "LookAheadInitMarginReq", "LookAheadMaintMarginReq", "LookAheadAvailableFunds", "LookAheadExcessLiquidity", "HighestSeverity", "DayTradesRemaining", "Leverage", "$LEDGER", "$LEDGER:ALL"]}}}, "required": ["canonicalMsgId", "reqId", "group", "tags"], "additionalProperties": false}},
   "ibkr_tws_proto_cancel_account_summary": {"doc_key": "ibkr_tws_accounts_summary", "schema": {"type": "object", "properties": {"canonicalMsgId": {"type": "integer", "const": 63}, "reqId": {"type": "integer"}}, "required": ["canonicalMsgId", "reqId"], "additionalProperties": false}},
   "ibkr_tws_proto_req_positions": {"doc_key": "ibkr_tws_positions", "schema": {"type": "object", "properties": {"canonicalMsgId": {"type": "integer", "const": 61}}, "required": ["canonicalMsgId"], "additionalProperties": false}},
   "ibkr_tws_proto_cancel_positions": {"doc_key": "ibkr_tws_positions", "schema": {"type": "object", "properties": {"canonicalMsgId": {"type": "integer", "const": 64}}, "required": ["canonicalMsgId"], "additionalProperties": false}},
@@ -2175,49 +2175,66 @@
     }
   },
   "ntp_v4_client_datagram": {
-    "doc_key": "ietf_rfc5905_ntpv4",
+    "doc_key": "ietf_rfc4330_sntpv4",
     "schema": {
       "type": "object",
       "properties": {
         "li": {
-          "type": "integer"
+          "type": "integer",
+          "enum": [0]
         },
         "version": {
-          "type": "integer"
+          "type": "integer",
+          "enum": [4]
         },
         "mode": {
           "type": "integer",
-          "const": 3
+          "enum": [3]
         },
         "stratum": {
-          "type": "integer"
+          "type": "integer",
+          "enum": [0]
         },
         "poll": {
-          "type": "integer"
+          "type": "integer",
+          "enum": [0]
         },
         "precision": {
-          "type": "integer"
+          "type": "integer",
+          "enum": [0]
         },
         "rootDelay": {
-          "type": "integer"
+          "type": "integer",
+          "enum": [0]
         },
         "rootDispersion": {
-          "type": "integer"
+          "type": "integer",
+          "enum": [0]
         },
         "refId": {
-          "type": "integer"
+          "type": "integer",
+          "enum": [0]
         },
         "referenceTs": {
-          "type": "integer"
+          "type": "integer",
+          "enum": [0]
         },
         "originTs": {
-          "type": "integer"
+          "type": "integer",
+          "enum": [0]
         },
         "receiveTs": {
-          "type": "integer"
+          "type": "integer",
+          "enum": [0]
         },
         "transmitTs": {
-          "type": "integer"
+          "type": "integer",
+          "_carries": {
+            "kind": "departure",
+            "form": {
+              "kind": "ntp64"
+            }
+          }
         }
       },
       "required": [

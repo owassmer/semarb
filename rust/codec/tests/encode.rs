@@ -165,6 +165,13 @@ fn witness(shape: &Value, side: Side, at: &mut Place, told: &[(Place, Value)]) -
                             Some("sequence") => {
                                 Some(member(key.as_bytes(), node_number_bytes(b"1")))
                             }
+                            // The instant a unit departs, as the custodian writes an NTP
+                            // timestamp: 0xEEC3993B seconds since 1900, 9 December 2026, with no
+                            // fraction (RFC 5905 section 6).
+                            Some("departure") => Some(member(
+                                key.as_bytes(),
+                                node_number_bytes(b"17204763480167546880"),
+                            )),
                             other => panic!("a carried place of coordinate {other:?}"),
                         };
                     }

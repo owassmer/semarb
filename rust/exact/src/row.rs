@@ -202,12 +202,12 @@ fn counted_part(part: &Part, so_far: Counts) -> Counts {
     }
 }
 
-/// What a key that carries one of the act's coordinates binds, as fitting binds it: the record
-/// and the sequence are counts, the identity a digest, and a credential's token, which no tree
-/// holds, nothing.
+/// What a key that carries one of the act's coordinates binds, as fitting binds it: the record,
+/// the sequence and the departure are counts, the identity a digest, and a credential's token,
+/// which no tree holds, nothing.
 fn counted_carried(coordinate: Coordinate, so_far: Counts) -> Counts {
     match coordinate {
-        Coordinate::Record | Coordinate::Sequence => Counts {
+        Coordinate::Record | Coordinate::Sequence | Coordinate::Departure { form: _ } => Counts {
             counts: so_far.counts + 1,
             ..so_far
         },
@@ -1894,6 +1894,7 @@ struct Carried {
     identities: usize,
     credentials: usize,
     sequences: usize,
+    departures: usize,
     within_lists: usize,
 }
 
@@ -1919,6 +1920,10 @@ fn with_carried(so_far: Carried, coordinate: Coordinate, within_lists: bool) -> 
             },
             Coordinate::Sequence => Carried {
                 sequences: so_far.sequences + 1,
+                ..so_far
+            },
+            Coordinate::Departure { form: _ } => Carried {
+                departures: so_far.departures + 1,
                 ..so_far
             },
         }
@@ -1999,12 +2004,16 @@ fn carried_are_sound(message: &Group) -> bool {
         identities: 0,
         credentials: 0,
         sequences: 0,
+        departures: 0,
         within_lists: 0,
     };
     let found = carried_of(&message.shape, false, start);
     let root_only = found.within_lists == 0;
     let once = both(
-        both(found.records <= 1, found.sequences <= 1),
+        both(
+            both(found.records <= 1, found.sequences <= 1),
+            found.departures <= 1,
+        ),
         both(found.identities <= 1, found.credentials <= 1),
     );
     both(root_only, once)
