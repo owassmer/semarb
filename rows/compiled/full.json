@@ -75377,10 +75377,15 @@
                       "kind": "list",
                       "element": {
                         "shape": {
-                          "kind": "notHeld",
-                          "form": {
-                            "kind": "text"
-                          }
+                          "kind": "token",
+                          "read": {
+                            "label": "market",
+                            "kind": "key",
+                            "registry": "polymarket-us market",
+                            "written": "text"
+                          },
+                          "also": [],
+                          "unsaid": null
                         },
                         "instants": []
                       }
@@ -75389,12 +75394,24 @@
                   {
                     "kind": "of",
                     "key": "responsesDebounced",
-                    "presence": "mayBeLeftOut",
+                    "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "flag"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "responses_debounced",
+                        "kind": "flagOf",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "flag",
+                              "value": false
+                            },
+                            "symbol": false
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   }
                 ],
