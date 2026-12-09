@@ -521,7 +521,7 @@ impl Following {
     /// Read on to where the tape stands now, keeping what the live run carries: each scope it
     /// states brings what the desk records by in that scope, and each of its records moves what it
     /// carries.
-    fn read_on(&mut self) -> Result<(), String> {
+    fn read_on(&mut self) -> Result<End, String> {
         loop {
             let delivered = match self
                 .reader
@@ -530,7 +530,7 @@ impl Following {
             {
                 Delivery::Record(delivered) => delivered,
                 Delivery::Marked { .. } => continue,
-                Delivery::End(_) => return Ok(()),
+                Delivery::End(end) => return Ok(end),
             };
             match &delivered.record.what {
                 What::Began(run) => {
@@ -660,7 +660,10 @@ fn kept(tape: &Path, ready: Option<&Path>) -> Result<u64, String> {
     let mut keeping: Option<u64> = None;
     let mut instructed = 0;
     loop {
-        following.read_on()?;
+        let end = following.read_on()?;
+        if matches!(end, End::Closed(cut) if cut.next.0 > 0) {
+            return Ok(instructed);
+        }
         let ended = match (&following.live, keeping) {
             (None, Some(_)) => true,
             (Some(live), Some(kept)) => live.name != kept,
