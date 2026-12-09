@@ -1,0 +1,140 @@
+{
+  "fields": {
+    "sid": {
+      "kind": "token",
+      "read": {"label": "sid", "kind": "count", "written": "number", "exponents": {"kind": "none"}}
+    },
+    "seq": {
+      "kind": "token",
+      "read": {"label": "seq", "kind": "count", "written": "number", "exponents": {"kind": "none"}}
+    },
+    "msg.market_ticker": {
+      "kind": "token",
+      "read": {"label": "market_ticker", "kind": "key", "registry": "kalshi market", "written": "text"}
+    },
+    "msg.clock": {
+      "kind": "token",
+      "read": {"label": "clock", "kind": "count", "written": "number", "exponents": {"kind": "none"}}
+    },
+    "msg.yes_dollars_fp": {
+      "partKind": "listOrNone",
+      "by": {
+        "doc_key": "kalshi_ws_orderbook",
+        "from": "- name: yes_dollars_fp",
+        "through": "Format: [price_in_dollars, contract_count_fp]"
+      }
+    },
+    "msg.yes_dollars_fp.*.0": {
+      "kind": "token",
+      "read": {
+        "label": "bid_price",
+        "kind": "number",
+        "written": "text",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "subjectPrice"}
+      }
+    },
+    "msg.yes_dollars_fp.*.1": {
+      "kind": "token",
+      "read": {
+        "label": "bid_qty",
+        "kind": "number",
+        "written": "text",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "subjectQuantity"}
+      }
+    },
+    "msg.no_dollars_fp": {
+      "partKind": "listOrNone",
+      "by": {
+        "doc_key": "kalshi_ws_orderbook",
+        "from": "- name: no_dollars_fp",
+        "through": "Format: [price_in_dollars, contract_count_fp]"
+      }
+    },
+    "msg.no_dollars_fp.*.0": {
+      "kind": "token",
+      "read": {
+        "label": "ask_price",
+        "kind": "number",
+        "written": "text",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "subjectPrice"}
+      }
+    },
+    "msg.no_dollars_fp.*.1": {
+      "kind": "token",
+      "read": {
+        "label": "ask_qty",
+        "kind": "number",
+        "written": "text",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "subjectQuantity"}
+      }
+    }
+  },
+  "instants": {},
+  "outputs": [
+    {
+      "by": [
+        {
+          "doc_key": "kalshi_ws_orderbook",
+          "from": "- A repeated `subscribe` must use the existing `update_interval_ms` (omitting it means `0`)",
+          "through": "then `subscribe` again"
+        },
+        {
+          "doc_key": "kalshi_ws_orderbook",
+          "from": "**Matching real-time updates across connections:**\nThese guarantees",
+          "through": "with clocks after it"
+        },
+        {
+          "doc_key": "kalshi_ws_orderbook",
+          "from": "Exchange clock of the newest change this snapshot includes,",
+          "through": "and none above it."
+        },
+        {
+          "doc_key": "kalshi_order_direction",
+          "from": "* **`book_side`**",
+          "through": "always."
+        },
+        {
+          "doc_key": "kalshi_order_direction",
+          "from": "## Orderbook pricing convention",
+          "through": "`0.70` (yes-leg)."
+        }
+      ],
+      "scope": [],
+      "condition": {"kind": "always"},
+      "key": {"registry": "kalshi orderbook snapshot", "first": "market_ticker", "more": [], "at": null, "seq": "clock"},
+      "valid": null,
+      "written": {
+        "kind": "venue",
+        "listing": {"kind": "at", "key": "market_ticker"},
+        "entry": {
+          "kind": "bookSnapshot",
+          "protocol": {"kind": "stated", "code": {"registry": "protocol", "code": "kalshi order"}},
+          "bids": {
+            "list": 0,
+            "when": {"kind": "always"},
+            "each": {
+              "price": {"kind": "input", "binding": "bid_price"},
+              "qty": {"kind": "input", "binding": "bid_qty"}
+            }
+          },
+          "asks": {
+            "list": 1,
+            "when": {"kind": "always"},
+            "each": {
+              "price": {"kind": "input", "binding": "ask_price"},
+              "qty": {"kind": "input", "binding": "ask_qty"}
+            }
+          }
+        }
+      }
+    }
+  ]
+}

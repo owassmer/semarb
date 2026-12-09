@@ -13711,14 +13711,17 @@
               "key": "sid",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
+                "kind": "token",
+                "read": {
+                  "label": "sid",
+                  "kind": "count",
                   "written": "number",
                   "exponents": {
                     "kind": "none"
                   }
-                }
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -13726,14 +13729,17 @@
               "key": "seq",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
+                "kind": "token",
+                "read": {
+                  "label": "seq",
+                  "kind": "count",
                   "written": "number",
                   "exponents": {
                     "kind": "none"
                   }
-                }
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -13748,10 +13754,15 @@
                     "key": "market_ticker",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "text"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "market_ticker",
+                        "kind": "key",
+                        "registry": "kalshi market",
+                        "written": "text"
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -13770,59 +13781,142 @@
                     "key": "clock",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "numeral",
+                      "kind": "token",
+                      "read": {
+                        "label": "clock",
+                        "kind": "count",
                         "written": "number",
                         "exponents": {
                           "kind": "none"
                         }
-                      }
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
-                    "kind": "of",
+                    "kind": "listOrNone",
                     "key": "yes_dollars_fp",
-                    "presence": "mayBeLeftOut",
-                    "shape": {
-                      "kind": "list",
-                      "element": {
-                        "shape": {
-                          "kind": "list",
-                          "element": {
-                            "shape": {
-                              "kind": "notHeld",
-                              "form": {
-                                "kind": "text"
+                    "element": {
+                      "shape": {
+                        "kind": "tuple",
+                        "parts": [
+                          {
+                            "kind": "token",
+                            "read": {
+                              "label": "bid_price",
+                              "kind": "number",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              },
+                              "scale": {
+                                "num": 1,
+                                "den": 1
+                              },
+                              "measure": {
+                                "kind": "subjectPrice"
                               }
                             },
-                            "instants": []
+                            "also": [],
+                            "unsaid": null
+                          },
+                          {
+                            "kind": "token",
+                            "read": {
+                              "label": "bid_qty",
+                              "kind": "number",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              },
+                              "scale": {
+                                "num": 1,
+                                "den": 1
+                              },
+                              "measure": {
+                                "kind": "subjectQuantity"
+                              }
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
-                        },
-                        "instants": []
+                        ]
+                      },
+                      "instants": []
+                    },
+                    "by": {
+                      "source": {
+                        "registry": "source",
+                        "code": "kalshi_ws_orderbook"
+                      },
+                      "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+                      "span": {
+                        "start": 14646,
+                        "stop": 15040
                       }
                     }
                   },
                   {
-                    "kind": "of",
+                    "kind": "listOrNone",
                     "key": "no_dollars_fp",
-                    "presence": "mayBeLeftOut",
-                    "shape": {
-                      "kind": "list",
-                      "element": {
-                        "shape": {
-                          "kind": "list",
-                          "element": {
-                            "shape": {
-                              "kind": "notHeld",
-                              "form": {
-                                "kind": "text"
+                    "element": {
+                      "shape": {
+                        "kind": "tuple",
+                        "parts": [
+                          {
+                            "kind": "token",
+                            "read": {
+                              "label": "ask_price",
+                              "kind": "number",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              },
+                              "scale": {
+                                "num": 1,
+                                "den": 1
+                              },
+                              "measure": {
+                                "kind": "subjectPrice"
                               }
                             },
-                            "instants": []
+                            "also": [],
+                            "unsaid": null
+                          },
+                          {
+                            "kind": "token",
+                            "read": {
+                              "label": "ask_qty",
+                              "kind": "number",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              },
+                              "scale": {
+                                "num": 1,
+                                "den": 1
+                              },
+                              "measure": {
+                                "kind": "subjectQuantity"
+                              }
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
-                        },
-                        "instants": []
+                        ]
+                      },
+                      "instants": []
+                    },
+                    "by": {
+                      "source": {
+                        "registry": "source",
+                        "code": "kalshi_ws_orderbook"
+                      },
+                      "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+                      "span": {
+                        "start": 15398,
+                        "stop": 15793
                       }
                     }
                   }
@@ -13876,7 +13970,128 @@
         },
         "instants": []
       },
-      "outputs": []
+      "outputs": [
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_ws_orderbook"
+              },
+              "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+              "span": {
+                "start": 1916,
+                "stop": 2263
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_ws_orderbook"
+              },
+              "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+              "span": {
+                "start": 2265,
+                "stop": 3369
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_ws_orderbook"
+              },
+              "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+              "span": {
+                "start": 18816,
+                "stop": 19083
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_order_direction"
+              },
+              "version": "596c8beb4eb6ccf67199762ea92cd6d471bb7b593ebcf427810e9b70cc66ba63",
+              "span": {
+                "start": 676,
+                "stop": 782
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_order_direction"
+              },
+              "version": "596c8beb4eb6ccf67199762ea92cd6d471bb7b593ebcf427810e9b70cc66ba63",
+              "span": {
+                "start": 2567,
+                "stop": 3500
+              }
+            }
+          ],
+          "scope": [],
+          "condition": {
+            "kind": "always"
+          },
+          "key": {
+            "registry": "kalshi orderbook snapshot",
+            "first": "market_ticker",
+            "more": [],
+            "at": null,
+            "seq": "clock"
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "market_ticker"
+            },
+            "entry": {
+              "kind": "bookSnapshot",
+              "protocol": {
+                "kind": "stated",
+                "code": {
+                  "registry": "protocol",
+                  "code": "kalshi order"
+                }
+              },
+              "bids": {
+                "list": 0,
+                "when": {
+                  "kind": "always"
+                },
+                "each": {
+                  "price": {
+                    "kind": "input",
+                    "binding": "bid_price"
+                  },
+                  "qty": {
+                    "kind": "input",
+                    "binding": "bid_qty"
+                  }
+                }
+              },
+              "asks": {
+                "list": 1,
+                "when": {
+                  "kind": "always"
+                },
+                "each": {
+                  "price": {
+                    "kind": "input",
+                    "binding": "ask_price"
+                  },
+                  "qty": {
+                    "kind": "input",
+                    "binding": "ask_qty"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     {
       "rowId": {
@@ -13925,14 +14140,17 @@
               "key": "sid",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
+                "kind": "token",
+                "read": {
+                  "label": "sid",
+                  "kind": "count",
                   "written": "number",
                   "exponents": {
                     "kind": "none"
                   }
-                }
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -13940,14 +14158,17 @@
               "key": "seq",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "numeral",
+                "kind": "token",
+                "read": {
+                  "label": "seq",
+                  "kind": "count",
                   "written": "number",
                   "exponents": {
                     "kind": "none"
                   }
-                }
+                },
+                "also": [],
+                "unsaid": null
               }
             },
             {
@@ -13962,10 +14183,15 @@
                     "key": "market_ticker",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "text"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "market_ticker",
+                        "kind": "key",
+                        "registry": "kalshi market",
+                        "written": "text"
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -13984,14 +14210,17 @@
                     "key": "clock",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "numeral",
+                      "kind": "token",
+                      "read": {
+                        "label": "clock",
+                        "kind": "count",
                         "written": "number",
                         "exponents": {
                           "kind": "none"
                         }
-                      }
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -13999,10 +14228,31 @@
                     "key": "price_dollars",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "text"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "price",
+                        "kind": "number",
+                        "written": "text",
+                        "exponents": {
+                          "kind": "none"
+                        },
+                        "scale": {
+                          "num": 1,
+                          "den": 1
+                        },
+                        "measure": {
+                          "kind": "subjectPrice"
+                        }
+                      },
+                      "also": [
+                        {
+                          "label": "price_level",
+                          "kind": "key",
+                          "registry": "kalshi price level",
+                          "written": "text"
+                        }
+                      ],
+                      "unsaid": null
                     }
                   },
                   {
@@ -14010,10 +14260,24 @@
                     "key": "delta_fp",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "text"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "change",
+                        "kind": "number",
+                        "written": "text",
+                        "exponents": {
+                          "kind": "none"
+                        },
+                        "scale": {
+                          "num": 1,
+                          "den": 1
+                        },
+                        "measure": {
+                          "kind": "subjectQuantity"
+                        }
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -14024,26 +14288,47 @@
                       "kind": "token",
                       "read": {
                         "label": "side",
-                        "kind": "keyOf",
-                        "registry": "kalshi.side",
+                        "kind": "sideOf",
                         "table": [
                           {
                             "token": {
                               "kind": "text",
                               "value": "yes"
                             },
-                            "symbol": "yes"
+                            "symbol": "buy"
                           },
                           {
                             "token": {
                               "kind": "text",
                               "value": "no"
                             },
-                            "symbol": "no"
+                            "symbol": "sell"
                           }
                         ]
                       },
-                      "also": [],
+                      "also": [
+                        {
+                          "label": "book_side",
+                          "kind": "keyOf",
+                          "registry": "kalshi book side",
+                          "table": [
+                            {
+                              "token": {
+                                "kind": "text",
+                                "value": "yes"
+                              },
+                              "symbol": "yes"
+                            },
+                            {
+                              "token": {
+                                "kind": "text",
+                                "value": "no"
+                              },
+                              "symbol": "no"
+                            }
+                          ]
+                        }
+                      ],
                       "unsaid": null
                     }
                   },
@@ -14063,211 +14348,11 @@
                     "key": "ts",
                     "presence": "mayBeLeftOut",
                     "shape": {
-                      "kind": "object",
-                      "members": [
-                        {
-                          "kind": "of",
-                          "key": "year",
-                          "presence": "always",
-                          "shape": {
-                            "kind": "token",
-                            "read": {
-                              "label": "ts_year",
-                              "kind": "count",
-                              "written": "text",
-                              "exponents": {
-                                "kind": "none"
-                              }
-                            },
-                            "also": [],
-                            "unsaid": null
-                          }
-                        },
-                        {
-                          "kind": "of",
-                          "key": "month",
-                          "presence": "always",
-                          "shape": {
-                            "kind": "token",
-                            "read": {
-                              "label": "ts_month",
-                              "kind": "count",
-                              "written": "text",
-                              "exponents": {
-                                "kind": "none"
-                              }
-                            },
-                            "also": [],
-                            "unsaid": null
-                          }
-                        },
-                        {
-                          "kind": "of",
-                          "key": "day",
-                          "presence": "always",
-                          "shape": {
-                            "kind": "token",
-                            "read": {
-                              "label": "ts_day",
-                              "kind": "count",
-                              "written": "text",
-                              "exponents": {
-                                "kind": "none"
-                              }
-                            },
-                            "also": [],
-                            "unsaid": null
-                          }
-                        },
-                        {
-                          "kind": "of",
-                          "key": "hour",
-                          "presence": "always",
-                          "shape": {
-                            "kind": "token",
-                            "read": {
-                              "label": "ts_hour",
-                              "kind": "count",
-                              "written": "text",
-                              "exponents": {
-                                "kind": "none"
-                              }
-                            },
-                            "also": [],
-                            "unsaid": null
-                          }
-                        },
-                        {
-                          "kind": "of",
-                          "key": "minute",
-                          "presence": "always",
-                          "shape": {
-                            "kind": "token",
-                            "read": {
-                              "label": "ts_minute",
-                              "kind": "count",
-                              "written": "text",
-                              "exponents": {
-                                "kind": "none"
-                              }
-                            },
-                            "also": [],
-                            "unsaid": null
-                          }
-                        },
-                        {
-                          "kind": "of",
-                          "key": "second",
-                          "presence": "always",
-                          "shape": {
-                            "kind": "token",
-                            "read": {
-                              "label": "ts_second",
-                              "kind": "number",
-                              "written": "text",
-                              "exponents": {
-                                "kind": "none"
-                              },
-                              "scale": {
-                                "num": 1,
-                                "den": 1
-                              },
-                              "measure": {
-                                "kind": "stated",
-                                "numerator": {
-                                  "kind": "count"
-                                },
-                                "denominator": null
-                              }
-                            },
-                            "also": [],
-                            "unsaid": null
-                          }
-                        },
-                        {
-                          "kind": "of",
-                          "key": "offsetDirection",
-                          "presence": "always",
-                          "shape": {
-                            "kind": "token",
-                            "read": {
-                              "label": "ts_offset_dir",
-                              "kind": "directionOf",
-                              "table": [
-                                {
-                                  "token": {
-                                    "kind": "text",
-                                    "value": "Z"
-                                  },
-                                  "symbol": "universal"
-                                },
-                                {
-                                  "token": {
-                                    "kind": "text",
-                                    "value": "z"
-                                  },
-                                  "symbol": "universal"
-                                },
-                                {
-                                  "token": {
-                                    "kind": "text",
-                                    "value": "+"
-                                  },
-                                  "symbol": "ahead"
-                                },
-                                {
-                                  "token": {
-                                    "kind": "text",
-                                    "value": "-"
-                                  },
-                                  "symbol": "behind"
-                                }
-                              ]
-                            },
-                            "also": [],
-                            "unsaid": null
-                          }
-                        },
-                        {
-                          "kind": "of",
-                          "key": "offsetHours",
-                          "presence": "mayBeLeftOut",
-                          "shape": {
-                            "kind": "token",
-                            "read": {
-                              "label": "ts_offset_hours",
-                              "kind": "count",
-                              "written": "text",
-                              "exponents": {
-                                "kind": "none"
-                              }
-                            },
-                            "also": [],
-                            "unsaid": null
-                          }
-                        },
-                        {
-                          "kind": "of",
-                          "key": "offsetMinutes",
-                          "presence": "mayBeLeftOut",
-                          "shape": {
-                            "kind": "token",
-                            "read": {
-                              "label": "ts_offset_minutes",
-                              "kind": "count",
-                              "written": "text",
-                              "exponents": {
-                                "kind": "none"
-                              }
-                            },
-                            "also": [],
-                            "unsaid": null
-                          }
-                        }
-                      ],
-                      "additional": {
-                        "kind": "absent"
-                      }
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "any"
+                      },
+                      "why": "deprecated by its publisher: ts_ms states the same instant to the millisecond; the codec slices this RFC 3339 text into its date and time parts"
                     }
                   },
                   {
@@ -14275,14 +14360,28 @@
                     "key": "ts_ms",
                     "presence": "mayBeLeftOut",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "numeral",
+                      "kind": "token",
+                      "read": {
+                        "label": "ts_ms",
+                        "kind": "number",
                         "written": "number",
                         "exponents": {
                           "kind": "none"
+                        },
+                        "scale": {
+                          "num": 1,
+                          "den": 1
+                        },
+                        "measure": {
+                          "kind": "stated",
+                          "numerator": {
+                            "kind": "count"
+                          },
+                          "denominator": null
                         }
-                      }
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -14348,9 +14447,142 @@
             }
           }
         },
-        "instants": []
+        "instants": [
+          {
+            "label": "changed_at",
+            "clock": {
+              "registry": "clock",
+              "code": "kalshi"
+            },
+            "precision": {
+              "stepNs": 1000000
+            },
+            "made": {
+              "kind": "count",
+              "count": "ts_ms",
+              "step": {
+                "stepNs": 1000000
+              }
+            }
+          }
+        ]
       },
-      "outputs": []
+      "outputs": [
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_ws_orderbook"
+              },
+              "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+              "span": {
+                "start": 1916,
+                "stop": 2263
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_ws_orderbook"
+              },
+              "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+              "span": {
+                "start": 2265,
+                "stop": 3369
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_ws_orderbook"
+              },
+              "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+              "span": {
+                "start": 24599,
+                "stop": 25029
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_ws_orderbook"
+              },
+              "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+              "span": {
+                "start": 25911,
+                "stop": 26125
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_order_direction"
+              },
+              "version": "596c8beb4eb6ccf67199762ea92cd6d471bb7b593ebcf427810e9b70cc66ba63",
+              "span": {
+                "start": 676,
+                "stop": 782
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_order_direction"
+              },
+              "version": "596c8beb4eb6ccf67199762ea92cd6d471bb7b593ebcf427810e9b70cc66ba63",
+              "span": {
+                "start": 2567,
+                "stop": 3500
+              }
+            }
+          ],
+          "scope": [],
+          "condition": {
+            "kind": "always"
+          },
+          "key": {
+            "registry": "kalshi orderbook delta",
+            "first": "market_ticker",
+            "more": [
+              "book_side",
+              "price_level"
+            ],
+            "at": null,
+            "seq": "clock"
+          },
+          "valid": "changed_at",
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "market_ticker"
+            },
+            "entry": {
+              "kind": "levelChange",
+              "protocol": {
+                "kind": "stated",
+                "code": {
+                  "registry": "protocol",
+                  "code": "kalshi order"
+                }
+              },
+              "side": {
+                "kind": "at",
+                "side": "side"
+              },
+              "price": {
+                "kind": "input",
+                "binding": "price"
+              },
+              "by": {
+                "kind": "input",
+                "binding": "change"
+              }
+            }
+          }
+        }
+      ]
     },
     {
       "rowId": {

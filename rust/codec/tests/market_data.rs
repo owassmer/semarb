@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use codec::rows_description::LoadedCatalog;
 use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading, Stamp, Writer};
-use exact::history::{Occurrence, ReportEntry, Reported, Side, VenueEntry, Written};
+use exact::history::{BookLevel, Occurrence, ReportEntry, Reported, Side, VenueEntry, Written};
 use exact::num::{Int, Mag, PosMag, Sign, Q};
 use exact::opt::Opt;
 use exact::text::Text;
@@ -381,5 +381,377 @@ fn a_relayed_cf_benchmarks_tick_turns_on_its_own_fields() {
     assert!(
         occurrences(&again)[0].key == occurrences(&first)[0].key,
         "the same tick delivered on another subscription was filed under another key"
+    );
+}
+
+fn ratio(numerator: u64, denominator: u64) -> Q {
+    Q::from_ratio(
+        Sign::Pos,
+        Mag::from_u64(numerator),
+        PosMag::from_u64(denominator).expect("a denominator is not zero"),
+    )
+}
+
+// Kalshi's book, on the channel that reports both sides on the yes leg's scale. What every law of
+// it here rests on, which no frame states:
+//
+// - The subscription is in real-time mode. That rests on the desk's act: its subscribes leave
+//   `update_interval_ms` out, which Kalshi reads as 0 ("omitting it means `0`", a repeated
+//   subscribe included), and its guarantees "apply to subscriptions created in real-time mode".
+//   A conflated stream can send different net changes under one clock, so there the clock is no
+//   key, and two such changes under one key are a conflict the view sees.
+// - A clock places a change only within one exchange maintenance period: "A market's clock may
+//   decrease during exchange maintenance, so don't compare clocks from before a maintenance
+//   period with clocks after it". No frame says which period it is in, so these keys identify a
+//   change within one, and the view has to tell the periods apart.
+// - No decision reads a book folded from these entries until the view holds the continuity law:
+//   a market's book is known over the span some subscription carried it unbroken in `seq` from a
+//   snapshot (the same change sent on two connections is one entry, under one key), and a gap in
+//   `seq` under a `sid` ends that subscription's span until its next snapshot of the market.
+
+/// A book a venue wrote whole: its listing, the protocol whose resting orders it is, and its
+/// two sides.
+struct Book<'a> {
+    listing: &'a [u8],
+    protocol: &'a [u8],
+    bids: &'a [BookLevel],
+    asks: &'a [BookLevel],
+}
+
+/// The one book among what a frame establishes.
+fn the_book<'a>(found: &[&'a Occurrence]) -> Book<'a> {
+    assert_eq!(found.len(), 1, "a snapshot establishes one entry");
+    let Written::Venue {
+        listing,
+        entry:
+            VenueEntry::BookSnapshot {
+                protocol,
+                bids,
+                asks,
+            },
+    } = &found[0].written
+    else {
+        panic!("the entry is not a venue's book");
+    };
+    assert_eq!(listing.id().registry(), b"kalshi market");
+    Book {
+        listing: listing.id().code(),
+        protocol: protocol.id().code(),
+        bids,
+        asks,
+    }
+}
+
+/// A change of one level of a book: its listing, its protocol, the side and price of the level,
+/// and the signed quantity it changed by.
+struct Change<'a> {
+    listing: &'a [u8],
+    protocol: &'a [u8],
+    side: Side,
+    price: &'a Q,
+    by: &'a Q,
+}
+
+/// The one change of a level among what a frame establishes.
+fn the_change<'a>(found: &[&'a Occurrence]) -> Change<'a> {
+    assert_eq!(found.len(), 1, "a delta establishes one entry");
+    let Written::Venue {
+        listing,
+        entry:
+            VenueEntry::LevelChange {
+                protocol,
+                side,
+                price,
+                by,
+            },
+    } = &found[0].written
+    else {
+        panic!("the entry is not a change of a level");
+    };
+    assert_eq!(listing.id().registry(), b"kalshi market");
+    Change {
+        listing: listing.id().code(),
+        protocol: protocol.id().code(),
+        side: *side,
+        price,
+        by,
+    }
+}
+
+/// A snapshot of Kalshi's book on the channel that reports both sides on the yes leg's scale
+/// (`kalshi.ws_v2.orderbook_snapshot`) is its market's whole book under its order protocol: the
+/// yes levels are bids and the no levels, priced on the yes scale, are asks, each a price and a
+/// count of contracts. It is filed under the market at the exchange clock of the newest change it
+/// includes, which is the market's own sequence and the same on every connection; it states no
+/// time. The subscription's counter is no part of it.
+#[test]
+fn a_kalshi_snapshot_is_its_market_s_book_of_yes_bids_and_yes_scale_asks() {
+    let catalog = full_catalog();
+    let captured = fixture("kalshi/orderbook_snapshot_populated");
+    let result = establishes(&catalog, &captured, &captured["payload"]);
+    let found = occurrences(&result);
+    let book = the_book(&found);
+    assert_eq!(book.listing, b"KXBTC15M-26DEC071715-15");
+    assert_eq!(book.protocol, b"kalshi order");
+    let msg = &captured["payload"]["msg"];
+    let yes = msg["yes_dollars_fp"]
+        .as_array()
+        .expect("the yes levels are a list");
+    let no = msg["no_dollars_fp"]
+        .as_array()
+        .expect("the no levels are a list");
+    assert_eq!(
+        book.bids.len(),
+        yes.len(),
+        "a yes level was not read as a bid"
+    );
+    assert_eq!(
+        book.asks.len(),
+        no.len(),
+        "a no level was not read as an ask"
+    );
+    assert!(
+        book.bids[0].price == ratio(1, 1000) && book.bids[0].qty == ratio(497_200_005, 100),
+        "the first yes level is 4,972,000.05 contracts bid at 0.0010"
+    );
+    assert!(
+        book.asks[0].price == ratio(999, 1000) && book.asks[0].qty == ratio(482_258_105, 100),
+        "the first no level is 4,822,581.05 contracts offered at 0.9990 on the yes scale"
+    );
+    let key = &found[0].key;
+    assert_eq!(key.id.registry(), b"kalshi orderbook snapshot");
+    assert_eq!(key.id.code(), b"23:KXBTC15M-26DEC071715-15");
+    assert!(
+        matches!(&key.seq, Opt::Some { value } if *value == Mag::from_u64(34_123_693_355)),
+        "the snapshot was not filed at the exchange clock it states"
+    );
+    assert!(matches!(key.at_utc, Opt::None), "a snapshot states no time");
+}
+
+/// A snapshot that names no levels is an empty book, by Kalshi's own statement that a side's key
+/// "will not exist if there are no" offers on it: a side the frame leaves out is a side with no
+/// levels, and not a side the frame did not speak of. Kalshi sends one for a market with no
+/// recorded change, at clock 0, and for a market it has determined.
+#[test]
+fn a_kalshi_snapshot_without_levels_is_an_empty_book() {
+    let catalog = full_catalog();
+    let captured = fixture("kalshi/orderbook_snapshot");
+    let result = establishes(&catalog, &captured, &captured["payload"]);
+    let found = occurrences(&result);
+    let book = the_book(&found);
+    assert_eq!(
+        book.listing,
+        b"KXMVECROSSCATEGORY-S20262Q2RHJZS36MQ7R67-WUBFXHI3I"
+    );
+    assert!(book.bids.is_empty(), "a side left out was read as levels");
+    assert!(book.asks.is_empty(), "a side left out was read as levels");
+    assert!(matches!(&found[0].key.seq, Opt::Some { value } if *value == Mag::from_u64(0)));
+}
+
+/// The same snapshot changed where the law turns: a side left out is empty and the other side
+/// stands; a level the frame moves moves the book; the market and the clock are the frame's; and
+/// a snapshot delivered on another subscription is the same book under the same key.
+#[test]
+fn a_kalshi_snapshot_turns_on_its_own_fields() {
+    let catalog = full_catalog();
+    let captured = fixture("kalshi/orderbook_snapshot_populated");
+    let first = establishes(&catalog, &captured, &captured["payload"]);
+    let whole = the_book(&occurrences(&first));
+
+    let mut no_asks = captured["payload"].clone();
+    no_asks["msg"]
+        .as_object_mut()
+        .expect("msg is an object")
+        .remove("no_dollars_fp");
+    let bids_only = establishes(&catalog, &captured, &no_asks);
+    let book = the_book(&occurrences(&bids_only));
+    assert!(book.asks.is_empty(), "a side left out was read as levels");
+    assert!(
+        book.bids == whole.bids,
+        "leaving out the no side moved the yes side"
+    );
+
+    let mut moved = captured["payload"].clone();
+    moved["msg"]["yes_dollars_fp"][0][1] = Value::from("5.00");
+    let changed = establishes(&catalog, &captured, &moved);
+    let book = the_book(&occurrences(&changed));
+    assert!(
+        book.bids[0].qty == Q::from_u64(5),
+        "the count at a level was not read from the frame"
+    );
+
+    let mut later = captured["payload"].clone();
+    later["msg"]["clock"] = Value::from(34_123_693_402_u64);
+    let at_later = establishes(&catalog, &captured, &later);
+    assert!(
+        occurrences(&at_later)[0].key != occurrences(&first)[0].key,
+        "a snapshot at another clock was filed under the same key"
+    );
+
+    let mut redelivered = captured["payload"].clone();
+    redelivered["sid"] = Value::from(4);
+    redelivered["seq"] = Value::from(90);
+    let again = establishes(&catalog, &captured, &redelivered);
+    assert!(
+        occurrences(&again)[0] == occurrences(&first)[0],
+        "the same snapshot delivered on another subscription is another entry"
+    );
+}
+
+/// A delta of Kalshi's book on the yes-scale channel (`kalshi.ws_v2.orderbook_delta`) is a change
+/// of one level of its market's book by the signed count it states: a yes level is a bid, and a
+/// no level, priced on the yes scale, is an ask. It is filed under the market, the side and the
+/// price of its level, at the exchange clock as the market's own sequence, since one exchange
+/// action can change several levels under one clock; and it is valid at the millisecond Kalshi
+/// recorded the change.
+///
+/// Beside what every law of the book rests on (above), the key rests on two premises no frame
+/// states: one exchange action changes a level at most once (where it changed one twice, the two
+/// deltas share a key and the view sees a conflict, which is loud); and a level's price is its
+/// bytes, which Kalshi's one serializer writes to four decimal places, so that "0.29" and
+/// "0.2900" would be two keys.
+#[test]
+fn a_kalshi_delta_is_a_change_of_one_level_of_its_market_s_book() {
+    let catalog = full_catalog();
+
+    let captured = fixture("kalshi/orderbook_delta");
+    let result = establishes(&catalog, &captured, &captured["payload"]);
+    let found = occurrences(&result);
+    let change = the_change(&found);
+    assert_eq!(change.listing, b"KXBTC15M-26DEC071715-15");
+    assert_eq!(change.protocol, b"kalshi order");
+    assert!(change.side == Side::Buy, "a yes level is not a bid");
+    assert!(*change.price == ratio(29, 100), "the level is at 0.2900");
+    assert!(
+        *change.by
+            == Q::from_ratio(
+                Sign::Neg,
+                Mag::from_u64(6),
+                PosMag::from_u64(100).expect("a hundred is not zero")
+            ),
+        "the bid at 0.2900 fell by 0.06 contracts"
+    );
+    let key = &found[0].key;
+    assert_eq!(key.id.registry(), b"kalshi orderbook delta");
+    assert!(
+        matches!(&key.seq, Opt::Some { value } if *value == Mag::from_u64(34_123_693_402)),
+        "the change was not filed at the exchange clock it states"
+    );
+    assert!(
+        matches!(key.at_utc, Opt::None),
+        "the time is no part of the change's key"
+    );
+    let Establishes::What { assertions } = &result else {
+        panic!("{}", said(&result));
+    };
+    let Opt::Some { value: at } = assertions[0].valid() else {
+        panic!("the change is valid at no instant");
+    };
+    assert!(*at.ticks_ns() == Int::of(Sign::Pos, Mag::from_u64(1_796_680_831_746_000_000)));
+    assert_eq!(at.clock().id().code(), b"kalshi");
+
+    let captured = fixture("kalshi/orderbook_delta_no");
+    let result = establishes(&catalog, &captured, &captured["payload"]);
+    let found = occurrences(&result);
+    let change = the_change(&found);
+    assert!(change.side == Side::Sell, "a no level is not an ask");
+    assert!(
+        *change.price == ratio(37, 100),
+        "the no level's price is not read on the yes scale"
+    );
+    assert!(
+        *change.by == Q::from_u64(1),
+        "the ask at 0.3700 rose by one contract"
+    );
+}
+
+/// The same delta changed where the law turns: delivered on another subscription it is the same
+/// change; a change of another level under the same clock, as one exchange action makes, is
+/// another entry; the other side is the other side of the book and another level; another count
+/// at the same level and clock is the same change stated otherwise, filed under the same key for
+/// the view to see the conflict; and the time moves when the change is valid and not its key.
+#[test]
+fn a_kalshi_delta_turns_on_its_own_fields() {
+    let catalog = full_catalog();
+    let captured = fixture("kalshi/orderbook_delta");
+    let first = establishes(&catalog, &captured, &captured["payload"]);
+    let first_found = occurrences(&first);
+    let first_key = &first_found[0].key;
+
+    let mut redelivered = captured["payload"].clone();
+    redelivered["sid"] = Value::from(3);
+    redelivered["seq"] = Value::from(41);
+    let again = establishes(&catalog, &captured, &redelivered);
+    assert!(
+        occurrences(&again)[0] == occurrences(&first)[0],
+        "the same change delivered on another subscription is another entry"
+    );
+
+    let mut other_level = captured["payload"].clone();
+    other_level["msg"]["price_dollars"] = Value::from("0.3000");
+    let sibling = establishes(&catalog, &captured, &other_level);
+    assert!(
+        occurrences(&sibling)[0].key != *first_key,
+        "two levels changed under one clock were filed under one key"
+    );
+    assert!(*the_change(&occurrences(&sibling)).price == ratio(30, 100));
+
+    let mut other_side = captured["payload"].clone();
+    other_side["msg"]["side"] = Value::from("no");
+    let flipped = establishes(&catalog, &captured, &other_side);
+    assert!(
+        the_change(&occurrences(&flipped)).side == Side::Sell,
+        "a no level was read as a bid"
+    );
+    assert!(
+        occurrences(&flipped)[0].key != *first_key,
+        "the two sides at one price were filed under one key"
+    );
+
+    let mut other_count = captured["payload"].clone();
+    other_count["msg"]["delta_fp"] = Value::from("-2.00");
+    let restated = establishes(&catalog, &captured, &other_count);
+    assert!(
+        occurrences(&restated)[0].key == *first_key,
+        "a change restated at its own level and clock was filed elsewhere"
+    );
+    assert!(
+        occurrences(&restated)[0] != occurrences(&first)[0],
+        "the count was not read from the frame"
+    );
+
+    let mut other_time = captured["payload"].clone();
+    other_time["msg"]["ts_ms"] = Value::from(1_796_680_831_999_u64);
+    let retimed = establishes(&catalog, &captured, &other_time);
+    assert!(
+        occurrences(&retimed)[0].key == *first_key,
+        "the time was filed in the change's key"
+    );
+    let Establishes::What { assertions } = &retimed else {
+        panic!("{}", said(&retimed));
+    };
+    let Opt::Some { value: at } = assertions[0].valid() else {
+        panic!("the change is valid at no instant");
+    };
+    assert!(*at.ticks_ns() == Int::of(Sign::Pos, Mag::from_u64(1_796_680_831_999_000_000)));
+
+    // Kalshi states ts_ms as optional: a change it sends without one is still the change of
+    // its level, under the same key, valid at no instant.
+    let mut untimed = captured["payload"].clone();
+    let msg = untimed["msg"].as_object_mut().expect("msg is an object");
+    msg.remove("ts_ms");
+    msg.remove("ts");
+    let without_time = establishes(&catalog, &captured, &untimed);
+    assert!(
+        occurrences(&without_time).len() == 1,
+        "a change sent without its time was dropped"
+    );
+    assert!(occurrences(&without_time)[0].key == *first_key);
+    let Establishes::What { assertions } = &without_time else {
+        panic!("{}", said(&without_time));
+    };
+    assert!(
+        matches!(assertions[0].valid(), Opt::None),
+        "a change sent without its time was given one"
     );
 }
