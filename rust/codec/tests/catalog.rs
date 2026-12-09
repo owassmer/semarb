@@ -217,6 +217,68 @@ fn said(result: &Establishes) -> String {
     }
 }
 
+/// Every channel is served where its publisher's documents place it, each place resting on its
+/// passages; no channel of Kalshi's is served at Kalshi's demo, which is another exchange
+/// instance; and the channels no archived document places yet are these, by name, so that one
+/// more is seen.
+#[test]
+fn every_channel_is_served_where_its_publisher_places_it() {
+    let catalog = catalog();
+    let mut nowhere: Vec<String> = catalog
+        .channels
+        .iter()
+        .filter(|meta| meta.servers.is_empty() && meta.flow_kind == "received")
+        .map(|meta| meta.channel.clone())
+        .collect();
+    nowhere.sort();
+    assert_eq!(
+        nowhere,
+        vec![
+            "api.dataengine.chain.link/api/v1/reports",
+            "bison/reply",
+            "cmegroup/fprf-ftp",
+            "coinbase/advanced-trade/ws/user",
+            "forecastex-public-data.s3.amazonaws.com",
+            "forecastex/public-s3/pairs",
+            "forecastex/public-s3/prices",
+            "hermes.pyth.network/v2/price_feeds",
+            "ibkr/tws-api",
+            "kalshi.predictions.sbe.v1",
+            "kalshi.predictions.sbe.v1;use_yes_price=true",
+            "ntp/v4",
+        ]
+    );
+    for meta in &catalog.channels {
+        for server in &meta.servers {
+            assert!(
+                !server.by.is_empty() && !server.port_by.is_empty(),
+                "{}: {server:?}",
+                meta.channel
+            );
+            for demo in ["demo-api.kalshi.co", "external-api.demo.kalshi.co"] {
+                assert_ne!(server.host.as_str(), demo, "{}", meta.channel);
+            }
+        }
+    }
+    let kalshi_ws: Vec<String> = catalog
+        .channels
+        .iter()
+        .filter(|meta| meta.channel == "kalshi/trade-api/ws/v2" && meta.flow_kind == "received")
+        .flat_map(|meta| {
+            meta.servers
+                .iter()
+                .map(|s| format!("{}://{}:{}{}", s.scheme, s.host, s.port, s.base_path))
+        })
+        .collect();
+    assert_eq!(
+        kalshi_ws,
+        vec![
+            "wss://external-api-ws.kalshi.com:443/trade-api/ws/v2",
+            "wss://api.elections.kalshi.com:443/trade-api/ws/v2",
+        ]
+    );
+}
+
 #[test]
 fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     let catalog = catalog();
@@ -232,8 +294,10 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
             .filter(|meta| meta.flow_kind == kind)
             .count()
     };
-    assert_eq!((flows("received"), flows("sent")), (171, 167));
-    assert_eq!(catalog.channels.len(), 338);
+    // Kalshi's demo is another exchange instance, so none of its 24 places is a channel of
+    // Kalshi's.
+    assert_eq!((flows("received"), flows("sent")), (147, 143));
+    assert_eq!(catalog.channels.len(), 290);
     assert_eq!(catalog.rows.len(), 442);
     // The channels whose sent side is not yet described, by name: no stream on them can be
     // read, and that is stated here so that it is seen when it changes.

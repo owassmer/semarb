@@ -324,13 +324,16 @@ impl Connection {
     /// the peer's verification, the upgrade request and the upgrade response's head go on the tape
     /// before any frame is read. Where the connection goes under a key, the upgrade is signed with
     /// it as it is written, and every act on the connection goes under that key; where it goes
-    /// under none, the upgrade is unsigned and so is every act on it.
+    /// under none, the upgrade is unsigned and so is every act on it. `io_timeout` bounds every
+    /// read and write on the socket, the upgrade's included: a frame that has begun and stalls
+    /// that long is a fault, and a stream at rest is waited on by its owner's poll, not by a read.
     pub fn connect(
         receipt: &Receipt,
         opening: &Opening<'_>,
         peer: &Peer<'_>,
         upgrade: &Upgrade<'_>,
         signer: Option<&Held>,
+        io_timeout: Option<Duration>,
     ) -> Result<Self, Error> {
         let mut recording = Recording::open(receipt, opening, TRANSPORT)?;
         let mut tls = match connect_tls(peer) {
@@ -348,6 +351,16 @@ impl Connection {
         };
         recording.received_now(ADDRESSES, tls.endpoints.encode())?;
         recording.received_now(PEER_VERIFICATION, tls.peer_verification.encode())?;
+        let timeouts = tls
+            .stream
+            .sock
+            .set_read_timeout(io_timeout)
+            .and_then(|()| tls.stream.sock.set_write_timeout(io_timeout));
+        if let Err(error) = timeouts {
+            let reason = format!("setting the socket's timeouts: {error}");
+            recording.end(Why::Failed(reason.clone()))?;
+            return Err(Error::Connect(reason));
+        }
 
         let mut key = [0u8; 16];
         if let Err(error) = getrandom::fill(&mut key) {

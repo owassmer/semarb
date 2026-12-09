@@ -110,6 +110,43 @@ pub struct ChannelMeta {
     /// name of the codec's reader that makes their tree ([`crate::project_grammar_node`]).
     pub grammar: String,
     pub http_exchange: bool,
+    /// Where the channel is served, as its publisher's documents state it: every place of one
+    /// exchange instance that serves it. None where no document places it, and then no stream
+    /// opens on it.
+    pub servers: Vec<Server>,
+}
+
+/// A place a channel is served: the transport its units travel by, in [`crate::transport`]'s
+/// own names; the URL's scheme, host, port and base path as the publisher writes them; the query
+/// the connection's target carries, where it carries one; and the passages each fact rests on:
+/// the server on the document that states it, and a port the URL does not write on the passage
+/// that fixes its scheme's default.
+#[derive(Clone)]
+pub struct Server {
+    pub transport: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub port_by: Vec<Citation>,
+    pub base_path: String,
+    pub query: Option<String>,
+    pub by: Vec<Citation>,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}://{}:{}{} ({}; {} passages, port by {})",
+            self.scheme,
+            self.host,
+            self.port,
+            self.base_path,
+            self.transport,
+            self.by.len(),
+            self.port_by.len()
+        )
+    }
 }
 
 /// Metadata for one row of a loaded catalog.
@@ -217,6 +254,7 @@ impl LoadedCatalog {
             let party_code = String::from_utf8_lossy(party.code.bytes()).into_owned();
             let grammar = req_str(cm, "grammar", &cp)?.to_owned();
             let http_exchange = req_bool(cm, "httpExchange", &cp)?;
+            let servers = parse_servers(req_array(cm, "servers", &cp)?, &format!("{cp}.servers"))?;
             let telling_node = req_member(cm, "telling", &cp)?;
             let telling = parse_telling(telling_node, &row_index_by_id, &format!("{cp}.telling"))?;
             collect_telling_rows(&telling, &mut reachable_rows);
@@ -233,6 +271,7 @@ impl LoadedCatalog {
                 party_code,
                 grammar,
                 http_exchange,
+                servers,
             });
         }
 
@@ -756,6 +795,63 @@ fn parse_span(node: &Node, path: &str) -> Result<ByteSpan, DescriptionError> {
     let start = parse_mag_node(req_member(m, "start", path)?, &format!("{path}.start"))?;
     let stop = parse_mag_node(req_member(m, "stop", path)?, &format!("{path}.stop"))?;
     ByteSpan::of(start, stop).ok_or_else(|| DescriptionError::new(path, "span start > stop"))
+}
+
+/// Citations a fact rests on, of which there must be some: a fact that rests on no passage is no
+/// fact.
+fn cited(nodes: &[Node], path: &str) -> Result<Vec<Citation>, DescriptionError> {
+    if nodes.is_empty() {
+        return Err(DescriptionError::new(path, "cites no passage"));
+    }
+    parse_citations(nodes, path)
+}
+
+/// The transports the codec reads, by their own names.
+fn is_transport(name: &str) -> bool {
+    [
+        crate::transport::http1::TRANSPORT,
+        crate::transport::ws::TRANSPORT,
+        crate::transport::tws::TRANSPORT,
+        crate::transport::ftp::TRANSPORT,
+        crate::transport::ntp::TRANSPORT,
+    ]
+    .contains(&name)
+}
+
+fn parse_servers(nodes: &[Node], path: &str) -> Result<Vec<Server>, DescriptionError> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for (i, node) in nodes.iter().enumerate() {
+        let sp = format!("{path}[{i}]");
+        let m = expect_object(node, &sp)?;
+        let transport = req_str(m, "transport", &sp)?.to_owned();
+        if !is_transport(&transport) {
+            return Err(DescriptionError::new(
+                format!("{sp}.transport"),
+                format!("{transport:?} is no transport the codec reads"),
+            ));
+        }
+        let pp = format!("{sp}.port");
+        let pm = expect_object(req_member(m, "port", &sp)?, &pp)?;
+        let number = req_u64(pm, "number", &pp)?;
+        let port = u16::try_from(number).map_err(|_| {
+            DescriptionError::new(format!("{pp}.number"), format!("{number} is no port"))
+        })?;
+        let query = match opt_member(m, "query", &sp)? {
+            Some(node) => Some(expect_str(node, &format!("{sp}.query"))?.to_owned()),
+            None => None,
+        };
+        out.push(Server {
+            transport,
+            scheme: req_str(m, "scheme", &sp)?.to_owned(),
+            host: req_str(m, "host", &sp)?.to_owned(),
+            port,
+            port_by: cited(req_array(pm, "by", &pp)?, &format!("{pp}.by"))?,
+            base_path: req_str(m, "basePath", &sp)?.to_owned(),
+            query,
+            by: cited(req_array(m, "by", &sp)?, &format!("{sp}.by"))?,
+        });
+    }
+    Ok(out)
 }
 
 fn parse_citations(nodes: &[Node], path: &str) -> Result<Vec<Citation>, DescriptionError> {

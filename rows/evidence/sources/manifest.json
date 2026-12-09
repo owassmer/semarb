@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 126,
-  "total_bytes": 14462289,
+  "document_count": 130,
+  "total_bytes": 15189940,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -1516,6 +1516,54 @@
       "http_or_ftp_status": 200,
       "content_type": "text/markdown; charset=utf-8",
       "bytes": 13241
+    },
+    {
+      "doc_key": "kalshi_api_environments",
+      "sha256": "be79d19143c05cf55fbe90eb08db3c3b1bcaa46042338dce71f61a1313efd6f0",
+      "file": "be79d19143c05cf55fbe90eb08db3c3b1bcaa46042338dce71f61a1313efd6f0.md",
+      "origin": "kalshi",
+      "issuer": "KalshiEX LLC",
+      "url": "https://docs.kalshi.com/getting_started/api_environments.md",
+      "fetched_utc": "2026-12-09T01:36:42.433524+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 5433
+    },
+    {
+      "doc_key": "ietf_rfc9110_http",
+      "sha256": "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a",
+      "file": "21c1cdce6ab0e5509b04d84a28000836c7a087cf786efe6f04877ebfff47232a.txt",
+      "origin": "ietf",
+      "issuer": "IETF",
+      "url": "https://www.rfc-editor.org/rfc/rfc9110.txt",
+      "fetched_utc": "2026-12-09T01:36:57.734512+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/plain;charset=utf-8",
+      "bytes": 502941
+    },
+    {
+      "doc_key": "ietf_rfc6455_websocket",
+      "sha256": "765775326aee0ecca9b04bde3fd1f52932d498e33e34e428bd61b8a24da0fa3b",
+      "file": "765775326aee0ecca9b04bde3fd1f52932d498e33e34e428bd61b8a24da0fa3b.txt",
+      "origin": "ietf",
+      "issuer": "IETF",
+      "url": "https://www.rfc-editor.org/rfc/rfc6455.txt",
+      "fetched_utc": "2026-12-09T01:37:00.066434+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/plain;charset=utf-8",
+      "bytes": 162067
+    },
+    {
+      "doc_key": "coinbase_ws_asyncapi",
+      "sha256": "d60f9b4cc07112566d0439f13d10fb985f8303cdd805fefd58ba7169df1f866f",
+      "file": "d60f9b4cc07112566d0439f13d10fb985f8303cdd805fefd58ba7169df1f866f.json",
+      "origin": "coinbase",
+      "issuer": "Coinbase Global, Inc.",
+      "url": "https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/advanced-trade-asyncapi.json",
+      "fetched_utc": "2026-12-09T01:37:58.818659+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/json",
+      "bytes": 57210
     }
   ]
 }

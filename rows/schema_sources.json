@@ -4623,6 +4623,13 @@
         "kalshi_rest_create_order_v2",
         "kalshi_rest_cancel_order_v2",
         "kalshi_rest_amend_order_v2"
+      ],
+      "otherInstances": [
+        {
+          "hosts": ["external-api.demo.kalshi.co", "demo-api.kalshi.co"],
+          "why": "Kalshi's demo environment: another exchange instance, with its own markets, accounts and credentials, which are not Kalshi's production",
+          "by": [{"doc_key": "kalshi_api_environments", "from": "Kalshi provides separate production and demo environments.", "through": "| Demo | `https://external-api.demo.kalshi.co/trade-api/v2` | `https://demo-api.kalshi.co/trade-api/v2` |"}]
+        }
       ]
     },
     {
@@ -5140,5 +5147,30 @@
         {"doc_key": "pmus_participant_agreement_2026_08_06_pdf"}
       ]
     }
-  ]
+  ],
+  "channelServers": {
+    "kalshi|kalshi/trade-api/ws/v2": [
+      {"url": "wss://external-api-ws.kalshi.com/trade-api/ws/v2", "by": [{"doc_key": "kalshi_api_environments", "from": "## WebSocket API", "through": "| Production | `wss://external-api-ws.kalshi.com/trade-api/ws/v2` | `wss://api.elections.kalshi.com/trade-api/ws/v2` |"}]},
+      {"url": "wss://api.elections.kalshi.com/trade-api/ws/v2", "by": [{"doc_key": "kalshi_api_environments", "from": "## WebSocket API", "through": "| Production | `wss://external-api-ws.kalshi.com/trade-api/ws/v2` | `wss://api.elections.kalshi.com/trade-api/ws/v2` |"}]}
+    ],
+    "kalshi|kalshi/trade-api/ws/v2;use_yes_price=true": [
+      {"url": "wss://external-api-ws.kalshi.com/trade-api/ws/v2", "by": [{"doc_key": "kalshi_api_environments", "from": "## WebSocket API", "through": "| Production | `wss://external-api-ws.kalshi.com/trade-api/ws/v2` | `wss://api.elections.kalshi.com/trade-api/ws/v2` |"}]},
+      {"url": "wss://api.elections.kalshi.com/trade-api/ws/v2", "by": [{"doc_key": "kalshi_api_environments", "from": "## WebSocket API", "through": "| Production | `wss://external-api-ws.kalshi.com/trade-api/ws/v2` | `wss://api.elections.kalshi.com/trade-api/ws/v2` |"}]}
+    ],
+    "polymarket-us|polymarket-us/v1/ws/markets": [
+      {"url": "wss://api.polymarket.us/v1/ws/markets", "by": [{"doc_key": "pmus_ws_markets"}]}
+    ],
+    "polymarket-us|polymarket-us/v1/ws/private": [
+      {"url": "wss://api.polymarket.us/v1/ws/private", "by": [{"doc_key": "pmus_ws_private"}]}
+    ],
+    "coinbase|coinbase/advanced-trade/ws/public": [
+      {"url": "wss://advanced-trade-ws.coinbase.com", "by": [{"doc_key": "coinbase_ws_asyncapi"}]}
+    ],
+    "sec_edgar|data.sec.gov/api/xbrl/companyconcept/{cik}/{taxonomy}/{tag}": [
+      {"url": "https://data.sec.gov", "by": [{"doc_key": "sec_edgar_api_doc"}]}
+    ],
+    "bls|api.bls.gov/publicAPI/v2/timeseries/data/{series_id}": [
+      {"url": "https://api.bls.gov", "by": [{"doc_key": "bls_public_api_doc"}]}
+    ]
+  }
 }

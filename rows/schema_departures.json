@@ -70,6 +70,11 @@
         "op": "make_nullable",
         "path": ["body", "order", "goodTillTime"],
         "evidence": "polymarket-us/orders/order_reads_20261205: null on all 58 read-backs, 14 of orders whose time in force is IMMEDIATE_OR_CANCEL and 44 GOOD_TILL_CANCEL, where the schema states a date-time string"
+      },
+      {
+        "op": "make_nullable",
+        "path": ["body", "order", "insertTime"],
+        "evidence": "polymarket-us/orders/order_reads_20261205: null on the one rejected order, E44BZ6YG15P5 (ORDER_STATE_REJECTED, quantity 5000, nothing filled or remaining, no commission), which was never inserted into the book, where the schema states a date-time string; its v2 read-back states the same terminal outcome"
       }
     ]
   },

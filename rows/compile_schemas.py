@@ -1785,6 +1785,74 @@ def channel_name(host: str, base: list[str], path_tpl: str) -> str:
     return host + "".join("/" + seg for seg in base + segments_of(path_tpl))
 
 
+# The transport a URL scheme's units travel by, in codec::transport's own names.
+TRANSPORT_OF_SCHEME = {
+    "https": "HTTP/1.1 (RFC 9112), over TLS",
+    "wss": "The WebSocket Protocol (RFC 6455), over TLS",
+}
+
+# The port a scheme names where a URL writes none (RFC 3986 section 3.2.3), by the passage that
+# fixes it.
+DEFAULT_PORTS: dict[str, tuple[int, dict[str, Any]]] = {
+    "https": (
+        443,
+        {
+            "doc_key": "ietf_rfc9110_http",
+            "from": 'The origin server for an "https" URI is identified by the authority',
+            "through": "for HTTP over TLS) is the default.",
+        },
+    ),
+    "wss": (
+        443,
+        {
+            "doc_key": "ietf_rfc6455_websocket",
+            "from": 'The port component is OPTIONAL; the default for "ws" is port 80,',
+            "through": 'while the default for "wss" is port 443.',
+        },
+    ),
+}
+
+
+def server_urls(doc: Any, doc_key: str, manifest: dict[str, dict[str, Any]]) -> list[tuple[tuple[str, tuple[str, ...]], str]]:
+    """Each server a document states, by its place (host and base path's segments), with its URL
+    resolved against the document's own (RFC 3986 section 5.2)."""
+    out = []
+    for server in doc.get("servers") or []:
+        url = urllib.parse.urljoin(manifest[doc_key]["url"], server["url"])
+        parts = urllib.parse.urlsplit(url)
+        out.append(((parts.netloc, tuple(segments_of(parts.path))), url))
+    return out
+
+
+def server_of(manifest: dict[str, dict[str, Any]], url: str, by: list[dict[str, Any]]) -> dict[str, Any]:
+    """A server as its publisher writes its URL: the transport its scheme's units travel by, the
+    scheme, the host, the port, the base path and the query the connection's target carries, each
+    resting on its passages: the URL on `by`, and a port the URL does not write on the passage that
+    fixes its scheme's default. A scheme no transport here carries is refused, by its URL."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in TRANSPORT_OF_SCHEME or not parts.hostname:
+        raise ValueError(f"{url}: a server no transport the codec reads carries")
+    if not by:
+        raise ValueError(f"{url}: a server that rests on no passage")
+    cited = [resolve_citation_spec(manifest, spec) for spec in by]
+    if parts.port is not None:
+        port = {"number": parts.port, "by": copy.deepcopy(cited)}
+    else:
+        number, spec = DEFAULT_PORTS[parts.scheme]
+        port = {"number": number, "by": [resolve_citation_spec(manifest, spec)]}
+    server = {
+        "transport": TRANSPORT_OF_SCHEME[parts.scheme],
+        "scheme": parts.scheme,
+        "host": parts.hostname,
+        "port": port,
+        "basePath": "".join("/" + seg for seg in segments_of(parts.path)),
+        "by": cited,
+    }
+    if parts.query:
+        server["query"] = parts.query
+    return server
+
+
 def step_path(path: str) -> list[str]:
     """A path of keys written with `.` between them, `*` for each element of a list."""
     return path.split(".")
@@ -1873,6 +1941,20 @@ def generated_apis(
                 if method not in (doc["paths"].get(path_tpl) or {}):
                     raise ValueError(f"{dk} states no {method.upper()} {path_tpl} to be served elsewhere")
                 also.setdefault((dk, method, path_tpl), []).append((url.netloc, segments_of(url.path)))
+        # Each server the API's documents state, by its place, with its URL and the document that
+        # states it first, which is its passage; and the hosts the publisher's own words make
+        # another exchange instance (a demo, a sandbox), which are no server of this origin's.
+        stated_at: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
+        for dk in api["documents"]:
+            doc, _ = store.load_doc(dk)
+            for place, url in server_urls(doc, dk, store.manifest):
+                stated_at.setdefault(place, {"url": url, "by": [{"doc_key": dk}]})
+        elsewhere: set[str] = set()
+        for other in api.get("otherInstances", []):
+            for spec in other["by"]:
+                resolve_citation_spec(store.manifest, spec)
+            elsewhere.update(other["hosts"])
+        server_spec: dict[str, dict[str, Any]] = {}
         # channel -> method -> the operation stated there
         stated: dict[str, dict[str, dict[str, Any]]] = {}
         for dk in api["documents"]:
@@ -1915,7 +1997,13 @@ def generated_apis(
                         "replies": replies,
                     }
                     for host, base in places + also.get((dk, method, path_tpl), []):
-                        by_method = stated.setdefault(channel_name(host, base, path_tpl), {})
+                        if urllib.parse.urlsplit("//" + host).hostname in elsewhere:
+                            continue
+                        name = channel_name(host, base, path_tpl)
+                        if (host, tuple(base)) not in stated_at:
+                            raise ValueError(f"{where}: served at {host}, which no document of its API states")
+                        server_spec.setdefault(name, stated_at[(host, tuple(base))])
+                        by_method = stated.setdefault(name, {})
                         first = by_method.get(method)
                         if first is None:
                             by_method[method] = entry
@@ -1998,9 +2086,12 @@ def generated_apis(
                     "grammar": grammar,
                     "httpExchange": True,
                     "telling": received_telling,
+                    "servers": [server_spec[name]],
                 }
             )
-            channels.append(sent_flow(origin, name, grammar, sent_telling))
+            sent = sent_flow(origin, name, grammar, sent_telling)
+            sent["servers"] = [server_spec[name]]
+            channels.append(sent)
     return channels, list(rows.values()), undescribed
 
 
@@ -2269,10 +2360,34 @@ def compile_catalog(
     sources_cfg = dict(sources_cfg)
     sources_cfg["channels"] = list(sources_cfg["channels"]) + http_channels + stream_channels + api_channels
     sources_cfg["rows"] = list(sources_cfg["rows"]) + http_rows + stream_rows + api_rows
+    # Where each channel is served, as its publisher writes it: a generated channel's server comes
+    # with it, and a channel stated by hand has its servers in `channelServers`, by origin and
+    # name. Both flows of a channel are served at the same places. A channel no document places
+    # is served nowhere the catalog states, and no stream opens on it.
+    servers_by_channel: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for ch in sources_cfg["channels"]:
+        if "servers" in ch:
+            key = (ch["flow"]["origin"], ch["flow"]["channel"])
+            if servers_by_channel.setdefault(key, ch["servers"]) != ch["servers"]:
+                raise ValueError(f"{key}: its two flows are served at different places")
+    named = {(ch["flow"]["origin"], ch["flow"]["channel"]) for ch in sources_cfg["channels"]}
+    for joined, specs in sources_cfg.get("channelServers", {}).items():
+        origin_of, _, channel_of = joined.partition("|")
+        if (origin_of, channel_of) not in named:
+            raise ValueError(f"channelServers: {joined!r} names no channel")
+        if (origin_of, channel_of) in servers_by_channel:
+            raise ValueError(f"channelServers: {joined!r} is placed twice")
+        servers_by_channel[(origin_of, channel_of)] = specs
     channels_out = []
     for ch in sources_cfg["channels"]:
         flow = copy.deepcopy(ch["flow"])
         party = copy.deepcopy(ch["party"])
+        specs = servers_by_channel.get((flow["origin"], flow["channel"]), [])
+        for spec in specs:
+            parts = urllib.parse.urlsplit(spec["url"])
+            place = parts.netloc + "".join("/" + seg for seg in segments_of(parts.path))
+            if ch["httpExchange"] and not (flow["channel"] == place or flow["channel"].startswith(place + "/")):
+                raise ValueError(f"{flow['channel']}: its name is not its server {spec['url']} and a path")
         channels_out.append(
             {
                 "flow": flow,
@@ -2282,6 +2397,7 @@ def compile_catalog(
                 "grammar": ch["grammar"],
                 "httpExchange": ch["httpExchange"],
                 "telling": resolve_telling_citations(manifest, ch["telling"]),
+                "servers": [server_of(manifest, spec["url"], spec["by"]) for spec in specs],
             }
         )
 

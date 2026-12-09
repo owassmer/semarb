@@ -1031,6 +1031,7 @@ fn a_websocket_message_is_on_the_tape_in_parts_and_its_end() {
             subprotocols: &[],
         },
         None,
+        Some(Duration::from_secs(5)),
     )
     .unwrap();
     let stream = connection.stream().unwrap();
@@ -1190,6 +1191,7 @@ fn a_websocket_upgrade_is_held_to_rfc_6455() {
                 subprotocols,
             },
             None,
+            Some(Duration::from_secs(5)),
         )
     };
     match connect(&[]) {
@@ -1277,6 +1279,7 @@ fn a_close_handshake_ends_the_stream_by_the_origin() {
             subprotocols: &[],
         },
         None,
+        Some(Duration::from_secs(5)),
     )
     .unwrap();
     let stream = connection.stream().unwrap();
