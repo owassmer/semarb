@@ -155,7 +155,7 @@ pub struct Door {
 }
 
 /// When a record happened, as the kernel holds it.
-fn stamp_of(at: tape::record::Stamp) -> Stamp {
+pub fn stamp_of(at: tape::record::Stamp) -> Stamp {
     Stamp {
         wall_ns: Mag::from_u64(at.wall_ns),
         monotonic_ns: Mag::from_u64(at.monotonic_ns),
@@ -168,7 +168,7 @@ fn text(name: &str) -> Text {
 
 /// The clock a record's monotonic reading is of: its writer's, by the writer's host, its boot and
 /// the clock's name.
-pub(crate) fn clock_of(writer: &Run) -> BootClock {
+pub fn clock_of(writer: &Run) -> BootClock {
     BootClock {
         host: text(&writer.host),
         boot: text(&writer.boot),

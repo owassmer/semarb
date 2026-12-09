@@ -332,7 +332,7 @@ fn reports(subject: &Subject, quantity: &Quantity) -> bool {
             party: _,
             quantity: reported,
         } => reported == quantity,
-        Subject::Agreement(_) | Subject::Source(_) => false,
+        Subject::Agreement(_) | Subject::Source(_) | Subject::Desk => false,
     }
 }
 

@@ -22,17 +22,25 @@
 //!   agreement's legs) by its members, each a row of its own, which the model sums exactly.
 //! - **A text** no law reads (a reason, a label) by its length: what it says is read by the text
 //!   encoder, which is not this one.
+//! - **The desk's own records** (an instruction, and the custodian's tie, attempt, withhold and
+//!   holding) by what the kernel judged of each and by the act it names: what the act asks of its
+//!   origin, as its row read it (the account and listing by their relation to the subject, the
+//!   side, the step's named numbers), whether by the origin's terms its effect outlives its
+//!   sending, where the act stands, and how long its deadline has left on the record's own clock.
+//!   An attempt adds how long the write took, or that it failed. What a step of a protocol is
+//!   enters only by what the terms say of it, never by its name.
 //!
 //! The envelope comes first in every row: the force of the statement, the kind of flow, the time
 //! since the subject's last record, and the instants the entry is valid at and filed under.
 
-use exact::evidence::{Flow, Reading, Stamp};
+use exact::evidence::{BootClock, Flow, Reading, Stamp};
 use exact::history::{
-    BookLevel, EntryKey, ExerciseEntry, FixBasis, IssuerEntry, KeeperEntry, LegDelivery,
+    BookLevel, DeskEntry, EntryKey, ExerciseEntry, FixBasis, IssuerEntry, KeeperEntry, LegDelivery,
     NamedNumber, Occurrence, PartiesEntry, RailEntry, ReportEntry, Reported, Side, VenueEntry,
     Written,
 };
 use exact::instant::UtcInstant;
+use exact::instruct::{Attempt, Deadline, Holding, Instructed as Kept, Returned, Standing, Why};
 use exact::name::{Agreement, Asset, Party, Quantity, Source};
 use exact::num::{Int, Mag, Q};
 use exact::opt::Opt;
@@ -42,13 +50,13 @@ use exact::schema::{
 };
 use exact::text::Text;
 use exact::unit::{Denominator, Dimension, UnitSpec};
-use exact::view::Force;
+use exact::view::{Force, Judged, Used, Verdict};
 
-use crate::number::{count, count_of, integer, offset, positive, rational, NUMBER};
+use crate::number::{count, count_of, integer, offset, positive, rational, since, NUMBER};
 use crate::subject::Subject;
 
 /// How many kinds of entry the model reads, each with its own weights.
-pub(crate) const KINDS: usize = 32;
+pub(crate) const KINDS: usize = 37;
 /// How many coordinates a record's row has.
 pub(crate) const WIDTH: usize = 64;
 /// How many kinds of set there are.
@@ -56,7 +64,8 @@ pub(crate) const SETS: usize = 6;
 /// How many coordinates a member of a set has.
 pub(crate) const MEMBER: usize = 20;
 
-/// The kinds of entry, and one more for a record whose frame was not as described.
+/// The kinds of entry, one more for a record whose frame was not as described, and the desk's own
+/// records.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     ReportNumber,
@@ -91,6 +100,11 @@ pub(crate) enum Kind {
     RoleAssigned,
     Ended,
     Owed,
+    Instructed,
+    Tied,
+    Attempted,
+    Withheld,
+    Holding,
 }
 
 impl Kind {
@@ -128,6 +142,11 @@ impl Kind {
             Kind::RoleAssigned => 29,
             Kind::Ended => 30,
             Kind::Owed => 31,
+            Kind::Instructed => 32,
+            Kind::Tied => 33,
+            Kind::Attempted => 34,
+            Kind::Withheld => 35,
+            Kind::Holding => 36,
         }
     }
 }
@@ -390,6 +409,7 @@ impl<'a> Builder<'a> {
                 party: _,
                 quantity: _,
             } => false,
+            Subject::Desk => false,
         };
         self.flag(same);
     }
@@ -413,6 +433,7 @@ impl<'a> Builder<'a> {
                 party: _,
                 quantity: _,
             } => false,
+            Subject::Desk => false,
         };
         self.flag(same);
     }
@@ -427,6 +448,7 @@ impl<'a> Builder<'a> {
             Subject::Reported { party, quantity: _ } => party == p,
             Subject::Agreement(_) => false,
             Subject::Source(_) => false,
+            Subject::Desk => false,
         };
         self.flag(speaks);
         self.flag(publishes);
@@ -605,6 +627,98 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// How long a deadline has left at a reading: said where the reading is of the deadline's own
+    /// clock, as the signed nanoseconds from the reading to the deadline's last reading. Readings
+    /// of two clocks are not ordered, so a reading of another clock says nothing of it.
+    fn left(&mut self, deadline: &Deadline, clock: Option<&BootClock>, reading: Option<&Mag>) {
+        match (clock, reading) {
+            (Some(clock), Some(reading)) => {
+                if *clock == deadline.clock {
+                    self.flag(true);
+                    self.extend(&integer(&since(&deadline.last, reading)));
+                } else {
+                    self.zeros(1 + NUMBER);
+                }
+            }
+            (Some(_), None) | (None, Some(_)) | (None, None) => self.zeros(1 + NUMBER),
+        }
+    }
+
+    fn standing(&mut self, s: Standing) {
+        let index = match s {
+            Standing::Admitted => 0,
+            Standing::Refused => 1,
+            Standing::Spent => 2,
+            Standing::Eligible => 3,
+            Standing::Attempted => 4,
+            Standing::Withheld => 5,
+            Standing::Settled => 6,
+        };
+        self.extend(&one_hot(index, 7));
+    }
+
+    fn used(&mut self, u: &Used) {
+        let index = match u {
+            Used::Permitted => 0,
+            Used::NotPermitted => 1,
+            Used::NoRight => 2,
+        };
+        self.extend(&one_hot(index, 3));
+    }
+
+    /// The act as the desk's log keeps it, where it still keeps it: whether its effect outlives
+    /// its sending by the origin's terms, where it stands, whether a tie reached it, whether it goes
+    /// under a credential, and how long its deadline has left at the record.
+    fn kept(&mut self, act: Option<&Kept>, clock: Option<&BootClock>) {
+        match act {
+            None => self.zeros(KEPT),
+            Some(kept) => {
+                self.flag(true);
+                self.flag(kept.lasting());
+                self.standing(kept.standing());
+                self.said(kept.tied());
+                self.said(&kept.act().credential);
+                let reading = self.stamp.map(|stamp| &stamp.monotonic_ns);
+                self.left(kept.deadline(), clock, reading);
+            }
+        }
+    }
+
+    /// What an act asks of its origin, where its row reads it: whether it acts on an interest, the
+    /// account and the listing by their relation to the subject, its side, and the step's named
+    /// numbers, each a member. The protocol and the step enter by nothing: what they mean is what
+    /// the origin's terms say of them.
+    fn asks(&mut self, asks: &Opt<DeskEntry>) {
+        match asks {
+            Opt::None => self.zeros(ASKS),
+            Opt::Some {
+                value:
+                    DeskEntry::Requested {
+                        protocol: _,
+                        step: _,
+                        interest,
+                        account,
+                        listing,
+                        side,
+                        fields,
+                    },
+            } => {
+                self.flag(true);
+                self.said(interest);
+                self.opt_agreement(account);
+                self.opt_agreement(listing);
+                match side {
+                    Opt::None => self.zeros(2),
+                    Opt::Some { value } => {
+                        self.flag(true);
+                        self.side(*value);
+                    }
+                }
+                self.named(fields);
+            }
+        }
+    }
+
     fn opt_legs(&mut self, legs: &Opt<Vec<Leg>>) {
         match legs {
             Opt::None => self.flag(false),
@@ -676,11 +790,158 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// How many coordinates `Builder::kept` writes.
+const KEPT: usize = 4 + 7 + 1 + NUMBER;
+
+/// How many coordinates `Builder::asks` writes in the row; its named numbers are members.
+const ASKS: usize = 8;
+
 fn quantity_is_subject(around: &Around, q: &Quantity) -> bool {
     match around.subject {
         Subject::Reported { party: _, quantity } => quantity == q,
         Subject::Agreement(_) => false,
         Subject::Source(_) => false,
+        Subject::Desk => false,
+    }
+}
+
+/// One of the desk's own records as a step takes it, each with the act it names where the desk's
+/// log still keeps it at the record.
+pub(crate) enum DeskRecord<'a> {
+    /// An instruction, as the fold judged it at its record.
+    Instructed {
+        judged: &'a Judged,
+        act: Option<&'a Kept>,
+    },
+    /// A tie of the custodian's, as the fold judged it, and whether it names a key of the venue's.
+    Tied {
+        verdict: &'a Verdict,
+        keyed: bool,
+        act: Option<&'a Kept>,
+    },
+    /// A write the custodian entered, as the fold judged the use, and what its act asks, which the
+    /// fold gives whatever the verdict, since the write may have reached the venue.
+    Attempted {
+        used: &'a Used,
+        attempt: &'a Attempt,
+        asks: &'a Opt<DeskEntry>,
+        act: Option<&'a Kept>,
+    },
+    /// The right to send an act used without a write, as the fold judged the use, and why.
+    Withheld {
+        used: &'a Used,
+        why: &'a Why,
+        act: Option<&'a Kept>,
+    },
+    /// The custodian's statement that its run carries acts to an origin, under a key or none.
+    Holding { holding: &'a Holding },
+}
+
+/// One of the desk's own records, with the envelope of the record that carries it and the clock
+/// its stamp is on.
+pub(crate) fn desk(
+    record: &DeskRecord,
+    around: &Around,
+    envelope: &Envelope,
+    clock: &BootClock,
+) -> Result<Encoded, Overflow> {
+    let mut b = Builder::new(around, envelope.stamp);
+    b.envelope(envelope);
+    let clock = Some(clock);
+    let kind = match record {
+        DeskRecord::Instructed { judged, act } => {
+            let index = match judged {
+                Judged::Admitted => 0,
+                Judged::Refused => 1,
+                Judged::Unmeetable => 2,
+                Judged::Again => 3,
+            };
+            b.extend(&one_hot(index, 4));
+            b.kept(*act, clock);
+            b.asks(&asks_of(*act));
+            Kind::Instructed
+        }
+        DeskRecord::Tied {
+            verdict,
+            keyed,
+            act,
+        } => {
+            let index = match verdict {
+                Verdict::Eligible { deadline: _ } => 0,
+                Verdict::Late => 1,
+                Verdict::NotAwaited => 2,
+            };
+            b.extend(&one_hot(index, 3));
+            b.flag(*keyed);
+            b.kept(*act, clock);
+            b.asks(&asks_of(*act));
+            Kind::Tied
+        }
+        DeskRecord::Attempted {
+            used,
+            attempt,
+            asks,
+            act,
+        } => {
+            b.used(used);
+            b.kept(*act, clock);
+            b.asks(asks);
+            match &attempt.returned {
+                Returned::Whole { after } => {
+                    b.flag(true);
+                    b.extend(&integer(&since(after, &attempt.before)));
+                    b.zeros(2);
+                }
+                Returned::Failed { reason } => {
+                    b.zeros(1 + NUMBER);
+                    b.flag(true);
+                    b.text(reason);
+                }
+            }
+            match act {
+                Some(kept) => b.left(kept.deadline(), clock, Some(&attempt.before)),
+                None => b.zeros(1 + NUMBER),
+            }
+            Kind::Attempted
+        }
+        DeskRecord::Withheld { used, why, act } => {
+            b.used(used);
+            match why {
+                Why::Late { before } => {
+                    b.extend(&one_hot(0, 3));
+                    match act {
+                        Some(kept) => b.left(kept.deadline(), clock, Some(before)),
+                        None => b.zeros(1 + NUMBER),
+                    }
+                    b.zeros(1);
+                }
+                Why::Unready { reason } => {
+                    b.extend(&one_hot(1, 3));
+                    b.zeros(1 + NUMBER);
+                    b.text(reason);
+                }
+                Why::OutOfScope => {
+                    b.extend(&one_hot(2, 3));
+                    b.zeros(2 + NUMBER);
+                }
+            }
+            b.kept(*act, clock);
+            b.asks(&asks_of(*act));
+            Kind::Withheld
+        }
+        DeskRecord::Holding { holding } => {
+            b.said(&holding.credential);
+            Kind::Holding
+        }
+    };
+    b.finish(kind)
+}
+
+/// What a kept act asks, where the log keeps the act and its row read what it asks.
+fn asks_of(act: Option<&Kept>) -> Opt<DeskEntry> {
+    match act {
+        Some(kept) => kept.asks().clone(),
+        None => Opt::None,
     }
 }
 

@@ -7,6 +7,11 @@
 //! log is about and of no other. So a listing's book, its trades, its terms and the fix of its
 //! payout are records of one subject, and the fix is read against the state that saw the book.
 //!
+//! The desk's own log is about the desk, and each of its acts moves the desk. An act is also a
+//! statement about what it asks something of, the listing it would trade and the account it would
+//! act for, so it moves those as well: a listing's state is the state of a listing the desk has an
+//! order in, from the moment the write may have reached the venue.
+//!
 //! A subject is kept under the bytes its names read back, for storage alone: no value the state
 //! computes depends on the order those bytes give.
 
@@ -31,6 +36,8 @@ pub enum Subject {
     Source(Source),
     /// A quantity, as one publisher reports it.
     Reported { party: Party, quantity: Quantity },
+    /// The desk itself: the log of its own acts, which it writes.
+    Desk,
 }
 
 impl Subject {
@@ -83,6 +90,7 @@ impl Subject {
                 put_scoped(&mut out, party.id());
                 put_scoped(&mut out, quantity.id());
             }
+            Subject::Desk => out.push(3),
         }
         out
     }
@@ -94,6 +102,7 @@ impl Subject {
             Subject::Agreement(agreement) => of(agreement.id()),
             Subject::Source(source) => of(source.id()),
             Subject::Reported { party, quantity } => of(party.id()) + of(quantity.id()),
+            Subject::Desk => 0,
         }
     }
 }

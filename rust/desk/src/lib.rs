@@ -20,8 +20,9 @@ use std::path::Path;
 
 use exact::view::View;
 use intake::count::Count;
+use intake::door::{clock_of, stamp_of};
 use intake::fold::{Fold, NotTaken, Took};
-use latent::{Latent, LatentError, LatentState};
+use latent::{Arrival, Latent, LatentError, LatentState};
 use tape::directory::{self, Delivery, End, Reader};
 
 /// Why the desk stopped reading its tape.
@@ -95,9 +96,16 @@ impl Desk {
                 Delivery::Record(delivered) => {
                     let took = self.fold.take(&delivered).map_err(Stopped::Fold)?;
                     match &took {
-                        Took::Gave { gave, .. } => {
+                        Took::Gave { flow, gave, .. } => {
+                            let clock = clock_of(&delivered.writer);
+                            let stamp = stamp_of(delivered.record.at);
+                            let arrival = Arrival {
+                                flow,
+                                clock: &clock,
+                                stamp: &stamp,
+                            };
                             self.latent
-                                .step(&mut self.state, self.fold.view(), gave)
+                                .step(&mut self.state, self.fold.view(), gave, &arrival)
                                 .map_err(Stopped::Latent)?;
                             self.stepped += 1;
                         }

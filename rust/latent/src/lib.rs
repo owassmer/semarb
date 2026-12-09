@@ -10,7 +10,11 @@
 //!
 //! - **A record moves the subject its log is about, and no other** (`move_changes_exactly_own_part`
 //!   in `World/Selection.lean`). So the steps of two subjects commute: a replay can step them
-//!   together, and a replay cut in two gives the replay whole.
+//!   together, and a replay cut in two gives the replay whole. The desk's own log is about the
+//!   desk, and an act of the desk's is also about what it asks something of: it moves the desk,
+//!   and the listing and the account it names. A record the kernel says changes nothing (the same
+//!   instruction again, a tie of an act that awaited none, a withhold by a run with no right to
+//!   send) moves nothing.
 //! - **Subjects meet when they are read.** A step reads its own subject's state and nothing else.
 //!   A read fuses the subject it asks about with what its terms state, the reports of what they
 //!   name, and the universe.
@@ -23,7 +27,8 @@
 //!   relations to other names and never by its bytes, so renaming every name at once changes no
 //!   bit.
 //! - **A step is a function of the state and what one record gave.** It reads no clock and no
-//!   global: time is the record's stamp.
+//!   global: time is the record's stamp, and a deadline's time left is read on the record's own
+//!   clock.
 //! - **A lone record steps as a batch of two.** On Flex a matrix product of one row takes another
 //!   path than a product of two or more, and gives other bits; from two rows on, a row's bits do
 //!   not depend on the batch or on its place in it. So live stepping and batched replay agree to
@@ -50,5 +55,5 @@ mod subject;
 pub use model::{Latent, LatentError};
 pub use read::{Branch, Evidence, Paid, Payout, PayoutLaw, Reading, Refused};
 pub use state::{LatentState, SubjectState};
-pub use step::{Record, Stepped, What};
+pub use step::{Arrival, Record, Stepped, What};
 pub use subject::Subject;

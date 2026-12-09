@@ -10,11 +10,16 @@
 //! - **A frame not as described** owes a repair: nothing was read of it, so it is not "nothing
 //!   happened". Every subject an assertion on its flow has moved may have missed a change, and
 //!   each takes the owed record as an input of its own.
-//! - **The desk's own acts**, as the fold judged each (the desk's instruction, and the
-//!   custodian's tie, attempt and withhold of it), are counted, and move no subject: the model has
-//!   no input for them yet. Of these, an attempt is the one whose bytes may have reached a venue,
-//!   so it is the act the state will take first; what the act asks is the instruction's, which
-//!   the view keeps under the identity the attempt names.
+//! - **The desk's own records**, as the fold judged each (the desk's instruction, the
+//!   custodian's tie, attempt and withhold of it, and what the custodian's run carries), each move
+//!   the desk, and an act moves too every subject it asks something of: the listing it would
+//!   trade and the account it would act for. What enters is the verdict and the act as the desk's
+//!   log keeps it at the record (`encode::desk`): what it asks, whether its effect outlives its
+//!   sending, where it stands, and its deadline's time left on the record's own clock. An attempt
+//!   always moves, since a write entered may have reached the venue whatever the verdict, and it
+//!   brings what its act asks with it. A record the kernel says changes nothing moves nothing: the
+//!   same instruction again, a tie of an act that awaited none, a withhold by a run that holds no
+//!   right to send.
 //!
 //! A statement of an agreement's terms, or a publisher's report, also says what a read takes
 //! exactly: the parameters of the terms, who reports each quantity, and each report as the record
@@ -28,15 +33,16 @@ use std::collections::BTreeMap;
 use burn::prelude::*;
 use burn::tensor::{Int, TensorData};
 
-use exact::evidence::{Flow, Reading, Stamp};
-use exact::history::{ExerciseEntry, Occurrence, PartiesEntry, VenueEntry, Written};
+use exact::evidence::{BootClock, Flow, Reading, Stamp};
+use exact::history::{DeskEntry, ExerciseEntry, Occurrence, PartiesEntry, VenueEntry, Written};
 use exact::instant::UtcInstant;
+use exact::instruct::Instructed as Kept;
 use exact::name::Party;
 use exact::num::Mag;
 use exact::opt::Opt;
-use exact::view::{Force, Gave, Held, View};
+use exact::view::{Force, Gave, Held, Judged, Used, Verdict, View};
 
-use crate::encode::{self, Around, Encoded, Envelope, MEMBER, SETS, WIDTH};
+use crate::encode::{self, Around, DeskRecord, Encoded, Envelope, MEMBER, SETS, WIDTH};
 use crate::model::{read_back, read_back_ints, Latent, LatentError, D, GRID, S, U};
 use crate::number::{index_of, since};
 use crate::state::{flow_key, LatentState, SubjectState};
@@ -68,6 +74,16 @@ impl<'a> Record<'a> {
             force: held.force(),
         }
     }
+}
+
+/// The record that gave what a step takes, as the tape delivered it: the flow it came on, the
+/// clock of the run that wrote it, and its stamp on that run's clocks. A statement of the world
+/// carries its own; the desk's records are read by these.
+#[derive(Clone, Copy)]
+pub struct Arrival<'a> {
+    pub flow: &'a Flow,
+    pub clock: &'a BootClock,
+    pub stamp: &'a Stamp,
 }
 
 /// Which of the things a record can give it gave.
@@ -181,12 +197,13 @@ fn note(state: &mut LatentState, record: &Record, key: &[u8]) {
 
 impl Latent {
     /// What one record gave, taken into the state. `view` is the view that took the record, and
-    /// the state records its cut.
+    /// the state records its cut; `arrival` is the record as the tape delivered it.
     pub fn step(
         &self,
         state: &mut LatentState,
         view: &View,
         gave: &Gave,
+        arrival: &Arrival,
     ) -> Result<Stepped, LatentError> {
         let stepped = match gave {
             Gave::World { held } => {
@@ -194,26 +211,145 @@ impl Latent {
                 self.advance(state, &records)?
             }
             Gave::Instructed {
-                instruction: _,
-                judged: _,
-            } => nothing(What::Instructed),
-            Gave::Tied { tie: _, verdict: _ } => nothing(What::Tied),
+                instruction,
+                judged,
+            } => match judged {
+                Judged::Again => nothing(What::Instructed),
+                Judged::Admitted | Judged::Refused | Judged::Unmeetable => {
+                    let act = view.act(instruction);
+                    let record = DeskRecord::Instructed { judged, act };
+                    self.desk_record(state, What::Instructed, &record, &asked(act), arrival)?
+                }
+            },
+            Gave::Tied { tie, verdict } => match verdict {
+                Verdict::NotAwaited => nothing(What::Tied),
+                Verdict::Eligible { deadline: _ } | Verdict::Late => {
+                    let act = view.act(&tie.instruction);
+                    let keyed = matches!(tie.key, Opt::Some { .. });
+                    let record = DeskRecord::Tied {
+                        verdict,
+                        keyed,
+                        act,
+                    };
+                    self.desk_record(state, What::Tied, &record, &asked(act), arrival)?
+                }
+            },
             Gave::Attempted {
-                attempt: _,
-                used: _,
-                asks: _,
-            } => nothing(What::Attempted),
-            Gave::Withheld {
-                withhold: _,
-                used: _,
-            } => nothing(What::Withheld),
-            Gave::Holding { holding: _ } => nothing(What::Holding),
+                attempt,
+                used,
+                asks,
+            } => {
+                let act = view.act(&attempt.instruction);
+                let record = DeskRecord::Attempted {
+                    used,
+                    attempt,
+                    asks,
+                    act,
+                };
+                self.desk_record(state, What::Attempted, &record, asks, arrival)?
+            }
+            Gave::Withheld { withhold, used } => match used {
+                Used::NoRight => nothing(What::Withheld),
+                Used::Permitted | Used::NotPermitted => {
+                    let act = view.act(&withhold.instruction);
+                    let record = DeskRecord::Withheld {
+                        used,
+                        why: &withhold.why,
+                        act,
+                    };
+                    self.desk_record(state, What::Withheld, &record, &asked(act), arrival)?
+                }
+            },
+            Gave::Holding { holding } => {
+                let record = DeskRecord::Holding { holding };
+                self.desk_record(state, What::Holding, &record, &Opt::None, arrival)?
+            }
             Gave::Owed { owed } => {
                 self.widen(state, owed.flow(), owed.reading(), owed.place().len())?
             }
         };
         state.cut = Some(view.next().clone());
         Ok(stepped)
+    }
+
+    /// One of the desk's own records: the desk takes it, and so does each subject the act asks
+    /// something of, all in one round. The desk is seen on the flow the record came on, so a frame
+    /// there that is not as described reaches it.
+    fn desk_record(
+        &self,
+        state: &mut LatentState,
+        what: What,
+        record: &DeskRecord,
+        asks: &Opt<DeskEntry>,
+        arrival: &Arrival,
+    ) -> Result<Stepped, LatentError> {
+        let mut subjects: BTreeMap<Vec<u8>, Subject> = BTreeMap::new();
+        subjects.insert(Subject::Desk.key(), Subject::Desk);
+        if let Opt::Some {
+            value: DeskEntry::Requested {
+                account, listing, ..
+            },
+        } = asks
+        {
+            for named in [account, listing] {
+                if let Opt::Some { value } = named {
+                    let subject = Subject::Agreement(value.clone());
+                    subjects.insert(subject.key(), subject);
+                }
+            }
+        }
+        let unsaid: Opt<UtcInstant> = Opt::None;
+        let mut batch: Vec<Row> = Vec::with_capacity(subjects.len());
+        for (key, subject) in subjects {
+            let previous = match state.subjects.get(&key) {
+                Some(kept) => kept.last_wall_ns.as_ref(),
+                None => None,
+            };
+            let encoded = {
+                let around = Around {
+                    subject: &subject,
+                    speaker: None,
+                };
+                let envelope = Envelope {
+                    force: None,
+                    flow: arrival.flow,
+                    stamp: Some(arrival.stamp),
+                    since: previous.map(|p| since(&arrival.stamp.wall_ns, p)),
+                    valid: &unsaid,
+                    key: None,
+                };
+                encode::desk(record, &around, &envelope, arrival.clock).map_err(|o| {
+                    LatentError::Encoding {
+                        kind: o.kind.index(),
+                    }
+                })?
+            };
+            let flow = match subject {
+                Subject::Desk => Some(flow_key(arrival.flow)),
+                Subject::Agreement(_)
+                | Subject::Source(_)
+                | Subject::Reported {
+                    party: _,
+                    quantity: _,
+                } => None,
+            };
+            batch.push(Row {
+                key,
+                subject,
+                encoded,
+                wall: Some(arrival.stamp.wall_ns.clone()),
+                flow,
+                owed: false,
+            });
+        }
+        let mut moved: BTreeMap<Vec<u8>, Subject> = BTreeMap::new();
+        self.run(state, batch, &mut moved)?;
+        Ok(Stepped {
+            what,
+            moved: moved.into_values().collect(),
+            taken: 0,
+            widened: 0,
+        })
     }
 
     /// Statements of the world, each moving the subject its log is about.
@@ -457,6 +593,14 @@ impl Latent {
             moved.insert(row.key, row.subject);
         }
         Ok(())
+    }
+}
+
+/// What a kept act asks, where the desk's log keeps the act and its row read what it asks.
+fn asked(act: Option<&Kept>) -> Opt<DeskEntry> {
+    match act {
+        Some(kept) => kept.asks().clone(),
+        None => Opt::None,
     }
 }
 

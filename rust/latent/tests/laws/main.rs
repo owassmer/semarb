@@ -6,7 +6,9 @@
 //!
 //! - `state`: what a step takes, and what the state holds after it.
 //! - `read`: what a read gives, what it meets, and what it rests on.
+//! - `acts`: what the desk's own records move, and what of them enters.
 
+mod acts;
 mod common;
 mod entries;
 mod read;
