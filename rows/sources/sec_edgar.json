@@ -70,6 +70,27 @@
       ]
     }
   ],
+  "schedules": [
+    {
+      "origin": "sec_edgar",
+      "protocols": [
+        "request"
+      ],
+      "why": "The SEC states that what it presents on sec.gov is public information anyone may copy and redistribute without its permission, and that its data.sec.gov APIs take no authentication or key, so its reads are charged nothing.",
+      "passages": [
+        {
+          "doc_key": "sec_website_policies",
+          "from": "is considered public information and may be copied or further distributed by users of the web site without the SEC",
+          "through": "Please consider appropriate citation to the SEC as the source."
+        },
+        {
+          "doc_key": "sec_edgar_api_doc",
+          "from": "These APIs do not require any authentication or API keys to access.",
+          "through": "These APIs do not require any authentication or API keys to access."
+        }
+      ]
+    }
+  ],
   "channelServers": {
     "sec_edgar|data.sec.gov/api/xbrl/companyconcept/{cik}/{taxonomy}/{tag}": [
       {

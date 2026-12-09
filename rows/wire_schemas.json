@@ -1668,6 +1668,7 @@
     },
     "request": {
       "method": "GET",
+      "authenticated": {"value": false, "by": [{"doc_key": "bls_api_faqs", "from": "Unregistered users may request up to 25 queries daily.", "through": "Unregistered users may request up to 25 queries daily."}]},
       "segments": [
         {
           "literal": "publicAPI"

@@ -54010,7 +54010,23 @@
         },
         "instants": []
       },
-      "outputs": []
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "bls request"
+        },
+        "step": {
+          "registry": "bls request",
+          "code": "GET /publicAPI/v2/timeseries/data/{series_id}"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": []
+      }
     },
     {
       "rowId": {
@@ -274834,6 +274850,81 @@
       {
         "protocol": {
           "registry": "protocol",
+          "code": "bls request"
+        },
+        "states": [
+          {
+            "code": "answered",
+            "terminal": true
+          }
+        ],
+        "steps": [
+          {
+            "step": {
+              "registry": "bls request",
+              "code": "GET /publicAPI/v2/timeseries/data/{series_id}"
+            },
+            "from": [],
+            "to": [
+              "answered"
+            ],
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "bls_public_api_doc"
+                },
+                "version": "7b4fd2f53ce1ca27b4a658d6df49f05c4685e4f46d6eaac81a2ff4eb02a554e3",
+                "span": {
+                  "start": 0,
+                  "stop": 73621
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "bls_api_faqs"
+                },
+                "version": "e00993a4192e82022cd0916d2be6befda7fdc51664b3592ba4e4ed4451f801e6",
+                "span": {
+                  "start": 42487,
+                  "stop": 42541
+                }
+              }
+            ]
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "bls_public_api_doc"
+            },
+            "version": "7b4fd2f53ce1ca27b4a658d6df49f05c4685e4f46d6eaac81a2ff4eb02a554e3",
+            "span": {
+              "start": 0,
+              "stop": 73621
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "bls_api_faqs"
+            },
+            "version": "e00993a4192e82022cd0916d2be6befda7fdc51664b3592ba4e4ed4451f801e6",
+            "span": {
+              "start": 42487,
+              "stop": 42541
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
           "code": "sec_edgar request"
         },
         "states": [
@@ -279116,6 +279207,49 @@
         "protocols": [
           {
             "registry": "protocol",
+            "code": "bls request"
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "bls_linking_copyright"
+            },
+            "version": "4083120d2f633012b0822a57d324a69a35a9dfa2ae02b74376efea9234f6f835",
+            "span": {
+              "start": 31846,
+              "stop": 32176
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "bls_api_terms_of_service"
+            },
+            "version": "0467acdb7a5a86f77f97d053a5e58a3df890908bf61a8e34752dd122b9283747",
+            "span": {
+              "start": 33960,
+              "stop": 34088
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "bls_api_terms_of_service"
+            },
+            "version": "0467acdb7a5a86f77f97d053a5e58a3df890908bf61a8e34752dd122b9283747",
+            "span": {
+              "start": 38643,
+              "stop": 38835
+            }
+          }
+        ]
+      },
+      {
+        "protocols": [
+          {
+            "registry": "protocol",
             "code": "cloudflare_ntp request"
           }
         ],
@@ -279276,6 +279410,38 @@
             "span": {
               "start": 1217,
               "stop": 2285
+            }
+          }
+        ]
+      },
+      {
+        "protocols": [
+          {
+            "registry": "protocol",
+            "code": "sec_edgar request"
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "sec_website_policies"
+            },
+            "version": "199e5682fd4eda66668e813d362f999bbee78c94a5ea910a6b03a8bd204e722d",
+            "span": {
+              "start": 78586,
+              "stop": 78779
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "sec_edgar_api_doc"
+            },
+            "version": "edd60f17de1bfc3f6303006a052634336efe2995ba7a491eb347b86a822f28c6",
+            "span": {
+              "start": 50279,
+              "stop": 50346
             }
           }
         ]

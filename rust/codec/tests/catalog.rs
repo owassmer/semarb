@@ -892,7 +892,8 @@ fn pmus_s_account_capture_is_as_its_documents_describe_it() {
 /// operation's own terms: Kalshi's balance read must be (its document requires its three headers),
 /// its markets read and PMUS's gateway markets read need not, and NWS's reads need not, since the
 /// scheme NWS names besides an optional key is a User-Agent its document says identifies the
-/// application. The writers name PMUS's channels as the keeper of the accounts their keys act for.
+/// application, and BLS's series read need not, since its page states what unregistered users
+/// may query. The writers name PMUS's channels as the keeper of the accounts their keys act for.
 /// (The reader takes both members with the effect contract's next form; until then they are held
 /// here, in the compiled JSON.)
 #[test]
@@ -915,7 +916,7 @@ fn every_request_states_whether_it_is_authenticated() {
         };
         stated.insert(code, authenticated);
     }
-    assert_eq!(stated.len(), 113, "requests");
+    assert_eq!(stated.len(), 114, "requests");
     assert_eq!(
         stated
             .values()
@@ -940,6 +941,7 @@ fn every_request_states_whether_it_is_authenticated() {
             false,
         ),
         ("nws_api_openapi.point.request", false),
+        ("bls.request.bls_api_v2_timeseries_data", false),
     ] {
         assert_eq!(stated.get(row), Some(&expected), "{row}");
     }

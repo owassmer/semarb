@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 148,
-  "total_bytes": 17309850,
+  "document_count": 153,
+  "total_bytes": 17621647,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -1780,6 +1780,66 @@
       "http_or_ftp_status": 200,
       "content_type": "text/yaml",
       "bytes": 69916
+    },
+    {
+      "doc_key": "bls_api_terms_of_service",
+      "sha256": "0467acdb7a5a86f77f97d053a5e58a3df890908bf61a8e34752dd122b9283747",
+      "file": "0467acdb7a5a86f77f97d053a5e58a3df890908bf61a8e34752dd122b9283747.html",
+      "origin": "bls",
+      "issuer": "U.S. Bureau of Labor Statistics",
+      "url": "https://www.bls.gov/developers/termsOfService.htm",
+      "fetched_utc": "2026-12-09T06:30:10.941849+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html",
+      "bytes": 53178
+    },
+    {
+      "doc_key": "bls_linking_copyright",
+      "sha256": "4083120d2f633012b0822a57d324a69a35a9dfa2ae02b74376efea9234f6f835",
+      "file": "4083120d2f633012b0822a57d324a69a35a9dfa2ae02b74376efea9234f6f835.html",
+      "origin": "bls",
+      "issuer": "U.S. Bureau of Labor Statistics",
+      "url": "https://www.bls.gov/bls/linksite.htm",
+      "fetched_utc": "2026-12-09T06:30:13.422664+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html",
+      "bytes": 46844
+    },
+    {
+      "doc_key": "bls_api_faqs",
+      "sha256": "e00993a4192e82022cd0916d2be6befda7fdc51664b3592ba4e4ed4451f801e6",
+      "file": "e00993a4192e82022cd0916d2be6befda7fdc51664b3592ba4e4ed4451f801e6.html",
+      "origin": "bls",
+      "issuer": "U.S. Bureau of Labor Statistics",
+      "url": "https://www.bls.gov/developers/api_faqs.htm",
+      "fetched_utc": "2026-12-09T06:30:15.657525+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html",
+      "bytes": 63649
+    },
+    {
+      "doc_key": "bls_cpi_release_schedule",
+      "sha256": "03d8ae706002d30efe72ab92b71902a4a58d3f5b17a7fcc5b06eafc2a1ee752f",
+      "file": "03d8ae706002d30efe72ab92b71902a4a58d3f5b17a7fcc5b06eafc2a1ee752f.html",
+      "origin": "bls",
+      "issuer": "U.S. Bureau of Labor Statistics",
+      "url": "https://www.bls.gov/schedule/news_release/cpi.htm",
+      "fetched_utc": "2026-12-09T06:30:18.023800+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html",
+      "bytes": 55415
+    },
+    {
+      "doc_key": "sec_website_policies",
+      "sha256": "199e5682fd4eda66668e813d362f999bbee78c94a5ea910a6b03a8bd204e722d",
+      "file": "199e5682fd4eda66668e813d362f999bbee78c94a5ea910a6b03a8bd204e722d.html",
+      "origin": "sec_edgar",
+      "issuer": "U.S. Securities and Exchange Commission",
+      "url": "https://www.sec.gov/privacy",
+      "fetched_utc": "2026-12-09T06:32:37.046641+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html; charset=utf-8",
+      "bytes": 92711
     }
   ]
 }

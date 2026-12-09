@@ -89,6 +89,32 @@
       ]
     }
   ],
+  "schedules": [
+    {
+      "origin": "bls",
+      "protocols": [
+        "request"
+      ],
+      "why": "BLS publishes into the public domain and states that its material is free to use without specific permission; its API's terms are the entire agreement and state no charge, so its reads are charged nothing.",
+      "passages": [
+        {
+          "doc_key": "bls_linking_copyright",
+          "from": "everything that we publish, both in hard copy and electronically, is in the",
+          "through": "Statistics as the source."
+        },
+        {
+          "doc_key": "bls_api_terms_of_service",
+          "from": "All of the content, documentation, code and related materials made available to users through BLS.gov is subject to these terms.",
+          "through": "All of the content, documentation, code and related materials made available to users through BLS.gov is subject to these terms."
+        },
+        {
+          "doc_key": "bls_api_terms_of_service",
+          "from": "This Agreement constitutes the entire Agreement between BLS and the user",
+          "through": "on this page by BLS."
+        }
+      ]
+    }
+  ],
   "channelServers": {
     "bls|api.bls.gov/publicAPI/v2/timeseries/data/{series_id}": [
       {
