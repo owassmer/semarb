@@ -224,6 +224,7 @@ inductive ParamValue where
   | asset (a : Name .asset)
   | quantity (q : Name .quantity)
   | legs (items : List Leg)
+  | inline (source : Name .source) (text : List UInt8)
   deriving DecidableEq
 
 /-- Static specification of an agreement: its constituting source, scalar/typed parameters, and

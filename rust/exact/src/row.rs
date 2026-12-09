@@ -1500,6 +1500,9 @@ fn value_is_placed(slot: &ValueSlot, env: &[Counts]) -> bool {
         ValueSlot::Flag { flag } => flag_is_placed(flag, env),
         ValueSlot::Agreement { agreement } => name_is_placed(agreement, env),
         ValueSlot::Source { source } => name_is_placed(source, env),
+        ValueSlot::Inline { source, text } => {
+            both(name_is_placed(source, env), text_is_placed(text, env))
+        }
     }
 }
 
@@ -1828,7 +1831,8 @@ fn value_is_measured(slot: &ValueSlot, of: &NameSlot, root: &Counted, path: &[us
         | ValueSlot::Quantity { quantity: _ }
         | ValueSlot::Flag { flag: _ }
         | ValueSlot::Agreement { agreement: _ }
-        | ValueSlot::Source { source: _ } => true,
+        | ValueSlot::Source { source: _ }
+        | ValueSlot::Inline { source: _, text: _ } => true,
     }
 }
 

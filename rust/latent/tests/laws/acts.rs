@@ -4,18 +4,18 @@
 
 use exact::amount::ScalarExpr;
 use exact::description::{
-    Additional, Citation, Coordinate, Description, Form, Group, Part, Request, Shape, SideSlot,
-    Telling,
+    Additional, Citation, Coordinate, Description, FlagSlot, Form, Group, ParamSlot, Part, Request,
+    Shape, SideSlot, Telling, ValueSlot,
 };
 use exact::evidence::{
     in_force, Arrived, BootClock, Channel, Descriptions, Flow, Projected, Writer,
 };
 use exact::history::Side;
 use exact::instruct::{
-    custody_to, instruction_to, Attempt, Claim, Connection, Custody, Deadline, Holding,
-    Instruction, Intent, Returned, Tie, Why, Withhold,
+    custody_to, instruction_to, Attempt, Bound, Claim, Connection, Custody, Deadline, Holding,
+    Instruction, Intent, Opening, Returned, Tie, Why, Withhold, Word,
 };
-use exact::num::{Mag, Q};
+use exact::num::{Mag, PosMag, PosQ, Q};
 use exact::opt::Opt;
 use exact::schema::{ByteSpan, Digest};
 use exact::terms::{
@@ -52,8 +52,14 @@ fn passage() -> Citation {
 
 /// A request the desk sends: its method, which no law reads, and the place of its first sent part,
 /// which framing writes. It asks one step of a protocol, on a listing and a side where it names
-/// them.
-fn request(protocol: &str, step: &str, listing: Option<&str>, side: Option<Side>) -> Description {
+/// them, and with the terms it asks the interest to have.
+fn request(
+    protocol: &str,
+    step: &str,
+    listing: Option<&str>,
+    side: Option<Side>,
+    terms: Vec<ParamSlot>,
+) -> Description {
     Description {
         message: Group {
             shape: Shape::Object {
@@ -89,13 +95,24 @@ fn request(protocol: &str, step: &str, listing: Option<&str>, side: Option<Side>
                     None => Opt::None,
                 },
                 fields: Vec::new(),
-                terms: Vec::new(),
+                terms,
             },
         },
     }
 }
 
-/// Three channels the desk sends on: a read of its balances, and buys and sells of one listing.
+/// The term that an order rest only as a maker, which the row states.
+fn only_resting() -> ParamSlot {
+    ParamSlot {
+        quantity: stated("term", "post only"),
+        value: ValueSlot::Flag {
+            flag: FlagSlot::Stated { flag: true },
+        },
+    }
+}
+
+/// Four channels the desk sends on: a read of its balances, buys and sells of one listing, and
+/// buys of it that ask to rest only as a maker.
 fn descriptions() -> Descriptions {
     let sent = |channel: &str, row: usize| Channel {
         flow: Flow::Sent {
@@ -107,20 +124,34 @@ fn descriptions() -> Descriptions {
         answers: false,
     };
     in_force(
-        vec![sent("balances", 0), sent("buys", 1), sent("sells", 2)],
         vec![
-            request("a venue request", "GetBalances", None, None),
+            sent("balances", 0),
+            sent("buys", 1),
+            sent("sells", 2),
+            sent("buys only resting", 3),
+        ],
+        vec![
+            request("a venue request", "GetBalances", None, None, Vec::new()),
             request(
                 "a venue order",
                 "CreateOrder",
                 Some(LISTING),
                 Some(Side::Buy),
+                Vec::new(),
             ),
             request(
                 "a venue order",
                 "CreateOrder",
                 Some(LISTING),
                 Some(Side::Sell),
+                Vec::new(),
+            ),
+            request(
+                "a venue order",
+                "CreateOrder",
+                Some(LISTING),
+                Some(Side::Buy),
+                vec![only_resting()],
             ),
         ],
     )
@@ -288,6 +319,52 @@ fn holding() -> Custody {
         holding: Holding {
             origin: text(ORIGIN),
             credential: Opt::None,
+        },
+    }
+}
+
+/// The run's holding of the venue under a key.
+fn keyed() -> Custody {
+    Custody::Holding {
+        holding: Holding {
+            origin: text(ORIGIN),
+            credential: Opt::Some {
+                value: text("a key's public identifier"),
+            },
+        },
+    }
+}
+
+/// The run's statement that it opens its first connection to a flow of `origin`'s.
+fn opening(origin: &str) -> Custody {
+    Custody::Opening {
+        opening: Opening {
+            origin: text(origin),
+            channel: text("buys"),
+            connection: Connection {
+                server: text("an origin's server"),
+                ordinal: Mag::zero(),
+            },
+        },
+    }
+}
+
+/// The word the run was started on, bounding its acts' loss at `loss` dollars, the venue acting
+/// under it.
+fn word(loss: u64) -> Custody {
+    Custody::Word {
+        word: Word {
+            said: text("a cap, go when ready"),
+            at: text("an instant of the conversation"),
+            given_in: text("a conversation"),
+            bound: Bound {
+                asset: code("iso4217", "USD"),
+                loss: PosQ::whole(PosMag::from_u64(loss).expect("a bound is not zero")),
+            },
+            acting: vec![Holding {
+                origin: text(ORIGIN),
+                credential: Opt::None,
+            }],
         },
     }
 }
@@ -493,6 +570,46 @@ fn what_an_act_asks_enters_and_its_identity_does_not() {
     );
     let sell = issued(Opt::None, 11, "sells");
     assert!(first_buy != sell, "a buy and a sell were not told apart");
+}
+
+/// The custodian's statements of a connection its run opens and of the word its run was started
+/// on move the desk. A connection's origin enters by whether the run holds a key for it and by
+/// nothing else: on two origins the run holds no key for, two openings give one state, and where
+/// it holds a key for one of them, two. A word enters by its bound: two bounds give two states.
+#[test]
+fn a_connection_opened_and_the_word_its_run_was_started_on_move_the_desk() {
+    let mut run = Run::new();
+    let desk = vec![Subject::Desk];
+    assert!(run.take(custody(0, 50, holding())) == (What::Holding, desk.clone()));
+    assert!(run.take(custody(1, 60, opening(ORIGIN))) == (What::Opening, desk.clone()));
+    assert!(run.take(custody(2, 70, word(50))) == (What::Word, desk));
+    assert!(run.records_of(&Subject::Desk) == 3);
+    let opened = |held: Custody, on: &str| {
+        Run::through(vec![custody(0, 50, held), custody(1, 60, opening(on))]).bits()
+    };
+    assert!(
+        opened(holding(), ORIGIN) == opened(holding(), "another venue"),
+        "an origin's name entered the state"
+    );
+    assert!(
+        opened(keyed(), ORIGIN) != opened(keyed(), "another venue"),
+        "a connection the run holds a key for was not told apart"
+    );
+    let worded = |loss: u64| {
+        Run::through(vec![custody(0, 50, holding()), custody(1, 70, word(loss))]).bits()
+    };
+    assert!(worded(50) != worded(500), "two bounds were not told apart");
+}
+
+/// The terms an act asks its interest to have enter, each as a listing's parameter does: a buy
+/// that asks to rest only as a maker and one that asks nothing more give two states.
+#[test]
+fn the_terms_an_act_asks_enter() {
+    let issued = |channel: &str| Run::through(vec![instructed(0, 100, 11, &first(channel))]).bits();
+    assert!(
+        issued("buys") != issued("buys only resting"),
+        "the terms an act asks did not enter"
+    );
 }
 
 /// A write entered and a write withheld leave two states, and so do two writes that took different

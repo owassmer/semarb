@@ -213,6 +213,11 @@ pub enum ParamValue {
     Source {
         source: Source,
     },
+    /// A named source whose passage the writer states in the message itself.
+    Inline {
+        source: Source,
+        text: Text,
+    },
 }
 
 /// A parameter of an agreement: the quantity it is, by name, and what it holds.

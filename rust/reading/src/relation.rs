@@ -1,14 +1,11 @@
-//! How two statements relate: the one question the relation graph is made of
-//! (`docs/SYSTEM_ONE.md`, section 3, step 3, and section 4).
+//! Joint support of two predicates under a condition (`docs/SYSTEM_ONE.md`, section 3).
 //!
 //! Two statements A and B, each of which can be true and can be false, have four joint outcomes:
 //! both true, A alone, B alone, neither. Which of them are possible is the relation. Of the sixteen
 //! sets of joint outcomes, the empty set is no world, and eight make a statement constant (A never
 //! false, say), so seven remain, and they exclude one another and cover every case: MacCartney and
-//! Manning's inventory. The question names those seven and nothing of how to judge them, in the
-//! wording scenario-ledger built and measured (`harness/derive/classify.py`, `SEVEN`; its
-//! coordinator's `plain2` run of 514 requests, where four separate yes-or-no questions over the
-//! cells fitted no distribution over the seven in 395 of them and the one choice always did).
+//! Manning's inventory. Once the compiled rules establish the support, the relation is a
+//! projection of that support. A choice is for programs that disagree about it.
 //!
 //! It is asked in both orders, A first and B first, since its options are symmetric under that
 //! exchange: the answer with B first is read from A to B by exchanging its two implications, and
@@ -44,6 +41,33 @@ pub enum Cell {
 impl Cell {
     /// The four cells, in this order.
     pub const ALL: [Cell; 4] = [Cell::Both, Cell::AAlone, Cell::BAlone, Cell::Neither];
+
+    pub fn of(a: bool, b: bool) -> Self {
+        match (a, b) {
+            (true, true) => Self::Both,
+            (true, false) => Self::AAlone,
+            (false, true) => Self::BAlone,
+            (false, false) => Self::Neither,
+        }
+    }
+
+    fn bit(self) -> usize {
+        match self {
+            Self::Both => 1,
+            Self::AAlone => 2,
+            Self::BAlone => 4,
+            Self::Neither => 8,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Both => "A and B both hold",
+            Self::AAlone => "A holds and B does not",
+            Self::BAlone => "B holds and A does not",
+            Self::Neither => "neither A nor B holds",
+        }
+    }
 
     /// The cell read with B first: A alone and B alone exchange.
     pub fn swapped(self) -> Cell {
@@ -109,7 +133,7 @@ impl Relation {
             Relation::Negation => "negation",
             Relation::MutuallyExclusive => "mutually_exclusive",
             Relation::CollectivelyExhaustive => "collectively_exhaustive",
-            Relation::Independent => "logically_independent",
+            Relation::Independent => "independent",
         }
     }
 
@@ -117,13 +141,19 @@ impl Relation {
     /// from the others where one is needed, and nothing of how to judge it.
     pub fn label(self) -> &'static str {
         match self {
-            Relation::Equivalent => "Equivalent",
-            Relation::AImpliesB => "A implies B, and not the reverse",
-            Relation::BImpliesA => "B implies A, and not the reverse",
-            Relation::Negation => "Each is the negation of the other",
-            Relation::MutuallyExclusive => "Mutually exclusive, and both can be false",
-            Relation::CollectivelyExhaustive => "Collectively exhaustive, and both can be true",
-            Relation::Independent => "Logically independent",
+            Relation::Equivalent => "A and B are true in exactly the same cases.",
+            Relation::AImpliesB => {
+                "Whenever A is true B is true, and B can be true while A is false."
+            }
+            Relation::BImpliesA => {
+                "Whenever B is true A is true, and A can be true while B is false."
+            }
+            Relation::Negation => "Exactly one of A and B is true in every case.",
+            Relation::MutuallyExclusive => "A and B are never both true, and both can be false.",
+            Relation::CollectivelyExhaustive => {
+                "At least one of A and B is true in every case, and both can be true."
+            }
+            Relation::Independent => "A and B can each be true or false whatever the other is.",
         }
     }
 
@@ -168,21 +198,117 @@ impl Relation {
     }
 }
 
-/// The question's name in a request.
-pub const NAME: &str = "seven";
+const SUPPORTS: usize = 1 << Cell::ALL.len();
 
-/// The question, as the decision model's API takes it: a choice among the seven, named and
-/// nothing more.
-pub fn question() -> Value {
-    let mut criteria = serde_json::Map::new();
-    for relation in Relation::ALL {
-        criteria.insert(relation.key().to_owned(), Value::from(relation.label()));
+/// The joint outcomes realized over one program's worlds satisfying the condition. An empty
+/// support establishes that the condition is impossible in that program. A support in which a
+/// predicate is constant stays as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Support(usize);
+
+impl Support {
+    pub fn of(cells: impl IntoIterator<Item = Cell>) -> Support {
+        Support(cells.into_iter().fold(0, |bits, cell| bits | cell.bit()))
     }
-    json!({
-        "type": "choice",
-        "instructions": "What is the logical relationship between Statement A and Statement B?",
-        "criteria": Value::Object(criteria),
-    })
+
+    pub fn relation(self) -> Option<Relation> {
+        Relation::ALL
+            .into_iter()
+            .find(|relation| Self::from(*relation) == self)
+    }
+
+    pub fn contains(self, cell: Cell) -> bool {
+        self.0 & cell.bit() != 0
+    }
+
+    pub fn swapped(self) -> Support {
+        Support::of(
+            Cell::ALL
+                .into_iter()
+                .filter(|cell| self.contains(*cell))
+                .map(Cell::swapped),
+        )
+    }
+
+    pub fn key(self) -> String {
+        match self.relation() {
+            Some(relation) => relation.key().to_owned(),
+            None => format!("joint_outcomes_{:x}", self.0),
+        }
+    }
+
+    fn label(self) -> String {
+        if self.0 == 0 {
+            return "The stated condition is impossible.".to_owned();
+        }
+        if let Some(relation) = self.relation() {
+            return relation.label().to_owned();
+        }
+        let cells: Vec<&str> = Cell::ALL
+            .into_iter()
+            .filter(|cell| self.contains(*cell))
+            .map(Cell::label)
+            .collect();
+        format!(
+            "Exactly these joint outcomes can occur: {}.",
+            cells.join("; ")
+        )
+    }
+}
+
+impl From<Relation> for Support {
+    fn from(relation: Relation) -> Support {
+        Self::of(Cell::ALL.into_iter().filter(|cell| relation.allows(*cell)))
+    }
+}
+
+/// Project the same two predicates in each independently compiled program, retaining the
+/// distinct answers. Callers keep the program branches and their weights in the settlement law.
+/// An absent input family gives no projection. A singleton answer needs no judgment.
+pub fn project(programs: impl IntoIterator<Item = Support>) -> Option<Projection> {
+    let mut options: Vec<Support> = programs.into_iter().collect();
+    options.sort_unstable();
+    options.dedup();
+    match options.as_slice() {
+        [] => None,
+        [support] => Some(Projection::Determined(*support)),
+        _ => Some(Projection::Open(Alternatives(options))),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Projection {
+    Determined(Support),
+    Open(Alternatives),
+}
+
+/// The distinct mutually exclusive outcomes of this unresolved dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alternatives(Vec<Support>);
+
+impl Alternatives {
+    pub fn supports(&self) -> &[Support] {
+        &self.0
+    }
+
+    pub fn swapped(&self) -> Alternatives {
+        let mut other: Vec<_> = self.0.iter().map(|support| support.swapped()).collect();
+        other.sort_unstable();
+        Alternatives(other)
+    }
+
+    pub(crate) fn question(&self) -> Value {
+        let criteria: serde_json::Map<String, Value> = self
+            .0
+            .iter()
+            .map(|choice| (choice.key(), Value::from(choice.label())))
+            .collect();
+        json!({
+            "type": "choice",
+            "instructions": "Which joint possibilities do the cited rules for predicates A and B establish under the stated condition?",
+            "criteria": criteria,
+        })
+    }
 }
 
 /// Why an answer is not a reading of the seven.
@@ -192,14 +318,14 @@ pub enum AnswerError {
     Options,
     /// A probability that is not a finite number in [0, 1].
     Probability { key: String },
-    /// The probabilities do not sum to one within the answer's own rounding.
+    /// The probabilities' rounding enclosure excludes one.
     Sum { total: f64 },
 }
 
 impl fmt::Display for AnswerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AnswerError::Options => write!(f, "the answer's options are not the seven"),
+            AnswerError::Options => write!(f, "the answer differs from the question's partition"),
             AnswerError::Probability { key } => {
                 write!(f, "the probability of {key} is not a number in [0, 1]")
             }
@@ -210,51 +336,55 @@ impl fmt::Display for AnswerError {
 
 impl std::error::Error for AnswerError {}
 
-/// How far the seven probabilities may sum from one: the API writes each as a JSON number of a
-/// float32 softmax, rounded.
-const SUM_TOLERANCE: f64 = 1e-4;
-
-/// A distribution over the seven, read from A to B.
+/// A distribution over joint support, read from A to B.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Reading {
-    p: [f64; 7],
+    p: [f64; SUPPORTS],
 }
 
 impl Reading {
     /// The probabilities, by relation.
     pub fn of(&self, relation: Relation) -> f64 {
-        self.p[relation.index()]
+        self.support(Support::from(relation))
     }
 
-    /// A reading from the answer's probabilities, keyed as the question keys them, with A first.
+    pub fn support(&self, support: Support) -> f64 {
+        self.p[support.0]
+    }
+
+    /// Read an archived answer to the full two-contingent-predicate partition.
     pub fn from_answer(
         probabilities: &serde_json::Map<String, Value>,
     ) -> Result<Reading, AnswerError> {
-        if probabilities.len() != 7 {
+        let supports = Relation::ALL.map(Support::from);
+        Self::from_options(&supports, probabilities)
+    }
+
+    pub fn from_options(
+        supports: &[Support],
+        probabilities: &serde_json::Map<String, Value>,
+    ) -> Result<Reading, AnswerError> {
+        if probabilities.len() != supports.len() {
             return Err(AnswerError::Options);
         }
-        let mut p = [0.0f64; 7];
-        for (key, value) in probabilities {
-            let Some(relation) = Relation::of_key(key) else {
-                return Err(AnswerError::Options);
-            };
+        let mut p = [0.0f64; SUPPORTS];
+        for support in supports {
+            let key = support.key();
+            let value = probabilities.get(&key).ok_or(AnswerError::Options)?;
             let Some(x) = value.as_f64() else {
-                return Err(AnswerError::Probability { key: key.clone() });
+                return Err(AnswerError::Probability { key });
             };
             if !x.is_finite() || !(0.0..=1.0).contains(&x) {
-                return Err(AnswerError::Probability { key: key.clone() });
+                return Err(AnswerError::Probability { key });
             }
-            p[relation.index()] = x;
+            p[support.0] = x;
         }
-        let total: f64 = p.iter().sum();
-        if (total - 1.0).abs() > SUM_TOLERANCE {
-            return Err(AnswerError::Sum { total });
-        }
-        Ok(Reading { p })
+        Self::checked(p)
     }
 
     /// A reading of probabilities given by relation, which must each be in [0, 1] and sum to one.
     pub fn from_probabilities(p: [f64; 7]) -> Result<Reading, AnswerError> {
+        let mut joint = [0.0f64; SUPPORTS];
         for relation in Relation::ALL {
             let x = p[relation.index()];
             if !x.is_finite() || !(0.0..=1.0).contains(&x) {
@@ -262,10 +392,24 @@ impl Reading {
                     key: relation.key().to_owned(),
                 });
             }
+            joint[Support::from(relation).0] = x;
         }
-        let total: f64 = p.iter().sum();
-        if (total - 1.0).abs() > SUM_TOLERANCE {
-            return Err(AnswerError::Sum { total });
+        Self::checked(joint)
+    }
+
+    fn checked(p: [f64; SUPPORTS]) -> Result<Reading, AnswerError> {
+        // Each parsed probability and each addition is enclosed by its adjacent representable
+        // numbers. The enclosure is derived from the wire precision, with no chosen tolerance.
+        let (low, high) = p.iter().fold((0.0f64, 0.0f64), |(low, high), &x| {
+            (
+                (low + x.next_down().max(0.0)).next_down().max(0.0),
+                (high + x.next_up().min(1.0)).next_up(),
+            )
+        });
+        if !(low..=high).contains(&1.0) {
+            return Err(AnswerError::Sum {
+                total: p.iter().sum(),
+            });
         }
         Ok(Reading { p })
     }
@@ -273,19 +417,20 @@ impl Reading {
     /// The reading of an answer asked with B first, read from A to B: each relation's
     /// probability moves to the relation it is with the statements exchanged.
     pub fn oriented(self) -> Reading {
-        let mut p = [0.0f64; 7];
-        for relation in Relation::ALL {
-            p[relation.swapped().index()] = self.p[relation.index()];
+        let mut p = [0.0f64; SUPPORTS];
+        for (support, probability) in self.p.into_iter().enumerate() {
+            p[Support(support).swapped().0] = probability;
         }
         Reading { p }
     }
 
     /// The probability that a cell is empty: the sum over the relations that exclude it.
     pub fn empty(&self, cell: Cell) -> f64 {
-        Relation::ALL
-            .into_iter()
-            .filter(|r| !r.allows(cell))
-            .map(|r| self.p[r.index()])
+        self.p
+            .iter()
+            .enumerate()
+            .filter(|(support, _)| !Support(*support).contains(cell))
+            .map(|(_, mass)| *mass)
             .sum()
     }
 }
@@ -294,9 +439,9 @@ impl Reading {
 /// product of its two, the seven normalized to one. Where no relation has positive probability in
 /// both orders, the orders contradict one another and there is no pool.
 pub fn pooled(ab: &Reading, ba_oriented: &Reading) -> Option<Reading> {
-    let mut g = [0.0f64; 7];
-    for relation in Relation::ALL {
-        g[relation.index()] = (ab.of(relation) * ba_oriented.of(relation)).sqrt();
+    let mut g = [0.0f64; SUPPORTS];
+    for (pool, (a, b)) in g.iter_mut().zip(ab.p.into_iter().zip(ba_oriented.p)) {
+        *pool = a.sqrt() * b.sqrt();
     }
     let total: f64 = g.iter().sum();
     if total > 0.0 {
@@ -347,7 +492,7 @@ mod tests {
 
     use std::collections::BTreeSet;
 
-    use super::{pooled, question, Cell, PairReading, Reading, Relation};
+    use super::{pooled, project, Cell, PairReading, Projection, Reading, Relation, Support};
 
     /// The seven are exactly the sets of joint outcomes in which each statement can be true and
     /// can be false: of the sixteen subsets of the four cells, none other is.
@@ -399,7 +544,10 @@ mod tests {
     /// The question names the seven, keyed as scenario-ledger keys them, and says nothing else.
     #[test]
     fn the_question_names_the_seven_and_nothing_more() {
-        let q = question();
+        let Some(Projection::Open(open)) = project(Relation::ALL.map(Support::from)) else {
+            panic!("the seven relations disagree");
+        };
+        let q = open.question();
         let criteria = q["criteria"].as_object().expect("criteria");
         assert_eq!(criteria.len(), 7);
         for r in Relation::ALL {
@@ -409,6 +557,25 @@ mod tests {
             q.as_object().expect("an object").len(),
             3,
             "type, instructions and criteria, and no field of how to judge"
+        );
+    }
+
+    #[test]
+    fn the_compiled_programs_determine_whether_a_judgment_is_owed() {
+        let support = Support::from(Relation::BImpliesA);
+        assert_eq!(
+            project([support, support]),
+            Some(Projection::Determined(support))
+        );
+        let condition_impossible = Support::of([]);
+        let Some(Projection::Open(open)) = project([support, condition_impossible, support]) else {
+            panic!("the condition's applicability differs between programs");
+        };
+        assert_eq!(open.supports(), &[condition_impossible, support]);
+        assert_eq!(open.supports()[1].relation(), Some(Relation::BImpliesA));
+        assert_eq!(
+            open.swapped().supports()[1].relation(),
+            Some(Relation::AImpliesB)
         );
     }
 

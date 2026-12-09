@@ -32,7 +32,9 @@
     "settlement_floor_dollars": {"kind": "token", "read": {"label": "settlement_floor", "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "settlement floor"}}}}},
     "price_level_structure": {"kind": "token", "read": {"label": "price_level_structure", "kind": "key", "registry": "kalshi price level structure", "written": "text"}},
     "settlement_value_dollars": {"kind": "token", "read": {"label": "settlement_value", "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": {"kind": "count"}}}},
-    "result": {"kind": "token", "read": {"label": "result", "kind": "text"}}
+    "result": {"kind": "token", "read": {"label": "result", "kind": "text"}},
+    "rules_primary": {"kind": "token", "read": {"label": "primary_rules", "kind": "text"}},
+    "rules_secondary": {"kind": "token", "read": {"label": "secondary_rules", "kind": "text"}}
   },
   "instants": {
     "": [
@@ -80,7 +82,9 @@
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "can close early"}}, "value": {"kind": "flag", "flag": {"kind": "at", "flag": "can_close_early"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "settlement bounds"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "settlement_bounds"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "settlement floor"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "settlement_floor"}}},
-        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "price level structure"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "price_level_structure"}}}
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "price level structure"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "price_level_structure"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "primary rules"}}, "value": {"kind": "inline", "source": {"kind": "parts", "registry": "kalshi market rule descriptions", "parts": [{"kind": "at", "key": "market"}, {"kind": "stated", "code": {"registry": "term", "code": "primary rules"}}]}, "text": {"kind": "at", "at": "primary_rules"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "secondary rules"}}, "value": {"kind": "inline", "source": {"kind": "parts", "registry": "kalshi market rule descriptions", "parts": [{"kind": "at", "key": "market"}, {"kind": "stated", "code": {"registry": "term", "code": "secondary rules"}}]}, "text": {"kind": "at", "at": "secondary_rules"}}}
       ], "legs": null, "tradingState": null}}
     }
   ]

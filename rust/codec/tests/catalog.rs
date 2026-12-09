@@ -838,6 +838,7 @@ fn a_kalshi_create_asks_its_order_s_terms() {
                 | ParamValue::Asset { .. }
                 | ParamValue::Agreement { .. }
                 | ParamValue::Source { .. }
+                | ParamValue::Inline { .. }
                 | ParamValue::Legs { .. } => panic!("a create's term is a quantity or a flag"),
             };
             (
@@ -897,6 +898,7 @@ fn names(value: Option<&ParamValue>, registry: &str, code: &str) -> bool {
             | ParamValue::Flag { .. }
             | ParamValue::Agreement { .. }
             | ParamValue::Source { .. }
+            | ParamValue::Inline { .. }
             | ParamValue::Legs { .. },
         )
         | None => false,
@@ -914,6 +916,7 @@ fn under(value: Option<&ParamValue>, code: &str) -> bool {
             | ParamValue::Flag { .. }
             | ParamValue::Quantity { .. }
             | ParamValue::Source { .. }
+            | ParamValue::Inline { .. }
             | ParamValue::Legs { .. },
         )
         | None => false,
@@ -1122,7 +1125,21 @@ fn kalshi_s_events_state_their_terms_and_their_markets_terms() {
         term(params, "settlement floor").is_none(),
         "no settlement floor is said"
     );
-    assert_eq!(params.len(), 13, "the market's terms, each once");
+    let stated_market = &nested["events"][0]["markets"][0];
+    for (name, field) in [
+        ("primary rules", "rules_primary"),
+        ("secondary rules", "rules_secondary"),
+    ] {
+        let Some(ParamValue::Inline { source, text }) = term(params, name) else {
+            panic!("the market publishes {name}");
+        };
+        assert_eq!(source.id().registry(), b"kalshi market rule descriptions");
+        assert_eq!(
+            text.bytes(),
+            stated_market[field].as_str().unwrap().as_bytes()
+        );
+    }
+    assert_eq!(params.len(), 15, "the market's terms, each once");
 }
 
 /// PMUS's events reply states, for each market nested in an event, the market's own terms and its

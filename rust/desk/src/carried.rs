@@ -534,6 +534,7 @@ fn param_names<'a>(params: &'a [exact::schema::Param], out: &mut Vec<(&'a [u8], 
             ParamValue::Scalar { .. }
             | ParamValue::Instant { .. }
             | ParamValue::Flag { .. }
+            | ParamValue::Inline { .. }
             | ParamValue::Legs { .. } => {}
         }
     }

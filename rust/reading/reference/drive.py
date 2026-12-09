@@ -2,7 +2,7 @@
 
 Usage:
     drive.py reference REFERENCE_PYTHON CHECKPOINT_DIR SOURCES_DIR OUT_FILE SEED SAMPLES
-    drive.py check BINARY CHECKPOINT_DIR REFERENCE_FILE
+    drive.py check BINARY CHECKPOINT_DIR REFERENCE_FILE SOURCES_DIR
 
 `reference` runs encoder.py, beside this file, under REFERENCE_PYTHON (an interpreter with the
 reference installed), isolated (-I) and offline (HF_HUB_OFFLINE, TRANSFORMERS_OFFLINE), so nothing
@@ -27,7 +27,7 @@ def main() -> int:
         python, rest = args[1], args[2:]
         env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
         return subprocess.run([python, "-I", str(HERE / "encoder.py"), *rest], env=env).returncode
-    if len(args) == 4 and args[0] == "check":
+    if len(args) == 5 and args[0] == "check":
         return subprocess.run(args[1:]).returncode
     print(__doc__, file=sys.stderr)
     return 2

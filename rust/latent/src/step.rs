@@ -270,10 +270,18 @@ impl Latent {
                 let record = DeskRecord::Holding { holding };
                 self.desk_record(state, What::Holding, &record, &Opt::None, arrival)?
             }
-            // A connection the custodian's run opens moves nothing until the learned state's owner
-            // says what it moves.
-            Gave::Opening { .. } => nothing(What::Opening),
-            Gave::Word { .. } => nothing(What::Word),
+            Gave::Opening { opening } => {
+                let keyed = view.holdings().iter().any(|holding| {
+                    holding.origin == opening.origin
+                        && matches!(holding.credential, Opt::Some { .. })
+                });
+                let record = DeskRecord::Opening { keyed };
+                self.desk_record(state, What::Opening, &record, &Opt::None, arrival)?
+            }
+            Gave::Word { word } => {
+                let record = DeskRecord::Word { word };
+                self.desk_record(state, What::Word, &record, &Opt::None, arrival)?
+            }
             Gave::Owed { owed } => {
                 self.widen(state, owed.flow(), owed.reading(), owed.place().len())?
             }

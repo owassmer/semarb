@@ -985,7 +985,8 @@ fn param_names(param: &Param, term: &TermIs) -> bool {
         | ParamValue::Flag { value: _ }
         | ParamValue::Legs { items: _ }
         | ParamValue::Agreement { agreement: _ }
-        | ParamValue::Source { source: _ } => false,
+        | ParamValue::Source { source: _ }
+        | ParamValue::Inline { source: _, text: _ } => false,
     };
     both(of_term, is_code)
 }
@@ -1032,7 +1033,8 @@ fn param_said_with(so_far: Said, param: &Param, named: &Code) -> Said {
             | ParamValue::Flag { value: _ }
             | ParamValue::Legs { items: _ }
             | ParamValue::Agreement { agreement: _ }
-            | ParamValue::Source { source: _ } => Said::Disagree,
+            | ParamValue::Source { source: _ }
+            | ParamValue::Inline { source: _, text: _ } => Said::Disagree,
         }
     } else {
         so_far
@@ -2045,7 +2047,8 @@ fn positive_value(value: &ParamValue) -> Opt<PosQ> {
         | ParamValue::Flag { value: _ }
         | ParamValue::Legs { items: _ }
         | ParamValue::Agreement { agreement: _ }
-        | ParamValue::Source { source: _ } => Opt::None,
+        | ParamValue::Source { source: _ }
+        | ParamValue::Inline { source: _, text: _ } => Opt::None,
     }
 }
 

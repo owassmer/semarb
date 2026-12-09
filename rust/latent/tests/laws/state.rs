@@ -365,21 +365,27 @@ fn the_universe_is_the_exact_sum_of_its_subjects() {
     assert!(state.universe().iter().any(|v| *v != 0));
 }
 
-/// What a subject holds is bounded by the subject, measured here from the state's contents,
-/// which hold each agreement's terms and each last report of a number besides the filters.
+/// What the state holds does not grow with the records it takes: the tape is the record of what
+/// happened, and the state keeps only what it steps and reads. Every entry taken once, and then
+/// again and again, leaves the state holding the bytes it held after the first time.
 #[test]
-fn a_subject_holds_no_more_than_a_kilobyte_and_a_half() {
+fn the_state_holds_the_same_after_one_record_of_each_subject_as_after_many() {
     let latent = Latent::new(1);
     let items = every_entry();
     let party = assignee(&items);
-    let state = stepped(&latent, &items, &received("ws"), &party);
-    let per_subject = state.heap_bytes() / state.len();
-    println!(
-        "{} subjects hold {} bytes: {per_subject} a subject",
-        state.len(),
+    let flow = received("ws");
+    let all = records(&items, &flow, &party);
+    let mut state = LatentState::new();
+    latent.advance(&mut state, &all).expect("steps");
+    let once = state.heap_bytes();
+    for _ in 0..16 {
+        latent.advance(&mut state, &all).expect("steps");
+    }
+    assert!(
+        state.heap_bytes() == once,
+        "{} bytes after many records against {once} after one",
         state.heap_bytes()
     );
-    assert!(per_subject <= 1536, "{per_subject} bytes a subject");
 }
 
 /// A record that gives the state nothing moves its cut to the view's, and nothing else.

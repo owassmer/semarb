@@ -4445,7 +4445,8 @@ fn named_with(so_far: Named, param: &Param) -> Named {
         | ParamValue::Quantity { quantity: _ }
         | ParamValue::Flag { value: _ }
         | ParamValue::Legs { items: _ }
-        | ParamValue::Source { source: _ } => so_far,
+        | ParamValue::Source { source: _ }
+        | ParamValue::Inline { source: _, text: _ } => so_far,
     }
 }
 

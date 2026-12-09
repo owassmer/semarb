@@ -156,7 +156,19 @@ impl LatentState {
         let empty = {
             let stated = self.terms.entry(agreement.to_vec()).or_default();
             for param in params {
-                stated.insert(quantity_key(&param.quantity), param.clone());
+                let value = match &param.value {
+                    ParamValue::Inline { source, text: _ } => ParamValue::Source {
+                        source: source.clone(),
+                    },
+                    value => value.clone(),
+                };
+                stated.insert(
+                    quantity_key(&param.quantity),
+                    Param {
+                        quantity: param.quantity.clone(),
+                        value,
+                    },
+                );
             }
             stated.is_empty()
         };
@@ -393,6 +405,7 @@ fn param_bytes(param: &Param) -> usize {
         ParamValue::Flag { value: _ } => 0,
         ParamValue::Agreement { agreement } => scoped_bytes(agreement.id()),
         ParamValue::Source { source } => scoped_bytes(source.id()),
+        ParamValue::Inline { source, text } => scoped_bytes(source.id()) + text.bytes().len(),
         ParamValue::Legs { items } => items
             .iter()
             .map(|leg| std::mem::size_of_val(leg) + scoped_bytes(leg.instrument.id()))

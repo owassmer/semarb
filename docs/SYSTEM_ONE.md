@@ -96,39 +96,35 @@ and wherever meanings across texts have to be compared.
 2. **Spans.** GLiNER2.5 marks typed spans and relations in each chunk: values, comparators, units,
    dates, defined terms, references, headings, lists. Its manifests are unioned upward without loss
    into a semantic hierarchy, so a corpus of millions of tokens is routed in logarithmic time.
-3. **Judgments.** A decision model, bison-1 or groundhog-1, answers typed questions in one prefill
-   pass, never decoding. Every question is built the same way, by the meta-law, and none is
-   invented for a case:
+3. **Judgments.** The rule structure and its governing sources determine which judgments the
+   compiler needs. It follows cited definitions and sources, resolves what they establish, and
+   composes the operations whose inputs are determined. Each unresolved dependency supplies a
+   question from the cited spans, their bindings, and the condition that makes it relevant. A
+   decision model answers these typed questions in one prefill pass. A new contract binds the
+   parameters its own text and governing layers supply to the same mechanism.
    - **Its options are the canonical partition of what can be the case:** disjoint (each option
      carries the clause that keeps it apart from the others), together exhaustive, and stated
      positively. Attributes that constrain one another are one choice over their consistent joint
      states; attributes that are orthogonal are separate questions. Overlapping labels, or
      dependent attributes asked as separate yes-or-no questions, have no single target (s1-lab's
      `EffectMECE`, the sum-versus-product obstruction).
-   - **Its state is the verbatim text,** complete as code assembles it (every governing layer,
-     never a title or a summary), with today's date. The question names its options and nothing of
-     how to judge them. Conventions live in the specification and in training labels, never in the
-     prompt.
+   - **Its state gives the verbatim passages, bindings, and conditions** needed by that
+     dependency at the usable cut. The compiler pulls every governing layer that bears on it.
+     The question gives the condition and the partition of interpretations. Conventions live in
+     the specification and in training labels.
    - **It is asked in every order its options are symmetric under,** and the readings are oriented
      and pooled, so no answer depends on which text came first.
    - **The whole distribution is kept.** No top choice and no cutoff stands in for it: collapse to
      one option is strictly penalized by every proper score (`EffectMECE`).
 
-   The relation graph is made of one question, asked of pairs. For two claims A and B, each a
-   statement that can be true and can be false ("resolves Yes" is one statement and "resolves No"
-   another wherever a venue can settle in between): "What is the logical relationship between
-   Statement A and Statement B?", over seven options: equivalent; A implies B, and not the reverse;
-   B implies A, and not the reverse; each is the negation of the other; mutually exclusive, and both
-   can be false; collectively exhaustive, and both can be true; logically independent. These are
-   the seven sets of jointly possible outcomes two contingent statements can have: of the sixteen
-   subsets of {both, A alone, B alone, neither}, one is empty and eight make a statement constant.
-   It is MacCartney and Manning's inventory, built and measured in scenario-ledger
-   (`harness/derive/classify.py`, `harness/judge.py`), where four separate yes-or-no questions
-   fitted no distribution over the seven in about half the requests and the one choice always did.
-   The same construction gives the clause-level questions of the compile: whether a binding holds;
-   whether two spans are one coordinate, one up to a unit, or distinct; how two clauses compose
-   (overrides when active, carves out, suspends during, cumulative, alternative, peer conflict,
-   independent); whether a list is exhaustive; which scope a provision has.
+   The compiler derives relations wherever the compiled world and rules settle them. An open
+   question about the joint support of two contingent predicates uses the seven-way partition of
+   subsets of {both, A alone, B alone, neither}. The predicates can occur anywhere in the rules,
+   including inside a condition or an aggregate. The options are equivalent, either strict
+   implication, negation, mutual exclusion, collective exhaustion, and all four cells possible.
+   A pair question is one instance of the same construction that resolves a definition's binding,
+   an aggregate's population, a provision's scope, or the interaction of overlapping clauses.
+   Coupled alternatives retain one joint law and stay coupled through every use of that judgment.
 4. **Clause structure.** A biaffine hypergraph head over the encoder's span representations
    predicts each clause's operator tree: comparators, arithmetic, calendar operations, aggregates,
    quantifiers.
@@ -173,10 +169,10 @@ Measured in s1-lab:
   law's decision, never a cutoff inside the reader. How full the open cells are is mass, the
   dependence between the two claims within their Fréchet bounds, which the latent state learns and
   history measures (settled pairs, price paths).
-- **Coverage.** Pairs are quadratic in claims. The latent state's single-text map places every
-  claim and surfaces candidate pairs across every venue, and the pair question reads every
-  candidate where a wall would matter. Its miss rate is measured on pairs the venues' own structure
-  certifies (strike ladders, exclusive groups, cross-venue twins) and on a uniform audit.
+- **Coverage.** Discovery asks the compiled relation about cash-relevant configurations of any
+  arity. Shared coordinates let the same expressions answer across venues and listings. An open
+  dependency goes to the reader where resolving it would change the desk's action. Coverage is
+  measured on relations the venues establish and on a random sample of the listed universe.
 - **Relations, priced.** Within a class, the compiled payouts give exact relations: identical
   everywhere; identical except in named worlds; implication; partition; affine. The exact core
   prices each one:

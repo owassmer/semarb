@@ -15,14 +15,20 @@ publish.workspace = true
 
 [dependencies]
 burn = { version = "=0.22.1", default-features = false, features = ["std", "autodiff", "flex", "simd", "rayon"], optional = true }
+exact = { path = "../exact" }
+icu_properties = { version = "2.4", optional = true }
 serde_json = "1"
 sha2 = "0.10"
+tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"], optional = true }
+
+[dev-dependencies]
+codec = { path = "../codec" }
 
 # The encoder runs a model in Burn. A reader of the relation forms alone (the pair pass, `judge`)
 # builds without it; the crate's own tests and the desk build with it.
 [features]
 default = ["encoder"]
-encoder = ["dep:burn"]
+encoder = ["dep:burn", "dep:icu_properties", "dep:tokenizers"]
 
 [[bin]]
 name = "encoder_check"
