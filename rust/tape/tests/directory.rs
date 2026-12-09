@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tape::directory::{Appender, Delivery, End, Error, Next, Reader};
+use tape::directory::{Appender, Delivery, End, Error, Grade, Next, Reader};
 use tape::record::{
     Cut, Digest, Frame, Live, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why,
 };
@@ -169,7 +169,7 @@ fn records_appended_across_segments_read_back_as_one_tape() {
             },
         );
         if n % 10 == 0 {
-            appender.mark(stamp(n)).unwrap();
+            appender.mark(stamp(n), Grade::Process).unwrap();
         }
     }
     assert_eq!(appender.live().streams.get(&stream), Some(&opened(began)));
@@ -256,7 +256,7 @@ fn a_reader_begins_at_any_record_and_knows_what_is_open_there() {
         };
         appender.append(stamp(n), &received).unwrap();
         if n % 10 == 0 {
-            appender.mark(stamp(n)).unwrap();
+            appender.mark(stamp(n), Grade::Process).unwrap();
         }
     }
     appender.close(stamp(200)).unwrap();
@@ -426,7 +426,7 @@ fn a_reader_follows_the_tape_as_it_is_written_and_from_one_writer_to_the_next() 
     let (end, seen) = take(&mut reader);
     assert_eq!(end, End::Open(Some(Cut::empty())));
     assert!(seen.is_empty());
-    let first = appender.mark(stamp(2)).unwrap();
+    let first = appender.mark(stamp(2), Grade::Process).unwrap();
     let (end, seen) = take(&mut reader);
     assert_eq!(end, End::Open(Some(first)));
     assert_eq!(seen, [0, 1]);
@@ -441,7 +441,7 @@ fn a_reader_follows_the_tape_as_it_is_written_and_from_one_writer_to_the_next() 
     // Another writer takes the tape up; the same reader goes on into its segment.
     let mut appender = Appender::open(&directory, 3, 1 << 30).unwrap();
     begin(&mut appender, 2, stamp(5));
-    let second = appender.mark(stamp(6)).unwrap();
+    let second = appender.mark(stamp(6), Grade::Process).unwrap();
     let (end, seen) = take(&mut reader);
     assert_eq!(end, End::Open(Some(second)));
     // The second writer's beginning, and its word that the first has stopped.
@@ -568,13 +568,13 @@ fn a_writer_that_stopped_without_closing_is_continued_from_its_last_mark() {
     for n in 2..40 {
         appender.append(stamp(n), &stated(began, n)).unwrap();
     }
-    let first_mark = appender.mark(stamp(40)).unwrap();
+    let first_mark = appender.mark(stamp(40), Grade::Process).unwrap();
     let name = "00000000000000000000.tape";
     let length_at_first = fs::metadata(directory.join(name)).unwrap().len();
     for n in 40..80 {
         appender.append(stamp(n), &stated(began, n)).unwrap();
     }
-    appender.mark(stamp(80)).unwrap();
+    appender.mark(stamp(80), Grade::Process).unwrap();
     let length_at_second = fs::metadata(directory.join(name)).unwrap().len();
 
     // The directory as it would be had the writer stopped between its two marks: the file cut
@@ -653,7 +653,7 @@ fn a_last_segment_that_is_faulty_is_not_continued_from() {
     for n in 1..60 {
         appender.append(stamp(n), &stated(began, n)).unwrap();
         if n % 20 == 0 {
-            appender.mark(stamp(n)).unwrap();
+            appender.mark(stamp(n), Grade::Process).unwrap();
         }
     }
     appender.close(stamp(60)).unwrap();

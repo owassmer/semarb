@@ -56,7 +56,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::directory::{self, Appender, Delivered};
+use crate::directory::{self, Appender, Delivered, Grade};
 use crate::encoding::Fault;
 use crate::record::{
     Cut, Frame, Live, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why,
@@ -170,12 +170,20 @@ pub struct Synced {
     /// The run that handed the record over.
     run: RunId,
     record: Seq,
+    /// How far the record is with the drive: past the death of the process, or past a crash of the
+    /// host and a loss of power too.
+    grade: Grade,
 }
 
 impl Synced {
     /// The record it is the witness of.
     pub fn record(&self) -> Seq {
         self.record
+    }
+
+    /// How far the record is with the drive.
+    pub fn grade(&self) -> Grade {
+        self.grade
     }
 
     /// Whether this is the witness of that record of the tape this receipt is the way in to.
@@ -222,8 +230,8 @@ impl std::error::Error for Shut {}
 
 enum Message {
     Record(Arc<Record>),
-    /// Mark and sync now.
-    Sync,
+    /// Mark and sync now, at a grade.
+    Sync(Grade),
 }
 
 /// What a consumer's queue carries: a record handed over, or a wake for the consumer that waits
@@ -250,8 +258,11 @@ struct Order {
 }
 
 struct Progress {
-    /// Every record before this place is with the drive.
+    /// Every record before this place is with the drive, past the death of the process.
     synced: u64,
+    /// Every record before this place is with the drive past a crash of the host or a loss of
+    /// power too.
+    drive_synced: u64,
     /// The fault the writer stopped at, once it has.
     stopped: Option<Arc<directory::Error>>,
 }
@@ -486,24 +497,25 @@ impl Receipt {
     }
 
     /// The writer states something of its own, on one of its own channels, and returns once the
-    /// record is with the drive: what the one sender states before an act's bytes leave. The
-    /// record is stamped by the appender as it takes its place, after any wait for room, so its
-    /// stamp says when the commitment happened and not when its caller asked.
+    /// record is with the drive past the death of the process: what the one sender states before
+    /// an act's bytes leave. The record is stamped by the appender as it takes its place, after any
+    /// wait for room, so its stamp says when the commitment happened and not when its caller asked.
     pub fn state_synced(&self, channel: &str, bytes: Vec<u8>) -> Result<Synced, Shut> {
-        let mut witnesses = self.state_synced_each(channel, vec![bytes])?;
+        let mut witnesses = self.state_synced_each(channel, vec![bytes], Grade::Process)?;
         Ok(witnesses
             .pop()
             .expect("one statement stated synced has one witness"))
     }
 
     /// State each of these statements on a channel, stamped as each takes its place, and return
-    /// once all of them are with the drive: they are handed over in their order, then one sync
-    /// covers them all, so statements stated together make one trip to the drive. The witness of
-    /// each, given once, in their order.
+    /// once all of them are with the drive at the grade asked: they are handed over in their order,
+    /// then one sync covers them all, so statements stated together make one trip to the drive. The
+    /// witness of each, given once, in their order, stating its grade.
     pub fn state_synced_each(
         &self,
         channel: &str,
         statements: Vec<Vec<u8>>,
+        grade: Grade,
     ) -> Result<Vec<Synced>, Shut> {
         let mut records = Vec::with_capacity(statements.len());
         for bytes in statements {
@@ -514,35 +526,47 @@ impl Receipt {
             };
             records.push(self.shared.hand_when(self.run, When::Placed, stated)?);
         }
-        // Every record handed over before the sync is with the drive when it returns.
-        self.sync()?;
+        // Every record handed over before the sync is with the drive, at its grade, when it
+        // returns.
+        self.sync_at(grade)?;
         Ok(records
             .into_iter()
             .map(|record| Synced {
                 tape: self.shared.tape,
                 run: self.run,
                 record,
+                grade,
             })
             .collect())
     }
 
-    /// Return once every record handed over before this call is with the drive. The number of
-    /// records that then are.
+    /// Return once every record handed over before this call is with the drive past the death of
+    /// the process. The number of records that then are.
     pub fn sync(&self) -> Result<Seq, Shut> {
+        self.sync_at(Grade::Process)
+    }
+
+    /// Return once every record handed over before this call is with the drive at a grade. The
+    /// number of records that then are, at that grade.
+    pub fn sync_at(&self, grade: Grade) -> Result<Seq, Shut> {
         let wanted = {
             let order = self.shared.order();
             let Some(writer) = &order.writer else {
                 return Err(self.shared.shut());
             };
-            if writer.send(Message::Sync).is_err() {
+            if writer.send(Message::Sync(grade)).is_err() {
                 return Err(self.shared.shut());
             }
             order.next
         };
         let mut progress = self.shared.progress();
         loop {
-            if progress.synced >= wanted {
-                return Ok(Seq(progress.synced));
+            let reached = match grade {
+                Grade::Process => progress.synced,
+                Grade::Drive => progress.drive_synced,
+            };
+            if reached >= wanted {
+                return Ok(Seq(reached));
             }
             if let Some(error) = &progress.stopped {
                 return Err(Shut::Failed(error.clone()));
@@ -914,6 +938,7 @@ pub fn open(
         waiting: AtomicU64::new(0),
         progress: Mutex::new(Progress {
             synced: name.0 .0,
+            drive_synced: name.0 .0,
             stopped: None,
         }),
         progressed: Condvar::new(),
@@ -1127,8 +1152,20 @@ fn write(
                     unmarked = Some(Instant::now());
                 }
             }
-            Step::Took(Message::Sync) | Step::Due => {
-                let cut = appender.mark((shared.clock)())?;
+            Step::Took(Message::Sync(grade)) => {
+                let cut = appender.mark((shared.clock)(), grade)?;
+                {
+                    let mut progress = shared.progress();
+                    progress.synced = cut.next.0;
+                    if grade == Grade::Drive {
+                        progress.drive_synced = cut.next.0;
+                    }
+                }
+                shared.progressed.notify_all();
+                unmarked = None;
+            }
+            Step::Due => {
+                let cut = appender.mark((shared.clock)(), Grade::Process)?;
                 shared.progress().synced = cut.next.0;
                 shared.progressed.notify_all();
                 unmarked = None;

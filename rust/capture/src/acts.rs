@@ -56,6 +56,7 @@ use exact::view::{Gave, Judged};
 use intake::door::SENDS_ON;
 use intake::fold::{Awaited, Own, Took};
 use intake::sink::{self, NoRight, Permitted, Right, Unmade, Withheld};
+use tape::directory::Grade;
 use tape::gate::Gate;
 use tape::receipt::{Receipt, Stopper, Synced, Waker};
 use tape::record::{Cut, StreamId};
@@ -313,8 +314,8 @@ const STOPPING: &str = "the run is stopping";
 
 /// What the fold gives the custody thread.
 enum Custodial {
-    /// Tie this act, which the fold admitted.
-    Tie(Digest),
+    /// Tie this act, which the fold admitted, and whose effect outlives its sending or not.
+    Tie { instruction: Digest, lasting: bool },
     /// State this statement of the custodian's.
     State(Vec<u8>),
 }
@@ -326,23 +327,51 @@ fn stated(receipt: &Receipt, bytes: Vec<u8>) -> bool {
     receipt.state(SENDS_ON, bytes, now).is_ok()
 }
 
-/// Tie every act gathered, in one trip to the drive, hand their witnesses back to the fold and
-/// wake it; where the run has begun to stop, tie none of them, since an act tied now would only be
-/// withheld. Whether the tape still takes statements.
+/// The ties gathered for the next trip to the drive, and whether the effect of any of their acts
+/// outlives its sending.
+#[derive(Default)]
+struct Gathered {
+    ties: Vec<Vec<u8>>,
+    lasting: bool,
+}
+
+impl Gathered {
+    /// Gather the tie of an act the fold admitted.
+    fn tie(&mut self, instruction: Digest, lasting: bool) {
+        self.ties.push(sink::tie(instruction, Opt::None));
+        self.lasting = self.lasting || lasting;
+    }
+
+    /// The grade the gathered ties go to the drive at: the drive's own where the effect of any of
+    /// their acts outlives its sending, since that act's right needs its commitment to survive a
+    /// crash of the host ([`Right::of`]); the process's otherwise, a fraction of a millisecond where
+    /// the drive's costs milliseconds.
+    fn grade(&self) -> Grade {
+        if self.lasting {
+            Grade::Drive
+        } else {
+            Grade::Process
+        }
+    }
+}
+
+/// Tie every act gathered, in one trip to the drive at the grade they need, hand their witnesses
+/// back to the fold and wake it; where the run has begun to stop, tie none of them, since an act
+/// tied now would only be withheld. The next ties are gathered afresh. Whether the tape still takes
+/// statements.
 fn tied(
     receipt: &Receipt,
-    ties: &mut Vec<Vec<u8>>,
+    gathered: &mut Gathered,
     stopping: &AtomicBool,
     witnessed: &Sender<Vec<Synced>>,
     waker: &Waker,
 ) -> bool {
-    if stopping.load(Ordering::SeqCst) {
-        ties.clear();
-    }
-    if ties.is_empty() {
+    let taken = std::mem::take(gathered);
+    if stopping.load(Ordering::SeqCst) || taken.ties.is_empty() {
         return true;
     }
-    match receipt.state_synced_each(SENDS_ON, std::mem::take(ties)) {
+    let grade = taken.grade();
+    match receipt.state_synced_each(SENDS_ON, taken.ties, grade) {
         Ok(witnesses) => {
             // A fold that has stopped taking them finds them when it carries the stop through.
             if witnessed.send(witnesses).is_ok() {
@@ -371,15 +400,18 @@ fn custody(
             return;
         }
     }
-    let mut ties = Vec::new();
+    let mut gathered = Gathered::default();
     while let Ok(first) = asks.recv() {
         let mut ask = Some(first);
         let mut ended = false;
         while let Some(given) = ask.take() {
             match given {
-                Custodial::Tie(instruction) => ties.push(sink::tie(instruction, Opt::None)),
+                Custodial::Tie {
+                    instruction,
+                    lasting,
+                } => gathered.tie(instruction, lasting),
                 Custodial::State(bytes) => {
-                    if !tied(receipt, &mut ties, stopping, witnessed, waker)
+                    if !tied(receipt, &mut gathered, stopping, witnessed, waker)
                         || !stated(receipt, bytes)
                     {
                         return;
@@ -392,7 +424,7 @@ fn custody(
                 Err(TryRecvError::Disconnected) => ended = true,
             }
         }
-        if !tied(receipt, &mut ties, stopping, witnessed, waker) || ended {
+        if !tied(receipt, &mut gathered, stopping, witnessed, waker) || ended {
             return;
         }
     }
@@ -1139,7 +1171,17 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
                     ..
                 } = took
                 {
-                    carrier.give(Custodial::Tie(instruction));
+                    // Whether the act's effect outlives its sending, so its tie goes to the drive
+                    // at the drive's own grade. An act the view does not keep makes no right, and
+                    // its tie goes at that grade too, the one no right refuses.
+                    let lasting = match custodian.own.view().act(&instruction) {
+                        Some(entry) => entry.lasting(),
+                        None => true,
+                    };
+                    carrier.give(Custodial::Tie {
+                        instruction,
+                        lasting,
+                    });
                 }
                 if let Some(witness) = carrier.waiting.remove(&place) {
                     carrier.witnessed(witness, &custodian.own);
@@ -1254,7 +1296,81 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
 
 #[cfg(test)]
 mod tests {
-    use super::is_next_valid_id;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use exact::schema::Digest;
+    use tape::directory::Grade;
+    use tape::receipt::{self, Clock, Settings};
+    use tape::record::{Digest as Named, Run, Stamp};
+
+    use super::{is_next_valid_id, tied, Gathered};
+
+    /// A batch of ties goes to the drive at the drive's own grade where the effect of any act in it
+    /// outlives its sending, and at the process's where none does: each witness states the grade
+    /// its tie was given, and the next batch is gathered afresh.
+    #[test]
+    fn a_batch_holding_a_lasting_act_is_tied_with_the_drive() {
+        let directory =
+            std::env::temp_dir().join(format!("semarb-acts-graded-{}", std::process::id()));
+        if directory.try_exists().expect("the scratch directory is looked at") {
+            std::fs::remove_dir_all(&directory).expect("an old scratch directory is removed");
+        }
+        let began = Instant::now();
+        let clock: Clock = Arc::new(move || Stamp {
+            wall_ns: u64::try_from(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("the wall clock is past 1970")
+                    .as_nanos(),
+            )
+            .expect("the wall clock fits 64 bits"),
+            monotonic_ns: u64::try_from(began.elapsed().as_nanos())
+                .expect("the test's time fits 64 bits"),
+        });
+        let run = Run {
+            process: u64::from(std::process::id()),
+            monotonic_clock: "std::time::Instant, nanoseconds since the test began".to_owned(),
+            host: "host".to_owned(),
+            boot: "boot".to_owned(),
+            binary: Named::of(b"a test"),
+        };
+        let settings = Settings {
+            level: 3,
+            segment_bytes: 256 << 10,
+            mark_every: Duration::from_millis(20),
+            hold_bytes: 64 << 20,
+            feeds: 1,
+        };
+        let (tape, mut feeds) =
+            receipt::open(&directory, &settings, run, clock).expect("the tape opens");
+        let feed = feeds.pop().expect("the tape has its one feed");
+        let waker = feed.waker();
+        let receipt = tape.receipt();
+        let stopping = AtomicBool::new(false);
+        let (to_fold, witnessed) = mpsc::channel();
+        let instruction = |n: u8| Digest::from_bytes(&[n; 32]).expect("32 bytes are a digest");
+        for (lasting, grade) in [(false, Grade::Process), (true, Grade::Drive)] {
+            let mut gathered = Gathered::default();
+            gathered.tie(instruction(1), false);
+            gathered.tie(instruction(2), lasting);
+            assert!(tied(&receipt, &mut gathered, &stopping, &to_fold, &waker));
+            let witnesses = witnessed.recv().expect("the batch's witnesses are handed back");
+            assert_eq!(witnesses.len(), 2);
+            assert!(
+                witnesses.iter().all(|witness| witness.grade() == grade),
+                "a batch whose acts last ({lasting}) was not tied at {grade:?}"
+            );
+            assert!(
+                gathered.ties.is_empty() && !gathered.lasting,
+                "the next batch is gathered afresh"
+            );
+        }
+        drop(feed);
+        tape.close().expect("the tape closes");
+        std::fs::remove_dir_all(&directory).expect("the scratch directory is removed");
+    }
 
     /// IBKR's next valid order id makes a session ready, in its protobuf frame (its kind, 9, plus
     /// 200, then the order id as field 1) and in the text of the versions before it; its managed

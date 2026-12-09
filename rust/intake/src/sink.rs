@@ -38,6 +38,7 @@ use exact::opt::Opt;
 use exact::schema::Digest;
 use exact::text::Text;
 use exact::tree::Node;
+use tape::directory::Grade;
 use tape::gate::Gate;
 use tape::receipt::{Reading, Synced};
 use tape::record::{Stamp, StreamId};
@@ -165,6 +166,10 @@ pub enum NoRight {
     NotDescribed,
     /// The act names a connection no run opens: its ordinal is wider than a word.
     NoSuchConnection,
+    /// The act's effect outlives its sending, and its tie is with the drive only past the death of
+    /// the process: a crash of the host could lose the commitment while the order stands at the
+    /// venue.
+    NotWithTheDrive,
 }
 
 impl fmt::Display for NoRight {
@@ -187,6 +192,10 @@ impl fmt::Display for NoRight {
             NoRight::NoSuchConnection => write!(
                 f,
                 "the act names a connection whose ordinal is wider than a word"
+            ),
+            NoRight::NotWithTheDrive => write!(
+                f,
+                "the act's effect outlives its sending and its tie is not with the drive itself"
             ),
         }
     }
@@ -212,6 +221,16 @@ impl fmt::Debug for Unmade {
 /// No right, for this reason, and the witness back.
 fn unmade(why: NoRight, witness: Synced) -> Result<Right, Unmade> {
     Err(Unmade { why, witness })
+}
+
+/// Whether a tie at this grade is durable enough for its act: an act whose effect outlives its
+/// sending needs its tie with the drive itself, so no crash of the host loses the commitment of
+/// an order the venue may hold; any other act needs it only past the death of the process.
+fn durable_enough(lasting: bool, grade: Grade) -> bool {
+    match grade {
+        Grade::Drive => true,
+        Grade::Process => !lasting,
+    }
 }
 
 /// A name the kernel holds as bytes, as the text it is: a name that is not text names nothing the
@@ -264,6 +283,9 @@ impl Right {
         };
         if entry.standing() != Standing::Eligible {
             return unmade(NoRight::NotEligible, tie);
+        }
+        if !durable_enough(entry.lasting(), tie.grade()) {
+            return unmade(NoRight::NotWithTheDrive, tie);
         }
         // A witness is of a record its receipt's own run handed over, so of the custodian's own
         // fold of its own tape this holds by construction; it refuses a fold of another tape.
@@ -500,5 +522,27 @@ impl Gate for Right {
             instruction: self.instruction,
             reason,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tape::directory::Grade;
+
+    use super::durable_enough;
+
+    /// A tie is durable enough for its act at the drive's grade whatever the act, and at the
+    /// process's only where the act's effect ends with its sending: an act whose effect outlives its
+    /// sending needs its commitment kept through a crash of the host, since the venue may hold its
+    /// order after one.
+    #[test]
+    fn an_act_that_outlives_its_sending_needs_its_tie_with_the_drive() {
+        assert!(durable_enough(false, Grade::Process));
+        assert!(durable_enough(false, Grade::Drive));
+        assert!(durable_enough(true, Grade::Drive));
+        assert!(
+            !durable_enough(true, Grade::Process),
+            "a lasting act's tie at the process's grade was durable enough for its right"
+        );
     }
 }

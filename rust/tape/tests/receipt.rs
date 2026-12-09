@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tape::directory::{Appender, Delivered, Delivery, End, Next, Reader};
+use tape::directory::{Appender, Delivered, Delivery, End, Grade, Next, Reader};
 use tape::receipt::{self, Clock, Held, Polled, Settings, Shut, Synced, HELD};
 use tape::record::{Digest, Frame, Opened, Record, Run, RunId, Seq, Stamp, StreamId, What, Why};
 
@@ -453,7 +453,9 @@ fn statements_stated_synced_together_share_one_sync_and_each_has_its_witness() {
     let (tape, _) = receipt::open(&directory, &slow, run(), clock.clone()).unwrap();
     let receipt = tape.receipt();
     let ties: Vec<Vec<u8>> = (0..5u8).map(|tie| vec![tie]).collect();
-    let witnesses = receipt.state_synced_each("tie", ties).unwrap();
+    let witnesses = receipt
+        .state_synced_each("tie", ties, Grade::Process)
+        .unwrap();
     let places: Vec<Seq> = witnesses.iter().map(|witness| witness.record()).collect();
     assert_eq!(places, (1..6).map(Seq).collect::<Vec<_>>());
     assert!(witnesses
@@ -462,6 +464,30 @@ fn statements_stated_synced_together_share_one_sync_and_each_has_its_witness() {
     tape.close().unwrap();
     let cuts = mark_cuts(&directory);
     assert!(cuts.iter().all(|next| *next <= 1 || *next >= 6), "{cuts:?}");
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A witness states the grade its record is with the drive at: a statement stated at the drive's
+/// grade is witnessed so, one stated at the process's grade so; and a sync at the drive's grade
+/// reaches past records a mark at the process's grade already covered.
+#[test]
+fn a_witness_states_the_grade_its_record_is_with_the_drive_at() {
+    let directory = scratch("graded");
+    let (tape, _) = receipt::open(&directory, &settings(0), run(), clock()).unwrap();
+    let receipt = tape.receipt();
+    let process = receipt
+        .state_synced_each("tie", vec![vec![1], vec![2]], Grade::Process)
+        .unwrap();
+    assert!(process.iter().all(|witness| witness.grade() == Grade::Process));
+    let drive = receipt
+        .state_synced_each("tie", vec![vec![3]], Grade::Drive)
+        .unwrap();
+    assert!(drive.iter().all(|witness| witness.grade() == Grade::Drive));
+    let process_reached = receipt.sync().unwrap();
+    let drive_reached = receipt.sync_at(Grade::Drive).unwrap();
+    assert!(drive_reached >= Seq(drive[0].record().0 + 1));
+    assert!(process_reached >= drive_reached);
+    tape.close().unwrap();
     fs::remove_dir_all(&directory).unwrap();
 }
 
@@ -633,7 +659,7 @@ fn a_writer_s_feed_delivers_each_record_as_a_reader_of_its_tape_delivers_it() {
             frame: text("before".to_owned()),
         };
         appender.append(clock(), &before).unwrap();
-        appender.mark(clock()).unwrap();
+        appender.mark(clock(), Grade::Process).unwrap();
     }
     let (tape, mut feeds) = receipt::open(&directory, &settings(1), run(), clock.clone()).unwrap();
     let feed = feeds.pop().unwrap();

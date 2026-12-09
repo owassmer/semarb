@@ -146,12 +146,38 @@ pub fn segments(directory: &Path) -> io::Result<Vec<(Seq, PathBuf)>> {
     Ok(found)
 }
 
+/// How far a sync gives what was appended to the drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grade {
+    /// The plain `fsync`: what it gave survives the death of the process. On macOS the drive may
+    /// keep it in its own cache and write it late or out of order, so a crash of the operating
+    /// system or a loss of power can lose it (fsync(2)).
+    Process,
+    /// The drive's own cache emptied as well, so a crash of the host or a loss of power cannot
+    /// lose it either: `F_FULLFSYNC` on macOS (fcntl(2)), which takes milliseconds and waits
+    /// behind every other process's unwritten data; `fsync` elsewhere, which on Linux asks the
+    /// device to flush its volatile cache on the file systems the tape is kept on (ext4, xfs).
+    Drive,
+}
+
 /// Give a file's bytes to the drive. This is the plain `fsync`: what it gave survives the death of
-/// the process. On macOS the drive may keep it in its own cache and write it late or out of
-/// order, so a crash of the operating system or a loss of power can lose it (fsync(2)); emptying
-/// the drive's cache as well (`F_FULLFSYNC`, which the standard library's sync asks for) takes
-/// milliseconds and waits behind every other process's unwritten data.
+/// the process (`Grade::Process`).
 fn sync(file: &File) -> io::Result<()> {
+    rustix::fs::fsync(file).map_err(io::Error::from)
+}
+
+/// Give a file's bytes to the drive and empty the drive's cache of them (`Grade::Drive`). The
+/// flush is the device's, so it carries every write given to the drive before it: the segment's
+/// place in its directory, synced when the segment was made, with it.
+#[cfg(target_vendor = "apple")]
+fn sync_drive(file: &File) -> io::Result<()> {
+    rustix::fs::fcntl_fullfsync(file).map_err(io::Error::from)
+}
+
+/// Give a file's bytes to the drive and empty the drive's cache of them (`Grade::Drive`): `fsync`
+/// itself, outside macOS.
+#[cfg(not(target_vendor = "apple"))]
+fn sync_drive(file: &File) -> io::Result<()> {
     rustix::fs::fsync(file).map_err(io::Error::from)
 }
 
@@ -335,15 +361,25 @@ impl Appender {
         Ok(seq)
     }
 
-    /// Mark, and give everything appended so far to the drive. `written` is the stamp of this
-    /// moment. A segment that has reached its size is closed, and the next record begins a new
-    /// one.
-    pub fn mark(&mut self, written: Stamp) -> Result<Cut, Error> {
+    /// Mark, and give everything appended so far to the drive, at a grade. `written` is the stamp
+    /// of this moment. A segment that has reached its size is closed, and the next record begins a
+    /// new one.
+    pub fn mark(&mut self, written: Stamp, grade: Grade) -> Result<Cut, Error> {
         let Some(writer) = &mut self.writer else {
+            // Everything appended is in segments closed and synced as each closed. The drive's
+            // cache is emptied through the directory, since the flush is the device's.
+            if grade == Grade::Drive {
+                let directory = File::open(&self.directory).map_err(Error::Io)?;
+                sync_drive(&directory).map_err(Error::Io)?;
+            }
             return Ok(self.marked);
         };
         let cut = writer.mark(written).map_err(Error::Io)?;
-        sync(writer.sink()).map_err(Error::Io)?;
+        match grade {
+            Grade::Process => sync(writer.sink()),
+            Grade::Drive => sync_drive(writer.sink()),
+        }
+        .map_err(Error::Io)?;
         self.marked = cut;
         let length = writer.sink().metadata().map_err(Error::Io)?.len();
         if length >= self.segment_bytes {
