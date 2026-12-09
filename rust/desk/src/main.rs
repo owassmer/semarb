@@ -43,6 +43,7 @@ use exact::num::Mag;
 use exact::opt::Opt;
 use exact::terms::Terms;
 use exact::text::Text;
+use exact::tree::Node;
 use exact::view::{
     Desk as Channels, Gave, Read as ViewRead, Reply, View, Wanted as Lacks, Writers,
 };
@@ -418,6 +419,12 @@ fn written(name: &Text) -> Result<String, String> {
 /// How long after the desk instructs an act the custodian may commit it, on its run's clock.
 const COMMIT_WITHIN_NS: u64 = 120_000_000_000;
 
+/// The books the decision reads: Kalshi's orderbook_delta subscription, under the run's key for
+/// Kalshi, naming the markets of each batch at the place its row leaves to the tape.
+const BOOKS_ORIGIN: &str = "kalshi";
+const BOOKS_ROW: &str = "kalshi.ws_v2.command.subscribe.orderbook_delta";
+const BOOKS_PLACE: &str = "params.market_tickers";
+
 /// The custodian's live run: its name (the place of its beginning), the run it is, every scope it
 /// has stated it carries (an origin and the public identifier of a key or none), and what it
 /// carries of what the desk records by.
@@ -590,6 +597,46 @@ fn kept(tape: &Path) -> Result<u64, String> {
             .filter(|live| !live.scopes.is_empty())
         {
             keeping = Some(live.name);
+            // The books the decision reads, a batch at a time, once the run carries Kalshi under a
+            // key.
+            let key = live.scopes.iter().find_map(|(origin, key)| match key {
+                Some(key) if origin == BOOKS_ORIGIN => Some(key.clone()),
+                Some(_) | None => None,
+            });
+            if let Some(key) = key {
+                if let Some(batch) = live.carried.books(Instant::now()) {
+                    let tickers: Vec<Node> = batch
+                        .iter()
+                        .map(|market| Node::Text {
+                            bytes: Text::from_bytes(market),
+                        })
+                        .collect();
+                    let asked = recording::of_row_given(
+                        CATALOG,
+                        BOOKS_ORIGIN,
+                        true,
+                        BOOKS_ROW,
+                        &[(BOOKS_PLACE, tickers)],
+                    )
+                    .map_err(|error| error.to_string())?;
+                    println!(
+                        "asking the books of {} markets, in {} acts",
+                        batch.len(),
+                        asked.acts.len()
+                    );
+                    live.carried.want(
+                        asked
+                            .acts
+                            .into_iter()
+                            .map(|act| Wanted {
+                                origin: BOOKS_ORIGIN.to_owned(),
+                                credential: Some(key.clone()),
+                                act,
+                            })
+                            .collect(),
+                    );
+                }
+            }
             let owed: Vec<Owed> = live.carried.owed(Instant::now());
             if !owed.is_empty() && submitter.is_none() {
                 let mut desk = Submitter::connect(tape).map_err(|error| error.to_string())?;

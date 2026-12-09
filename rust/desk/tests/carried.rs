@@ -517,10 +517,34 @@ fn frame(kind: u8, bytes: &[u8]) -> Frame {
 /// One page of Kalshi's markets, on a stream of its own: the request of this target, answered
 /// with no markets and this cursor.
 fn a_page(receipt: &Receipt, clock: &Clock, target: &str, cursor: &str) {
+    let body = format!("{{\"markets\":[],\"cursor\":\"{cursor}\"}}");
+    an_exchange(
+        receipt,
+        clock,
+        MARKETS_CHANNEL,
+        target,
+        "200 OK",
+        body.as_bytes(),
+        |_| {},
+    );
+}
+
+/// One exchange of Kalshi's API on a stream of its own: the request of this target on this
+/// channel, then `between` (given the stream, where the custodian states its use), then a reply
+/// of this status and body.
+fn an_exchange(
+    receipt: &Receipt,
+    clock: &Clock,
+    channel: &str,
+    target: &str,
+    status: &str,
+    body: &[u8],
+    between: impl FnOnce(StreamId),
+) {
     let stream = receipt
         .open(
             KALSHI,
-            MARKETS_CHANNEL,
+            channel,
             http1::TRANSPORT,
             "https://external-api.kalshi.com",
             clock(),
@@ -540,8 +564,11 @@ fn a_page(receipt: &Receipt, clock: &Clock, target: &str, cursor: &str) {
     stream
         .sent(frame(http1::REQUEST_END, b""), clock())
         .unwrap();
-    let body = format!("{{\"markets\":[],\"cursor\":\"{cursor}\"}}");
-    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+    between(stream.name());
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
     stream
         .received(frame(http1::RESPONSE_HEAD_PART, head.as_bytes()), clock())
         .unwrap();
@@ -549,7 +576,7 @@ fn a_page(receipt: &Receipt, clock: &Clock, target: &str, cursor: &str) {
         .received(frame(http1::RESPONSE_HEAD_END, b""), clock())
         .unwrap();
     stream
-        .received(frame(http1::BODY_PART, body.as_bytes()), clock())
+        .received(frame(http1::BODY_PART, body), clock())
         .unwrap();
     let end = BodyEnd::StatedLength(u64::try_from(body.len()).unwrap()).encode();
     stream
@@ -722,6 +749,277 @@ fn a_list_the_desk_reads_whole_is_asked_page_after_page_to_its_end() {
             .iter()
             .all(|(key, value)| key != "cursor" || value == "c1")),
         "no page past the end is asked"
+    );
+
+    tape.close().unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// The desk's instruction of a public act, under no key, on a connection, to be committed by
+/// reading `last` of the test's clock.
+fn public_instruction(act: &Act, connection: &Connection, last: u64) -> Vec<u8> {
+    let text = |written: &str| Text::from_bytes(written.as_bytes());
+    let instruction = Instruction {
+        follows: Opt::None,
+        act: Intent {
+            origin: text(KALSHI),
+            channel: text(&act.channel),
+            credential: Opt::None,
+            connection: Via {
+                server: text(&connection.server),
+                ordinal: Mag::from_u64(connection.ordinal),
+            },
+            frame: act.frame.clone(),
+        },
+        claim: Claim::Informs,
+        deadline: Deadline {
+            clock: BootClock {
+                host: text("host"),
+                boot: text("boot"),
+                clock: text("a test's clock"),
+            },
+            last: Mag::from_u64(last),
+        },
+    };
+    statement::bytes_of(&instruction_to(&instruction))
+}
+
+/// A request of a page whose reply files no page lapses: Kalshi answers the request of the open
+/// markets' second page with 429, and the request is owed again after a second. Asked again and
+/// answered with its page, it is carried, and the list is whole.
+#[test]
+fn a_request_of_a_page_answered_without_its_page_is_asked_again() {
+    let directory = scratch("lapse");
+    let catalog = catalog();
+    let clock = clock();
+    let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
+    let receipt = tape.receipt();
+    let set = recording::of(&catalog, KALSHI, false).unwrap();
+    let open = markets_of(&set, "open");
+    let mut carried = Carried::default();
+    carried.want(vec![Wanted {
+        origin: KALSHI.to_owned(),
+        credential: None,
+        act: open.clone(),
+    }]);
+    let mut reading = Reading::of(&directory, &catalog);
+    let http = first_to("external-api.kalshi.com:443");
+    receipt
+        .state(SENDS_ON, sink::holding(KALSHI, None), clock())
+        .unwrap();
+    receipt
+        .state(
+            SENDS_ON,
+            sink::opening(KALSHI, MARKETS_CHANNEL, &http.server, http.ordinal),
+            clock(),
+        )
+        .unwrap();
+    a_page(&receipt, &clock, &target_of(&open, None), "c1");
+    let start = Instant::now();
+    reading.read_on(&receipt, &mut carried, start);
+    let mut second = query_of(&open);
+    second.push(("cursor".to_owned(), "c1".to_owned()));
+    let next = carried
+        .owed(start)
+        .into_iter()
+        .find(|owed| query_of(&owed.wanted.act) == second)
+        .expect("the second page is owed");
+
+    // Asked, and answered with 429: no page is filed, and the request lapses.
+    let asked = public_instruction(&next.wanted.act, &http, LAST);
+    receipt.state(INSTRUCTS_ON, asked.clone(), clock()).unwrap();
+    carried.instructed(statement::identity(&asked), &next);
+    receipt
+        .state(
+            SENDS_ON,
+            sink::tie(statement::identity(&asked), Opt::None),
+            clock(),
+        )
+        .unwrap();
+    an_exchange(
+        &receipt,
+        &clock,
+        MARKETS_CHANNEL,
+        &target_of(&open, Some("c1")),
+        "429 Too Many Requests",
+        b"{\"error\":{\"code\":\"too_many_requests\",\"message\":\"too many requests\"}}",
+        |stream| attempted(&receipt, &clock, &asked, stream),
+    );
+    reading.read_on(&receipt, &mut carried, start);
+    let owes_second = |carried: &Carried, now: Instant| {
+        carried
+            .owed(now)
+            .iter()
+            .any(|owed| query_of(&owed.wanted.act) == second)
+    };
+    assert!(
+        !owes_second(&carried, start),
+        "a lapse waits before it is owed again"
+    );
+    assert!(
+        owes_second(&carried, start + Duration::from_secs(1)),
+        "the request whose reply filed no page is owed again"
+    );
+
+    // Asked again, and answered with its page: carried, and the list is whole.
+    let again = start + Duration::from_secs(1);
+    let asked = public_instruction(&next.wanted.act, &http, LAST + 1);
+    receipt.state(INSTRUCTS_ON, asked.clone(), clock()).unwrap();
+    carried.instructed(statement::identity(&asked), &next);
+    receipt
+        .state(
+            SENDS_ON,
+            sink::tie(statement::identity(&asked), Opt::None),
+            clock(),
+        )
+        .unwrap();
+    an_exchange(
+        &receipt,
+        &clock,
+        MARKETS_CHANNEL,
+        &target_of(&open, Some("c1")),
+        "200 OK",
+        b"{\"markets\":[],\"cursor\":\"\"}",
+        |stream| attempted(&receipt, &clock, &asked, stream),
+    );
+    reading.read_on(&receipt, &mut carried, again);
+    assert!(
+        !owes_second(&carried, again + Duration::from_secs(600)),
+        "a request answered with its page is carried"
+    );
+    let view = reading.fold.view();
+    let page = view
+        .pages()
+        .last()
+        .expect("the view holds the list's pages");
+    let paged = open.paged.clone().expect("paged");
+    assert!(
+        matches!(
+            view.coverage(paged.reply, &page.selection),
+            Opt::Some { .. }
+        ),
+        "the list is whole"
+    );
+
+    tape.close().unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// The channel Kalshi's events are read on, and the row of its book subscription.
+const EVENTS_CHANNEL: &str = "external-api.kalshi.com/trade-api/v2/events";
+const BOOKS: &str = "kalshi.ws_v2.command.subscribe.orderbook_delta";
+
+/// A capture of Kalshi's API, as the catalog's tests keep it.
+fn fixture(name: &str) -> serde_json::Value {
+    let path = format!(
+        "{}/../../rows/evidence/fixtures/kalshi/catalog/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+/// The books the decision reads are those of every market of every event that lists more than
+/// one: from a page of Kalshi's open events, the keeper asks in one batch the books of the two
+/// markets of the event that lists two, and not the book of the market of the event that lists
+/// one; the batch after it waits for Kalshi's answer. The subscription it asks names those two
+/// markets, on the yes scale.
+#[test]
+fn the_books_asked_are_those_of_every_market_of_an_event_that_lists_more_than_one() {
+    let directory = scratch("books");
+    let catalog = catalog();
+    let clock = clock();
+    let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
+    let receipt = tape.receipt();
+    let mut carried = Carried::default();
+    let mut reading = Reading::of(&directory, &catalog);
+    let events = fixture("rest_events_list.json");
+    let market = fixture("rest_market_binary_strike.json")["payload"]["markets"][0].clone();
+    let listed = |ticker: &str, event: &str| {
+        let mut one = market.clone();
+        one["ticker"] = serde_json::json!(ticker);
+        one["event_ticker"] = serde_json::json!(event);
+        one
+    };
+    let mut page = events["payload"].clone();
+    page["events"][0]["markets"] = serde_json::json!([listed("ONE-A", "ONE")]);
+    page["events"][1]["markets"] =
+        serde_json::json!([listed("TWO-A", "TWO"), listed("TWO-B", "TWO")]);
+    page["cursor"] = serde_json::json!("");
+    an_exchange(
+        &receipt,
+        &clock,
+        EVENTS_CHANNEL,
+        "/trade-api/v2/events?limit=200&status=open&with_nested_markets=true",
+        "200 OK",
+        &serde_json::to_vec(&page).unwrap(),
+        |_| {},
+    );
+    let start = Instant::now();
+    reading.read_on(&receipt, &mut carried, start);
+    let batch = carried.books(start).expect("a batch of books is due");
+    assert_eq!(
+        batch,
+        vec![b"TWO-A".to_vec(), b"TWO-B".to_vec()],
+        "the markets of the event that lists two, and only those"
+    );
+    assert!(
+        carried.books(start).is_none(),
+        "the batch after it waits for Kalshi's answer"
+    );
+
+    let tickers: Vec<Node> = batch
+        .iter()
+        .map(|market| Node::Text {
+            bytes: Text::from_bytes(market),
+        })
+        .collect();
+    let asked = recording::of_row_given(
+        &catalog,
+        KALSHI,
+        true,
+        BOOKS,
+        &[("params.market_tickers", tickers)],
+    )
+    .unwrap();
+    let act = asked
+        .acts
+        .iter()
+        .find(|act| act.channel == "kalshi/trade-api/ws/v2")
+        .expect("the book subscription is asked on Kalshi's socket");
+    let Node::Object { members } = &act.frame else {
+        panic!("a command is an object");
+    };
+    let params = members
+        .iter()
+        .find(|member| member.key.bytes() == b"params")
+        .expect("a subscribe has params");
+    let Node::Object { members: params } = &params.value else {
+        panic!("params are an object");
+    };
+    let named = |key: &[u8]| {
+        params
+            .iter()
+            .find(|member| member.key.bytes() == key)
+            .map(|member| &member.value)
+    };
+    let Some(Node::Array { items }) = named(b"market_tickers") else {
+        panic!("the subscription names its markets");
+    };
+    let tickers: Vec<&[u8]> = items
+        .iter()
+        .map(|item| match item {
+            Node::Text { bytes } => bytes.bytes(),
+            Node::Object { .. }
+            | Node::Array { .. }
+            | Node::Number { .. }
+            | Node::Flag { .. }
+            | Node::Null => panic!("a ticker is text"),
+        })
+        .collect();
+    assert_eq!(tickers, vec![&b"TWO-A"[..], &b"TWO-B"[..]]);
+    assert!(
+        matches!(named(b"use_yes_price"), Some(Node::Flag { value: true })),
+        "on the yes scale"
     );
 
     tape.close().unwrap();

@@ -30,18 +30,27 @@
 //! asked in, and is owed like any other exchange, until a page at which the list ends. Where a
 //! list's chain stands, and that it was read whole, is the view's to say ([`View::going_on`],
 //! [`View::coverage`]), not the desk's. Every other list the set asks is read to its first page.
+//! A request of a page is carried once the view files the page it asks; the reply that files none,
+//! or the end of its stream first, lapses it, and it is asked again after the wait.
+//!
+//! The books the decision reads are those of every market of every event that lists more than
+//! one, since a ticker comes only for a market that changed and most legs of an event are quiet:
+//! the keeper takes each market's event from the market terms the records give, and asks the books
+//! in batches ([`Carried::books`]), one at a time, each once Kalshi has answered the one before it
+//! with a whole book of each of its markets, or a while has passed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use exact::evidence::selection_of;
+use exact::history::{BookExtent, VenueEntry, Written};
 use exact::instruct::{Intent, Returned};
 use exact::num::Mag;
 use exact::opt::Opt;
-use exact::schema::Digest;
+use exact::schema::{Digest, ParamValue};
 use exact::text::Text;
 use exact::tree::{Member, Node};
-use exact::view::{Gave, Judged, Verdict, View};
+use exact::view::{Gave, Held, Judged, Verdict, View};
 use intake::fold::Took;
 use intake::recording::{Act, Opens, Paged};
 use intake::statement;
@@ -156,7 +165,11 @@ pub struct Owed {
 enum Carriage {
     /// Its instruction awaits its tie or its use.
     Awaiting { instruction: Digest },
-    /// Its write went whole: an exchange, asked and answered in the run.
+    /// Its write went whole on this stream: a request of a page of a list, awaiting the reply
+    /// that is the next whole unit the stream receives.
+    Answering { stream: u64 },
+    /// Its write went whole: an exchange, asked and answered in the run (a request of a page,
+    /// answered with the page it asks).
     Asked,
     /// Its write went whole on this stream, which is open: a subscription, open since then.
     Open { stream: u64, since: Instant },
@@ -184,7 +197,29 @@ pub struct Carried {
     connections: BTreeMap<(String, String), Vec<Connection>>,
     /// How many of the pages the view holds have been taken for the next page they ask.
     pages_seen: usize,
+    /// The request of a page awaiting its reply on each stream, by the place of the stream's
+    /// opening: one at a time, since a connection carries one exchange at a time.
+    answering: BTreeMap<u64, Key>,
+    /// The markets each event lists, by the event's code, as the market terms the records gave
+    /// state them (a market names its own event).
+    markets_of: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>,
+    /// The markets whose whole book the venue has stated in the run.
+    whole: BTreeSet<Vec<u8>>,
+    /// The markets a batch of books has asked already.
+    books_asked: BTreeSet<Vec<u8>>,
+    /// The batch of books asked last and when, while Kalshi may not yet have answered it.
+    books_pending: Option<(Vec<Vec<u8>>, Instant)>,
 }
+
+/// The registries of Kalshi's markets and events, as the market terms name them.
+const MARKET: &[u8] = b"kalshi market";
+const EVENT: &[u8] = b"kalshi event";
+
+/// The most markets one batch of books names.
+const BATCH: usize = 1_000;
+
+/// How long a batch of books waits for Kalshi's answer before the next is asked.
+const ANSWER: Duration = Duration::from_secs(10);
 
 /// A stream's place, as a natural number the kernel holds; none past 64 bits.
 fn place(stream: &Mag) -> Option<u64> {
@@ -335,6 +370,7 @@ impl Carried {
             Some(Carriage::Lapsed { from }) => now >= *from + self.wait(key),
             Some(
                 Carriage::Awaiting { .. }
+                | Carriage::Answering { .. }
                 | Carriage::Asked
                 | Carriage::Open { .. }
                 | Carriage::Refused,
@@ -377,6 +413,7 @@ impl Carried {
                             self.standing.get(&Key::of(wanted, connection)),
                             Some(
                                 Carriage::Awaiting { .. }
+                                    | Carriage::Answering { .. }
                                     | Carriage::Asked
                                     | Carriage::Open { .. }
                                     | Carriage::Refused
@@ -446,8 +483,28 @@ impl Carried {
     /// What one record of the live run, as the fold took it, does to what the run carries; `view`
     /// is the fold's view after the record.
     pub fn took(&mut self, what: &What, took: &Took, view: &View, now: Instant) {
-        // A stream's end ends every subscription open on it.
+        // The next whole unit a stream receives after a request of a page is its reply: the
+        // request is carried where the view filed the page it asks, and lapsed otherwise.
+        if let (What::Received { stream, .. }, Took::Gave { .. }) = (what, took) {
+            if let Some(key) = self.answering.remove(&stream.0 .0) {
+                let pages = view.pages();
+                let filed = pages
+                    .get(self.pages_seen..)
+                    .is_some_and(|filed| filed.iter().any(|page| self.asks(&key, page)));
+                if filed {
+                    self.lapses.insert(key.clone(), 0);
+                    self.standing.insert(key, Carriage::Asked);
+                } else {
+                    self.lapsed(key, now);
+                }
+            }
+        }
+        // A stream's end lapses the request of a page awaiting its reply there, and ends every
+        // subscription open on it.
         if let What::Ended { stream, .. } = what {
+            if let Some(key) = self.answering.remove(&stream.0 .0) {
+                self.lapsed(key, now);
+            }
             if let Some(keys) = self.on_stream.remove(&stream.0 .0) {
                 for key in keys {
                     let lived = matches!(
@@ -478,6 +535,101 @@ impl Carried {
             }
         }
         self.paged(view);
+    }
+
+    /// What the venue stated of its listings: the event each market's terms name, and each market
+    /// whose whole book it stated.
+    fn listed(&mut self, held: &[Held]) {
+        for one in held {
+            let Written::Venue { listing, entry } = &one.stated().occurrence().written else {
+                continue;
+            };
+            if let VenueEntry::ListingTerms { params, .. } = entry {
+                if listing.id().registry() != MARKET {
+                    continue;
+                }
+                for param in params {
+                    let ParamValue::Agreement { agreement } = &param.value else {
+                        continue;
+                    };
+                    let names_its_event = param.quantity.id().registry() == b"term"
+                        && param.quantity.id().code() == b"event"
+                        && agreement.id().registry() == EVENT;
+                    if names_its_event {
+                        self.markets_of
+                            .entry(agreement.id().code().to_vec())
+                            .or_default()
+                            .insert(listing.id().code().to_vec());
+                    }
+                }
+            } else if let VenueEntry::BookSnapshot {
+                extent: BookExtent::Whole,
+                ..
+            } = entry
+            {
+                self.whole.insert(listing.id().code().to_vec());
+            }
+        }
+    }
+
+    /// The next batch of books to ask, where one is due: the markets of every event that lists
+    /// more than one, not asked yet, at most [`BATCH`] of them, once Kalshi has answered the batch
+    /// before (a whole book stated for each of its markets) or [`ANSWER`] has passed since it was
+    /// asked. Each market by its ticker's bytes.
+    pub fn books(&mut self, now: Instant) -> Option<Vec<Vec<u8>>> {
+        if let Some((markets, since)) = &self.books_pending {
+            let answered = markets.iter().all(|market| self.whole.contains(market));
+            if !answered && now < *since + ANSWER {
+                return None;
+            }
+        }
+        let batch: Vec<Vec<u8>> = self
+            .markets_of
+            .values()
+            .filter(|markets| markets.len() > 1)
+            .flatten()
+            .filter(|market| !self.books_asked.contains(*market))
+            .take(BATCH)
+            .cloned()
+            .collect();
+        if batch.is_empty() {
+            return None;
+        }
+        self.books_asked.extend(batch.iter().cloned());
+        self.books_pending = Some((batch.clone(), now));
+        Some(batch)
+    }
+
+    /// Whether an act of the set asks this page: its list's reply row and selection, and the
+    /// cursor it asks (none where its frame asks none).
+    fn asks(&self, key: &Key, page: &exact::evidence::Page) -> bool {
+        let Some(wanted) = self.wanted.get(&key.asked) else {
+            return false;
+        };
+        let Some(paged) = wanted.act.paged.as_ref() else {
+            return false;
+        };
+        let cursor = match at(&wanted.act.frame, &paged.cursor) {
+            Some(Node::Array { items }) => {
+                let [Node::Text { bytes }] = items.as_slice() else {
+                    return false;
+                };
+                Opt::Some {
+                    value: bytes.clone(),
+                }
+            }
+            Some(
+                Node::Object { .. }
+                | Node::Text { .. }
+                | Node::Number { .. }
+                | Node::Flag { .. }
+                | Node::Null,
+            ) => return false,
+            None => Opt::None,
+        };
+        page.row == paged.reply
+            && page.asked == cursor
+            && selection(&wanted.act, paged).as_ref() == Some(&page.selection)
     }
 
     /// The next page of each list a page the view filed since the last record goes on, where the
@@ -586,9 +738,24 @@ impl Carried {
                                     .insert(key, Carriage::Open { stream, since: now });
                             }
                             (true, None) => self.lapsed(key, now),
-                            (false, _) => {
-                                self.lapses.insert(key.clone(), 0);
-                                self.standing.insert(key, Carriage::Asked);
+                            (false, stream) => {
+                                let pages = self
+                                    .wanted
+                                    .get(&key.asked)
+                                    .is_some_and(|wanted| wanted.act.paged.is_some());
+                                let filed = view.pages().iter().any(|page| self.asks(&key, page));
+                                match (pages, filed, stream) {
+                                    // A request of a page whose page the view does not yet
+                                    // hold awaits its reply on its stream.
+                                    (true, false, Some(stream)) => {
+                                        self.answering.insert(stream, key.clone());
+                                        self.standing.insert(key, Carriage::Answering { stream });
+                                    }
+                                    (true, false, None) | (true, true, _) | (false, _, _) => {
+                                        self.lapses.insert(key.clone(), 0);
+                                        self.standing.insert(key, Carriage::Asked);
+                                    }
+                                }
                             }
                         }
                     }
@@ -618,7 +785,8 @@ impl Carried {
                     stated.push(connection);
                 }
             }
-            Gave::World { .. } | Gave::Holding { .. } | Gave::Word { .. } | Gave::Owed { .. } => {}
+            Gave::World { held } => self.listed(held),
+            Gave::Holding { .. } | Gave::Word { .. } | Gave::Owed { .. } => {}
         }
     }
 }

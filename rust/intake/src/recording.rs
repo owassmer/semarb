@@ -380,6 +380,7 @@ fn values(
     at: &[Segment],
     ways: &[Vec<Mark>],
     asked: &BTreeMap<&str, &str>,
+    given: &BTreeMap<&str, &[Node]>,
 ) -> Result<Vec<Node>, Unstated> {
     match text(shape, "kind") {
         Some("object") => {
@@ -400,7 +401,14 @@ fn values(
                 let key = text(stated, "key").ok_or(Unstated::Value)?;
                 let inner = member(stated, "shape").ok_or(Unstated::Value)?;
                 let deeper = within(at, Segment::Key(key.to_owned()));
-                lists.push(values(inner, &under(place, key), &deeper, ways, asked)?);
+                lists.push(values(
+                    inner,
+                    &under(place, key),
+                    &deeper,
+                    ways,
+                    asked,
+                    given,
+                )?);
                 keys.push(key);
             }
             Ok(combinations(lists)?
@@ -418,6 +426,10 @@ fn values(
                 .collect())
         }
         Some("token") => {
+            // The values a record of the tape gave for this place, where the caller gives them.
+            if let Some(stated) = given.get(place) {
+                return Ok(stated.to_vec());
+            }
             let read = member(shape, "read").ok_or(Unstated::Value)?;
             items(read, "table")
                 .iter()
@@ -439,6 +451,7 @@ fn values(
                         &within(at, Segment::Position(position)),
                         ways,
                         asked,
+                        given,
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -459,6 +472,7 @@ fn values(
                 &within(at, Segment::Position(0)),
                 ways,
                 asked,
+                given,
             )?;
             if each.is_empty() {
                 return Err(Unstated::Value);
@@ -568,6 +582,40 @@ fn beginning_steps(terms: &Node) -> BTreeMap<(&str, &str), Opens> {
 /// catalog describes, the origin's terms close, its channels are served at, and the catalog states
 /// every value of.
 pub fn of(catalog: &[u8], origin: &str, keyed: bool) -> Result<Recording, NotACatalog> {
+    derived(catalog, origin, keyed, None)
+}
+
+/// The acts of one row in one scope, with values a record of the tape gave for places the catalog
+/// leaves to the tape (a market's ticker, a key the view's listings name): each place by its
+/// dotted name, as a row's `asked` names places, with its values. Every other value, and how each
+/// list is asked, is the catalog's, as in the recording set.
+pub fn of_row_given(
+    catalog: &[u8],
+    origin: &str,
+    keyed: bool,
+    row: &str,
+    given: &[(&str, Vec<Node>)],
+) -> Result<Recording, NotACatalog> {
+    let given: BTreeMap<&str, &[Node]> = given
+        .iter()
+        .map(|(place, values)| (*place, values.as_slice()))
+        .collect();
+    derived(catalog, origin, keyed, Some((row, &given)))
+}
+
+/// The acts of a scope, of every row or of one row with values given for places the catalog leaves
+/// to the tape.
+fn derived(
+    catalog: &[u8],
+    origin: &str,
+    keyed: bool,
+    only: Option<(&str, &BTreeMap<&str, &[Node]>)>,
+) -> Result<Recording, NotACatalog> {
+    let none: BTreeMap<&str, &[Node]> = BTreeMap::new();
+    let given = match only {
+        Some((_, given)) => given,
+        None => &none,
+    };
     let root = parse_json_node(catalog).map_err(|refusal| NotACatalog {
         detail: format!("{refusal:?}"),
     })?;
@@ -620,6 +668,11 @@ pub fn of(catalog: &[u8], origin: &str, keyed: bool) -> Result<Recording, NotACa
             }
         }
         for (code, ways) in told {
+            if let Some((wanted, _)) = only {
+                if code != wanted {
+                    continue;
+                }
+            }
             let Some(row) = rows.get(code) else {
                 continue;
             };
@@ -651,7 +704,7 @@ pub fn of(catalog: &[u8], origin: &str, keyed: bool) -> Result<Recording, NotACa
             let shape = member(row, "group")
                 .and_then(|group| member(group, "shape"))
                 .ok_or(Unstated::Value);
-            match shape.and_then(|shape| values(shape, "", &[], &ways, &asked)) {
+            match shape.and_then(|shape| values(shape, "", &[], &ways, &asked, given)) {
                 Ok(frames) => {
                     // A frame the channel would tell as another row is that row's, not this one's.
                     let own: Vec<Node> = frames
