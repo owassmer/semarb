@@ -2109,6 +2109,7 @@ mod tests {
             | VenueEntry::InterestStep { .. }
             | VenueEntry::Refusal { .. }
             | VenueEntry::ListingTerms { .. }
+            | VenueEntry::AgreementTerms { .. }
             | VenueEntry::Attestation { .. }
             | VenueEntry::InterestState { .. }
             | VenueEntry::Alias { .. }
@@ -2404,6 +2405,7 @@ mod tests {
             | VenueEntry::Fill { .. }
             | VenueEntry::Refusal { .. }
             | VenueEntry::ListingTerms { .. }
+            | VenueEntry::AgreementTerms { .. }
             | VenueEntry::Attestation { .. }
             | VenueEntry::InterestState { .. }
             | VenueEntry::Alias { .. }
@@ -2744,7 +2746,8 @@ mod tests {
                 | VenueEntry::InterestState { .. }
                 | VenueEntry::Alias { .. }
                 | VenueEntry::BookHidden { .. }
-                | VenueEntry::RowsReset { .. } => panic!("the entry is the listing's terms"),
+                | VenueEntry::RowsReset { .. }
+                | VenueEntry::AgreementTerms { .. } => panic!("the entry is the listing's terms"),
             }
         };
         let (params, legs, trading_state) = terms_of(&product_frame(None));

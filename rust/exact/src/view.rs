@@ -158,7 +158,7 @@ use crate::name::{Agreement, Asset, Clock, Interest, Party, Protocol, Quantity, 
 use crate::num::{Cmp, Int, Mag, PosMag, Sign, Q};
 use crate::opt::Opt;
 use crate::ordered::{first, get, put, take, take_first, Map, Taken};
-use crate::schema::{Digest, Param, ParamValue, ProvisionId};
+use crate::schema::{Digest, Param, ParamValue, PostingTarget, ProvisionId};
 use crate::terms::{DrawnOn, FixedUnder, Ordered, Terms};
 use crate::text::Text;
 use crate::tree::{held_under, Held as Holds, Member, Node, Segment};
@@ -448,6 +448,95 @@ pub enum Wanted {
     ReadBack { mechanism: Mechanism, key: EntryKey },
     /// Nothing held licenses reading these keys whole: the writer's log over them.
     Coverage { of: Read },
+    /// The agreement's authority must state its terms.
+    Terms { agreement: Agreement },
+    /// The terms must resolve which statement of this quantity governs the listing.
+    TermPrecedence {
+        listing: Agreement,
+        quantity: Quantity,
+    },
+}
+
+/// A venue-declared listing and the terms available to it at the view's cut. The records are
+/// the declaration and the statements of terms used by the precedence join.
+pub struct Listing {
+    pub agreement: Agreement,
+    pub terms: Vec<Param>,
+    pub records: Vec<Mag>,
+    pub wants: Vec<Wanted>,
+}
+
+/// Effective cash times considered by a read, in UTC nanoseconds. The window begins after
+/// `after` and includes `through`. An omitted end leaves that side unbounded.
+pub struct CashWindow {
+    pub after: Option<Int>,
+    pub through: Option<Int>,
+}
+
+/// Cash postings the keeper has established in a window. A sum of observed postings is a
+/// measurement at the view's cut. A complete history additionally requires a coverage witness.
+pub struct CashMovement {
+    pub total: Q,
+    pub postings: usize,
+    pub unplaced: Vec<EntryKey>,
+    pub disputed: Vec<EntryKey>,
+}
+
+impl CashMovement {
+    /// The observed balance difference after applying the postings in this read.
+    pub fn residual(&self, opening: &Q, closing: &Q) -> Option<Q> {
+        if self.unplaced.is_empty() && self.disputed.is_empty() {
+            Some(closing.sub(&opening.add(&self.total)))
+        } else {
+            None
+        }
+    }
+}
+
+enum InCashWindow {
+    In,
+    Out,
+    Unplaced,
+}
+
+impl CashWindow {
+    fn place(&self, valid: &Opt<UtcInstant>) -> InCashWindow {
+        if self.after.is_none() && self.through.is_none() {
+            return InCashWindow::In;
+        }
+        let Opt::Some { value: at } = valid else {
+            return InCashWindow::Unplaced;
+        };
+        let start = at.ticks_ns();
+        let end = start.plus(at.precision().step_ns().as_mag());
+        let mut wholly_inside = true;
+        if let Some(after) = &self.after {
+            if end.compare(&after.plus_one()) != Cmp::Greater {
+                return InCashWindow::Out;
+            }
+            wholly_inside = start.compare(after) == Cmp::Greater;
+        }
+        if let Some(through) = &self.through {
+            if start.compare(through) == Cmp::Greater {
+                return InCashWindow::Out;
+            }
+            wholly_inside = both(
+                wholly_inside,
+                end.compare(&through.plus_one()) != Cmp::Greater,
+            );
+        }
+        if wholly_inside {
+            InCashWindow::In
+        } else {
+            InCashWindow::Unplaced
+        }
+    }
+}
+
+/// A keeper's balance and the tape record that supplies it at this cut.
+pub struct CashAttestation {
+    pub value: Q,
+    pub record: Mag,
 }
 
 /// The view's reply to a read.
@@ -503,8 +592,36 @@ pub enum Answer<A> {
               to every key kept"
 )]
 enum Entered {
-    One { entry: Occurrence, record: Mag },
-    Two,
+    One {
+        entry: Occurrence,
+        record: Mag,
+        valid: Opt<UtcInstant>,
+    },
+    Two {
+        key: EntryKey,
+        listing: Option<ListingMark>,
+    },
+}
+
+#[derive(Clone)]
+struct ListingMark {
+    agreement: Agreement,
+    record: Mag,
+}
+
+fn named_listing(entry: &Occurrence, record: &Mag) -> Option<ListingMark> {
+    if let Written::Venue {
+        listing,
+        entry: VenueEntry::ListingTerms { .. },
+    } = &entry.written
+    {
+        Some(ListingMark {
+            agreement: listing.clone(),
+            record: record.clone(),
+        })
+    } else {
+        None
+    }
 }
 
 /// Whether an entry is a keeper's attestation of what an account holds now: a statement of the
@@ -524,11 +641,28 @@ fn is_current_state(written: &Written) -> bool {
     }
 }
 
-fn superseded_or_two(entry: Occurrence, record: Mag, current: bool) -> Entered {
+fn superseded_or_two(
+    entry: Occurrence,
+    record: Mag,
+    valid: Opt<UtcInstant>,
+    current: bool,
+    earlier_listing: Option<ListingMark>,
+) -> Entered {
     if current {
-        Entered::One { entry, record }
+        Entered::One {
+            entry,
+            record,
+            valid,
+        }
     } else {
-        Entered::Two
+        let listing = match earlier_listing {
+            Some(held) => Some(held),
+            None => named_listing(&entry, &record),
+        };
+        Entered::Two {
+            key: entry.key,
+            listing,
+        }
     }
 }
 
@@ -542,38 +676,69 @@ fn record_kept(first: Mag, later: Mag, current: bool) -> Mag {
     }
 }
 
+fn agreed_valid(earlier: Opt<UtcInstant>, later: Opt<UtcInstant>) -> Option<Opt<UtcInstant>> {
+    match earlier {
+        Opt::None => Some(later),
+        Opt::Some { value: first } => match later {
+            Opt::None => Some(Opt::Some { value: first }),
+            Opt::Some { value } => {
+                if first == value {
+                    Some(Opt::Some { value })
+                } else {
+                    None
+                }
+            }
+        },
+    }
+}
+
 /// What is stated under a key, with one more statement of an entry there: the same entry again is
 /// the one entry; a keeper's attestation of what an account holds now supersedes the one before it
 /// under its key, since the later record is the keeper's statement of its state as it served it (a
 /// key's instant can hold two states where the keeper states it to the second); and any other entry
 /// is two that disagree.
-fn again(stated: Entered, entry: Occurrence, record: Mag) -> Entered {
+fn again(stated: Entered, entry: Occurrence, record: Mag, valid: Opt<UtcInstant>) -> Entered {
     let current = is_current_state(&entry.written);
     match stated {
         Entered::One {
             entry: held,
             record: first,
+            valid: earlier_valid,
         } => {
             if held.written == entry.written {
-                Entered::One {
-                    entry: held,
-                    record: record_kept(first, record, current),
+                if let Some(agreed) = agreed_valid(earlier_valid, valid.clone()) {
+                    return Entered::One {
+                        entry: held,
+                        record: record_kept(first, record, current),
+                        valid: agreed,
+                    };
                 }
-            } else {
-                superseded_or_two(entry, record, current)
             }
+            superseded_or_two(entry, record, valid, current, named_listing(&held, &first))
         }
-        Entered::Two => superseded_or_two(entry, record, current),
+        Entered::Two { key: _, listing } => {
+            superseded_or_two(entry, record, valid, current, listing)
+        }
     }
 }
 
 /// The record of obligations with one more statement of an entry under where it is filed, made
 /// at this record.
-fn kept_with(kept: Map<Entered>, place: Vec<u8>, entry: Occurrence, record: Mag) -> Map<Entered> {
+fn kept_with(
+    kept: Map<Entered>,
+    place: Vec<u8>,
+    entry: Occurrence,
+    record: Mag,
+    valid: Opt<UtcInstant>,
+) -> Map<Entered> {
     let Taken { rest, value } = take(kept, &place);
     let stated = match value {
-        Some(before) => again(before, entry, record),
-        None => Entered::One { entry, record },
+        Some(before) => again(before, entry, record, valid),
+        None => Entered::One {
+            entry,
+            record,
+            valid,
+        },
     };
     put(rest, place, stated)
 }
@@ -591,10 +756,10 @@ enum Under {
 
 fn under_entered(stated: &Entered) -> Under {
     match stated {
-        Entered::One { entry, record: _ } => Under::One {
+        Entered::One { entry, .. } => Under::One {
             entry: entry.clone(),
         },
-        Entered::Two => Under::Two,
+        Entered::Two { .. } => Under::Two,
     }
 }
 
@@ -676,6 +841,10 @@ fn with_entry_key(so_far: Vec<u8>, key: &EntryKey) -> Vec<u8> {
     with_opt_mag(out, &key.seq)
 }
 
+fn venue_prefix(so_far: Vec<u8>) -> Vec<u8> {
+    pushed(so_far, 2)
+}
+
 fn with_mechanism(so_far: Vec<u8>, mechanism: &Mechanism) -> Vec<u8> {
     match mechanism {
         Mechanism::Publisher { party, quantity } => {
@@ -689,7 +858,7 @@ fn with_mechanism(so_far: Vec<u8>, mechanism: &Mechanism) -> Vec<u8> {
             let out = with_scoped(out, provision.source.id());
             with_run(out, provision.locator.bytes())
         }
-        Mechanism::Venue { listing } => with_scoped(pushed(so_far, 2), listing.id()),
+        Mechanism::Venue { listing } => with_scoped(venue_prefix(so_far), listing.id()),
         Mechanism::Rail { rail_agreement } => with_scoped(pushed(so_far, 3), rail_agreement.id()),
         Mechanism::Keeper { account } => with_scoped(pushed(so_far, 4), account.id()),
         Mechanism::Issuer { source } => with_scoped(pushed(so_far, 5), source.id()),
@@ -750,7 +919,8 @@ fn venue_obligation(entry: &VenueEntry) -> bool {
             params: _,
             legs: _,
             trading_state: _,
-        } => true,
+        }
+        | VenueEntry::AgreementTerms { params: _ } => true,
         VenueEntry::BookSnapshot {
             protocol: _,
             bids: _,
@@ -853,6 +1023,7 @@ fn kept_one(kept: Map<Entered>, one: &Held) -> Map<Entered> {
             place,
             occurrence.clone(),
             one.stated.position().clone(),
+            one.stated.valid().clone(),
         )
     } else {
         kept
@@ -1419,6 +1590,7 @@ fn with_venue_entry(
         | VenueEntry::Alias { .. }
         | VenueEntry::Refusal { .. }
         | VenueEntry::ListingTerms { .. }
+        | VenueEntry::AgreementTerms { .. }
         | VenueEntry::Attestation { .. } => books,
     }
 }
@@ -1905,6 +2077,7 @@ fn with_whole_entry(
         | VenueEntry::Alias { .. }
         | VenueEntry::Refusal { .. }
         | VenueEntry::ListingTerms { .. }
+        | VenueEntry::AgreementTerms { .. }
         | VenueEntry::Attestation { .. } => stated,
     }
 }
@@ -4148,12 +4321,12 @@ fn logged_with(so_far: Logged, stated: &Entered) -> Logged {
         disagree,
     } = so_far;
     match stated {
-        Entered::One { entry, record } => Logged {
+        Entered::One { entry, record, .. } => Logged {
             entries: with_entry(entries, entry.clone()),
             records: with_record(records, record),
             disagree,
         },
-        Entered::Two => Logged {
+        Entered::Two { .. } => Logged {
             entries,
             records,
             disagree: true,
@@ -4196,6 +4369,107 @@ fn log_of(kept: &Map<Entered>, mechanism: &Mechanism) -> Logged {
             disagree: false,
         },
     )
+}
+
+fn declared_by(stated: &Entered) -> Option<ListingMark> {
+    match stated {
+        Entered::One { entry, record, .. } => named_listing(entry, record),
+        Entered::Two { listing, .. } => listing.clone(),
+    }
+}
+
+fn add_cash(found: &mut CashMovement, stated: &Entered, asset: &Code, window: &CashWindow) {
+    match stated {
+        Entered::One { entry, valid, .. } => {
+            if let Written::Keeper {
+                entry:
+                    KeeperEntry::Posting {
+                        asset: posted_in,
+                        target: PostingTarget::Balance,
+                        amount,
+                        ..
+                    },
+                ..
+            } = &entry.written
+            {
+                if names_code(posted_in.id(), asset) {
+                    match window.place(valid) {
+                        InCashWindow::In => {
+                            found.total = found.total.add(amount);
+                            found.postings += 1;
+                        }
+                        InCashWindow::Out => {}
+                        InCashWindow::Unplaced => found.unplaced.push(entry.key.clone()),
+                    }
+                }
+            }
+        }
+        Entered::Two { key, .. } => found.disputed.push(key.clone()),
+    }
+}
+
+fn cash_in(
+    kept: &Map<Entered>,
+    prefix: &[u8],
+    asset: &Code,
+    window: &CashWindow,
+    found: &mut CashMovement,
+) {
+    match kept {
+        Map::Empty => {}
+        Map::Node {
+            key,
+            value,
+            height: _,
+            lower,
+            higher,
+        } => match lies(key, prefix) {
+            Lies::Before => cash_in(higher, prefix, asset, window, found),
+            Lies::After => cash_in(lower, prefix, asset, window, found),
+            Lies::Among => {
+                cash_in(lower, prefix, asset, window, found);
+                add_cash(found, value, asset, window);
+                cash_in(higher, prefix, asset, window, found);
+            }
+        },
+    }
+}
+
+fn include_listing(found: &mut Vec<ListingMark>, mark: ListingMark) {
+    if let Some(last) = found.last_mut() {
+        if last.agreement == mark.agreement {
+            if mark.record.compare(&last.record) == Cmp::Less {
+                last.record = mark.record;
+            }
+            return;
+        }
+    }
+    found.push(mark);
+}
+
+/// Obligations of one venue subject are contiguous in the tree. Read their declarations in
+/// order, retaining the first usable record for each listing.
+fn listings_in(kept: &Map<Entered>, prefix: &[u8], found: &mut Vec<ListingMark>) {
+    match kept {
+        Map::Empty => {}
+        Map::Node {
+            key,
+            value,
+            height: _,
+            lower,
+            higher,
+        } => match lies(key, prefix) {
+            Lies::Before => listings_in(higher, prefix, found),
+            Lies::After => listings_in(lower, prefix, found),
+            Lies::Among => {
+                listings_in(lower, prefix, found);
+                if let Some(mark) = declared_by(value) {
+                    include_listing(found, mark);
+                }
+                listings_in(higher, prefix, found);
+            }
+        },
+    }
 }
 
 /// Where an instant stands against the latest held: later, earlier, or at it. An instant not
@@ -4264,30 +4538,40 @@ enum LatestTerms {
     At {
         at: Opt<UtcInstant>,
         params: Vec<Param>,
+        records: Vec<Mag>,
         agreed: bool,
     },
 }
 
-fn latest_terms_with(so_far: LatestTerms, at: &Opt<UtcInstant>, params: &[Param]) -> LatestTerms {
+fn latest_terms_with(
+    so_far: LatestTerms,
+    at: &Opt<UtcInstant>,
+    params: &[Param],
+    record: &Mag,
+) -> LatestTerms {
     match so_far {
         LatestTerms::Unstated => LatestTerms::At {
             at: at.clone(),
             params: copied_params(params),
+            records: with_record(Vec::new(), record),
             agreed: true,
         },
         LatestTerms::At {
             at: held,
             params: held_params,
+            records,
             agreed,
         } => match placed(&held, at) {
             Placed::Later => LatestTerms::At {
                 at: at.clone(),
                 params: copied_params(params),
+                records: with_record(Vec::new(), record),
                 agreed: true,
             },
             Placed::Earlier => LatestTerms::At {
                 at: held,
                 params: held_params,
+                records,
                 agreed,
             },
             Placed::Same => {
@@ -4295,6 +4579,7 @@ fn latest_terms_with(so_far: LatestTerms, at: &Opt<UtcInstant>, params: &[Param]
                 LatestTerms::At {
                     at: held,
                     params: held_params,
+                    records: with_record(records, record),
                     agreed: both(agreed, same),
                 }
             }
@@ -4304,14 +4589,17 @@ fn latest_terms_with(so_far: LatestTerms, at: &Opt<UtcInstant>, params: &[Param]
 
 /// The latest terms found so far, with one more entry of a listing's log, where it is the venue's
 /// statement of the listing's terms.
-fn terms_entry_with(so_far: LatestTerms, occurrence: &Occurrence) -> LatestTerms {
+fn terms_entry_with(so_far: LatestTerms, occurrence: &Occurrence, record: &Mag) -> LatestTerms {
     match &occurrence.written {
         Written::Venue { listing: _, entry } => match entry {
             VenueEntry::ListingTerms {
                 params,
                 legs: _,
                 trading_state: _,
-            } => latest_terms_with(so_far, &occurrence.key.at_utc, params),
+            }
+            | VenueEntry::AgreementTerms { params } => {
+                latest_terms_with(so_far, &occurrence.key.at_utc, params, record)
+            }
             VenueEntry::BookSnapshot { .. }
             | VenueEntry::BookHidden { .. }
             | VenueEntry::LevelNow { .. }
@@ -4337,16 +4625,24 @@ fn terms_entry_with(so_far: LatestTerms, occurrence: &Occurrence) -> LatestTerms
     }
 }
 
-fn terms_if_agreed(latest: LatestTerms, disagree: bool) -> Opt<Vec<Param>> {
+struct StatedTerms {
+    params: Vec<Param>,
+    records: Vec<Mag>,
+}
+
+fn terms_if_agreed(latest: LatestTerms, disagree: bool) -> Opt<StatedTerms> {
     match latest {
         LatestTerms::Unstated => Opt::None,
         LatestTerms::At {
             at: _,
             params,
+            records,
             agreed,
         } => {
             if both(agreed, !disagree) {
-                Opt::Some { value: params }
+                Opt::Some {
+                    value: StatedTerms { params, records },
+                }
             } else {
                 Opt::None
             }
@@ -4356,7 +4652,7 @@ fn terms_if_agreed(latest: LatestTerms, disagree: bool) -> Opt<Vec<Param>> {
 
 /// A listing's terms as the latest of its venue's statements of them says, where every statement
 /// at the latest instant says the same and no two statements under one key of its log disagree.
-fn latest_terms(kept: &Map<Entered>, listing: &Agreement) -> Opt<Vec<Param>> {
+fn latest_terms(kept: &Map<Entered>, listing: &Agreement) -> Opt<StatedTerms> {
     let logged = log_of(
         kept,
         &Mechanism::Venue {
@@ -4366,7 +4662,7 @@ fn latest_terms(kept: &Map<Entered>, listing: &Agreement) -> Opt<Vec<Param>> {
     let mut latest = LatestTerms::Unstated;
     let mut i: usize = 0;
     while i < logged.entries.len() {
-        latest = terms_entry_with(latest, &logged.entries[i]);
+        latest = terms_entry_with(latest, &logged.entries[i], &logged.records[i]);
         i += 1;
     }
     terms_if_agreed(latest, logged.disagree)
@@ -4466,21 +4762,37 @@ struct Round {
     stated: Vec<StatedBy>,
     seen: Vec<Agreement>,
     next: Vec<Agreement>,
+    records: Vec<Mag>,
+    wants: Vec<Wanted>,
 }
 
 /// A round with one more agreement's terms: what its venue's latest statement of them gives, and
 /// the agreements they name that are not seen yet.
-fn round_with(kept: &Map<Entered>, so_far: Round, agreement: &Agreement) -> Round {
+fn round_with(kept: &Map<Entered>, mut so_far: Round, agreement: &Agreement) -> Round {
     match latest_terms(kept, agreement) {
-        Opt::None => so_far,
+        Opt::None => {
+            so_far.wants.push(Wanted::Terms {
+                agreement: agreement.clone(),
+            });
+            so_far
+        }
         Opt::Some { value } => {
-            let Round { stated, seen, next } = so_far;
-            let named = named_in(Named { seen, next }, &value);
-            Round {
-                stated: stated_by_with(stated, agreement, &value),
-                seen: named.seen,
-                next: named.next,
+            let named = named_in(
+                Named {
+                    seen: so_far.seen,
+                    next: so_far.next,
+                },
+                &value.params,
+            );
+            so_far.stated = stated_by_with(so_far.stated, agreement, &value.params);
+            so_far.seen = named.seen;
+            so_far.next = named.next;
+            for record in value.records {
+                if !so_far.records.contains(&record) {
+                    so_far.records.push(record);
+                }
             }
+            so_far
         }
     }
 }
@@ -4500,25 +4812,20 @@ fn round_of(kept: &Map<Entered>, so_far: Round, frontier: &[Agreement]) -> Round
 /// (its series), and so on until no agreement is named that was not gathered, each agreement once.
 /// It ends: each round gathers only agreements no earlier round did, and the view holds the terms
 /// of finitely many.
-fn gathered(kept: &Map<Entered>, listing: &Agreement) -> Vec<StatedBy> {
-    let mut stated: Vec<StatedBy> = Vec::new();
-    let mut seen = with_agreement(Vec::new(), listing);
+fn gathered(kept: &Map<Entered>, listing: &Agreement) -> Round {
+    let mut round = Round {
+        stated: Vec::new(),
+        seen: with_agreement(Vec::new(), listing),
+        next: Vec::new(),
+        records: Vec::new(),
+        wants: Vec::new(),
+    };
     let mut frontier = with_agreement(Vec::new(), listing);
     while !frontier.is_empty() {
-        let round = round_of(
-            kept,
-            Round {
-                stated,
-                seen,
-                next: Vec::new(),
-            },
-            &frontier,
-        );
-        stated = round.stated;
-        seen = round.seen;
-        frontier = round.next;
+        round = round_of(kept, round, &frontier);
+        frontier = core::mem::take(&mut round.next);
     }
-    stated
+    round
 }
 
 /// Whether a statement before this place is of this term.
@@ -4596,43 +4903,52 @@ fn standing(all: &[StatedBy], of: &Quantity, stated: &Terms) -> Opt<Param> {
     found
 }
 
-fn with_standing(so_far: Vec<Param>, stands: Opt<Param>) -> Vec<Param> {
-    match stands {
-        Opt::Some { value } => {
-            let mut out = so_far;
-            out.push(value);
-            out
-        }
-        Opt::None => so_far,
-    }
-}
-
-/// The terms in force so far, with the term stated at this place, where this is its term's first
-/// statement.
-fn in_force_with(so_far: Vec<Param>, all: &[StatedBy], at: usize, stated: &Terms) -> Vec<Param> {
-    let quantity = &all[at].param.quantity;
-    let decided = term_stated_before(all, at, quantity);
-    if decided {
-        so_far
-    } else {
-        with_standing(so_far, standing(all, quantity, stated))
-    }
-}
-
 /// The terms in force for a listing: every term the agreements it is under state (`gathered`),
 /// each once, in the order first stated. A term every statement of which agrees is in force. A
 /// term two agreements state differently is in force only where the terms state a precedence under
 /// which one statement stands over every other that differs (Kalshi's event's fee formula over its
 /// series'); otherwise no source says which it is, and it is not in force.
 fn listing_params(kept: &Map<Entered>, stated: &Terms, listing: &Agreement) -> Vec<Param> {
-    let all = gathered(kept, listing);
-    let mut out: Vec<Param> = Vec::new();
+    terms_of(kept, stated, listing).terms
+}
+
+fn terms_of(kept: &Map<Entered>, stated: &Terms, listing: &Agreement) -> Listing {
+    let Round {
+        stated: all,
+        seen: _,
+        next: _,
+        records,
+        mut wants,
+    } = gathered(kept, listing);
+    let mut terms = Vec::new();
     let mut at: usize = 0;
     while at < all.len() {
-        out = in_force_with(out, &all, at, stated);
+        let quantity = &all[at].param.quantity;
+        if !term_stated_before(&all, at, quantity) {
+            match standing(&all, quantity, stated) {
+                Opt::Some { value } => terms.push(value),
+                Opt::None => wants.push(Wanted::TermPrecedence {
+                    listing: listing.clone(),
+                    quantity: quantity.clone(),
+                }),
+            }
+        }
         at += 1;
     }
-    out
+    Listing {
+        agreement: listing.clone(),
+        terms,
+        records,
+        wants,
+    }
+}
+
+fn read_listing(kept: &Map<Entered>, stated: &Terms, mark: &ListingMark) -> Listing {
+    let mut listing = terms_of(kept, stated, &mark.agreement);
+    if !listing.records.contains(&mark.record) {
+        listing.records.push(mark.record.clone());
+    }
+    listing
 }
 
 /// Whether a name is the one a description's code writes: one registry and one code.
@@ -4737,11 +5053,14 @@ fn base_entry_with(
                 valuation_basis: _,
                 value,
                 unit: _,
-                prospective_act: _,
+                prospective_act,
             } => {
                 let of_projection = names_code(projection.id(), &on.projection);
                 let of_asset = names_code(asset.id(), &on.asset);
-                let of_it = both(of_projection, of_asset);
+                let of_it = both(
+                    both(of_projection, of_asset),
+                    matches!(prospective_act, Opt::None),
+                );
                 base_if(so_far, &occurrence.key.at_utc, value, record, of_it)
             }
             KeeperEntry::Posting { .. } | KeeperEntry::Entitlement { .. } => so_far,
@@ -4942,6 +5261,7 @@ fn alias_with(
             | VenueEntry::InterestState { .. }
             | VenueEntry::Refusal { .. }
             | VenueEntry::ListingTerms { .. }
+            | VenueEntry::AgreementTerms { .. }
             | VenueEntry::Attestation { .. } => so_far,
         },
         Written::Publisher { .. }
@@ -5108,6 +5428,7 @@ fn order_state_with(
             | VenueEntry::Alias { .. }
             | VenueEntry::Refusal { .. }
             | VenueEntry::ListingTerms { .. }
+            | VenueEntry::AgreementTerms { .. }
             | VenueEntry::Attestation { .. } => so_far,
         },
         Written::Publisher { .. }
@@ -5885,8 +6206,13 @@ fn admitted_with(lasting: bool, reserve: Opt<Q>) -> Decided {
 }
 
 /// An act that only informs: admitted where its claim's law holds of what it asks.
-fn informing(request: &DeskEntry, claim: &Claim, terms_in_force: &Terms) -> Decided {
-    if admits(request, claim, terms_in_force) {
+fn informing(
+    request: &DeskEntry,
+    claim: &Claim,
+    terms_in_force: &Terms,
+    credentialed: bool,
+) -> Decided {
+    if admits(request, claim, terms_in_force, credentialed) {
         admitted_with(false, Opt::None)
     } else {
         refused(false, Refusal::Unlawful)
@@ -5929,6 +6255,7 @@ fn decided_on(
     kept: &Map<Entered>,
     word: &Opt<Word>,
     acts: &Map<Instructed>,
+    credentialed: bool,
 ) -> Decided {
     match asked {
         None => refused(true, Refusal::Unlawful),
@@ -5936,7 +6263,7 @@ fn decided_on(
             let lasting = lasts(request, terms_in_force);
             let follows_head = *follows == *head;
             if !lasting {
-                informing(request, claim, terms_in_force)
+                informing(request, claim, terms_in_force, credentialed)
             } else if !follows_head {
                 refused(true, Refusal::Fork { head: head.clone() })
             } else {
@@ -6080,6 +6407,7 @@ fn judged_instruction(
         kept,
         word,
         &acts,
+        matches!(act.credential, Opt::Some { .. }),
     );
     let what_it_asks = match asked {
         Some(request) => Opt::Some { value: request },
@@ -7629,6 +7957,74 @@ impl View {
         &self.pages
     }
 
+    /// Every listing its venue has declared by this cut, including those that have no book.
+    pub fn listings(&self) -> Vec<Listing> {
+        let mut declared = Vec::new();
+        listings_in(&self.kept, &venue_prefix(Vec::new()), &mut declared);
+        let mut listings = Vec::new();
+        let mut i = 0;
+        while i < declared.len() {
+            listings.push(read_listing(&self.kept, &self.terms_in_force, &declared[i]));
+            i += 1;
+        }
+        listings
+    }
+
+    /// The terms read of one listing, when its venue has declared it by this cut.
+    pub fn listing(&self, agreement: &Agreement) -> Option<Listing> {
+        let prefix = with_scoped(venue_prefix(Vec::new()), agreement.id());
+        let mut declared = Vec::new();
+        listings_in(&self.kept, &prefix, &mut declared);
+        match declared.pop() {
+            Some(mark) => Some(read_listing(&self.kept, &self.terms_in_force, &mark)),
+            None => None,
+        }
+    }
+
+    /// A power's final payout for a listing under the governing provision, in asset per unit.
+    pub fn payout_fix(&self, listing: &Agreement, under: &FixedUnder, asset: &Code) -> Opt<Q> {
+        final_fix(&self.kept, listing, under, asset)
+    }
+
+    /// Sum the keeper's constitutive balance postings by their effective times, once per key.
+    pub fn cash_movement(
+        &self,
+        account: &Agreement,
+        asset: &Code,
+        window: &CashWindow,
+    ) -> CashMovement {
+        let selection = Mechanism::Keeper {
+            account: account.clone(),
+        };
+        let mut found = CashMovement {
+            total: Q::zero(),
+            postings: 0,
+            unplaced: Vec::new(),
+            disputed: Vec::new(),
+        };
+        cash_in(
+            &self.kept,
+            &with_mechanism(Vec::new(), &selection),
+            asset,
+            window,
+            &mut found,
+        );
+        found
+    }
+
+    /// The keeper's latest actual balance for the specified asset and projection.
+    pub fn cash_attestation(&self, account: &Agreement, on: &DrawnOn) -> Opt<CashAttestation> {
+        match attested(&self.kept, account, on) {
+            Opt::Some { value } => Opt::Some {
+                value: CashAttestation {
+                    value: value.value,
+                    record: value.record,
+                },
+            },
+            Opt::None => Opt::None,
+        }
+    }
+
     /// The latest list read whole for reply row `row` (by its place among the descriptions) and
     /// `selection` (its members ordered by key, as a page files it), where its pages chain whole.
     pub fn coverage(&self, row: usize, selection: &Node) -> Opt<Coverage> {
@@ -8529,6 +8925,7 @@ mod tests {
                 },
             ],
             vec![ScheduleWritten {
+                access: crate::terms::ChargeScope::All,
                 protocols: vec![
                     code("protocol", "a venue request"),
                     code("protocol", "a venue order"),
@@ -8793,6 +9190,7 @@ mod tests {
                         | VenueEntry::Fill { .. }
                         | VenueEntry::InterestStep { .. }
                         | VenueEntry::ListingTerms { .. }
+                        | VenueEntry::AgreementTerms { .. }
                         | VenueEntry::Attestation { .. }
                         | VenueEntry::InterestState { .. }
                         | VenueEntry::Alias { .. }
@@ -9027,7 +9425,7 @@ mod tests {
         let mut kept: Map<Entered> = Map::Empty;
         for act in 0..1000 {
             let one = entry(act);
-            kept = kept_with(kept, place(&one), one, Mag::zero());
+            kept = kept_with(kept, place(&one), one, Mag::zero(), Opt::None);
         }
         assert!(height_of(&kept) <= 14);
         for act in [0, 1, 499, 998, 999] {
@@ -9041,7 +9439,7 @@ mod tests {
             Under::Nothing
         ));
         let again = entry(7);
-        let kept = kept_with(kept, place(&again), again, Mag::from_u64(1));
+        let kept = kept_with(kept, place(&again), again, Mag::from_u64(1), Opt::None);
         assert!(matches!(
             under_place(&kept, &place(&entry(7))),
             Under::One { .. }
@@ -9055,7 +9453,7 @@ mod tests {
                 reason: held("halted"),
             },
         };
-        let kept = kept_with(kept, place(&other), other, Mag::from_u64(2));
+        let kept = kept_with(kept, place(&other), other, Mag::from_u64(2), Opt::None);
         assert!(matches!(under_place(&kept, &place(&entry(7))), Under::Two));
         assert!(height_of(&kept) <= 14);
     }
@@ -10852,7 +11250,7 @@ mod tests {
             terms_in_force,
             own,
             next,
-            kept: kept_with(kept, place, entry, Mag::from_u64(record)),
+            kept: kept_with(kept, place, entry, Mag::from_u64(record), Opt::None),
             books,
             pages,
         }

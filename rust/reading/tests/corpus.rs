@@ -73,7 +73,7 @@ fn source_names() -> [Source; 4] {
         .iter()
         .flat_map(|assertion| match &assertion.occurrence().written {
             Written::Venue {
-                entry: VenueEntry::ListingTerms { params, .. },
+                entry: VenueEntry::AgreementTerms { params },
                 ..
             } => params
                 .iter()

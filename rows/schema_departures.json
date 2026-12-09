@@ -1,5 +1,13 @@
 {
   "rows": {
+    "pmus_markets_openapi.MarketService_GetMarketBySlug.200": [
+      {
+        "op": "add_enum_values",
+        "path": ["body", "market", "sportsMarketTypeV2"],
+        "values": ["SPORTS_MARKET_TYPE_UNSPECIFIED"],
+        "evidence": "polymarket-us/rest_market_slug_resolved: the resolved BTC contract states SPORTS_MARKET_TYPE_UNSPECIFIED, which the market schema leaves out"
+      }
+    ],
     "pmus_portfolio_openapi.AccountService_GetAccountBalances.200": [
       {
         "op": "make_nullable",
@@ -40,15 +48,15 @@
         "op": "add_property",
         "path": ["body", "activities", "*", "trade"],
         "key": "aggressorExecution",
-        "schema": {"type": "object", "properties": {"id": {"type": "string"}, "commissionNotionalCollected": {"type": "object", "properties": {"value": {"type": "string"}, "currency": {"type": "string"}}}}},
-        "evidence": "polymarket-us/account/activities_20261205: observed, not documented, on all 1,258 trades: the aggressor's execution, its own id (distinct from the trade's, which both sides share), and the commission collected on it"
+        "schema": {"type": "object", "properties": {"id": {"type": "string"}, "commissionNotionalCollected": {"type": "object", "properties": {"value": {"type": "string"}, "currency": {"type": "string"}}}, "order": {"type": "object", "properties": {"id": {"type": "string"}}}}},
+        "evidence": "polymarket-us/account/activities_20261205: observed, not documented, on all 1,258 trades: the aggressor's execution, its own id (distinct from the trade's, which both sides share), the commission collected on it, and the order it filled (order.id, the exchange's order id, as PMUS's order reads state it)"
       },
       {
         "op": "add_property",
         "path": ["body", "activities", "*", "trade"],
         "key": "passiveExecution",
-        "schema": {"type": "object", "properties": {"id": {"type": "string"}, "commissionNotionalCollected": {"type": "object", "properties": {"value": {"type": "string"}, "currency": {"type": "string"}}}}},
-        "evidence": "polymarket-us/account/activities_20261205: observed, not documented, on all 1,258 trades: the passive side's execution, its own id (distinct from the trade's, which both sides share), and the commission collected on it"
+        "schema": {"type": "object", "properties": {"id": {"type": "string"}, "commissionNotionalCollected": {"type": "object", "properties": {"value": {"type": "string"}, "currency": {"type": "string"}}}, "order": {"type": "object", "properties": {"id": {"type": "string"}}}}},
+        "evidence": "polymarket-us/account/activities_20261205: observed, not documented, on all 1,258 trades: the passive side's execution, its own id (distinct from the trade's, which both sides share), the commission collected on it, and the order it filled (order.id, the exchange's order id)"
       },
       {
         "op": "add_property",
@@ -86,6 +94,7 @@
     ]
   },
   "evidence": {
+    "polymarket-us/rest_market_slug_resolved": "The market by slug read on 2026-12-07 returns the resolved BTC Up/Down contract with sportsMarketTypeV2 SPORTS_MARKET_TYPE_UNSPECIFIED. See rows/evidence/fixtures/polymarket-us/rest_market_slug_resolved.json.",
     "polymarket-us/catalog/rest_events_price_range": "GET https://gateway.polymarket.us/v1/events?limit=1&active=true&closed=false&tagSlug=bitcoin-neg-risk, a live read-only capture of 2026-12-09T09:10Z (rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json): PMUS's year-end Bitcoin price range event with its 28 markets nested. PMUS's events document (pmus_events_openapi, sha256 b7e3aa12..., archived 2026-12-09) states a tag's hub as a Hub object, not nullable; the reply's tag has it null. Members the document does not state (a tag's featuredEventIds and templateImage, among others) are no departure: its objects state no additionalProperties, so under OpenAPI 3.0 they admit other members.",
     "polymarket-us/orders/order_reads_20261205": "GET https://api.polymarket.us/v1/order/{orderId}, 62 read-backs captured read-only by india at 2026-12-05 07:00 UTC, in rows/evidence/captures/20261205T0700Z (58 of status 200, 4 of 404). PMUS's orders schema (pmus_orders_openapi) states goodTillTime as a date-time string, not nullable; every one of the 58 has it null, and none of their orders has a good-till time: 14 are IMMEDIATE_OR_CANCEL and 44 GOOD_TILL_CANCEL. The 11 v2 read-backs of the same capture leave goodTillTime out.",
     "polymarket-us/account/rest_account_balances": "GET https://api.polymarket.us/v1/account/balances, a live read-only capture of 2026-12-07T17:10:00Z. PMUS's portfolio schema (pmus_portfolio_openapi, sha256 b4589054..., archived 2026-12-07T16:58:39Z and served unchanged on 2026-12-08) states lastUpdated as a date-time string, not nullable. The reply's eight members the schema does not state (availableToWithdraw, bonusHold, bonusPositions, bonusReservation, depositReservation, displayedAvailableSoon, displayedBonus, displayedCash) are no departure: UserBalance states no additionalProperties, so under OpenAPI 3.0 it admits other members.",

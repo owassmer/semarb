@@ -453,6 +453,7 @@
   "schedules": [
     {
       "origin": "kalshi",
+      "access": "all",
       "protocols": [
         "request",
         "subscription"
@@ -469,6 +470,7 @@
     },
     {
       "origin": "kalshi",
+      "access": "all",
       "protocols": [
         "order"
       ],
@@ -1372,6 +1374,9 @@
       "state": [
         "rounding carried"
       ],
+      "perPrice": [],
+      "nextPerPrice": [],
+      "cap": null,
       "charge": {
         "kind": "add",
         "a": {

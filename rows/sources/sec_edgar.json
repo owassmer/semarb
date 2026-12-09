@@ -73,6 +73,7 @@
   "schedules": [
     {
       "origin": "sec_edgar",
+      "access": "all",
       "protocols": [
         "request"
       ],

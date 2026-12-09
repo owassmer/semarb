@@ -43,6 +43,10 @@
         {
           "path": "events.*.markets.*.assetPriceTerms.windowEnd",
           "grammar": "rfc3339"
+        },
+        {
+          "path": "marketData.transactTime",
+          "grammar": "rfc3339"
         }
       ],
       "documents": [

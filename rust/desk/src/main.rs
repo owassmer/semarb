@@ -11,7 +11,8 @@
 //!   markets by, within every scope the run states it carries ([`desk::carried`]): it instructs each
 //!   act the run does not carry, each to be committed within two minutes on the run's own clock,
 //!   and asks again for any whose instruction lapsed or whose subscription's stream ended, until
-//!   that run stops. It waits for a live run that has stated its scopes.
+//!   that run stops. It waits for a live run that has stated its scopes. With `--ready <file>`,
+//!   it signals the supervisor after taking the first marked venue or source assertion.
 //! - `desk streams [origin or channel]... <tape>` tallies every stream of the tape without the
 //!   fold: for each origin and channel, its streams, the frames received and sent and their bytes,
 //!   and how its streams ended; the statements on each channel; and the first frames of every
@@ -28,7 +29,7 @@
 //! learned state is stepped as the desk steps it, from its untrained seed.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -363,6 +364,7 @@ fn books(tape: &Path) -> ExitCode {
                                 | VenueEntry::Alias { .. }
                                 | VenueEntry::Refusal { .. }
                                 | VenueEntry::ListingTerms { .. }
+                                | VenueEntry::AgreementTerms { .. }
                                 | VenueEntry::Attestation { .. } => continue,
                             };
                             stated
@@ -496,15 +498,17 @@ struct Following {
     fold: Fold,
     catalog: recording::Catalog,
     live: Option<Live>,
+    ready: Option<PathBuf>,
 }
 
 impl Following {
-    fn of(tape: &Path) -> Result<Following, String> {
+    fn of(tape: &Path, ready: Option<&Path>) -> Result<Following, String> {
         Ok(Following {
             reader: Reader::open(tape),
             fold: Fold::of_catalog(CATALOG, view).map_err(|error| error.to_string())?,
             catalog: recording::Catalog::of(CATALOG).map_err(|error| error.to_string())?,
             live: None,
+            ready: ready.map(Path::to_path_buf),
         })
     }
 
@@ -551,6 +555,20 @@ impl Following {
             let Some(live) = &mut self.live else {
                 continue;
             };
+            if matches!(&delivered.record.what, What::Received { .. })
+                && matches!(&took, Took::Gave { gave: Gave::World { held }, .. } if !held.is_empty())
+            {
+                if let Some(path) = self.ready.take() {
+                    let mut pending = path.as_os_str().to_owned();
+                    pending.push(".pending");
+                    let record = delivered.record.seq.0;
+                    std::fs::write(&pending, format!("{record}\n"))
+                        .and_then(|()| std::fs::rename(&pending, &path))
+                        .map_err(|error| {
+                            format!("record readiness at {}: {error}", path.display())
+                        })?;
+                }
+            }
             if let Took::Gave {
                 gave: Gave::Holding { holding },
                 ..
@@ -630,8 +648,8 @@ fn source_of(program: &str) -> Result<Source, String> {
 
 /// Keep the custodian's live run carrying what the desk records by, until that run stops: how many
 /// instructions it gave. Before its first instruction it states its source on the run's tape.
-fn kept(tape: &Path) -> Result<u64, String> {
-    let mut following = Following::of(tape)?;
+fn kept(tape: &Path, ready: Option<&Path>) -> Result<u64, String> {
+    let mut following = Following::of(tape, ready)?;
     let mut submitter: Option<Submitter> = None;
     let mut keeping: Option<u64> = None;
     let mut instructed = 0;
@@ -715,8 +733,8 @@ fn kept(tape: &Path) -> Result<u64, String> {
     }
 }
 
-fn record(tape: &Path) -> ExitCode {
-    match kept(tape) {
+fn record(tape: &Path, ready: Option<&Path>) -> ExitCode {
+    match kept(tape, ready) {
         Ok(count) => {
             println!("the run stopped; {count} instructions given");
             ExitCode::SUCCESS
@@ -928,7 +946,10 @@ fn run() -> ExitCode {
     match args.as_slice() {
         [word, tape] if word == "count" => count(Path::new(tape)),
         [word, tape] if word == "follow" => follow(Path::new(tape)),
-        [word, tape] if word == "record" => record(Path::new(tape)),
+        [word, tape] if word == "record" => record(Path::new(tape), None),
+        [word, tape, flag, ready] if word == "record" && flag == "--ready" => {
+            record(Path::new(tape), Some(Path::new(ready)))
+        }
         [word, tape] if word == "books" => books(Path::new(tape)),
         [word, rest @ ..] if word == "streams" && !rest.is_empty() => {
             // The desk's command puts the tape last, after the origins named.
@@ -937,7 +958,7 @@ fn run() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: desk count <tape> | desk follow <tape> | desk record <tape> | desk books <tape> | desk streams [origin or channel]... <tape>"
+                "usage: desk count <tape> | desk follow <tape> | desk record <tape> [--ready <file>] | desk books <tape> | desk streams [origin or channel]... <tape>"
             );
             ExitCode::from(2)
         }

@@ -1,7 +1,17 @@
 {
   "fields": {
     "body.activities.*.trade.id": {"kind": "token", "read": {"label": "trade_id", "kind": "key", "registry": "polymarket-us trade", "written": "text"}},
-    "body.activities.*.trade.isAggressor": {"kind": "token", "read": {"label": "is_aggressor", "kind": "flag"}},
+    "body.activities.*.trade.isAggressor": {"kind": "token", "read": {"label": "is_aggressor", "kind": "flag"}, "also": [
+      {"label": "role", "kind": "keyOf", "registry": "role", "table": [
+        {"token": {"kind": "flag", "value": true}, "symbol": "taker"},
+        {"token": {"kind": "flag", "value": false}, "symbol": "maker"}
+      ]}
+    ]},
+    "body.activities.*.trade.marketSlug": {"kind": "token", "read": {"label": "traded_market", "kind": "key", "registry": "polymarket-us market", "written": "text"}},
+    "body.activities.*.trade.price.value": {"kind": "token", "read": {"label": "fill_price", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectPrice"}}},
+    "body.activities.*.trade.qtyDecimal": {"kind": "token", "read": {"label": "fill_qty", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectQuantity"}}},
+    "body.activities.*.trade.aggressorExecution.order.id": {"kind": "token", "read": {"label": "aggressor_order", "kind": "key", "registry": "polymarket-us order", "written": "text"}},
+    "body.activities.*.trade.passiveExecution.order.id": {"kind": "token", "read": {"label": "passive_order", "kind": "key", "registry": "polymarket-us order", "written": "text"}},
     "body.activities.*.trade.aggressorExecution.id": {"kind": "token", "read": {"label": "aggressor_execution", "kind": "key", "registry": "polymarket-us execution", "written": "text"}},
     "body.activities.*.trade.passiveExecution.id": {"kind": "token", "read": {"label": "passive_execution", "kind": "key", "registry": "polymarket-us execution", "written": "text"}},
     "body.activities.*.trade.cost.value": {"kind": "token", "read": {"label": "cost", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}}},
@@ -135,6 +145,22 @@
       "key": {"registry": "polymarket-us balance change", "first": "balance_change", "more": [], "at": "change_updated", "seq": null},
       "valid": null,
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "pmus_fees"}}, "locator": {"kind": "stated", "stated": "Taker rebate tiers"}}, "cause": {"kind": "at", "key": "balance_change"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "input", "binding": "change_amount"}, "resultingBalance": null}}
+    },
+    {
+      "by": [{"doc_key": "pmus_portfolio_openapi", "from": "Get activities for a user including trades, position resolutions, and account balance changes", "through": "Get activities for a user including trades, position resolutions, and account balance changes"}, {"doc_key": "pmus_orders_data_model", "from": "There is one order book per market, expressed in instrument (YES) terms.", "through": "there is no separate NO book or NO price field."}],
+      "scope": [1],
+      "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_TRADE"}, "right": {"kind": "isFlag", "flag": "is_aggressor", "is": true}},
+      "key": {"registry": "polymarket-us fill", "first": "aggressor_execution", "more": [], "at": null, "seq": null},
+      "valid": null,
+      "written": {"kind": "venue", "listing": {"kind": "at", "key": "traded_market"}, "entry": {"kind": "fill", "interest": {"kind": "at", "key": "aggressor_order"}, "account": {"kind": "credential", "registry": "polymarket-us credential"}, "liquidityRole": {"kind": "at", "key": "role"}, "tradeId": {"kind": "at", "key": "aggressor_execution"}, "price": {"kind": "input", "binding": "fill_price"}, "qty": {"kind": "input", "binding": "fill_qty"}, "deliveredLegs": null, "spawnedInterest": null}}
+    },
+    {
+      "by": [{"doc_key": "pmus_portfolio_openapi", "from": "Get activities for a user including trades, position resolutions, and account balance changes", "through": "Get activities for a user including trades, position resolutions, and account balance changes"}, {"doc_key": "pmus_orders_data_model", "from": "There is one order book per market, expressed in instrument (YES) terms.", "through": "there is no separate NO book or NO price field."}],
+      "scope": [1],
+      "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_TRADE"}, "right": {"kind": "isFlag", "flag": "is_aggressor", "is": false}},
+      "key": {"registry": "polymarket-us fill", "first": "passive_execution", "more": [], "at": null, "seq": null},
+      "valid": null,
+      "written": {"kind": "venue", "listing": {"kind": "at", "key": "traded_market"}, "entry": {"kind": "fill", "interest": {"kind": "at", "key": "passive_order"}, "account": {"kind": "credential", "registry": "polymarket-us credential"}, "liquidityRole": {"kind": "at", "key": "role"}, "tradeId": {"kind": "at", "key": "passive_execution"}, "price": {"kind": "input", "binding": "fill_price"}, "qty": {"kind": "input", "binding": "fill_qty"}, "deliveredLegs": null, "spawnedInterest": null}}
     }
   ]
 }

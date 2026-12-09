@@ -30,9 +30,8 @@
 //! 1. every owner withholds each right it still holds, unsent, ends its connection, and is joined,
 //!    having stated the use of every right it was given;
 //! 2. the custody thread states what it was given and is joined;
-//! 3. every tie made durable while the run stopped, or whose record the fold had not taken when it
-//!    stopped, has its right made and withheld: the fold takes every record handed over before
-//!    then, and each witness still held becomes a withhold;
+//! 3. the fold advances through the last tie whose witness has yet to be resolved. Each of those
+//!    witnesses that makes a right becomes a withhold. The writer keeps the rest of the tape;
 //! 4. the run says it stopped, which attests that every right it made has its use on the tape.
 //!
 //! Where it cannot attest that (an owner or the custody thread failed, or a witness could not be
@@ -1460,22 +1459,20 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
     if custody_thread.join().is_err() {
         unattested.push("the custody thread failed".to_owned());
     }
-    // 3: the fold takes every record handed over before now, and every witness still held (a tie
-    // made durable as the run stopped, or one whose record the fold had not taken) has its right
-    // made and withheld. Nothing hands over a tie from here, so what the fold must take is bounded.
-    let until = custodian.receipt().next_seq().0;
-    let mut fold_stands = carried.is_ok();
-    while fold_stands && custodian.taken.load(Ordering::SeqCst) < until {
-        match custodian.own.take_waiting() {
-            Some(Ok((delivered, _))) => custodian
-                .taken
-                .store(delivered.record.seq.0 + 1, Ordering::SeqCst),
-            Some(Err(_)) | None => fold_stands = false,
-        }
-    }
+    // 3: no more witnesses can arrive after the custody thread joins. Take the prefix needed to
+    // judge these ties. The writer still seals all records handed over, including the market-data
+    // tail after the last tie.
     let mut witnesses: Vec<Synced> = waiting.into_values().collect();
     while let Ok(batch) = witnessed.try_recv() {
         witnesses.extend(batch);
+    }
+    if let Some(last_tie) = witnesses.iter().map(|witness| witness.record().0).max() {
+        while carried.is_ok() && custodian.taken.load(Ordering::SeqCst) <= last_tie {
+            match custodian.take_waiting() {
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => break,
+            }
+        }
     }
     for witness in witnesses {
         match Right::of(witness, &custodian.own) {

@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 370,
-  "total_bytes": 18706693,
+  "document_count": 371,
+  "total_bytes": 18712596,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -7174,6 +7174,18 @@
       "http_or_ftp_status": 200,
       "content_type": "text/plain;charset=utf-8",
       "bytes": 67930
+    },
+    {
+      "doc_key": "coinbase_advanced_api_faq",
+      "sha256": "2ea040f601e623ceaa04edfe4d1ca08098d0d97d599c090fb4ed709d35115d2b",
+      "file": "2ea040f601e623ceaa04edfe4d1ca08098d0d97d599c090fb4ed709d35115d2b.md",
+      "origin": "coinbase",
+      "issuer": "Coinbase",
+      "url": "https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/faq.md",
+      "fetched_utc": "2026-12-09T19:28:18.084129+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 5903
     }
   ]
 }

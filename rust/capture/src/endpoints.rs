@@ -5,14 +5,10 @@
 //! A channel the run names servers for opens a connection for each name, in order: two servers
 //! named give two connections, one to each, which take two paths; one server named twice gives
 //! two connections to it, ordinals 0 and 1, each its own subscription. A channel the run names no
-//! server for opens one connection: to its one server, where it is served at one; or, served at
-//! several, to the one host the run names for the channel's origin among the channel's servers (an
-//! origin's operations served at several hosts of one exchange instance, all to the host the run
-//! prefers; an origin names one host for each transport it serves at different hosts, as Kalshi's
-//! REST host and its socket host differ), and none where the run names none. A channel served
-//! nowhere, or by a transport the custodian has no owner for, opens no connection, so every act on
-//! it is outside the run's scope. A name that picks out no server, and two hosts of an origin that
-//! each pick out a server of one channel, are refused before the run opens anything.
+//! server for opens its sole server, or each server among several that the run names for their
+//! origin. An origin can name a host with its scheme and port to select a service on a shared
+//! host. A channel served nowhere or by a transport the custodian has no owner for opens no
+//! connection. Each configured name must identify a published server at its stated scope.
 //!
 //! A connection's server is named by the host and port it connects to, so the four sockets of a
 //! gateway on one host are four servers.
@@ -45,12 +41,6 @@ pub enum NotServed {
     Channel { channel: String, host: String },
     /// A host the run names for an origin at which none of the origin's channels is served.
     Origin { origin: String, host: String },
-    /// Two hosts the run names for a channel's origin that each pick out one of the channel's
-    /// servers, so the run names no one of them for it.
-    Ambiguous {
-        channel: String,
-        hosts: (String, String),
-    },
 }
 
 impl fmt::Display for NotServed {
@@ -63,14 +53,6 @@ impl fmt::Display for NotServed {
             NotServed::Origin { origin, host } => {
                 write!(f, "{host} serves none of the channels of {origin}")
             }
-            NotServed::Ambiguous {
-                channel,
-                hosts: (first, second),
-            } => write!(
-                f,
-                "{first} and {second} each name a server of the channel {channel}; name its server \
-                 for the channel itself"
-            ),
         }
     }
 }
@@ -123,20 +105,48 @@ fn endpoint(server: &Server) -> Option<Endpoint> {
     }
 }
 
-/// Whether a server is the one a run names: by its host, or, where the name ends in a port, by its
-/// host and that port, as for a gateway's sockets on one host.
+/// Whether a server has the named authority and, where stated, the named scheme.
 fn is_named(server: &Server, name: &str) -> bool {
-    match name.rsplit_once(':') {
+    let authority = match name.split_once("://") {
+        Some((scheme, authority)) if scheme == server.scheme => authority,
+        Some(_) => return false,
+        None => name,
+    };
+    match authority.rsplit_once(':') {
         Some((host, port)) if port == server.port.to_string() => server.host == host,
-        Some(_) | None => server.host == name,
+        Some(_) | None => server.host == authority,
     }
+}
+
+/// Choose each server named for this origin once. A preference for another channel of the
+/// same origin is irrelevant here. A host on several ports needs the port that names it.
+fn preferred<'a>(
+    channel: &str,
+    servers: &'a [Server],
+    hosts: &[String],
+) -> Result<Vec<&'a Server>, NotServed> {
+    let mut selected: Vec<&Server> = Vec::new();
+    for host in hosts {
+        let mut matching = servers.iter().filter(|server| is_named(server, host));
+        if let Some(server) = matching.next() {
+            if matching.next().is_some() {
+                return Err(NotServed::Channel {
+                    channel: channel.to_owned(),
+                    host: host.clone(),
+                });
+            }
+            if !selected.iter().any(|held| std::ptr::eq(*held, server)) {
+                selected.push(server);
+            }
+        }
+    }
+    Ok(selected)
 }
 
 /// The connections a run opens, for each of the catalog's channels, as its servers state them,
 /// with the run's names: each server named for the channel itself, by the channel, in order, one
-/// connection for each name; or else its one server; or else the one of the hosts named for its
-/// origin, by the origin, that is among its servers. A name that picks out no server, and two hosts
-/// of an origin that each pick out a server of one channel, are refused.
+/// connection for each name; or else its one server; or else each of its servers named for its
+/// origin.
 pub fn served(
     channels: &[ChannelMeta],
     named: &BTreeMap<String, Vec<String>>,
@@ -195,29 +205,10 @@ pub fn served(
                 .filter_map(|host| servers.iter().find(|server| is_named(server, host)))
                 .collect(),
             ([only], None) => vec![only],
-            (several, None) => {
-                let picks: Vec<(&String, &Server)> = hosts
-                    .get(origin)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|host| {
-                        several
-                            .iter()
-                            .find(|server| is_named(server, host))
-                            .map(|server| (host, server))
-                    })
-                    .collect();
-                match picks.as_slice() {
-                    [] => continue,
-                    [(_, server)] => vec![*server],
-                    [(first, _), (second, _), ..] => {
-                        return Err(NotServed::Ambiguous {
-                            channel: meta.channel.clone(),
-                            hosts: ((*first).clone(), (*second).clone()),
-                        })
-                    }
-                }
-            }
+            (several, None) => match hosts.get(origin) {
+                Some(names) => preferred(&meta.channel, several, names)?,
+                None => continue,
+            },
         };
         for server in chosen {
             let Some(endpoint) = endpoint(server) else {

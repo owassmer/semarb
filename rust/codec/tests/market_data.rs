@@ -892,9 +892,13 @@ fn a_kalshi_ticker_is_its_market_s_top_of_book() {
 
 /// PMUS's markets socket states a market's book in each `marketData` frame: both sides from the
 /// best price through "the top levels of the order book", "sorted best-to-worst", each level a
-/// price and the "Total quantity at this price", under PMUS's order protocol, at the instant PMUS
-/// says it transacted (`transactTime`, to the nanosecond on PMUS's clock); it numbers no
-/// deliveries. A frame of 7 December 2026 states 31 bids from 11,741.78 at 0.76 down to 4,057.25 at
+/// price and the "Total quantity at this price", under PMUS's order protocol, at the instant of the
+/// book's update (`transactTime`, to the nanosecond on PMUS's clock); it numbers no deliveries.
+/// That instant is the update's, not a trade's, by the premise that the socket's `transactTime` is
+/// the field PMUS's shared message reference defines as "Server timestamp of update" on
+/// `MarketDataUpdate`, the message both its streams deliver book updates in, in its JSON spelling:
+/// the book law orders a book's statements by it, so a trade's time would set an active book in
+/// conflict with itself. A frame of 7 December 2026 states 31 bids from 11,741.78 at 0.76 down to 4,057.25 at
 /// 0.01, and 14 offers from 2,829.58 at 0.77. The control changes the best bid's price, and the
 /// book read changes with it.
 #[test]

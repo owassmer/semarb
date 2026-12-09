@@ -154,7 +154,8 @@ fn note(state: &mut LatentState, record: &Record, key: &[u8]) {
                 params,
                 legs: _,
                 trading_state: _,
-            } => state.state_params(key, params),
+            }
+            | VenueEntry::AgreementTerms { params } => state.state_params(key, params),
             VenueEntry::BookSnapshot { .. }
             | VenueEntry::BookHidden { .. }
             | VenueEntry::LevelNow { .. }

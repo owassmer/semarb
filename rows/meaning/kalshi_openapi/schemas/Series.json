@@ -21,12 +21,12 @@
       "condition": {"kind": "always"},
       "key": {"registry": "kalshi series terms", "first": "series", "more": [], "at": "series_updated", "seq": null},
       "valid": null,
-      "written": {"kind": "venue", "listing": {"kind": "at", "key": "series"}, "entry": {"kind": "listingTerms", "params": [
+      "written": {"kind": "venue", "listing": {"kind": "at", "key": "series"}, "entry": {"kind": "agreementTerms", "params": [
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "fee formula"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "fee_type"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "fee multiplier"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "fee_multiplier"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "contract terms"}}, "value": {"kind": "source", "source": {"kind": "at", "key": "contract_terms"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "contract filing"}}, "value": {"kind": "source", "source": {"kind": "at", "key": "contract_filing"}}}
-      ], "legs": null, "tradingState": null}}
+      ]}}
     }
   ]
 }

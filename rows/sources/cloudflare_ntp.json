@@ -116,6 +116,7 @@
   "schedules": [
     {
       "origin": "cloudflare_ntp",
+      "access": "all",
       "protocols": [
         "request"
       ],

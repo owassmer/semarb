@@ -38,6 +38,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use codec::rows_description::charge_scope;
 use codec::tree::parse_json_node;
 use exact::text::Text;
 use exact::tree::{Member, Node};
@@ -726,11 +727,16 @@ fn derived(
     let mut beginning: BTreeMap<(&str, &str), Opens> = BTreeMap::new();
     if let Some(terms) = member(root, "terms") {
         for schedule in items(terms, "schedules") {
-            closed.extend(
-                items(schedule, "protocols")
-                    .iter()
-                    .filter_map(|protocol| text(protocol, "code")),
-            );
+            if text(schedule, "access")
+                .and_then(|access| charge_scope(access.as_bytes()))
+                .is_some_and(|access| access.includes(keyed))
+            {
+                closed.extend(
+                    items(schedule, "protocols")
+                        .iter()
+                        .filter_map(|protocol| text(protocol, "code")),
+                );
+            }
         }
         beginning = beginning_steps(terms);
     }
@@ -785,6 +791,9 @@ fn derived(
             let Some(opens) = begins(request, &beginning) else {
                 continue;
             };
+            if flag(request, "authenticated") != Some(keyed) {
+                continue;
+            }
             let protocol = member(request, "protocol").and_then(|named| text(named, "code"));
             if !protocol.is_some_and(|protocol| closed.contains(protocol)) {
                 recording.leave(
@@ -792,9 +801,6 @@ fn derived(
                     name,
                     "its origin's terms close no charge for it".to_owned(),
                 );
-                continue;
-            }
-            if flag(request, "authenticated") != Some(keyed) {
                 continue;
             }
             if !served {

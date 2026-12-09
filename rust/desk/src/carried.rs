@@ -470,7 +470,9 @@ fn names_of(written: &Written) -> Vec<(&[u8], &[u8])> {
                     out.push((interest.id().registry(), interest.id().code()));
                     out.push((alias.id().registry(), alias.id().code()));
                 }
-                VenueEntry::ListingTerms { params, .. } => param_names(params, &mut out),
+                VenueEntry::ListingTerms { params, .. } | VenueEntry::AgreementTerms { params } => {
+                    param_names(params, &mut out)
+                }
                 VenueEntry::BookSnapshot { .. }
                 | VenueEntry::BookHidden { .. }
                 | VenueEntry::LevelNow { .. }

@@ -16,9 +16,9 @@
 //!   connection of its own, in order: two servers give a connection to each, and one server named
 //!   twice gives two connections to it, so a channel is carried on several connections at once.
 //!   The run states every connection it opens, before any act on it.
-//! - `--host ORIGIN=HOST`: the host every channel of ORIGIN the catalog serves at several goes to,
-//!   where it is among the channel's servers and the run names no server for the channel itself.
-//!   An origin names one host for each transport it serves at different hosts.
+//! - `--host ORIGIN=[SCHEME://]HOST[:PORT]`: select a published endpoint for the origin's
+//!   channels served at several places. Repeat for independent paths. A channel's own
+//!   `--server` selection takes precedence.
 //! - `--tws VERSIONS,MINIMUM,CLIENT_ID`: how the run opens a TWS API session with IBKR's gateway:
 //!   the API versions it offers (`v100..N +PACEAPI`), the least server version the gateway's reply
 //!   must state, and the client identifier its start names.
@@ -66,7 +66,8 @@ use wire::tls::TrustStore;
 
 const USAGE: &str = "capture DIRECTORY CATALOG [--public ORIGIN]... \
                      [--key ORIGIN=ID_VAR:KEY_VAR]... [--server CHANNEL=HOST]... \
-                     [--host ORIGIN=HOST]... [--stop-file PATH] [--floor BYTES] [--word PATH]";
+                     [--host ORIGIN=[SCHEME://]HOST[:PORT]]... \
+                     [--stop-file PATH] [--floor BYTES] [--word PATH]";
 
 /// The free space under which a run stops, where the operator names none.
 const FLOOR: u64 = 1_000_000_000;
@@ -81,7 +82,7 @@ struct Arguments {
     /// The servers each channel's connections go to, by the channel, in the order named: one
     /// connection for each.
     servers: BTreeMap<String, Vec<String>>,
-    /// The hosts each origin's channels served at several go to, by the origin.
+    /// The endpoints selected for each origin's channels served at several places.
     hosts: BTreeMap<String, Vec<String>>,
     stop_file: Option<PathBuf>,
     floor: u64,
@@ -135,7 +136,9 @@ fn arguments() -> Result<Arguments, String> {
             }
             "--host" => {
                 let Some((origin, host)) = value.split_once('=') else {
-                    return Err(format!("--host {value} is not ORIGIN=HOST"));
+                    return Err(format!(
+                        "--host {value} is not ORIGIN=[SCHEME://]HOST[:PORT]"
+                    ));
                 };
                 arguments
                     .hosts
