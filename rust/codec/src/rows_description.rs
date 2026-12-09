@@ -3130,6 +3130,13 @@ fn parse_value_slot(
         "flag" => Ok(ValueSlot::Flag {
             flag: parse_flag_slot(req_member(m, "flag", path)?, env, &format!("{path}.flag"))?,
         }),
+        "agreement" => Ok(ValueSlot::Agreement {
+            agreement: parse_name_slot(
+                req_member(m, "agreement", path)?,
+                env,
+                &format!("{path}.agreement"),
+            )?,
+        }),
         other => Err(DescriptionError::new(
             format!("{path}.kind"),
             format!("unknown ValueSlot kind {other:?}"),

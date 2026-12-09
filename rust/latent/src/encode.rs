@@ -609,8 +609,9 @@ impl<'a> Builder<'a> {
                 legs = count_of(items.len());
                 5
             }
+            ParamValue::Agreement { agreement: _ } => 6,
         };
-        let mut out = one_hot(index, 6);
+        let mut out = one_hot(index, 7);
         out.extend_from_slice(&scalar);
         out.extend_from_slice(&instant);
         out.push(flag);

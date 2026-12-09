@@ -391,6 +391,7 @@ fn param_bytes(param: &Param) -> usize {
         ParamValue::Asset { asset } => scoped_bytes(asset.id()),
         ParamValue::Quantity { quantity } => scoped_bytes(quantity.id()),
         ParamValue::Flag { value: _ } => 0,
+        ParamValue::Agreement { agreement } => scoped_bytes(agreement.id()),
         ParamValue::Legs { items } => items
             .iter()
             .map(|leg| std::mem::size_of_val(leg) + scoped_bytes(leg.instrument.id()))

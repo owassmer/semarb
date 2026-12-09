@@ -19,6 +19,9 @@
 //! And one thing a venue's own catalog states that the Lean's parameter cannot hold: a term that
 //! is a flag (an event's markets are mutually exclusive, or are not). Entered as a number it would
 //! be a 0 or a 1 nobody wrote, so `ParamValue` has `Flag` (met in Kalshi's events, 2026-12-07).
+//! And a term that names another agreement the listing is under: a Kalshi market's event, an
+//! event's series. The Lean's parameter names an asset or a quantity, and an event is neither,
+//! so `ParamValue` has `Agreement` (met in Kalshi's markets and events, 2026-12-09).
 //!
 //! And a string the Lean reads in a law is a name here: a parameter is named by a `Quantity`.
 //! A string no law reads (a locator as its issuer wrote it, a fee tier's label) is `Text`.
@@ -181,12 +184,29 @@ pub struct Leg {
 /// What a parameter of an agreement holds.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ParamValue {
-    Scalar { value: Q },
-    Instant { value: UtcInstant },
-    Asset { asset: Asset },
-    Quantity { quantity: Quantity },
-    Flag { value: bool },
-    Legs { items: Vec<Leg> },
+    Scalar {
+        value: Q,
+    },
+    Instant {
+        value: UtcInstant,
+    },
+    Asset {
+        asset: Asset,
+    },
+    Quantity {
+        quantity: Quantity,
+    },
+    Flag {
+        value: bool,
+    },
+    Legs {
+        items: Vec<Leg>,
+    },
+    /// Another agreement the listing is under, by its name: the event a market is listed in,
+    /// the series an event belongs to.
+    Agreement {
+        agreement: Agreement,
+    },
 }
 
 /// A parameter of an agreement: the quantity it is, by name, and what it holds.

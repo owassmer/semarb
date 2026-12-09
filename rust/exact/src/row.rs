@@ -1472,6 +1472,7 @@ fn value_is_placed(slot: &ValueSlot, env: &[Counts]) -> bool {
         ValueSlot::Asset { asset } => name_is_placed(asset, env),
         ValueSlot::Quantity { quantity } => name_is_placed(quantity, env),
         ValueSlot::Flag { flag } => flag_is_placed(flag, env),
+        ValueSlot::Agreement { agreement } => name_is_placed(agreement, env),
     }
 }
 
@@ -1787,7 +1788,8 @@ fn value_is_measured(slot: &ValueSlot, of: &NameSlot, root: &Counted, path: &[us
         ValueSlot::Instant { at: _ }
         | ValueSlot::Asset { asset: _ }
         | ValueSlot::Quantity { quantity: _ }
-        | ValueSlot::Flag { flag: _ } => true,
+        | ValueSlot::Flag { flag: _ }
+        | ValueSlot::Agreement { agreement: _ } => true,
     }
 }
 

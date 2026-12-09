@@ -456,6 +456,7 @@ pub enum ValueSlot {
     Asset { asset: NameSlot },
     Quantity { quantity: NameSlot },
     Flag { flag: FlagSlot },
+    Agreement { agreement: NameSlot },
 }
 
 /// One parameter of an agreement: the quantity it is, and what it holds. An entry's parameters

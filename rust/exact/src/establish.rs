@@ -1004,6 +1004,12 @@ fn value_of(slot: &ValueSlot, env: &[Values]) -> Option<ParamValue> {
             Some(value) => Some(ParamValue::Flag { value }),
             None => None,
         },
+        ValueSlot::Agreement { agreement } => match code_of_name(agreement, env) {
+            Some(code) => Some(ParamValue::Agreement {
+                agreement: Agreement::of(code),
+            }),
+            None => None,
+        },
     }
 }
 
@@ -2390,7 +2396,7 @@ mod tests {
 
     /// A product as a venue's catalog states it: a tick, a floor strike its source may leave
     /// out, its base asset, the name of its fee formula, whether its event's markets exclude
-    /// one another, when it expires, and its trading state.
+    /// one another, when it expires, the event it is listed in, and its trading state.
     fn product() -> Description {
         let param = |name: &str, value: ValueSlot| ParamSlot {
             quantity: stated("term", name),
@@ -2426,6 +2432,7 @@ mod tests {
                             },
                         }),
                     ),
+                    always("event", key_in("a venue's event", Written::Text)),
                 ]),
                 instants: vec![Instant {
                     clock: Code {
@@ -2498,6 +2505,14 @@ mod tests {
                                     at: InstantAt { out: 0, at: 0 },
                                 },
                             ),
+                            param(
+                                "event",
+                                ValueSlot::Agreement {
+                                    agreement: NameSlot::At {
+                                        key: KeyAt { out: 0, at: 4 },
+                                    },
+                                },
+                            ),
                         ],
                         trading_state: Opt::Some {
                             value: NameSlot::At {
@@ -2519,6 +2534,7 @@ mod tests {
             ("quote_increment", text("5")),
             ("exclusive", Node::Flag { value: true }),
             ("expires", number("1798070400")),
+            ("event", text("BIT-24DEC")),
         ];
         if let Some(floor) = floor {
             members.push(("floor", text(floor)));
@@ -2527,7 +2543,8 @@ mod tests {
     }
 
     /// A listing's terms are the parameters its venue's message says, each as what it holds:
-    /// a number, an asset, the name of a quantity, a flag, an instant. A parameter the message
+    /// a number, an asset, the name of a quantity, a flag, an instant, another agreement the
+    /// listing is under. A parameter the message
     /// does not say is not among them, and the state of trading is said where the message says
     /// it.
     #[test]
@@ -2582,7 +2599,7 @@ mod tests {
             },
         ];
         // The floor strike its source left out is not a parameter of zero: it is not there.
-        assert!(params.len() == 5);
+        assert!(params.len() == 6);
         assert!(params[..4] == said);
         assert!(params[4].quantity == term("expiry"));
         let expiry = Int::of(Sign::Pos, Mag::from_u64(1_798_070_400_000_000_000));
@@ -2590,6 +2607,15 @@ mod tests {
             &params[4].value,
             ParamValue::Instant { value } if *value.ticks_ns() == expiry
         ));
+        // The event it is listed in is another agreement, by its name: neither an asset nor a
+        // quantity.
+        let event = Param {
+            quantity: term("event"),
+            value: ParamValue::Agreement {
+                agreement: Agreement::of(Scoped::of(b"a venue's event", b"BIT-24DEC")),
+            },
+        };
+        assert!(params[5] == event);
         // No slot reads a listing's legs, so they are not said. That is not a listing of none.
         assert!(matches!(legs, Opt::None));
         let online = State::of(Scoped::of(b"a venue's status", b"online"));
@@ -2597,7 +2623,7 @@ mod tests {
 
         // Said, it is the second of them, where the row lists it.
         let (params, _, _) = terms_of(&product_frame(Some("0.25")));
-        assert!(params.len() == 6);
+        assert!(params.len() == 7);
         assert!(params[0] == said[0] && params[2] == said[1]);
         let floor = Param {
             quantity: term("floor strike"),
