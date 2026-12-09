@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 142,
-  "total_bytes": 16145375,
+  "document_count": 143,
+  "total_bytes": 16155371,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -1708,6 +1708,18 @@
       "http_or_ftp_status": 200,
       "content_type": "text/markdown; charset=utf-8",
       "bytes": 101597
+    },
+    {
+      "doc_key": "pmus_collateral_and_margin",
+      "sha256": "a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a",
+      "file": "a9219a064e721606ecae9414657b314d8a226340541039445e146d956df4a35a.md",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US / QCX",
+      "url": "https://docs.polymarket.us/market-structure/collateral-and-margin.md",
+      "fetched_utc": "2026-12-09T06:10:09.582148+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 9996
     }
   ]
 }
