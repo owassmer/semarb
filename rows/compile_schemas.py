@@ -37,6 +37,7 @@ import copy
 import csv
 import io
 import json
+import re
 import pathlib
 import sys
 import urllib.parse
@@ -471,7 +472,7 @@ class SchemaStore:
                 )
             if spec.get("wrap_http_exchange", False):
                 request = self.request_of_operation(dk, path_tpl, method, False)
-                return build_http_exchange_schema(request, int(status), body_schema), dk, span
+                return build_http_exchange_schema(request, status, body_schema), dk, span
             if body_schema is None:
                 raise ValueError(f"{dk} {method.upper()} {path_tpl} {status}: no content to describe")
             return body_schema, dk, span
@@ -874,15 +875,18 @@ def merged_variants(schemas: list[dict[str, Any]]) -> dict[str, Any]:
 
 def build_http_exchange_schema(
     request: dict[str, Any],
-    status: int,
+    status: int | str,
     body_schema: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Canonical HTTP exchange envelope schema matching `codec::tree::http_exchange_node`: the
     request, the one its operation states, then the response, whose body is there exactly where
     the response states content (RFC 9110 section 6.4: a response with no content has none)."""
+    status_schema: dict[str, Any] = {"type": "integer"}
+    if re.fullmatch(r"[1-5][0-9]{2}", str(status)):
+        status_schema["const"] = int(status)
     properties: dict[str, Any] = {
         "request": request,
-        "status": {"type": "integer", "const": status},
+        "status": status_schema,
         "headers": {"_opaque_headers": True},
     }
     required = ["request", "status", "headers"]
@@ -1774,7 +1778,7 @@ def resolve_telling_citations(manifest: dict[str, dict[str, Any]], telling: dict
 def collect_telling_paths_by_row(
     channels: list[dict[str, Any]],
 ) -> tuple[dict[str, set[tuple[str, ...]]], dict[str, set[tuple[str, ...]]]]:
-    """Compute every ByToken path (Shape::Telling) and ByKey own-key path (Presence::Always) per row."""
+    """Compute dispatch paths (Shape::Telling) and own-key paths (Presence::Always) per row."""
     by_token: dict[str, set[tuple[str, ...]]] = {}
     by_key: dict[str, set[tuple[str, ...]]] = {}
 
@@ -1792,6 +1796,11 @@ def collect_telling_paths_by_row(
             nxt = tok_paths + [seg_tuple]
             for e in t["kinds"]:
                 walk(e["telling"], nxt, key_paths)
+        elif k == "byStatus":
+            status_path = tuple(s["key"] if "key" in s else str(s["position"]) for s in t["path"])
+            for e in t["kinds"]:
+                if "row" in e:
+                    walk({"kind": "row", "row": e["row"]}, tok_paths + [status_path], key_paths)
         elif k == "byKey":
             base_tuple = tuple(s["key"] if "key" in s else str(s["position"]) for s in t["path"])
             for e in t["kinds"]:
@@ -1809,6 +1818,8 @@ def rows_told(telling: dict[str, Any]) -> list[str]:
     """Every row a telling leads to, in order."""
     if telling["kind"] == "row":
         return [telling["row"]]
+    if telling["kind"] == "byStatus":
+        return list(dict.fromkeys(entry["row"] for entry in telling["kinds"] if "row" in entry))
     found: list[str] = []
     for entry in telling["kinds"]:
         for row in rows_told(entry["telling"]):
@@ -2568,21 +2579,22 @@ def generated_apis(
                     replies: dict[str, Any] = {}
                     for status, response in (op.get("responses") or {}).items():
                         code = str(status)
-                        if not (len(code) == 3 and code.isdigit()):
-                            undescribed.append(f"{where} {code}: documented under no one status")
+                        if not (code == "default" or re.fullmatch(r"[1-5]([0-9]{2}|XX)", code)):
+                            undescribed.append(f"{where} {code}: invalid HTTP response selector")
                             continue
                         resp = store.parameter(doc, response)
                         content = resp.get("content") or {}
                         offered = [media for media in accept if media in content]
                         if content and not offered:
                             undescribed.append(f"{where} {code}: offered as {sorted(content)}, none the desk accepts")
+                            replies[code] = None
                             continue
                         if len(offered) > 1:
                             raise ValueError(f"{where} {code}: offered as {offered}, more than one the desk accepts")
                         media = offered[0] if offered else None
                         body = None if media is None else store.expand_schema(content[media]["schema"], doc)
                         replies[code] = {"media": media, "body": body}
-                    if not replies:
+                    if not any(reply is not None for reply in replies.values()):
                         # The desk could send it and read nothing that answers it.
                         undescribed.append(f"{where}: no response described, so no request either")
                         continue
@@ -2652,6 +2664,11 @@ def generated_apis(
                 sent_kinds.append({"token": {"kind": "text", "value": method.upper()}, "telling": {"kind": "row", "row": request_row}})
                 status_kinds = []
                 for code, reply in entry["replies"].items():
+                    if reply is None:
+                        # This status is declared, so it shadows a class or default even when
+                        # the response is in a representation the desk cannot read.
+                        status_kinds.append({"status": code})
+                        continue
                     reply_row = f"{dk}.{op_id}.{code}"
                     if reply_row not in rows:
                         sliced_here: dict[str, str] | None = None if sliced is None else {}
@@ -2668,7 +2685,7 @@ def generated_apis(
                                 "doc_key": dk,
                                 "openapi_path": entry["path"],
                                 "method": method,
-                                "status": int(code),
+                                "status": code,
                                 "wrap_http_exchange": True,
                                 "media_type": reply["media"],
                             },
@@ -2678,11 +2695,11 @@ def generated_apis(
                             "operation": (f"{dk}#operations/{op_id}", code),
                         }
                     rows[reply_row]["channels"].append(name)
-                    status_kinds.append({"token": {"kind": "number", "value": code}, "telling": {"kind": "row", "row": reply_row}})
+                    status_kinds.append({"status": code, "row": reply_row})
                 received_kinds.append(
                     {
                         "token": {"kind": "text", "value": method.upper()},
-                        "telling": {"kind": "byToken", "path": [{"key": "status"}], "kinds": status_kinds},
+                        "telling": {"kind": "byStatus", "path": [{"key": "status"}], "kinds": status_kinds},
                     }
                 )
             if len(by_method) == 1:

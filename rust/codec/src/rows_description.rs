@@ -22,13 +22,13 @@ use exact::decimal::{read as read_decimal, Exponents};
 use exact::description::{
     Additional, BasisAt, BasisSlot, Binding, Changes, Choice, Citation, Code, CodeSlot, Condition,
     Coordinate, CountAt, CountSlot, Description, DigestAt, Direction, DirectionAt,
-    ExerciseTemplate, ExtentSlot, FlagAt, FlagSlot, Form, Group, Instant, InstantAt, InstantForm,
-    IssuerTemplate, KeeperTemplate, Key, KeyAt, KeyForm, KeyPart, LegSlots, Legs, LevelSlots,
-    Levels, Made, Measure, NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output,
-    ParamSlot, Part, PartiesTemplate, Place, Presence, ProvisionSlot, ReportTemplate, Request,
-    SequenceSlot, Shape, SideAt, SideSlot, StatedDimension, TargetSlot, Telling, Template, TextAt,
-    TextSlot, Token, Told, ToldByKey, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot,
-    Written,
+    ExerciseTemplate, ExtentSlot, FlagAt, FlagSlot, Form, Group, HttpStatus, Instant, InstantAt,
+    InstantForm, IssuerTemplate, KeeperTemplate, Key, KeyAt, KeyForm, KeyPart, LegSlots, Legs,
+    LevelSlots, Levels, Made, Measure, NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot,
+    OffsetFrom, Output, ParamSlot, Part, PartiesTemplate, Place, Presence, ProvisionSlot,
+    ReportTemplate, Request, SequenceSlot, Shape, SideAt, SideSlot, StatedDimension, TargetSlot,
+    Telling, Template, TextAt, TextSlot, Token, Told, ToldByKey, ToldByStatus, UnitSlot, Unsaid,
+    ValueSlot, VenueTemplate, VersionSlot, Written,
 };
 use exact::evidence::{
     establishes, in_force, Arrived, Channel, Descriptions, Establishes, Flow, ListEnds, PagedBy,
@@ -747,6 +747,13 @@ fn collect_telling_rows(telling: &Telling, out: &mut BTreeSet<usize>) {
                 collect_telling_rows(&k.telling, out);
             }
         }
+        Telling::ByStatus { kinds, .. } => {
+            for k in kinds {
+                if let Opt::Some { value } = &k.row {
+                    out.insert(*value);
+                }
+            }
+        }
         Telling::ByKey { kinds, .. } => {
             for k in kinds {
                 collect_telling_rows(&k.telling, out);
@@ -914,7 +921,7 @@ fn parse_grammars(
                     return Err(DescriptionError::new(
                         format!("{pp}.form"),
                         format!("no slicer reads a date-time of form {other}"),
-                    ))
+                    ));
                 }
             };
             places.push((steps, form));
@@ -1115,7 +1122,7 @@ fn parse_asked(node: &Node, path: &str) -> Result<Vec<AskedPlace>, DescriptionEr
                 return Err(DescriptionError::new(
                     format!("{ap}.elements"),
                     format!("a list's elements are asked apart or together, not {other:?}"),
-                ))
+                ));
             }
         };
         let by = req_array(am, "by", &ap)?;
@@ -1237,7 +1244,7 @@ fn parse_takes(node: &Node, path: &str) -> Result<Vec<Takes>, DescriptionError> 
                         return Err(DescriptionError::new(
                             format!("{tp}.ends.is"),
                             "a flag that ends a list holds true or false",
-                        ))
+                        ));
                     }
                 },
             },
@@ -1245,7 +1252,7 @@ fn parse_takes(node: &Node, path: &str) -> Result<Vec<Takes>, DescriptionError> 
                 return Err(DescriptionError::new(
                     format!("{tp}.ends.kind"),
                     format!("a list ends empty, absent, emptyOrAbsent or by a flag, not {other:?}"),
-                ))
+                ));
             }
         };
         let from = match kind {
@@ -1258,7 +1265,7 @@ fn parse_takes(node: &Node, path: &str) -> Result<Vec<Takes>, DescriptionError> 
                 return Err(DescriptionError::new(
                     format!("{tp}.kind"),
                     format!("no reader takes a value of kind {other:?}"),
-                ))
+                ));
             }
         };
         let by = req_array(tm, "by", &tp)?;
@@ -1308,7 +1315,7 @@ fn parse_writers(node: &Node, path: &str) -> Result<Writers, DescriptionError> {
                 return Err(DescriptionError::new(
                     format!("{wp}.kind"),
                     format!("unknown kind of log {other:?}"),
-                ))
+                ));
             }
         };
         let registry = req_str(m, "registry", &wp)?;
@@ -1326,7 +1333,9 @@ fn parse_writers(node: &Node, path: &str) -> Result<Writers, DescriptionError> {
         {
             return Err(DescriptionError::new(
                 &wp,
-                format!("the {kind_text} of registry `{registry}` is stated twice, first at {path}[{j}]"),
+                format!(
+                    "the {kind_text} of registry `{registry}` is stated twice, first at {path}[{j}]"
+                ),
             ));
         }
         stated.push(Writes {
@@ -1498,6 +1507,46 @@ fn parse_telling(
                 kinds.push(Told { token, telling });
             }
             Ok(Telling::ByToken { path: segs, kinds })
+        }
+        "byStatus" => {
+            let segs = parse_path(req_array(m, "path", path)?, &format!("{path}.path"))?;
+            let kinds_arr = req_array(m, "kinds", path)?;
+            let mut kinds = Vec::with_capacity(kinds_arr.len());
+            for (i, entry) in kinds_arr.iter().enumerate() {
+                let kp = format!("{path}.kinds[{i}]");
+                let km = expect_object(entry, &kp)?;
+                let declared = req_str(km, "status", &kp)?;
+                let status = match declared.as_bytes() {
+                    b"default" => HttpStatus::Default,
+                    [digit @ b'1'..=b'5', b'X', b'X'] => HttpStatus::Class {
+                        digit: u16::from(*digit - b'0'),
+                    },
+                    [b'1'..=b'5', b'0'..=b'9', b'0'..=b'9'] => HttpStatus::Code {
+                        code: declared.parse().map_err(|_| {
+                            DescriptionError::new(format!("{kp}.status"), "invalid HTTP status")
+                        })?,
+                    },
+                    _ => {
+                        return Err(DescriptionError::new(
+                            format!("{kp}.status"),
+                            "expected an HTTP status, class or default",
+                        ));
+                    }
+                };
+                let row = match opt_member(km, "row", &kp)? {
+                    None => Opt::None,
+                    Some(node) => {
+                        let rp = format!("{kp}.row");
+                        let id = expect_str(node, &rp)?;
+                        let index = row_index_by_id.get(id).ok_or_else(|| {
+                            DescriptionError::new(rp, format!("unknown row reference `{id}`"))
+                        })?;
+                        Opt::Some { value: *index }
+                    }
+                };
+                kinds.push(ToldByStatus { status, row });
+            }
+            Ok(Telling::ByStatus { path: segs, kinds })
         }
         "byKey" => {
             let segs = parse_path(req_array(m, "path", path)?, &format!("{path}.path"))?;
@@ -2541,7 +2590,7 @@ fn parse_changes(node: &Node, path: &str) -> Result<Changes, DescriptionError> {
             return Err(DescriptionError::new(
                 format!("{path}.kind"),
                 format!("a stream states later changes every one or conflated, not {other}"),
-            ))
+            ));
         }
     };
     for member in m {
@@ -2910,7 +2959,7 @@ fn parse_name_slot(
                         return Err(DescriptionError::new(
                             pp,
                             "a part of a name is not itself made of parts",
-                        ))
+                        ));
                     }
                 };
                 parts.push(part);
@@ -3341,7 +3390,7 @@ fn parse_extent_slot(
                     return Err(DescriptionError::new(
                         format!("{path}.extent"),
                         format!("unknown extent {other:?}: a book's side is whole or top"),
-                    ))
+                    ));
                 }
             };
             Ok(ExtentSlot::Stated { extent })

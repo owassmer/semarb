@@ -396,12 +396,8 @@ fn kalshi_s_socket_is_every_message_its_document_states() {
 #[test]
 fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     let catalog = catalog();
-    // The counts are of the tree as committed, so that a catalog that lost a channel or a row
-    // is seen: what 250 channels' origins send; what the desk sends on 247 of them (each
-    // request as its operation states it, every operation of the archived API documents at
-    // every exchange instance they state, PMUS's four events reads among them, and every
-    // stream's commands and subscriptions, Coinbase's subscribe and unsubscribe each its own
-    // row, Kalshi's socket's every command from its AsyncAPI document); and 1345 rows.
+    // The inventory includes the publisher's exact replies, status classes and default
+    // replies, including operations whose normal reply uses an unreadable media type.
     let flows = |kind: &str| {
         catalog
             .channels
@@ -414,14 +410,14 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     // OpenAPI document states is one channel served at both. Its socket is one channel, and its binary feed
     // one more, the desk's commands sent on both.
     // TWS's requests are a sent flow of its own: the account read's four.
-    assert_eq!((flows("received"), flows("sent")), (283, 280));
-    assert_eq!(catalog.channels.len(), 563);
+    assert_eq!((flows("received"), flows("sent")), (320, 317));
+    assert_eq!(catalog.channels.len(), 637);
     // Kalshi's socket compiled whole from its AsyncAPI document: 39 kinds of message it sends and
     // 29 commands the desk does, in place of the rows transcribed from its pages and the commands
     // of two scales; and Kalshi's REST compiled whole from its OpenAPI document, every one of its
     // 147 operations in both directions; its market lifecycle told one step deeper, by the event
     // each message is of, eight rows in place of one.
-    assert_eq!(catalog.rows.len(), 1437);
+    assert_eq!(catalog.rows.len(), 1594);
     // The channels whose sent side is not yet described, by name: no stream on them can be
     // read, and that is stated here so that it is seen when it changes.
     let mut unsent: Vec<&str> = catalog
@@ -1525,7 +1521,7 @@ fn every_request_states_whether_it_is_authenticated() {
         };
         stated.insert(code, authenticated);
     }
-    assert_eq!(stated.len(), 263, "requests");
+    assert_eq!(stated.len(), 300, "requests");
     assert_eq!(
         stated
             .values()
@@ -3454,6 +3450,31 @@ fn the_bucket_listing_is_as_its_row_describes() {
             ..
         }
     ));
+}
+
+/// The sealed 2026-12-09 Coinbase account capture returned this JSON at record 112.
+#[test]
+fn coinbase_answers_a_forbidden_margin_window_with_its_default_error() {
+    let catalog = full_catalog();
+    let channel = "api.coinbase.com/api/v3/brokerage/cfm/intraday/current_margin_window";
+    let body = body_of(
+        &catalog,
+        "coinbase",
+        channel,
+        br#"{"error":"PERMISSION_DENIED","error_details":"unspecified margin profile type","message":"unspecified margin profile type"}"#,
+    );
+    let exchange = codec::tree::http_exchange_node(
+        111,
+        "GET",
+        "/api/v3/brokerage/cfm/intraday/current_margin_window",
+        None,
+        403,
+        &[],
+        Some(body),
+    )
+    .unwrap();
+    let result = received(&catalog, "coinbase", channel, exchange, Opt::None);
+    assert!(matches!(result, Establishes::What { assertions } if assertions.is_empty()));
 }
 
 /// Coinbase's product list as archived from the venue itself (ten spot products, and every

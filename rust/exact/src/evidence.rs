@@ -53,7 +53,7 @@
 use alloc::vec::Vec;
 
 use crate::description::{
-    Code, Description, Output, Part, Presence, Shape, Telling, Told, ToldByKey,
+    Code, Description, Output, Part, Presence, Shape, Telling, Told, ToldByKey, ToldByStatus,
 };
 use crate::establish::{establish, requested, Delivery, Given};
 use crate::fit::{fit, kind_of, Fitted, Kinded};
@@ -829,12 +829,39 @@ fn telling_is_sound(telling: &Telling, rows: &[Row], routes: &Routes) -> bool {
             let within = tokens_are_sound(kinds, 0, rows, &with_token(routes, path));
             both(distinct, within)
         }
+        Telling::ByStatus { path, kinds } => {
+            statuses_are_sound(kinds, rows, &with_token(routes, path))
+        }
         Telling::ByKey { path, kinds } => {
             let distinct = keys_are_distinct(kinds);
             let within = keys_are_sound(path, kinds, 0, rows, routes);
             both(distinct, within)
         }
     }
+}
+
+fn statuses_are_sound(kinds: &[ToldByStatus], rows: &[Row], routes: &Routes) -> bool {
+    let mut i = 0;
+    while i < kinds.len() {
+        let kind = &kinds[i];
+        if !kind.status.is_valid() {
+            return false;
+        }
+        let mut before = 0;
+        while before < i {
+            if kinds[before].status == kind.status {
+                return false;
+            }
+            before += 1;
+        }
+        if let Opt::Some { value: row } = &kind.row {
+            if *row >= rows.len() || !way_is_as_told(&rows[*row].written().message.shape, routes) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
 }
 
 fn tokens_are_sound(kinds: &[Told], from: usize, rows: &[Row], routes: &Routes) -> bool {
@@ -1052,8 +1079,22 @@ fn rows_state_no_changes(telling: &Telling, rows: &[Row]) -> bool {
             }
         }
         Telling::ByToken { path: _, kinds } => told_state_no_changes(kinds, 0, rows),
+        Telling::ByStatus { path: _, kinds } => statuses_state_no_changes(kinds, rows),
         Telling::ByKey { path: _, kinds } => keyed_state_no_changes(kinds, 0, rows),
     }
+}
+
+fn statuses_state_no_changes(kinds: &[ToldByStatus], rows: &[Row]) -> bool {
+    let mut i = 0;
+    while i < kinds.len() {
+        if let Opt::Some { value: row } = &kinds[i].row {
+            if *row >= rows.len() || !outputs_state_no_changes(&rows[*row].written().outputs) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
 }
 
 fn told_state_no_changes(kinds: &[Told], from: usize, rows: &[Row]) -> bool {

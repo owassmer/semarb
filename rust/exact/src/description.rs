@@ -14,8 +14,8 @@
 //!
 //! - **A telling leads to one row.** It is a table and not a list of conditions, so no two rows
 //!   are of one frame and there is no frame of which it cannot be told. A source tells its kinds
-//!   apart by a token at a path (a `type`, a template's number), or by which one of several keys
-//!   an object holds (a `oneof`), and a telling is a table of the one or of the other.
+//!   apart by a token at a path, by which of several keys an object holds, or by the
+//!   publisher's HTTP response table.
 //! - **A kind outside the table is of no row.** The source has sent a kind of message the
 //!   description does not have, and the frame is not as described. There is no kind the desk
 //!   passes over: what a message it did not read would have established is not known, whatever
@@ -137,6 +137,11 @@ pub enum Telling {
         path: Vec<Segment>,
         kinds: Vec<Told>,
     },
+    /// By the HTTP response code, with OpenAPI's exact, class, then default precedence.
+    ByStatus {
+        path: Vec<Segment>,
+        kinds: Vec<ToldByStatus>,
+    },
     /// By which one of these keys the object at a path holds. The object holds exactly one of
     /// them, once.
     ByKey {
@@ -149,6 +154,30 @@ pub enum Telling {
 pub struct Told {
     pub token: Token,
     pub telling: Telling,
+}
+
+/// One status or class, or the default for every remaining valid HTTP status.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HttpStatus {
+    Code { code: u16 },
+    Class { digit: u16 },
+    Default,
+}
+
+impl HttpStatus {
+    pub(crate) fn is_valid(&self) -> bool {
+        match self {
+            HttpStatus::Code { code } => *code >= 100 && *code <= 599,
+            HttpStatus::Class { digit } => *digit >= 1 && *digit <= 5,
+            HttpStatus::Default => true,
+        }
+    }
+}
+
+/// A published response selector. Its response may be in a media type the desk cannot read.
+pub struct ToldByStatus {
+    pub status: HttpStatus,
+    pub row: Opt<usize>,
 }
 
 /// One entry of a telling by key: a key, and what follows for a frame whose object holds it.
