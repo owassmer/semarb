@@ -44,7 +44,11 @@ pub fn scratch(name: &str) -> PathBuf {
 
 /// A clock that moves on by a microsecond each time it is read, on both of its readings.
 pub fn clock() -> Clock {
-    let ticks = Arc::new(AtomicU64::new(0));
+    clock_on(Arc::new(AtomicU64::new(0)))
+}
+
+/// The same clock, on a count of its ticks the caller holds and may move on.
+pub fn clock_on(ticks: Arc<AtomicU64>) -> Clock {
     Arc::new(move || {
         let tick = ticks.fetch_add(1, Ordering::SeqCst);
         Stamp {

@@ -9,11 +9,14 @@
 mod common;
 
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use codec::encode::Bound;
+use codec::transport::http1::TRANSPORT;
 use common::{
-    a_fetch, a_fetch_under, carrying, catalog, clock, deliveries, desk_view, folded, full, run,
-    scratch, settings, stated_on, ANOTHER_KEY, KEY,
+    a_fetch, a_fetch_under, carrying, catalog, clock, clock_on, deliveries, desk_view, folded,
+    full, run, scratch, settings, stated_on, ANOTHER_KEY, BALANCES, KEY, PMUS,
 };
 use exact::instruct::{instruction_from, Standing};
 use exact::opt::Opt;
@@ -23,8 +26,8 @@ use intake::fold::{Fold, NotOwn, Own};
 use intake::sink::{self, NoRight, Right, Unmade, Withheld};
 use intake::statement;
 use tape::gate::Gate;
-use tape::receipt::{self, Settings, Tape};
-use tape::record::{Run, Seq, Stamp, StreamId};
+use tape::receipt::{self, Clock, Settings, Tape};
+use tape::record::Run;
 
 /// The settings of a tape opened with one feed, for its own writer's fold.
 fn fed() -> Settings {
@@ -37,7 +40,12 @@ fn fed() -> Settings {
 /// A tape of a directory, opened for a run, with the fold of its own writer under the committed
 /// catalog, which has read every record before the run.
 fn opened(directory: &std::path::Path, run: Run) -> (Tape, Own) {
-    let (tape, mut feeds) = receipt::open(directory, &fed(), run, clock()).unwrap();
+    opened_on(directory, run, clock())
+}
+
+/// The same, on a clock the caller holds.
+fn opened_on(directory: &std::path::Path, run: Run, clock: Clock) -> (Tape, Own) {
+    let (tape, mut feeds) = receipt::open(directory, &fed(), run, clock).unwrap();
     let full = full();
     let fold = Fold::new(Door::new(catalog(&full)), desk_view(&full));
     let own = Own::open(&tape, feeds.pop().unwrap(), fold).unwrap();
@@ -74,14 +82,6 @@ fn is_of(right: &Right, instruction: &Node) -> bool {
         && right.origin().as_bytes() == act.origin.bytes()
         && right.channel().as_bytes() == act.channel.bytes()
         && right.credential().map(str::as_bytes) == credential
-}
-
-/// A reading of the run's monotonic clock.
-fn at(monotonic_ns: u64) -> Stamp {
-    Stamp {
-        wall_ns: 1_800_000_000_000_000_000,
-        monotonic_ns,
-    }
 }
 
 /// A right is made of the witness that a tie is with the drive on this very tape and the fold of
@@ -196,6 +196,42 @@ fn a_writer_s_own_fold_is_opened_only_of_its_own_tape() {
     }
 }
 
+/// A right judges only a reading taken within a write entered on a stream of its own tie's tape
+/// and run: a reading of another tape's stream, whose first run has the same name, withholds it,
+/// so a write on that stream is never a use of it.
+#[test]
+fn a_right_is_permitted_only_at_a_reading_of_its_own_run_s_stream() {
+    let directory = scratch("sink-stream");
+    let elsewhere = scratch("sink-stream-elsewhere");
+    let clock = clock();
+    let (tape, mut own) = opened(&directory, run());
+    let receipt = own.receipt().clone();
+    let (other, _) = receipt::open(&elsewhere, &settings(), run(), clock.clone()).unwrap();
+    let act = statement::bytes_of(&a_fetch("boot", 1_000_000_000_000));
+    let id = statement::identity(&act);
+    receipt.state(INSTRUCTS_ON, act, clock()).unwrap();
+    let tied = receipt
+        .state_synced(SENDS_ON, sink::tie(id, Opt::None))
+        .unwrap();
+    caught_up(&mut own);
+    let right = Right::of(tied, &own).unwrap();
+    let foreign = other
+        .receipt()
+        .open(PMUS, BALANCES, TRANSPORT, "loopback", clock())
+        .unwrap();
+    let entered = foreign.enter().unwrap();
+    assert!(matches!(
+        right.permit(entered.read()),
+        Err(Withheld::Unready { .. })
+    ));
+    drop((entered, own));
+    tape.close().unwrap();
+    other.close().unwrap();
+    for directory in [directory, elsewhere] {
+        fs::remove_dir_all(directory).unwrap();
+    }
+}
+
 /// Each right is the act its own tie made eligible. Two acts under one key, tied one after the
 /// other, give two rights; asked for in the other order, each is still the act tied at its own
 /// witness's place, with that act's identity, frame, origin, channel and key, and never the
@@ -240,8 +276,9 @@ fn each_right_is_the_act_its_own_tie_made_eligible() {
 #[test]
 fn every_use_the_custodian_states_is_the_one_the_right_permits() {
     let directory = scratch("sink-uses");
-    let clock = clock();
-    let (tape, mut own) = opened(&directory, run());
+    let ticks = Arc::new(AtomicU64::new(0));
+    let clock = clock_on(ticks.clone());
+    let (tape, mut own) = opened_on(&directory, run(), clock.clone());
     let receipt = own.receipt().clone();
     // The run carries PMUS under the test's key. Four acts: three due long after, and one due by
     // reading 6,000,000 of the run's clock; the third goes under a key the run does not hold.
@@ -270,9 +307,14 @@ fn every_use_the_custodian_states_is_the_one_the_right_permits() {
         Err(_) => panic!("four rights"),
     };
 
+    // A stream of the tape, within a write entered on which each reading is taken.
+    let stream = receipt
+        .open(PMUS, BALANCES, TRANSPORT, "loopback", clock())
+        .unwrap();
+    let entered = stream.enter().unwrap();
     // Permitted at a reading within its deadline, and its write returned whole.
-    let permitted = sent.permit(at(5_500_000)).unwrap();
-    let attempt = permitted.whole(StreamId(Seq(1)), at(5_600_000));
+    let permitted = sent.permit(entered.read()).unwrap();
+    let attempt = permitted.whole(stream.name(), entered.read().stamp());
     receipt.state(SENDS_ON, attempt, clock()).unwrap();
     // Its transport could not enter the write.
     let withheld = unready.withhold("the connection's stream has ended".to_owned());
@@ -283,13 +325,15 @@ fn every_use_the_custodian_states_is_the_one_the_right_permits() {
     receipt
         .state(SENDS_ON, unscoped.out_of_scope(), clock())
         .unwrap();
-    // Judged at a reading past its deadline.
-    let refused = late.permit(at(6_000_001)).unwrap_err();
+    // Judged at a reading past its deadline: the clock has moved on past reading 6,000,000.
+    ticks.store(2_000, Ordering::SeqCst);
+    let refused = late.permit(entered.read()).unwrap_err();
     assert!(matches!(refused, Withheld::Late { .. }));
     receipt
         .state(SENDS_ON, refused.statement(), clock())
         .unwrap();
-    drop(own);
+    // The stop waits for every write entered: the entry is left first.
+    drop((entered, own));
     tape.close().unwrap();
 
     let (fold, count) = folded(&full(), &deliveries(&directory));
@@ -318,11 +362,13 @@ fn every_use_the_custodian_states_is_the_one_the_right_permits() {
     assert!(custody.owed.is_empty(), "{:?}", custody.owed);
     let standing = |at: usize| fold.view().act(&ids[at]).map(|act| act.standing());
     assert!(standing(0) == Some(Standing::Settled));
-    for withheld in 1..4 {
+    for withheld in 1..3 {
         assert!(
             standing(withheld) == Some(Standing::Withheld),
             "act {withheld}"
         );
     }
+    // The late act, its use stated and its deadline over by the readings after it, has gone.
+    assert!(standing(3).is_none());
     fs::remove_dir_all(&directory).unwrap();
 }

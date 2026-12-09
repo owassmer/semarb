@@ -1,6 +1,6 @@
 //! A transport's record of one stream on the tape.
 
-use tape::receipt::{Clock, Receipt, Shut, Stream};
+use tape::receipt::{Clock, Entered, Receipt, Shut, Stream};
 use tape::record::{Frame, Seq, Stamp, StreamId, Why};
 
 use codec::transport::{PartialUnit, PART_BYTES};
@@ -51,6 +51,15 @@ impl Recording {
     /// Whether the stream is still open.
     pub(crate) fn is_open(&self) -> bool {
         self.stream.is_some()
+    }
+
+    /// Enter a write on the stream: refused where the stream has ended or the tape's run has
+    /// begun to stop, which then waits for the entry to be left.
+    pub(crate) fn enter(&self) -> Result<Entered, Shut> {
+        match &self.stream {
+            Some(stream) => stream.enter(),
+            None => Err(Shut::Closed),
+        }
     }
 
     /// The stream's name, while it is open.

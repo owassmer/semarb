@@ -48,6 +48,7 @@
 
 use std::fmt;
 use std::io;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -161,6 +162,8 @@ pub type Clock = Arc<dyn Fn() -> Stamp + Send + Sync>;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Synced {
     tape: u64,
+    /// The run that handed the record over.
+    run: RunId,
     record: Seq,
 }
 
@@ -225,6 +228,11 @@ struct Order {
     handed: u64,
     /// The writer's queue. None once the tape is closed.
     writer: Option<Sender<Message>>,
+    /// How many writes are entered on the run's streams and not yet left: the run does not stop
+    /// while one is.
+    entered: u64,
+    /// The run has begun to stop: no write is entered after this.
+    stopping: bool,
     /// Each consumer's queue, and the bytes it has taken.
     feeds: Vec<(Sender<Arc<Record>>, Arc<AtomicU64>)>,
 }
@@ -252,6 +260,8 @@ struct Shared {
     hold_bytes: u64,
     /// The run this writer is, as its beginning states it.
     run: Run,
+    /// Signalled when an entered write leaves, for a stop that waits for every one.
+    drained: Condvar,
 }
 
 /// What a record counts for against the bound of a hold.
@@ -287,8 +297,13 @@ impl Shared {
     /// The bytes handed over that the writer has not appended or some consumer has not taken.
     fn outstanding(&self, order: &Order) -> u64 {
         let mut done = self.appended.load(Ordering::SeqCst);
-        for (_, taken) in &order.feeds {
-            done = done.min(taken.load(Ordering::SeqCst));
+        // Once the run has begun to stop, what is left to hand over is each entered write's
+        // remainder, and a consumer may be the very thread that is stopping the run: the hold
+        // then waits on the appender alone, so a stop never waits on itself.
+        if !order.stopping {
+            for (_, taken) in &order.feeds {
+                done = done.min(taken.load(Ordering::SeqCst));
+            }
         }
         order.handed - done
     }
@@ -493,6 +508,7 @@ impl Receipt {
             .into_iter()
             .map(|record| Synced {
                 tape: self.shared.tape,
+                run: self.run,
                 record,
             })
             .collect())
@@ -540,6 +556,23 @@ impl Stream {
     /// The stream's name on the tape.
     pub fn name(&self) -> StreamId {
         self.name
+    }
+
+    /// Enter a write on the stream: refused where the stream has ended or its run has begun to
+    /// stop, and while the entry is held, the run's stop waits for it, so the write's parts and
+    /// its end are handed over before the run's stop. A reading taken within the entry is of this
+    /// tape and this run ([`Entered::read`]).
+    pub fn enter(&self) -> Result<Entered, Shut> {
+        let shared = &self.receipt.shared;
+        let mut order = shared.order();
+        if self.ended || order.stopping || order.writer.is_none() {
+            return Err(Shut::Closed);
+        }
+        order.entered += 1;
+        Ok(Entered {
+            shared: shared.clone(),
+            run: self.receipt.run,
+        })
     }
 
     /// A frame arrived on the stream, at an instant.
@@ -658,6 +691,78 @@ impl Iterator for Feed {
     }
 }
 
+/// A write entered on a stream of a run that has not begun to stop: while it is held, the run does
+/// not stop. Readings taken within it are of its tape and run.
+pub struct Entered {
+    shared: Arc<Shared>,
+    run: RunId,
+}
+
+impl Entered {
+    /// A reading of the run's own clock now, naming the tape and the run it is of. It borrows the
+    /// entry, so it is judged only while the write is entered:
+    ///
+    /// ```compile_fail,E0505
+    /// fn late(stream: &tape::receipt::Stream) {
+    ///     let entered = stream.enter().unwrap();
+    ///     let reading = entered.read();
+    ///     drop(entered);
+    ///     let _ = reading.stamp();
+    /// }
+    /// ```
+    ///
+    /// ```no_run
+    /// fn in_time(stream: &tape::receipt::Stream) {
+    ///     let entered = stream.enter().unwrap();
+    ///     let reading = entered.read();
+    ///     let _ = reading.stamp();
+    ///     drop(entered);
+    /// }
+    /// ```
+    pub fn read(&self) -> Reading<'_> {
+        Reading {
+            stamp: (self.shared.clock)(),
+            tape: self.shared.tape,
+            run: self.run,
+            entry: PhantomData,
+        }
+    }
+}
+
+impl Drop for Entered {
+    /// The write has left: a stop that waits for it may go on.
+    fn drop(&mut self) {
+        let mut order = self.shared.order();
+        order.entered -= 1;
+        drop(order);
+        self.shared.drained.notify_all();
+    }
+}
+
+/// A reading of a run's clock taken within a write entered on one of its streams: the stamp, and
+/// the tape and the run it is of. Only an entered write makes one, it lives no longer than the
+/// entry, and it is neither copied nor cloned, so a reading is judged once, while its write is
+/// entered, and cannot be of a run other than the one whose stream the write is on.
+#[derive(Debug)]
+pub struct Reading<'e> {
+    stamp: Stamp,
+    tape: u64,
+    run: RunId,
+    entry: PhantomData<&'e Entered>,
+}
+
+impl Reading<'_> {
+    /// When it was taken, on the run's clock.
+    pub fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+
+    /// Whether it was taken on the tape, and in the run, a witness is of.
+    pub fn is_of(&self, witness: &Synced) -> bool {
+        self.tape == witness.tape && self.run == witness.run
+    }
+}
+
 impl Feed {
     /// Whether this is a feed of the tape this receipt is the way in to.
     pub fn is_of(&self, receipt: &Receipt) -> bool {
@@ -723,6 +828,8 @@ pub fn open(
             handed: 0,
             writer: Some(to_writer),
             feeds: senders,
+            entered: 0,
+            stopping: false,
         }),
         room: Condvar::new(),
         waiting: AtomicU64::new(0),
@@ -735,6 +842,7 @@ pub fn open(
         clock,
         hold_bytes: settings.hold_bytes,
         run,
+        drained: Condvar::new(),
     });
     let feeds = queues
         .into_iter()
@@ -802,6 +910,17 @@ impl Tape {
         let shared = &self.receipt.shared;
         let said = {
             let mut order = shared.order();
+            // No write is entered after this, and every write entered goes on to hand over its
+            // parts and its end before the run says it stopped.
+            order.stopping = true;
+            // A hand-over that waits for room counts the appender alone from now.
+            shared.room.notify_all();
+            while order.entered > 0 {
+                order = shared
+                    .drained
+                    .wait(order)
+                    .expect("no thread panics holding the order");
+            }
             let stopped = What::Stopped {
                 run: self.receipt.run,
                 by: self.receipt.run,

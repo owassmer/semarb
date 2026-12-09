@@ -29,7 +29,7 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tape::directory::{Next, Reader};
 use tape::gate::Gate;
-use tape::receipt::{self, Clock, Settings, Tape};
+use tape::receipt::{self, Clock, Reading, Settings, Tape};
 use tape::record::{Digest, Record, Run, Stamp, StreamId, What, Why};
 use wire::auth::{Header, RedactedCredential};
 use wire::gate::{Attempted, NotEntered, Sent, Write};
@@ -90,6 +90,11 @@ impl TestTape {
 
     fn receipt(&self) -> receipt::Receipt {
         self.tape.as_ref().unwrap().receipt()
+    }
+
+    /// Stop the tape's run by its normal stop.
+    fn stop(&mut self) {
+        self.tape.take().unwrap().close().unwrap();
     }
 
     fn close_and_read_all(mut self) -> Vec<Record> {
@@ -283,9 +288,9 @@ impl Gate for Right {
     type Permit = Stamp;
     type Withheld = &'static str;
 
-    fn permit(self, reading: Stamp) -> Result<Stamp, &'static str> {
+    fn permit(self, reading: Reading<'_>) -> Result<Stamp, &'static str> {
         if self.permits {
-            Ok(reading)
+            Ok(reading.stamp())
         } else {
             Err("refused at its reading")
         }
@@ -1577,6 +1582,31 @@ fn an_ftp_transfer_is_on_the_tape_with_its_command() {
 }
 
 // --- NTP -----------------------------------------------------------------------------------------
+
+/// A send after its run's normal stop writes nothing: the stop refuses every write entered after
+/// it, so the transport withholds the right before any byte leaves, and an independent peer
+/// receives nothing.
+#[test]
+fn a_send_after_its_run_has_stopped_writes_nothing() {
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let peer_addr = peer.local_addr().unwrap().to_string();
+    let mut tape = TestTape::new("ntp_stopped");
+    let mut exchange =
+        ntp::Exchange::open(&tape.receipt(), &opening("ntp/v4"), &peer_addr, secs(5)).unwrap();
+    tape.stop();
+    let mut datagram = [0u8; 48];
+    datagram[0] = 0x23;
+    let grammar = codec::primary_sources::GRAMMAR_NTP_V4;
+    let act = codec::project_grammar_node(grammar, &datagram).unwrap();
+    unready(exchange.send(permitted("ntp/v4", grammar, act)));
+    let mut received = [0u8; 64];
+    assert!(
+        peer.recv_from(&mut received).is_err(),
+        "the peer received a datagram sent after the run stopped"
+    );
+}
 
 #[test]
 fn an_ntp_datagram_is_on_the_tape_whole() {

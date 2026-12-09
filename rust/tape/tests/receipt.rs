@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -315,6 +315,115 @@ fn a_statement_stated_synced_is_on_the_tape_when_the_call_returns() {
     for directory in [directory, elsewhere] {
         fs::remove_dir_all(directory).unwrap();
     }
+}
+
+/// A write entered on a stream holds its run's stop until it is left: once the stop has begun,
+/// no other write is entered; the stop waits for the one held; and the run says it stopped only
+/// after the write's frame, handed over while the entry was held.
+#[test]
+fn a_write_entered_holds_the_run_s_stop_until_it_is_left() {
+    let directory = scratch("entered");
+    let clock = clock();
+    let (tape, _) = receipt::open(&directory, &settings(0), run(), clock.clone()).unwrap();
+    let receipt = tape.receipt();
+    let stream = receipt
+        .open("origin", "channel", "transport", "endpoint", clock())
+        .unwrap();
+    let entered = stream.enter().unwrap();
+    let (stopped, stops) = mpsc::channel();
+    let stopping = thread::spawn(move || stopped.send(tape.close()).unwrap());
+    assert!(
+        stops.recv_timeout(Duration::from_millis(200)).is_err(),
+        "the run stopped with a write entered"
+    );
+    assert!(
+        stream.enter().is_err(),
+        "a write entered after the stop began"
+    );
+    stream
+        .sent(
+            Frame {
+                kind: 1,
+                bytes: b"an act".to_vec(),
+            },
+            entered.read().stamp(),
+        )
+        .unwrap();
+    drop(entered);
+    stops
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    stopping.join().unwrap();
+    let (records, _) = read(&directory);
+    let at = |sought: fn(&What) -> bool| records.iter().position(|record| sought(&record.what));
+    let sent = at(|what| matches!(what, What::Sent { .. })).unwrap();
+    let ended = at(|what| matches!(what, What::Stopped { .. })).unwrap();
+    assert!(sent < ended);
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A stop never waits on itself: with a consumer that has stopped taking and the hold full, a write
+/// entered still hands over its frame once the run has begun to stop, since the hold then waits
+/// on the appender alone; the stop returns, the write's frame before the run's stop.
+#[test]
+fn a_stop_with_a_write_entered_and_the_hold_full_returns() {
+    let directory = scratch("entered-held");
+    let clock = clock();
+    let tight = Settings {
+        hold_bytes: 8,
+        ..settings(1)
+    };
+    let (tape, mut feeds) = receipt::open(&directory, &tight, run(), clock.clone()).unwrap();
+    let mut consumer = feeds.pop().unwrap();
+    // Every record outweighs this hold. The consumer takes the run's beginning, so the stream's
+    // opening can be handed over; that opening may first wait for the writer to append the
+    // beginning, and a hold's statement then comes before it. So the consumer takes every record
+    // through the opening itself, and the sync puts every one with the drive: the hold is empty
+    // when the statement fills it, and the consumer takes nothing more.
+    take_through(&mut consumer, |what| matches!(what, What::Began(_)));
+    let receipt = tape.receipt();
+    let stream = receipt
+        .open("origin", "channel", "transport", "endpoint", clock())
+        .unwrap();
+    take_through(&mut consumer, |what| matches!(what, What::Opened(_)));
+    receipt.sync().unwrap();
+    let entered = stream.enter().unwrap();
+    // The consumer takes nothing more, so this fills the hold.
+    receipt.state("before", vec![0; 16], clock()).unwrap();
+    let (stopped, stops) = mpsc::channel();
+    let stopping = thread::spawn(move || stopped.send(tape.close()).unwrap());
+    assert!(stops.recv_timeout(Duration::from_millis(200)).is_err());
+    let writing = thread::spawn(move || {
+        let at = entered.read().stamp();
+        stream
+            .sent(
+                Frame {
+                    kind: 1,
+                    bytes: vec![1; 16],
+                },
+                at,
+            )
+            .unwrap();
+        drop(entered);
+    });
+    stops
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the stop waited on its own consumer")
+        .unwrap();
+    writing.join().unwrap();
+    stopping.join().unwrap();
+    let (records, _) = read(&directory);
+    let at = |sought: fn(&What) -> bool| records.iter().position(|record| sought(&record.what));
+    let sent = at(|what| matches!(what, What::Sent { .. })).unwrap();
+    let ended = at(|what| matches!(what, What::Stopped { .. })).unwrap();
+    assert!(sent < ended);
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// Take a consumer's records through the first that is what is sought.
+fn take_through(feed: &mut receipt::Feed, sought: fn(&What) -> bool) {
+    while !sought(&feed.next().unwrap().record.what) {}
 }
 
 /// The cut of each mark a reader of the directory passes: how many records stand before it.

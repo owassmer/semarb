@@ -37,7 +37,7 @@ use exact::schema::Digest;
 use exact::text::Text;
 use exact::tree::Node;
 use tape::gate::Gate;
-use tape::receipt::Synced;
+use tape::receipt::{Reading, Synced};
 use tape::record::{Stamp, StreamId};
 
 use crate::door::clock_of;
@@ -81,8 +81,9 @@ fn hex(instruction: &Digest) -> String {
 /// The right to enter the write of one act's bytes, spent by one use, and the act it is the right
 /// of, as the custodian's own view keeps it.
 pub struct Right {
-    /// The witness that the act's tie is with the drive. It goes with the right.
-    _tie: Synced,
+    /// The witness that the act's tie is with the drive. It goes with the right, and binds every
+    /// reading the right judges to the tie's own tape and run.
+    tie: Synced,
     instruction: Digest,
     deadline: Deadline,
     /// The clock of the run that wrote the tie, on which the deadline is judged.
@@ -234,7 +235,7 @@ impl Right {
             return unmade(NoRight::NotDescribed, tie);
         };
         Ok(Right {
-            _tie: tie,
+            tie,
             instruction,
             deadline: entry.deadline().clone(),
             clock: clock_of(receipt.writer()),
@@ -392,9 +393,18 @@ impl Gate for Right {
     type Permit = Permitted;
     type Withheld = Withheld;
 
-    /// The write is permitted where the reading is within the deadline: of the deadline's clock,
-    /// which is the tying run's, and at or before its last reading.
-    fn permit(self, at: Stamp) -> Result<Permitted, Withheld> {
+    /// The write is permitted where the reading was taken within a write entered on a stream of
+    /// the tie's own tape and run, and is within the deadline: of the deadline's clock, which is
+    /// the tying run's, and at or before its last reading. A reading of another tape's or run's
+    /// stream withholds the right, since that stream's write would be no use of it.
+    fn permit(self, taken: Reading<'_>) -> Result<Permitted, Withheld> {
+        let at = taken.stamp();
+        if !taken.is_of(&self.tie) {
+            return Err(Withheld::Unready {
+                instruction: self.instruction,
+                reason: "the write's stream is of another tape or run than the tie".to_owned(),
+            });
+        }
         if within(&self.deadline, &self.clock, &reading(at)) {
             Ok(Permitted {
                 instruction: self.instruction,
