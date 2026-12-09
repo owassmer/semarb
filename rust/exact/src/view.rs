@@ -2660,8 +2660,8 @@ mod tests {
     fn the_terms() -> Terms {
         let step = |protocol: &str, name: &str, to: &str, effect: StepEffect| StepWritten {
             step: code(protocol, name),
-            from: Opt::None,
-            to: held(to),
+            from: Vec::new(),
+            to: vec![held(to)],
             effect,
             passages: vec![passage()],
         };

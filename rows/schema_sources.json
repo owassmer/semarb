@@ -5183,6 +5183,22 @@
       ]
     }
   ],
+  "protocols": [
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "why": "An order's lifecycle at Kalshi: it rests, or ends canceled or executed, Kalshi's three statuses. The desk asks a create, an amend or a cancel; Kalshi fills a resting order when a trade matches it, and ends one at its expiration time, each on its own.",
+      "states": [{"code": "resting", "terminal": false}, {"code": "canceled", "terminal": true}, {"code": "executed", "terminal": true}],
+      "by": [{"doc_key": "kalshi_rest_get_orders", "from": "> Restricts the response to orders that have a certain status: resting, canceled, or executed.", "through": "> Restricts the response to orders that have a certain status: resting, canceled, or executed."}],
+      "steps": [
+        {"step": "create", "from": [], "to": ["resting", "executed", "canceled"], "effect": "acts", "why": "An accepted create may rest, fill whole, or end canceled: an immediate-or-cancel order's unfilled rest is canceled, as is the rest of an order that meets the member's own at the cross.", "by": [{"doc_key": "kalshi_order_errors", "from": "`201` from [Create Order]", "through": "Fills ahead of your own order stand, then the rest of the incoming order is canceled"}, {"doc_key": "kalshi_rest_create_order_v2", "from": "summary: Create Order (V2)", "through": "operationId: CreateOrderV2"}]},
+        {"step": "amend", "from": ["resting"], "to": ["resting", "executed"], "effect": "acts", "by": [{"doc_key": "kalshi_rest_amend_order_v2", "from": "summary: Amend Order (V2)", "through": "operationId: AmendOrderV2"}]},
+        {"step": "cancel", "from": ["resting"], "to": ["canceled"], "effect": "acts", "by": [{"doc_key": "kalshi_rest_cancel_order_v2", "from": "summary: Cancel Order (V2)", "through": "operationId: CancelOrderV2"}]},
+        {"step": "fill", "from": ["resting"], "to": ["resting", "executed"], "effect": "moves", "why": "A trade that matches a resting order fills it in part, and it rests on, or whole.", "by": [{"doc_key": "kalshi_rest_get_fills", "from": "summary: Get Fills", "through": "you have is matched."}]},
+        {"step": "expire", "from": ["resting"], "to": ["canceled"], "effect": "moves", "why": "An order given an expiration time ends then, by Kalshi's own act; of Kalshi's three statuses, an ended order that did not fill whole is canceled.", "by": [{"doc_key": "kalshi_rest_create_order_v2", "from": "Optional Unix timestamp in seconds for when the order expires.", "through": "Optional Unix timestamp in seconds for when the order expires."}]}
+      ]
+    }
+  ],
   "asked": {
     "kalshi.ws_v2.command.subscribe": [
       {"place": "params.channels", "elements": "apart", "why": "Kalshi holds one subscription per channel on a connection, each identified by its own sid: subscribing to each channel alone opens no more subscriptions than naming them all in one command.", "by": [{"doc_key": "kalshi_ws_connection", "from": "**One subscription per channel:** a connection holds at most one subscription to each channel.", "through": "It is applied to the existing `sid`:"}]}

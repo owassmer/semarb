@@ -5,10 +5,13 @@
 //! subscription), named by the origin and the interest's kind; or an origin's request and reply,
 //! one per origin, for the requests that open no interest, whose one state, answered, is
 //! terminal. A protocol is not a document: one origin may state one protocol's steps across many.
-//! Each step says what it asks of its origin (`StepEffect`): information alone, or a change of
-//! state. That is what the client asks, by the origin's own statement of the step. It is not what
-//! the step costs, which the pay terms and schedules say, nor what the origin does unasked, which
-//! is evidence of its own.
+//! A protocol is a state machine: a step leaves one of a set of states (none, for a step that
+//! opens an interest) and reaches one of a set, never empty, the outcomes its origin may give, so
+//! one step may end in several states and one state be reached by several steps. No step leaves
+//! a terminal state. Each step says what it is (`StepEffect`): information alone, or a change of
+//! state the client asks, or a change the origin makes on its own, unasked: an acceptance, a
+//! fill, an expiry, a rejection. That is by the origin's own statement of the step. It is not
+//! what the step costs, which the pay terms and schedules say.
 //!
 //! A pay term is `Schema.lean`'s `Conduct.pay` on a step's cause: the asset, and the amount as an
 //! expression over the step's named numbers, by their quantity names. A **schedule** says that the
@@ -76,8 +79,12 @@ pub enum StepEffect {
     /// which lasts as long as the stream. This says nothing of what the step costs, which the pay
     /// terms fix under a schedule, nor of what the origin does unasked.
     Informs,
-    /// A change of state at the origin: an order placed or cancelled, a transfer.
+    /// A change of state at the origin that the client asks: an order placed or cancelled, a
+    /// transfer.
     Acts,
+    /// A change of state the origin makes on its own, which no frame of the client's asks: an
+    /// order accepted, filled, expired or rejected.
+    Moves,
 }
 
 /// One state of a protocol, by its code within the protocol, and whether it is terminal.
@@ -86,13 +93,13 @@ pub struct StateWritten {
     pub terminal: bool,
 }
 
-/// One step of a protocol: its code, in its protocol's registry; the state it leaves, which an
-/// opening step has none of; the state it reaches; what it asks of its origin; and the passages
-/// that state it.
+/// One step of a protocol: its code, in its protocol's registry; the states it may leave, none
+/// for a step that opens an interest; the states it may reach, at least one; what it is; and the
+/// passages that state it.
 pub struct StepWritten {
     pub step: Code,
-    pub from: Opt<Text>,
-    pub to: Text,
+    pub from: Vec<Text>,
+    pub to: Vec<Text>,
     pub effect: StepEffect,
     pub passages: Vec<Citation>,
 }
@@ -141,6 +148,10 @@ pub enum Rule {
     Uncited,
     /// A step leaves or reaches a state its protocol does not state.
     NotItsProtocolsState,
+    /// A step reaches no state.
+    ReachesNoState,
+    /// A step leaves a terminal state.
+    LeavesATerminalState,
     /// A step's code is not in its protocol's registry.
     NotInItsRegistry,
     /// A schedule covers a protocol the terms do not state.
@@ -262,12 +273,40 @@ fn step_before(steps: &[StepWritten], before: usize, step: &Code) -> bool {
     found
 }
 
-/// The state a step leaves, where it leaves one, is a state of its protocol.
-fn leaves_a_state(states: &[StateWritten], from: &Opt<Text>) -> bool {
-    match from {
-        Opt::None => true,
-        Opt::Some { value } => is_state(states, value.bytes()),
+/// Every state of these is a state of the protocol.
+fn all_its_states(states: &[StateWritten], these: &[Text]) -> bool {
+    let mut all = true;
+    let mut i: usize = 0;
+    while i < these.len() {
+        let here = is_state(states, these[i].bytes());
+        all = both(all, here);
+        i += 1;
     }
+    all
+}
+
+/// Whether the protocol states this state, and states it terminal.
+fn is_terminal(states: &[StateWritten], code: &[u8]) -> bool {
+    let mut terminal = false;
+    let mut j: usize = 0;
+    while j < states.len() {
+        let here = both(states[j].code.is(code), states[j].terminal);
+        terminal = either(terminal, here);
+        j += 1;
+    }
+    terminal
+}
+
+/// Whether one of these states is terminal.
+fn any_terminal(states: &[StateWritten], these: &[Text]) -> bool {
+    let mut any = false;
+    let mut i: usize = 0;
+    while i < these.len() {
+        let here = is_terminal(states, these[i].bytes());
+        any = either(any, here);
+        i += 1;
+    }
+    any
 }
 
 /// Whether a protocol written is this protocol and has a step of this code.
@@ -397,12 +436,24 @@ fn protocol_rule(twice: bool, cited: bool) -> Option<Rule> {
     }
 }
 
+/// How a step stands to its protocol's states: whether every state it leaves and reaches is the
+/// protocol's, whether it reaches one, and whether it leaves a terminal one.
+struct Between {
+    of_its_states: bool,
+    reaches: bool,
+    leaves_terminal: bool,
+}
+
 /// The rule a step breaks, where it breaks one.
-fn step_rule(twice: bool, of_its_states: bool, named: bool, cited: bool) -> Option<Rule> {
+fn step_rule(twice: bool, between: Between, named: bool, cited: bool) -> Option<Rule> {
     if twice {
         Some(Rule::SaidTwice)
-    } else if !of_its_states {
+    } else if !between.of_its_states {
         Some(Rule::NotItsProtocolsState)
+    } else if !between.reaches {
+        Some(Rule::ReachesNoState)
+    } else if between.leaves_terminal {
+        Some(Rule::LeavesATerminalState)
     } else if !named {
         Some(Rule::NotInItsRegistry)
     } else if cited {
@@ -454,11 +505,16 @@ fn state_fault(written: &ProtocolWritten, protocol: usize, at: usize) -> Option<
 fn step_fault(written: &ProtocolWritten, protocol: usize, at: usize) -> Option<Fault> {
     let step = &written.steps[at];
     let twice = step_before(&written.steps, at, &step.step);
-    let left = leaves_a_state(&written.states, &step.from);
-    let reached = is_state(&written.states, step.to.bytes());
+    let left = all_its_states(&written.states, &step.from);
+    let reached = all_its_states(&written.states, &step.to);
+    let between = Between {
+        of_its_states: both(left, reached),
+        reaches: !step.to.is_empty(),
+        leaves_terminal: any_terminal(&written.states, &step.from),
+    };
     let named = same_bytes(step.step.registry.bytes(), written.protocol.code.bytes());
     let cited = !step.passages.is_empty();
-    match step_rule(twice, both(left, reached), named, cited) {
+    match step_rule(twice, between, named, cited) {
         Some(rule) => Some(Fault::Step { protocol, at, rule }),
         None => None,
     }

@@ -241,7 +241,9 @@ pub fn of(catalog: &[u8], origin: &str, keyed: bool) -> Result<Recording, NotACa
                 continue;
             };
             for step in items(protocol, "steps") {
-                if !matches!(member(step, "from"), Some(Node::Null)) {
+                // A step begins an exchange where it leaves no state: its `from` is empty.
+                if !matches!(member(step, "from"), Some(Node::Array { items }) if items.is_empty())
+                {
                     continue;
                 }
                 if let Some(stepped) = member(step, "step").and_then(|named| text(named, "code")) {

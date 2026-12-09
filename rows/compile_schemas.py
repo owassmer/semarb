@@ -2251,15 +2251,16 @@ def requests_and_terms(
             if cited not in passages:
                 passages.append(cited)
         held = found["steps"].get(step)
+        leaves = [] if before is None else [before]
         if held is None:
             found["steps"][step] = {
                 "step": code_of(name, step),
-                "from": before,
-                "to": after,
+                "from": leaves,
+                "to": [after],
                 "effect": {"kind": "informs"},
                 "passages": copy.deepcopy(passages),
             }
-        elif (held["from"], held["to"]) != (before, after):
+        elif (held["from"], held["to"]) != (leaves, [after]):
             raise ValueError(f"{name}: the step {step!r} is stated twice, between different states")
         else:
             held["passages"].extend(p for p in passages if p not in held["passages"])
@@ -2274,11 +2275,52 @@ def requests_and_terms(
             "fields": [],
         }
 
+    # Protocols the sources state whole: an interest's lifecycle at its origin, as a state machine
+    # whose steps the client asks (acts) or the origin takes on its own (moves), each cited.
+    for stated in sources_cfg.get("protocols", []):
+        unread = sorted(set(stated) - {"origin", "kind", "why", "states", "steps", "by"})
+        if unread:
+            raise ValueError(f"a protocol stated with members no reader reads: {unread}")
+        name = f"{stated['origin']} {stated['kind']}"
+        if name in protocols:
+            raise ValueError(f"{name}: stated whole, and also derived from the rows that send its steps")
+        if not stated.get("by"):
+            raise ValueError(f"{name}: a protocol stated whole cites the passages that state its states")
+        steps: dict[str, Any] = {}
+        for written in stated["steps"]:
+            unread = sorted(set(written) - {"step", "from", "to", "effect", "why", "by"})
+            if unread:
+                raise ValueError(f"{name}: a step stated with members no reader reads: {unread}")
+            if written["effect"] not in ("informs", "acts", "moves"):
+                raise ValueError(f"{name}: {written['step']}: a step informs, acts or moves, not {written['effect']!r}")
+            if written["step"] in steps:
+                raise ValueError(f"{name}: the step {written['step']!r} is stated twice")
+            if not written.get("by"):
+                raise ValueError(f"{name}: the step {written['step']!r} cites no passage")
+            steps[written["step"]] = {
+                "step": code_of(name, written["step"]),
+                "from": list(written["from"]),
+                "to": list(written["to"]),
+                "effect": {"kind": written["effect"]},
+                "passages": [resolve_citation_spec(manifest, spec) for spec in written["by"]],
+            }
+        protocols[name] = {
+            "states": [{"code": s["code"], "terminal": s["terminal"]} for s in stated["states"]],
+            "steps": steps,
+            "statedBy": [resolve_citation_spec(manifest, spec) for spec in stated["by"]],
+        }
+
     for name, found in protocols.items():
         codes = {s["code"] for s in found["states"]}
+        terminal = {s["code"] for s in found["states"] if s["terminal"]}
         for step in found["steps"].values():
-            if (step["from"] is not None and step["from"] not in codes) or step["to"] not in codes:
-                raise ValueError(f"{name}: the step {step['step']['code']!r} is between states it does not state")
+            code = step["step"]["code"]
+            if any(state not in codes for state in step["from"] + step["to"]):
+                raise ValueError(f"{name}: the step {code!r} is between states it does not state")
+            if not step["to"]:
+                raise ValueError(f"{name}: the step {code!r} reaches no state")
+            if any(state in terminal for state in step["from"]):
+                raise ValueError(f"{name}: the step {code!r} leaves a terminal state")
 
     schedules: list[dict[str, Any]] = []
     closed: set[str] = set()
@@ -2300,7 +2342,7 @@ def requests_and_terms(
             notes.append(f"unadmitted: {name}: no schedule closes what its steps are charged")
 
     def stated_by(found: dict[str, Any]) -> list[dict[str, Any]]:
-        cited: list[dict[str, Any]] = []
+        cited: list[dict[str, Any]] = copy.deepcopy(found.get("statedBy", []))
         for step in found["steps"].values():
             for passage in step["passages"]:
                 if passage not in cited:

@@ -151,7 +151,7 @@ fn only_informs(effect: Opt<StepEffect>) -> bool {
     match effect {
         Opt::Some { value } => match value {
             StepEffect::Informs => true,
-            StepEffect::Acts => false,
+            StepEffect::Acts | StepEffect::Moves => false,
         },
         Opt::None => false,
     }
@@ -1166,10 +1166,10 @@ mod tests {
     /// The venue's request-and-reply protocol, whose read only informs, and its order protocol,
     /// whose create acts.
     fn protocols() -> Vec<ProtocolWritten> {
-        let step = |name: &str, protocol: &str, from: Opt<Text>, to: &str, effect| StepWritten {
+        let step = |name: &str, protocol: &str, from: Vec<Text>, to: &str, effect| StepWritten {
             step: code(protocol, name),
             from,
-            to: held(to),
+            to: vec![held(to)],
             effect,
             passages: vec![passage()],
         };
@@ -1183,7 +1183,7 @@ mod tests {
                 steps: vec![step(
                     "GetBalances",
                     "a venue request",
-                    Opt::None,
+                    Vec::new(),
                     "answered",
                     StepEffect::Informs,
                 )],
@@ -1198,7 +1198,7 @@ mod tests {
                 steps: vec![step(
                     "CreateOrder",
                     "a venue order",
-                    Opt::None,
+                    Vec::new(),
                     "resting",
                     StepEffect::Acts,
                 )],
@@ -1337,7 +1337,8 @@ mod tests {
     }
 
     /// Terms are a set: no protocol said twice, nor a state or a step twice in one; no state a
-    /// step names that its protocol lacks; no step's code outside its protocol's registry; no
+    /// step names that its protocol lacks; no step that reaches no state, or that leaves a
+    /// terminal one; no step's code outside its protocol's registry; no
     /// schedule of a protocol there is not, and no protocol covered twice; no pay term of a step
     /// there is not, or reading past its inputs; and no term that cites no passage. Where they are
     /// not, the first term that breaks a rule is named by its place, with the rule.
@@ -1355,9 +1356,17 @@ mod tests {
             rule,
         };
         let mut strays = protocols();
-        strays[0].steps[0].to = held("closed");
+        strays[0].steps[0].to = vec![held("closed")];
         let stray_state = step_fault(Rule::NotItsProtocolsState);
         assert!(fault_of(strays, Vec::new(), Vec::new()) == Some(stray_state));
+        let mut nowhere = protocols();
+        nowhere[0].steps[0].to = Vec::new();
+        let reaches_none = step_fault(Rule::ReachesNoState);
+        assert!(fault_of(nowhere, Vec::new(), Vec::new()) == Some(reaches_none));
+        let mut past_the_end = protocols();
+        past_the_end[0].steps[0].from = vec![held("answered")];
+        let leaves_terminal = step_fault(Rule::LeavesATerminalState);
+        assert!(fault_of(past_the_end, Vec::new(), Vec::new()) == Some(leaves_terminal));
         let mut misnamed = protocols();
         misnamed[0].steps[0].step = code("another protocol", "GetBalances");
         let misnamed_step = step_fault(Rule::NotInItsRegistry);

@@ -3461,6 +3461,8 @@ fn breaks(rule: Rule) -> &'static str {
         Rule::CoveredTwice => "is covered more than once, by two schedules or twice by one",
         Rule::NoSuchStep => "is on no step the terms state",
         Rule::PastItsInputs => "reads past the inputs it names",
+        Rule::ReachesNoState => "reaches no state",
+        Rule::LeavesATerminalState => "leaves a terminal state",
     }
 }
 
@@ -3510,23 +3512,31 @@ fn parse_protocol(node: &Node, path: &str) -> Result<ProtocolWritten, Descriptio
     })
 }
 
-/// One step of a protocol: the state it leaves (none for a step that opens an interest), the
-/// state it reaches, and what it asks of its origin.
+/// The states a step leaves or reaches, each a code of its protocol's.
+fn parse_states_of_step(nodes: &[Node], path: &str) -> Result<Vec<Text>, DescriptionError> {
+    let mut states = Vec::with_capacity(nodes.len());
+    for (i, node) in nodes.iter().enumerate() {
+        states.push(Text::from_bytes(
+            expect_str(node, &format!("{path}[{i}]"))?.as_bytes(),
+        ));
+    }
+    Ok(states)
+}
+
+/// One step of a protocol: the states it may leave (none for a step that opens an interest), the
+/// states it may reach, and what it is: information, a change the client asks, or a change the
+/// origin makes on its own.
 fn parse_step(node: &Node, path: &str) -> Result<StepWritten, DescriptionError> {
     let m = expect_object(node, path)?;
     let step = parse_code(req_member(m, "step", path)?, &format!("{path}.step"))?;
-    let from = match opt_member(m, "from", path)? {
-        Some(Node::Null) | None => Opt::None,
-        Some(state) => Opt::Some {
-            value: Text::from_bytes(expect_str(state, &format!("{path}.from"))?.as_bytes()),
-        },
-    };
-    let to = Text::from_bytes(req_str(m, "to", path)?.as_bytes());
+    let from = parse_states_of_step(req_array(m, "from", path)?, &format!("{path}.from"))?;
+    let to = parse_states_of_step(req_array(m, "to", path)?, &format!("{path}.to"))?;
     let effect_path = format!("{path}.effect");
     let effect_m = expect_object(req_member(m, "effect", path)?, &effect_path)?;
     let effect = match req_str(effect_m, "kind", &effect_path)? {
         "informs" => StepEffect::Informs,
         "acts" => StepEffect::Acts,
+        "moves" => StepEffect::Moves,
         other => {
             return Err(DescriptionError::new(
                 format!("{effect_path}.kind"),
@@ -3600,7 +3610,7 @@ mod tests {
         let step = |passages: &str| {
             format!(
                 r#"{{"step": {{"registry": "a venue request", "code": "GetBalances"}},
-                    "to": "answered", "effect": {{"kind": "informs"}}, "passages": {passages}}}"#
+                    "from": [], "to": ["answered"], "effect": {{"kind": "informs"}}, "passages": {passages}}}"#
             )
         };
         let terms = |protocol_passages: &str, step_passages: &str| {
