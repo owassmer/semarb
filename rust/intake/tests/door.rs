@@ -19,7 +19,7 @@ use common::{
     a_fetch, carrying, catalog, clock, deliveries, desk_view, folded, full, pure, run, run_on,
     scratch, settings, stated_on, the_run_s_clock, BALANCES, KEY, PMUS,
 };
-use exact::evidence::{Flow, Writer};
+use exact::evidence::{Ends, Flow, Writer};
 use exact::instruct::{
     custody_to, Attempt, Custody as Stated, Returned, Standing, Tie, TiedBy, Withhold,
 };
@@ -300,6 +300,66 @@ fn an_exchange_reaches_the_view_as_its_two_flows_and_every_record_is_filed_once(
             custody.stopped
         ),
         (1, 1, 1, 1)
+    );
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// The door gives the kernel the stream each frame came on, by the tape's name for it (the place
+/// of the record that opened it), and what each record that is no frame says has ended: a
+/// stream's end ends that stream, the writer's stop ends its run, and the run's beginning, a
+/// stream's opening and what a stream carries beside its units end nothing. That is what the book
+/// law needs to know of a run of a writer's sequence.
+#[test]
+fn the_door_gives_each_frame_its_stream_and_each_end_what_it_ends() {
+    let directory = scratch("streams");
+    write_an_exchange(&directory, None);
+    let mut frames = 0;
+    let mut ended: Vec<Ends> = Vec::new();
+    for one in passed(&directory, catalog(&full())) {
+        match one {
+            Ok(Passed::Arrived { arrived, .. }) => {
+                frames += 1;
+                assert!(
+                    matches!(arrived.stream(), Opt::Some { value } if *value == Mag::from_u64(1)),
+                    "a frame of the stream opened at the tape's second place came on no stream"
+                );
+            }
+            Ok(Passed::Carried { unframed, .. } | Passed::Custody { unframed, .. }) => {
+                ended.push(unframed.ends().clone());
+            }
+            Err(refused) => panic!("the door refused a record: {refused:?}"),
+        }
+    }
+    assert_eq!(frames, 2, "the request and the response");
+    let stream_ends = ended
+        .iter()
+        .filter(|ends| {
+            **ends
+                == Ends::Stream {
+                    stream: Mag::from_u64(1),
+                }
+        })
+        .count();
+    let run_stops = ended
+        .iter()
+        .filter(|ends| {
+            **ends
+                == Ends::Run {
+                    run: Mag::from_u64(0),
+                }
+        })
+        .count();
+    let nothing = ended.iter().filter(|ends| **ends == Ends::Nothing).count();
+    assert_eq!(
+        (stream_ends, run_stops),
+        (1, 1),
+        "{} records end nothing",
+        nothing
+    );
+    assert_eq!(
+        nothing + 2,
+        ended.len(),
+        "a record ended something it does not"
     );
     fs::remove_dir_all(&directory).unwrap();
 }

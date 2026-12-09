@@ -5185,6 +5185,16 @@
         {"doc_key": "kalshi_rest_get_fills", "from": "summary: Get Fills", "through": "operationId: GetFills"},
         {"doc_key": "kalshi_rulebook_v1_32_pdf"}
       ]
+    },
+    {
+      "kind": "venue",
+      "registry": "kalshi market",
+      "party": {"registry": "party", "code": "kalshi"},
+      "why": "Kalshi's rulebook makes Kalshi the exchange its markets are listed and traded on, and its orderbook channel states each market's book as the exchange keeps it: so what Kalshi's channels state of a market's book, its trades and its terms is the venue's own record of it.",
+      "by": [
+        {"doc_key": "kalshi_ws_orderbook", "from": "> Real-time orderbook price level changes.", "through": "Provides incremental updates to maintain a live orderbook."},
+        {"doc_key": "kalshi_rulebook_v1_32_pdf"}
+      ]
     }
   ],
   "protocols": [

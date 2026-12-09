@@ -53,7 +53,7 @@
 use alloc::vec::Vec;
 
 use crate::description::{Code, Description, Part, Presence, Shape, Telling, Told, ToldByKey};
-use crate::establish::{establish, requested, Given};
+use crate::establish::{establish, requested, Given, Numbered};
 use crate::fit::{fit, kind_of, Fitted, Kinded};
 use crate::history::{DeskEntry, Occurrence};
 use crate::instant::UtcInstant;
@@ -133,12 +133,14 @@ pub struct Writer {
 }
 
 /// A record that arrived: its position on the tape, which is the number of records before it;
-/// the frames it is one of; when, on its writer's clocks, and which run wrote it; what it is
-/// called, where it is a statement of the desk's own (the SHA-256 of its bytes); the credential
-/// that authenticated its unit, where one did; and what its codec made of its bytes.
+/// the frames it is one of, and the tape's stream it came on where it came on one; when, on its
+/// writer's clocks, and which run wrote it; what it is called, where it is a statement of the
+/// desk's own (the SHA-256 of its bytes); the credential that authenticated its unit, where one
+/// did; and what its codec made of its bytes.
 pub struct Arrived {
     position: Mag,
     flow: Flow,
+    stream: Opt<Mag>,
     stamp: Stamp,
     writer: Writer,
     identity: Opt<Digest>,
@@ -147,16 +149,22 @@ pub struct Arrived {
 }
 
 impl Arrived {
-    /// A record the tape's reader delivered: its place, its flow, its stamp, and the run that
-    /// wrote it; the SHA-256 of its bytes, which the caller supplies for a statement of the
-    /// desk's own; the public identifier of the key that authenticated its unit, as wire's marker
-    /// records it (an asymmetric key's SPKI SHA-256 in lowercase hex), which framing gives from
-    /// the exchange's request, the stream's opening or the subscription, and none where the
-    /// protocol leaves it not unique; and what the codec of its channel made of its bytes. An
-    /// `Arrived` is made in no other way.
+    /// A record the tape's reader delivered: its place, its flow, the stream it came on by the
+    /// tape's name for it (the place of the record that opened it), none for a statement on a
+    /// writer's own channel, its stamp, and the run that wrote it; the SHA-256 of its bytes,
+    /// which the caller supplies for a statement of the desk's own; the public identifier of the
+    /// key that authenticated its unit, as wire's marker records it (an asymmetric key's SPKI
+    /// SHA-256 in lowercase hex), which framing gives from the exchange's request, the stream's
+    /// opening or the subscription, and none where the protocol leaves it not unique; and what
+    /// the codec of its channel made of its bytes. An `Arrived` is made in no other way.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each part is a fact the tape's reader delivered, and the record is made once"
+    )]
     pub fn from_delivered(
         position: Mag,
         flow: Flow,
+        stream: Opt<Mag>,
         stamp: Stamp,
         writer: Writer,
         identity: Opt<Digest>,
@@ -166,12 +174,18 @@ impl Arrived {
         Arrived {
             position,
             flow,
+            stream,
             stamp,
             writer,
             identity,
             credential,
             frame,
         }
+    }
+
+    /// The tape's stream it came on, where it came on one.
+    pub fn stream(&self) -> &Opt<Mag> {
+        &self.stream
     }
 
     /// The credential that authenticated its unit, where one did.
@@ -207,26 +221,49 @@ impl Arrived {
     }
 }
 
+/// What a record that is no frame says has ended: nothing; one stream, on which nothing is
+/// received after the record; or every stream of a run, which put no more records on the tape.
+/// Each by the tape's name for it, the place of the record that opened or began it.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Ends {
+    Nothing,
+    Stream { stream: Mag },
+    Run { run: Mag },
+}
+
 /// A record of the tape that is no frame of a flow: a part of a unit not yet whole, the tape's
 /// own custody, a run's beginning or its stop. It establishes nothing of the world, and its
 /// reading still advances what the tape proves of time: its position, its stamp, the run that
-/// wrote it, and whether it is the beginning of that run.
+/// wrote it, whether it is the beginning of that run, and what it says has ended.
 pub struct Unframed {
     position: Mag,
     stamp: Stamp,
     writer: Writer,
     begins: bool,
+    ends: Ends,
 }
 
 impl Unframed {
     /// A record the tape's reader delivered that is no frame of a flow. Made in no other way.
-    pub fn from_delivered(position: Mag, stamp: Stamp, writer: Writer, begins: bool) -> Unframed {
+    pub fn from_delivered(
+        position: Mag,
+        stamp: Stamp,
+        writer: Writer,
+        begins: bool,
+        ends: Ends,
+    ) -> Unframed {
         Unframed {
             position,
             stamp,
             writer,
             begins,
+            ends,
         }
+    }
+
+    /// What it says has ended.
+    pub fn ends(&self) -> &Ends {
+        &self.ends
     }
 
     pub fn position(&self) -> &Mag {
@@ -247,9 +284,20 @@ impl Unframed {
     }
 }
 
+/// Where a frame stands in its writer's sequence of deliveries: the tape's stream it came on,
+/// the subscription its writer numbers within on that stream where it numbers each apart, and
+/// the frame's number.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Sequenced {
+    pub stream: Mag,
+    pub subscription: Opt<Mag>,
+    pub number: Mag,
+}
+
 /// One thing a record establishes: an occurrence in a mechanism's log, the instant it is valid
 /// at where the message says one, the position, the flow and the stamp of the record that
-/// established it, and the party who speaks on that record's channel.
+/// established it, the party who speaks on that record's channel, and where its frame stands in
+/// its writer's sequence of deliveries where its row says the frame states it.
 pub struct Assertion {
     occurrence: Occurrence,
     valid: Opt<UtcInstant>,
@@ -257,6 +305,7 @@ pub struct Assertion {
     flow: Flow,
     stamp: Stamp,
     party: Party,
+    sequence: Opt<Sequenced>,
 }
 
 impl Assertion {
@@ -284,6 +333,12 @@ impl Assertion {
 
     pub fn party(&self) -> &Party {
         &self.party
+    }
+
+    /// Where its frame stands in its writer's sequence of deliveries, where its row says the
+    /// frame states it, the frame states it, and the frame came on a stream.
+    pub fn sequence(&self) -> &Opt<Sequenced> {
+        &self.sequence
     }
 }
 
@@ -950,11 +1005,32 @@ fn party_of(code: &Code) -> Party {
     Party::of(Scoped::of(code.registry.bytes(), code.code.bytes()))
 }
 
+/// Where a frame numbered in its writer's sequence stands, where it came on a stream.
+fn sequenced(numbered: Opt<Numbered>, stream: &Opt<Mag>) -> Opt<Sequenced> {
+    match numbered {
+        Opt::None => Opt::None,
+        Opt::Some { value } => match stream {
+            Opt::None => Opt::None,
+            Opt::Some { value: stream } => Opt::Some {
+                value: Sequenced {
+                    stream: stream.clone(),
+                    subscription: value.subscription,
+                    number: value.number,
+                },
+            },
+        },
+    }
+}
+
 /// Each entry a row gave, as an assertion of this record, spoken by this party.
 fn stamped(entries: Vec<Given>, arrived: &Arrived, party: &Party) -> Vec<Assertion> {
     let mut assertions: Vec<Assertion> = Vec::new();
     for entry in entries {
-        let Given { occurrence, valid } = entry;
+        let Given {
+            occurrence,
+            valid,
+            sequence,
+        } = entry;
         assertions.push(Assertion {
             occurrence,
             valid,
@@ -962,6 +1038,7 @@ fn stamped(entries: Vec<Given>, arrived: &Arrived, party: &Party) -> Vec<Asserti
             flow: arrived.flow.clone(),
             stamp: arrived.stamp.clone(),
             party: party.clone(),
+            sequence: sequenced(sequence, &arrived.stream),
         });
     }
     assertions
@@ -1263,6 +1340,7 @@ mod tests {
                 instants: Vec::new(),
             },
             outputs: vec![Output {
+                sequence: Opt::None,
                 by: vec![crate::description::Citation {
                     source: code("sources", "a venue's documents"),
                     version: crate::schema::Digest::from_bytes(&[7u8; 32])
@@ -1398,6 +1476,9 @@ mod tests {
         Arrived::from_delivered(
             Mag::from_u64(position),
             flow,
+            Opt::Some {
+                value: Mag::from_u64(3),
+            },
             clocks(1_700, 9),
             the_writer(),
             Opt::None,
@@ -1506,6 +1587,7 @@ mod tests {
         let of_the_desk = Arrived::from_delivered(
             Mag::from_u64(41),
             stated("instructions"),
+            Opt::None,
             clocks(1_700, 9),
             the_writer(),
             Opt::Some {

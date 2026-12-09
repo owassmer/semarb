@@ -134,6 +134,7 @@
         "seq": "clock"
       },
       "valid": "changed_at",
+      "sequence": {"subscription": "sid", "number": "seq"},
       "written": {
         "kind": "venue",
         "listing": {"kind": "at", "key": "market_ticker"},

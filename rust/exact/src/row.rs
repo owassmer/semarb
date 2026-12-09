@@ -39,9 +39,9 @@ use crate::description::{
     Description, DigestAt, DirectionAt, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant,
     InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt, Legs, Levels, Made, Measure, NamePart,
     NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part,
-    PartiesTemplate, Place, ProvisionSlot, ReportTemplate, Request, Shape, SideAt, SideSlot,
-    StatedDimension, TargetSlot, Template, TextAt, TextSlot, Token, UnitSlot, Unsaid, ValueSlot,
-    VenueTemplate, VersionSlot,
+    PartiesTemplate, Place, ProvisionSlot, ReportTemplate, Request, SequenceSlot, Shape, SideAt,
+    SideSlot, StatedDimension, TargetSlot, Template, TextAt, TextSlot, Token, UnitSlot, Unsaid,
+    ValueSlot, VenueTemplate, VersionSlot,
 };
 use crate::name::{Asset, Scoped};
 use crate::opt::Opt;
@@ -1234,6 +1234,19 @@ fn optional_count_is_placed(at: &Opt<CountAt>, env: &[Counts]) -> bool {
     }
 }
 
+/// Where a frame states its number in its writer's sequence, and its subscription where the row
+/// says it states one: each a count that is there.
+fn sequence_is_placed(slot: &Opt<SequenceSlot>, env: &[Counts]) -> bool {
+    match slot {
+        Opt::None => true,
+        Opt::Some { value } => {
+            let numbered = is_count(env, value.number);
+            let within = optional_count_is_placed(&value.subscription, env);
+            both(numbered, within)
+        }
+    }
+}
+
 /// A side's levels: the list is one the group has, and what is read at each element is placed
 /// from the element's group.
 fn levels_are_placed(levels: &Levels, here: &Counted, env: &[Counts]) -> bool {
@@ -1521,7 +1534,8 @@ fn output_reads_places(output: &Output, here: &Counted, env: &[Counts]) -> bool 
     let keyed = key_is_placed(&output.key, env);
     let timed = optional_instant_is_placed(&output.valid, env);
     let filled = template_is_placed(&output.written, here, env);
-    both(both(when, keyed), both(timed, filled))
+    let sequenced = sequence_is_placed(&output.sequence, env);
+    both(both(when, keyed), both(both(timed, filled), sequenced))
 }
 
 /// An output's scope is followed from `here`, a list at a time, and the output is sound in the
@@ -2337,6 +2351,7 @@ mod tests {
     /// An output keyed by the key at a place, given in the group a chain of lists leads to.
     fn output(scope: Vec<usize>, first: KeyAt, written: Template) -> Output {
         Output {
+            sequence: Opt::None,
             by: vec![passage()],
             scope,
             condition: Condition::Always,

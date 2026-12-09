@@ -27,8 +27,9 @@ use crate::description::{
     BasisAt, BasisSlot, CodeSlot, Condition, CountAt, CountSlot, DigestAt, DirectionAt,
     ExerciseTemplate, FlagAt, FlagSlot, InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt,
     Legs, Levels, NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, Output, ParamSlot,
-    PartiesTemplate, Place, ProvisionSlot, ReportTemplate, SideAt, SideSlot, StatedDimension,
-    TargetSlot, Template, TextAt, TextSlot, UnitSlot, ValueSlot, VenueTemplate, VersionSlot,
+    PartiesTemplate, Place, ProvisionSlot, ReportTemplate, SequenceSlot, SideAt, SideSlot,
+    StatedDimension, TargetSlot, Template, TextAt, TextSlot, UnitSlot, ValueSlot, VenueTemplate,
+    VersionSlot,
 };
 use crate::fit::{group_at, within, Scope, Values};
 use crate::history::{
@@ -46,11 +47,21 @@ use crate::schema::{Digest, Param, ParamValue, PostingTarget, ProvisionId, Sourc
 use crate::text::Text;
 use crate::unit::{Denominator, Dimension, UnitSpec};
 
-/// One thing a message establishes: an occurrence in a mechanism's log, and the instant it is
-/// valid at where the message says one.
+/// One thing a message establishes: an occurrence in a mechanism's log, the instant it is valid
+/// at where the message says one, and the frame's number in its writer's sequence of deliveries
+/// where the row says where the frame states it and the frame states it.
 pub struct Given {
     pub occurrence: Occurrence,
     pub valid: Opt<UtcInstant>,
+    pub sequence: Opt<Numbered>,
+}
+
+/// A frame's number in its writer's sequence of deliveries, and the subscription the writer
+/// numbers within, where it numbers each subscription apart.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Numbered {
+    pub subscription: Opt<Mag>,
+    pub number: Mag,
 }
 
 /// What a message establishes, in its row's order of outputs and, within one, in the order of
@@ -999,6 +1010,38 @@ fn written_of(written: &Template, env: &[Values], own: &Scope) -> Option<Written
     }
 }
 
+/// The frame's number in its writer's sequence, where the row says where the frame states it
+/// and the frame states it, with the subscription it is numbered within where the row says the
+/// frame states one. A frame whose row says it states its subscription and that does not state
+/// it is numbered in no sequence a law can follow.
+fn sequence_of(slot: &Opt<SequenceSlot>, env: &[Values]) -> Opt<Numbered> {
+    match slot {
+        Opt::None => Opt::None,
+        Opt::Some { value } => match count_at(env, value.number) {
+            None => Opt::None,
+            Some(number) => match &value.subscription {
+                Opt::None => Opt::Some {
+                    value: Numbered {
+                        subscription: Opt::None,
+                        number,
+                    },
+                },
+                Opt::Some { value: place } => match count_at(env, *place) {
+                    Some(subscription) => Opt::Some {
+                        value: Numbered {
+                            subscription: Opt::Some {
+                                value: subscription,
+                            },
+                            number,
+                        },
+                    },
+                    None => Opt::None,
+                },
+            },
+        },
+    }
+}
+
 fn occurrence_of(output: &Output, env: &[Values], own: &Scope) -> Option<Occurrence> {
     match both_said(
         key_of(&output.key, env),
@@ -1022,6 +1065,7 @@ fn given_at(output: &Output, env: &[Values], own: &Scope, so_far: Vec<Given>) ->
                 entries.push(Given {
                     occurrence,
                     valid: optional_instant_of(&output.valid, env),
+                    sequence: sequence_of(&output.sequence, env),
                 });
                 entries
             }
@@ -1409,6 +1453,7 @@ mod tests {
                 instants: Vec::new(),
             },
             outputs: vec![Output {
+                sequence: Opt::None,
                 by: vec![passage()],
                 scope: Vec::new(),
                 condition: Condition::Always,
@@ -1493,6 +1538,7 @@ mod tests {
             instants: Vec::new(),
         };
         let level_now = |when: Condition, registry: &str| Output {
+            sequence: Opt::None,
             by: vec![passage()],
             scope: vec![0],
             condition: when,
@@ -1669,6 +1715,7 @@ mod tests {
             },
             outputs: vec![
                 Output {
+                    sequence: Opt::None,
                     by: vec![passage()],
                     scope: Vec::new(),
                     condition: Condition::Said {
@@ -1710,6 +1757,7 @@ mod tests {
                     },
                 },
                 Output {
+                    sequence: Opt::None,
                     by: vec![passage()],
                     scope: Vec::new(),
                     condition: Condition::Always,
@@ -1820,6 +1868,7 @@ mod tests {
 
     fn at_root(registry: &str, first: usize, written: Template) -> Output {
         Output {
+            sequence: Opt::None,
             by: vec![passage()],
             scope: Vec::new(),
             condition: Condition::Always,
@@ -2278,6 +2327,7 @@ mod tests {
                 }],
             },
             outputs: vec![Output {
+                sequence: Opt::None,
                 by: vec![passage()],
                 scope: Vec::new(),
                 condition: Condition::Always,
@@ -2450,6 +2500,7 @@ mod tests {
     #[test]
     fn a_venue_s_statement_of_a_quantity_of_its_logs_is_an_attestation() {
         let stated_of = |projection: &str, at: usize| Output {
+            sequence: Opt::None,
             by: vec![passage()],
             scope: Vec::new(),
             condition: Condition::Always,

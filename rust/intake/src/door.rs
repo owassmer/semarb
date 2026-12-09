@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 use codec::framing::{Read, SetUp, Stream};
 use codec::rows_description::LoadedCatalog;
 use codec::Refusal;
-use exact::evidence::{Arrived, BootClock, Flow, Projected, Stamp, Unframed, Writer};
+use exact::evidence::{Arrived, BootClock, Ends, Flow, Projected, Stamp, Unframed, Writer};
 use exact::num::Mag;
 use exact::opt::Opt;
 use exact::schema::Digest;
@@ -194,12 +194,14 @@ struct At {
 }
 
 impl At {
-    /// The kernel's input for a frame of a flow at this record: what it is called, where it is a
-    /// statement of the desk's own; the public identifier of the key that authenticated its unit,
-    /// where framing read one from wire's markers; and what its codec made of its bytes.
+    /// The kernel's input for a frame of a flow at this record: the stream it came on, none for a
+    /// statement on a writer's own channel; what it is called, where it is a statement of the
+    /// desk's own; the public identifier of the key that authenticated its unit, where framing
+    /// read one from wire's markers; and what its codec made of its bytes.
     fn arrived(
         self,
         flow: Flow,
+        stream: Opt<Mag>,
         identity: Opt<Digest>,
         credential: Opt<Text>,
         frame: Projected,
@@ -207,6 +209,7 @@ impl At {
         Arrived::from_delivered(
             self.position,
             flow,
+            stream,
             self.stamp,
             self.writer,
             identity,
@@ -216,10 +219,15 @@ impl At {
     }
 
     /// The kernel's input for a record that is no frame, at this record: whether it begins its
-    /// writer's run.
-    fn unframed(self, begins: bool) -> Unframed {
-        Unframed::from_delivered(self.position, self.stamp, self.writer, begins)
+    /// writer's run, and what it says has ended.
+    fn unframed(self, begins: bool, ends: Ends) -> Unframed {
+        Unframed::from_delivered(self.position, self.stamp, self.writer, begins, ends)
     }
+}
+
+/// A stream, by the kernel's name for it: the place of the record that opened it.
+fn stream_name(stream: StreamId) -> Mag {
+    Mag::from_u64(stream.0 .0)
 }
 
 /// What a frame of a stream is, from what framing read of it: a whole unit, the kernel's input
@@ -231,20 +239,29 @@ fn passed(read: Read, stream: StreamId, way: Way, kind: u8, flow: Flow, at: At) 
                 Some(value) => Opt::Some { value },
                 None => Opt::None,
             };
+            let on = Opt::Some {
+                value: stream_name(stream),
+            };
             match tree {
                 Ok(root) => Passed::Arrived {
-                    arrived: at.arrived(flow, Opt::None, credential, Projected::Tree { root }),
+                    arrived: at.arrived(flow, on, Opt::None, credential, Projected::Tree { root }),
                     not_of_its_grammar: None,
                 },
                 Err(refusal) => Passed::Arrived {
-                    arrived: at.arrived(flow, Opt::None, credential, Projected::NotOfItsGrammar),
+                    arrived: at.arrived(
+                        flow,
+                        on,
+                        Opt::None,
+                        credential,
+                        Projected::NotOfItsGrammar,
+                    ),
                     not_of_its_grammar: Some(NotOfItsGrammar::Codec(refusal)),
                 },
             }
         }
         Read::Part => Passed::Carried {
             carried: Carried::Part { stream, way },
-            unframed: at.unframed(false),
+            unframed: at.unframed(false, Ends::Nothing),
         },
         Read::Transport { tree } => Passed::Carried {
             carried: Carried::Transport {
@@ -253,11 +270,11 @@ fn passed(read: Read, stream: StreamId, way: Way, kind: u8, flow: Flow, at: At) 
                 kind,
                 tree,
             },
-            unframed: at.unframed(false),
+            unframed: at.unframed(false, Ends::Nothing),
         },
         Read::Malformed { tree } => Passed::Carried {
             carried: Carried::Malformed { stream, tree },
-            unframed: at.unframed(false),
+            unframed: at.unframed(false, Ends::Nothing),
         },
     }
 }
@@ -296,14 +313,19 @@ impl Door {
         match &record.what {
             What::Began(_) => Ok(Passed::Custody {
                 custody: Custody::Began,
-                unframed: at.unframed(true),
+                unframed: at.unframed(true, Ends::Nothing),
             }),
             What::Stopped { run, .. } => {
                 self.streams.retain(|_, open| open.run != *run);
                 self.refused.retain(|_, (of, _)| of != run);
                 Ok(Passed::Custody {
                     custody: Custody::Stopped,
-                    unframed: at.unframed(false),
+                    unframed: at.unframed(
+                        false,
+                        Ends::Run {
+                            run: Mag::from_u64(run.0 .0),
+                        },
+                    ),
                 })
             }
             What::Opened(opened) => self.opened(StreamId(record.seq), opened, at),
@@ -333,7 +355,12 @@ impl Door {
                         stream: *stream,
                         why: why.clone(),
                     },
-                    unframed: at.unframed(false),
+                    unframed: at.unframed(
+                        false,
+                        Ends::Stream {
+                            stream: stream_name(*stream),
+                        },
+                    ),
                 })
             }
             What::Stated { channel, bytes, .. } => stated(channel, bytes, at),
@@ -363,7 +390,7 @@ impl Door {
                         stream,
                         opened: opened.clone(),
                     },
-                    unframed: at.unframed(false),
+                    unframed: at.unframed(false, Ends::Nothing),
                 })
             }
             Err(set_up) => {
@@ -412,14 +439,14 @@ fn stated(channel: &str, bytes: &[u8], at: At) -> Result<Passed, Refused> {
         };
         // The desk's own statements are no origin's units: no key authenticated them.
         Ok(Passed::Arrived {
-            arrived: at.arrived(flow, identity, Opt::None, frame),
+            arrived: at.arrived(flow, Opt::None, identity, Opt::None, frame),
             not_of_its_grammar,
         })
     } else if channel == HELD {
         match Held::of(bytes) {
             Ok(held) => Ok(Passed::Custody {
                 custody: Custody::Held(held),
-                unframed: at.unframed(false),
+                unframed: at.unframed(false, Ends::Nothing),
             }),
             Err(fault) => Err(Refused::Hold { fault }),
         }

@@ -75,6 +75,10 @@ fn establishes(catalog: &LoadedCatalog, captured: &Value, payload: &Value) -> Es
             origin: Text::from_bytes(origin.as_bytes()),
             channel: Text::from_bytes(channel.as_bytes()),
         },
+        // The stream it came on: the record that opened it is the tape's third.
+        Opt::Some {
+            value: Mag::from_u64(3),
+        },
         // Nothing here reads when the record happened or which run wrote it, and nobody signed
         // it.
         Stamp {

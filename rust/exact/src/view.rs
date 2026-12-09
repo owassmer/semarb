@@ -44,6 +44,17 @@
 //! what `apply` gives. A law that reads a window of them brings the window the view keeps, and
 //! until one does, a read of market data finds nothing kept under its key.
 //!
+//! The one window kept is **the book law's**. A venue's book is folded from its own snapshot of
+//! the book and every change it states after it, on one run of a writer's sequence of deliveries:
+//! a stream of the tape, and the subscription the writer numbers within on it, where its row says
+//! where a frame states its number (`description::SequenceSlot`). The writer numbers each delivery
+//! of a run one more than the last, so a number that is not the next is a delivery missed, and
+//! every book the run folded is unknown from there until the venue's next snapshot of it on the run.
+//! A change that would leave less than nothing resting at a level is no book the venue keeps, and
+//! leaves that book unknown too. The run's stream ending, or the writer's run that held it
+//! stopping, ends what it can say. Only the venue's own statements fold: a relay's statement of a
+//! book describes it.
+//!
 //! **Who writes each log** (`Writers`) is given with the desk: a reader's statements, each with
 //! its passage. The logs of a kind whose subject is named in a registry are written by one
 //! party, whole. There is no rule by a prefix of a name. A publisher writes its own log. Where
@@ -66,8 +77,11 @@
 //! A read under a key is fixed by one constitutive entry under it. The same entry stated twice
 //! is one entry. A keeper's attestation is an entry of the keeper's log like any other, so it
 //! fixes the read of its own key, which is how a balance is read with no whole log. A
-//! reportive statement fixes nothing by itself. No record yet gives coverage, so no read of a
-//! range is fixed. That is the true reply until coverage is held.
+//! reportive statement fixes nothing by itself. No record yet gives coverage of a range, so no
+//! read of a range is fixed. A read of a listing's book under a protocol is fixed by the book law
+//! where a run covers it: the book as the run folded it, filed at the sequence number of the last
+//! entry folded. Where two runs cover it and disagree, what would fix it is the venue's read-back
+//! of it; where none does, the venue's log over it.
 //!
 //! ## The fold
 //!
@@ -125,17 +139,19 @@ use alloc::vec::Vec;
 
 use crate::description::{Citation, Code};
 use crate::evidence::{
-    asks, establishes, Arrived, Assertion, BootClock, Descriptions, Establishes, Flow, Projected,
-    Reading, Unframed, Writer,
+    asks, establishes, Arrived, Assertion, BootClock, Descriptions, Ends, Establishes, Flow,
+    Projected, Reading, Sequenced, Unframed, Writer,
 };
-use crate::history::{DeskEntry, EntryKey, Mechanism, Occurrence, VenueEntry, Written};
+use crate::history::{
+    BookLevel, DeskEntry, EntryKey, Mechanism, Occurrence, Side, VenueEntry, Written,
+};
 use crate::instant::UtcInstant;
 use crate::instruct::{
     admits, custody_from, instruction_from, lasts, numeral, within, Attempt, Custody, Deadline,
     Holding, Instructed, Instruction, Intent, Standing, Tie, TiedBy, Why, Withhold,
 };
-use crate::name::{Party, Scoped};
-use crate::num::{Cmp, Int, Mag, Sign};
+use crate::name::{Agreement, Party, Protocol, Scoped};
+use crate::num::{Cmp, Int, Mag, Sign, Q};
 use crate::opt::Opt;
 use crate::ordered::{first, get, put, take, take_first, Map, Taken};
 use crate::schema::Digest;
@@ -396,6 +412,12 @@ pub enum Read {
     Some { mechanism: Mechanism, key: EntryKey },
     /// Every entry a mechanism wrote under the keys of a range.
     Whole { mechanism: Mechanism, range: Range },
+    /// A listing's whole book under one protocol, as a run of its venue's sequence folds it from
+    /// the venue's own snapshot and the changes after it (the book law).
+    Book {
+        listing: Agreement,
+        protocol: Protocol,
+    },
 }
 
 /// What would fix a read that is not fixed.
@@ -755,6 +777,552 @@ fn with_obligations(kept: Map<Entered>, held: &[Held]) -> Map<Entered> {
         i += 1;
     }
     out
+}
+
+// The book law. A venue's book is folded from its own snapshot of the book and every change it
+// states after it, on one run of a writer's sequence of deliveries: a stream of the tape, and the
+// subscription the writer numbers within on it. The writer numbers each delivery of the run one
+// more than the last, so a number that is not the next is a delivery missed, and every book the
+// run folded is unknown from there until the venue's next snapshot of it on the run. The run's
+// stream ending, or its writer's run stopping, ends what it can say. A book is read fixed where a
+// run covers it, and where two runs cover it and disagree the venue's read-back fixes it.
+
+/// One listing's book under one protocol, as one run folds it: each side's levels by price, and
+/// the sequence number of the last entry folded, as its key states it (for Kalshi, the exchange's
+/// own clock for the book), where the key states one.
+struct Folded {
+    listing: Agreement,
+    protocol: Protocol,
+    bids: Map<BookLevel>,
+    asks: Map<BookLevel>,
+    through: Opt<Mag>,
+}
+
+/// One run of a writer's sequence of deliveries: the tape's stream it comes on, the writer's run
+/// that holds the stream, the number of the last delivery, and each book the run folds, by its
+/// listing and its protocol.
+struct Sequence {
+    stream: Mag,
+    writer: Mag,
+    last: Mag,
+    books: Map<Folded>,
+}
+
+/// The place a level is kept under within a side: its price, exactly.
+fn price_place(price: &Q) -> Vec<u8> {
+    match price {
+        Q::Zero => pushed(Vec::new(), 0),
+        Q::Of { sign, size } => {
+            let tag = match sign {
+                Sign::Pos => 1,
+                Sign::Neg => 2,
+            };
+            let out = with_mag(pushed(Vec::new(), tag), size.numer().as_mag());
+            with_mag(out, size.denom().as_mag())
+        }
+    }
+}
+
+/// The place a book is kept under within a run: its listing and its protocol.
+fn book_place(listing: &Agreement, protocol: &Protocol) -> Vec<u8> {
+    with_scoped(with_scoped(Vec::new(), listing.id()), protocol.id())
+}
+
+/// The place a run is kept under: its stream, and its subscription where the writer numbers each
+/// apart.
+fn sequence_place(sequenced: &Sequenced) -> Vec<u8> {
+    with_opt_mag(
+        with_mag(Vec::new(), &sequenced.stream),
+        &sequenced.subscription,
+    )
+}
+
+/// A side of a snapshot, by price. A level the snapshot states twice is kept as stated last, and
+/// one of no quantity rests nothing.
+fn side_of(levels: &[BookLevel]) -> Map<BookLevel> {
+    let mut out: Map<BookLevel> = Map::Empty;
+    let mut i: usize = 0;
+    while i < levels.len() {
+        if levels[i].qty.is_positive() {
+            out = put(out, price_place(&levels[i].price), levels[i].clone());
+        } else {
+            let Taken { rest, value: _ } = take(out, &price_place(&levels[i].price));
+            out = rest;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A side with the level at a price resting this many: none rests where it is zero, and a
+/// quantity below zero is no book, so the side is not known.
+fn with_level(side: Map<BookLevel>, price: &Q, qty: Q) -> Option<Map<BookLevel>> {
+    let place = price_place(price);
+    let Taken { rest, value: _ } = take(side, &place);
+    if qty.is_negative() {
+        None
+    } else if qty.is_zero() {
+        Some(rest)
+    } else {
+        Some(put(
+            rest,
+            place,
+            BookLevel {
+                price: price.clone(),
+                qty,
+            },
+        ))
+    }
+}
+
+/// What rests at a price on a side: its quantity, or nothing.
+fn resting(side: &Map<BookLevel>, price: &Q) -> Q {
+    match get(side, &price_place(price)) {
+        Some(level) => level.qty.clone(),
+        None => Q::zero(),
+    }
+}
+
+/// A folded book after a change of the level at a price on a side, by this many, or after the
+/// level is stated to rest this many: none where what would rest is below zero, which no book
+/// holds, so the book is not known.
+fn changed_book(
+    book: Folded,
+    side: Side,
+    price: &Q,
+    qty: LevelIs,
+    key: &EntryKey,
+) -> Option<Folded> {
+    let Folded {
+        listing,
+        protocol,
+        bids,
+        asks,
+        through: _,
+    } = book;
+    let through = key.seq.clone();
+    match side {
+        Side::Buy => {
+            let now = match qty {
+                LevelIs::By { by } => resting(&bids, price).add(by),
+                LevelIs::Now { now } => now.clone(),
+            };
+            match with_level(bids, price, now) {
+                Some(bids) => Some(Folded {
+                    listing,
+                    protocol,
+                    bids,
+                    asks,
+                    through,
+                }),
+                None => None,
+            }
+        }
+        Side::Sell => {
+            let now = match qty {
+                LevelIs::By { by } => resting(&asks, price).add(by),
+                LevelIs::Now { now } => now.clone(),
+            };
+            match with_level(asks, price, now) {
+                Some(asks) => Some(Folded {
+                    listing,
+                    protocol,
+                    bids,
+                    asks,
+                    through,
+                }),
+                None => None,
+            }
+        }
+    }
+}
+
+/// How a statement of one level says what rests there: changed by a quantity, or as it now is.
+enum LevelIs<'a> {
+    By { by: &'a Q },
+    Now { now: &'a Q },
+}
+
+/// A run's books after one level is stated: changed where the book is folded on the run, and
+/// dropped where what would rest is below zero. A level of a book the run has not folded since
+/// a snapshot says nothing of it.
+fn with_level_stated(
+    books: Map<Folded>,
+    listing: &Agreement,
+    protocol: &Protocol,
+    side: Side,
+    price: &Q,
+    qty: LevelIs,
+    key: &EntryKey,
+) -> Map<Folded> {
+    let place = book_place(listing, protocol);
+    let Taken { rest, value } = take(books, &place);
+    match value {
+        None => rest,
+        Some(book) => match changed_book(book, side, price, qty, key) {
+            Some(changed) => put(rest, place, changed),
+            None => rest,
+        },
+    }
+}
+
+/// A run's books after one entry of a venue's log: a snapshot folds its book anew, a change or
+/// a statement of a level folds into a book the run has folded, and anything else leaves them.
+fn with_venue_entry(
+    books: Map<Folded>,
+    listing: &Agreement,
+    entry: &VenueEntry,
+    key: &EntryKey,
+) -> Map<Folded> {
+    match entry {
+        VenueEntry::BookSnapshot {
+            protocol,
+            bids,
+            asks,
+        } => put(
+            books,
+            book_place(listing, protocol),
+            Folded {
+                listing: listing.clone(),
+                protocol: protocol.clone(),
+                bids: side_of(bids),
+                asks: side_of(asks),
+                through: key.seq.clone(),
+            },
+        ),
+        VenueEntry::LevelChange {
+            protocol,
+            side,
+            price,
+            by,
+        } => with_level_stated(
+            books,
+            listing,
+            protocol,
+            *side,
+            price,
+            LevelIs::By { by },
+            key,
+        ),
+        VenueEntry::LevelNow {
+            protocol,
+            side,
+            price,
+            qty,
+        } => with_level_stated(
+            books,
+            listing,
+            protocol,
+            *side,
+            price,
+            LevelIs::Now { now: qty },
+            key,
+        ),
+        VenueEntry::RowInserted { .. }
+        | VenueEntry::RowUpdated { .. }
+        | VenueEntry::RowDeleted { .. }
+        | VenueEntry::Trade { .. }
+        | VenueEntry::Fill { .. }
+        | VenueEntry::InterestStep { .. }
+        | VenueEntry::InterestState { .. }
+        | VenueEntry::Refusal { .. }
+        | VenueEntry::ListingTerms { .. }
+        | VenueEntry::Attestation { .. } => books,
+    }
+}
+
+/// A run's books after what one frame established: each constitutive statement of a venue's own
+/// book, in the frame's order. A relay's statement of a book describes it and folds nothing.
+fn books_after(books: Map<Folded>, held: &[Held]) -> Map<Folded> {
+    let mut out = books;
+    let mut i: usize = 0;
+    while i < held.len() {
+        if held[i].force == Force::Constitutive {
+            let occurrence = held[i].stated.occurrence();
+            out = match &occurrence.written {
+                Written::Venue { listing, entry } => {
+                    with_venue_entry(out, listing, entry, &occurrence.key)
+                }
+                Written::Publisher { .. }
+                | Written::Power { .. }
+                | Written::Rail { .. }
+                | Written::Keeper { .. }
+                | Written::Issuer { .. }
+                | Written::Parties { .. } => out,
+            };
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Where a frame stands in its writer's sequence: every assertion of one frame stands where the
+/// frame does, so the first that says.
+fn frame_sequence(held: &[Held]) -> Option<Sequenced> {
+    let mut i: usize = 0;
+    while i < held.len() {
+        if let Opt::Some { value } = held[i].stated.sequence() {
+            return Some(value.clone());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The runs after a frame of the world, written by this run of the tape's appender: where the
+/// frame stands in its writer's sequence, the run it is on takes it. Its number is the next of
+/// the run's, or the run's books are not known from here; and then its book entries fold.
+fn with_frame(sequences: Map<Sequence>, held: &[Held], writer: &Mag) -> Map<Sequence> {
+    match frame_sequence(held) {
+        None => sequences,
+        Some(sequenced) => {
+            let place = sequence_place(&sequenced);
+            let Taken { rest, value } = take(sequences, &place);
+            let books = match value {
+                Some(run) => {
+                    if sequenced.number == run.last.add(&Mag::one()) {
+                        run.books
+                    } else {
+                        Map::Empty
+                    }
+                }
+                None => Map::Empty,
+            };
+            let Sequenced {
+                stream,
+                subscription: _,
+                number,
+            } = sequenced;
+            put(
+                rest,
+                place,
+                Sequence {
+                    stream,
+                    writer: writer.clone(),
+                    last: number,
+                    books: books_after(books, held),
+                },
+            )
+        }
+    }
+}
+
+/// The runs after what one record gave: a frame of the world steps the run it is on.
+fn with_gave(sequences: Map<Sequence>, gave: &Gave, writer: &Mag) -> Map<Sequence> {
+    match gave {
+        Gave::World { held } => with_frame(sequences, held, writer),
+        Gave::Instructed { .. }
+        | Gave::Tied { .. }
+        | Gave::Attempted { .. }
+        | Gave::Withheld { .. }
+        | Gave::Holding { .. }
+        | Gave::Owed { .. } => sequences,
+    }
+}
+
+/// Whether a run is one a record says has ended: on the stream that ended, or of the writer's
+/// run that stopped.
+fn ends_run(run: &Sequence, ends: &Ends) -> bool {
+    match ends {
+        Ends::Nothing => false,
+        Ends::Stream { stream } => run.stream == *stream,
+        Ends::Run { run: stopped } => run.writer == *stopped,
+    }
+}
+
+fn with_ended(so_far: Vec<Vec<u8>>, key: &[u8], ended: bool) -> Vec<Vec<u8>> {
+    if ended {
+        let mut place: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < key.len() {
+            place.push(key[i]);
+            i += 1;
+        }
+        let mut out = so_far;
+        out.push(place);
+        out
+    } else {
+        so_far
+    }
+}
+
+fn ended_places(map: &Map<Sequence>, ends: &Ends, so_far: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    match map {
+        Map::Empty => so_far,
+        Map::Node {
+            key,
+            value,
+            height: _,
+            lower,
+            higher,
+        } => {
+            let below = ended_places(lower, ends, so_far);
+            let with_this = with_ended(below, key, ends_run(value, ends));
+            ended_places(higher, ends, with_this)
+        }
+    }
+}
+
+/// The runs after a record that says a stream or a writer's run has ended: each run on it goes,
+/// with every book it folded.
+fn ended(sequences: Map<Sequence>, ends: &Ends) -> Map<Sequence> {
+    let gone = ended_places(&sequences, ends, Vec::new());
+    let mut out = sequences;
+    for place in gone {
+        let Taken { rest, value: _ } = take(out, &place);
+        out = rest;
+    }
+    out
+}
+
+fn with_book<'a>(so_far: Vec<&'a Folded>, book: Option<&'a Folded>) -> Vec<&'a Folded> {
+    match book {
+        Some(book) => {
+            let mut out = so_far;
+            out.push(book);
+            out
+        }
+        None => so_far,
+    }
+}
+
+/// Every run's fold of one book, in the order of the runs' places.
+fn books_of<'a>(map: &'a Map<Sequence>, place: &[u8], so_far: Vec<&'a Folded>) -> Vec<&'a Folded> {
+    match map {
+        Map::Empty => so_far,
+        Map::Node {
+            key: _,
+            value,
+            height: _,
+            lower,
+            higher,
+        } => {
+            let below = books_of(lower, place, so_far);
+            let with_this = with_book(below, get(&value.books, place));
+            books_of(higher, place, with_this)
+        }
+    }
+}
+
+/// A side's levels, in the order of their places.
+fn levels_in(map: &Map<BookLevel>, so_far: Vec<BookLevel>) -> Vec<BookLevel> {
+    match map {
+        Map::Empty => so_far,
+        Map::Node {
+            key: _,
+            value,
+            height: _,
+            lower,
+            higher,
+        } => {
+            let mut below = levels_in(lower, so_far);
+            below.push(value.clone());
+            levels_in(higher, below)
+        }
+    }
+}
+
+/// Two sides rest the same at every price.
+fn same_side(left: &Map<BookLevel>, right: &Map<BookLevel>) -> bool {
+    let ours = levels_in(left, Vec::new());
+    let theirs = levels_in(right, Vec::new());
+    let mut same = ours.len() == theirs.len();
+    let mut i: usize = 0;
+    while both(same, i < ours.len()) {
+        let price = ours[i].price == theirs[i].price;
+        let qty = ours[i].qty == theirs[i].qty;
+        same = both(price, qty);
+        i += 1;
+    }
+    same
+}
+
+/// Every fold of one book rests the same on both sides as the first.
+fn folds_agree(folds: &[&Folded]) -> bool {
+    let mut all = true;
+    let mut i: usize = 1;
+    while i < folds.len() {
+        let bids = same_side(&folds[0].bids, &folds[i].bids);
+        let asks = same_side(&folds[0].asks, &folds[i].asks);
+        all = both(all, both(bids, asks));
+        i += 1;
+    }
+    all
+}
+
+/// The place among levels of the least price not yet taken, where one is not yet taken.
+fn least_left(levels: &[BookLevel], taken: &[bool]) -> Option<usize> {
+    let mut least: Option<usize> = None;
+    let mut i: usize = 0;
+    while i < levels.len() {
+        if !taken[i] {
+            least = match least {
+                None => Some(i),
+                Some(at) => {
+                    if below(&levels[i].price, &levels[at].price) {
+                        Some(i)
+                    } else {
+                        Some(at)
+                    }
+                }
+            };
+        }
+        i += 1;
+    }
+    least
+}
+
+/// Levels by price, the least first.
+fn by_price(levels: Vec<BookLevel>) -> Vec<BookLevel> {
+    let mut taken: Vec<bool> = Vec::new();
+    let mut i: usize = 0;
+    while i < levels.len() {
+        taken.push(false);
+        i += 1;
+    }
+    let mut out: Vec<BookLevel> = Vec::new();
+    loop {
+        match least_left(&levels, &taken) {
+            Some(at) => {
+                out.push(levels[at].clone());
+                taken[at] = true;
+            }
+            None => return out,
+        }
+    }
+}
+
+/// Whether one price is less than another.
+fn below(left: &Q, right: &Q) -> bool {
+    match left.compare(right) {
+        Cmp::Less => true,
+        Cmp::Equal | Cmp::Greater => false,
+    }
+}
+
+/// The key a book is read under in its venue's log: its protocol, in the registry of books, with
+/// the sequence number of the last entry folded into it.
+fn book_key(protocol: &Protocol, through: &Opt<Mag>) -> EntryKey {
+    EntryKey {
+        id: Scoped::of(b"book", &with_scoped(Vec::new(), protocol.id())),
+        at_utc: Opt::None,
+        seq: through.clone(),
+    }
+}
+
+/// A book a run folded, as the entry it is: a snapshot of it, each side by price.
+fn book_occurrence(book: &Folded) -> Occurrence {
+    Occurrence {
+        key: book_key(&book.protocol, &book.through),
+        written: Written::Venue {
+            listing: book.listing.clone(),
+            entry: VenueEntry::BookSnapshot {
+                protocol: book.protocol.clone(),
+                bids: by_price(levels_in(&book.bids, Vec::new())),
+                asks: by_price(levels_in(&book.asks, Vec::new())),
+            },
+        },
+    }
 }
 
 // The desk's own log: each act by its identity, and each clock its records were read on, with
@@ -1797,6 +2365,7 @@ pub struct View {
     own: Opt<Own>,
     next: Mag,
     kept: Map<Entered>,
+    sequences: Map<Sequence>,
 }
 
 /// What one record gave the view.
@@ -1977,11 +2546,13 @@ fn extended(before: View, arrived: Arrived) -> Extended {
         own,
         next: _,
         kept,
+        sequences,
     } = before;
     let after = arrived.position().add(&Mag::one());
     match own {
         Opt::None => {
             let OfWorld { kept, gave } = of_world(&descriptions, &known, kept, &arrived);
+            let sequences = with_gave(sequences, &gave, &arrived.writer().run);
             Extended {
                 now: View {
                     descriptions,
@@ -1990,6 +2561,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                     own: Opt::None,
                     next: after,
                     kept,
+                    sequences,
                 },
                 gave,
                 expired: Vec::new(),
@@ -2058,6 +2630,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                 acts
             };
             let holdings = held_after(holdings, &gave);
+            let sequences = with_gave(sequences, &gave, &arrived.writer().run);
             Extended {
                 now: View {
                     descriptions,
@@ -2075,6 +2648,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                     },
                     next: after,
                     kept,
+                    sequences,
                 },
                 gave,
                 expired,
@@ -2127,6 +2701,7 @@ impl View {
             own: Opt::None,
             next: Mag::zero(),
             kept: Map::Empty,
+            sequences: Map::Empty,
         }
     }
 
@@ -2170,6 +2745,7 @@ impl View {
                 },
                 next: Mag::zero(),
                 kept: Map::Empty,
+                sequences: Map::Empty,
             })
         }
     }
@@ -2268,8 +2844,10 @@ impl View {
                     own,
                     next: _,
                     kept,
+                    sequences,
                 } = self;
                 let after = unframed.position().add(&Mag::one());
+                let sequences = ended(sequences, unframed.ends());
                 match own {
                     Opt::None => Advanced::After {
                         now: View {
@@ -2279,6 +2857,7 @@ impl View {
                             own: Opt::None,
                             next: after,
                             kept,
+                            sequences,
                         },
                         expired: Vec::new(),
                     },
@@ -2328,6 +2907,7 @@ impl View {
                                 },
                                 next: after,
                                 kept,
+                                sequences,
                             },
                             expired,
                         }
@@ -2363,6 +2943,27 @@ impl View {
             } => Reply::NotFixed {
                 wants: Wanted::Coverage { of: read.clone() },
             },
+            Read::Book { listing, protocol } => {
+                let folds = books_of(&self.sequences, &book_place(listing, protocol), Vec::new());
+                if folds.is_empty() {
+                    Reply::NotFixed {
+                        wants: Wanted::Coverage { of: read.clone() },
+                    }
+                } else if folds_agree(&folds) {
+                    Reply::Fixed {
+                        entries: with_entry(Vec::new(), book_occurrence(folds[0])),
+                    }
+                } else {
+                    Reply::NotFixed {
+                        wants: Wanted::ReadBack {
+                            mechanism: Mechanism::Venue {
+                                listing: listing.clone(),
+                            },
+                            key: book_key(protocol, &Opt::None),
+                        },
+                    }
+                }
+            }
         }
     }
 }
@@ -2386,7 +2987,7 @@ mod tests {
         Request, Shape, SideSlot, Telling, Template, TextAt, TextSlot, VenueTemplate, Written,
     };
     use crate::evidence::{
-        in_force, Arrived, BootClock, Channel, Descriptions, Flow, Projected, Reading, Stamp,
+        in_force, Arrived, BootClock, Channel, Descriptions, Ends, Flow, Projected, Reading, Stamp,
         Unframed, Writer,
     };
     use crate::history::{EntryKey, Mechanism, Occurrence, Side, VenueEntry, Written as Entry};
@@ -2478,6 +3079,7 @@ mod tests {
                 instants: Vec::new(),
             },
             outputs: vec![Output {
+                sequence: Opt::None,
                 by: vec![passage()],
                 scope: Vec::new(),
                 condition: Condition::Always,
@@ -2522,6 +3124,7 @@ mod tests {
                 instants: Vec::new(),
             },
             outputs: vec![Output {
+                sequence: Opt::None,
                 by: vec![passage()],
                 scope: Vec::new(),
                 condition: Condition::Always,
@@ -2849,9 +3452,16 @@ mod tests {
         identity: Opt<Digest>,
         frame: Projected,
     ) -> Arrived {
+        let stream = match &flow {
+            Flow::Received { .. } | Flow::Sent { .. } => Opt::Some {
+                value: Mag::from_u64(1),
+            },
+            Flow::Stated { .. } => Opt::None,
+        };
         Arrived::from_delivered(
             Mag::from_u64(position),
             flow,
+            stream,
             read_at(ns),
             writer,
             identity,
@@ -2863,7 +3473,13 @@ mod tests {
     /// A record that is no frame, at a place on the tape, written by a run at a reading of its
     /// clock, and whether it begins that run.
     fn unframed(position: u64, ns: u64, writer: Writer, begins: bool) -> Unframed {
-        Unframed::from_delivered(Mag::from_u64(position), read_at(ns), writer, begins)
+        Unframed::from_delivered(
+            Mag::from_u64(position),
+            read_at(ns),
+            writer,
+            begins,
+            Ends::Nothing,
+        )
     }
 
     fn arrived(position: u64, channel: &str, frame: Projected) -> Arrived {

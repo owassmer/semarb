@@ -25,9 +25,9 @@ use exact::description::{
     ExerciseTemplate, FlagAt, FlagSlot, Form, Group, Instant, InstantAt, IssuerTemplate,
     KeeperTemplate, Key, KeyAt, KeyForm, LegSlots, Legs, LevelSlots, Levels, Made, Measure,
     NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part,
-    PartiesTemplate, Place, Presence, ProvisionSlot, ReportTemplate, Request, Shape, SideAt,
-    SideSlot, StatedDimension, TargetSlot, Telling, Template, TextAt, TextSlot, Token, Told,
-    ToldByKey, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot, Written,
+    PartiesTemplate, Place, Presence, ProvisionSlot, ReportTemplate, Request, SequenceSlot, Shape,
+    SideAt, SideSlot, StatedDimension, TargetSlot, Telling, Template, TextAt, TextSlot, Token,
+    Told, ToldByKey, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot, Written,
 };
 use exact::evidence::{establishes, in_force, Arrived, Channel, Descriptions, Establishes, Flow};
 use exact::history::{FixBasis, Side};
@@ -2137,13 +2137,64 @@ fn parse_output(
             "the output cites no passage",
         ));
     }
+    let sequence = match opt_member(m, "sequence", path)? {
+        Some(Node::Null) | None => Opt::None,
+        Some(sn) => Opt::Some {
+            value: parse_sequence(sn, &env, &format!("{path}.sequence"))?,
+        },
+    };
     Ok(Output {
         scope,
         condition,
         key,
         valid,
         written,
+        sequence,
         by,
+    })
+}
+
+/// Where a frame states its number in its writer's sequence of deliveries: `number`, the label of
+/// a count, and `subscription`, the label of the count the writer numbers within, where it numbers
+/// each subscription apart. Nothing else is read there.
+fn parse_sequence(
+    node: &Node,
+    env: &[&GroupLabels],
+    path: &str,
+) -> Result<SequenceSlot, DescriptionError> {
+    let m = expect_object(node, path)?;
+    for member in m {
+        let key = member.key.bytes();
+        if key != b"number" && key != b"subscription" {
+            return Err(DescriptionError::new(
+                format!("{path}.{}", String::from_utf8_lossy(key)),
+                "a sequence holds its number and its subscription and nothing else",
+            ));
+        }
+    }
+    let (no, na) = resolve_typed_in_scope(
+        env,
+        req_str(m, "number", path)?,
+        BindingType::Count,
+        &format!("{path}.number"),
+    )?;
+    let subscription = match opt_member(m, "subscription", path)? {
+        Some(Node::Null) | None => Opt::None,
+        Some(sn) => {
+            let (so, sa) = resolve_typed_in_scope(
+                env,
+                expect_str(sn, &format!("{path}.subscription"))?,
+                BindingType::Count,
+                &format!("{path}.subscription"),
+            )?;
+            Opt::Some {
+                value: CountAt { out: so, at: sa },
+            }
+        }
+    };
+    Ok(SequenceSlot {
+        subscription,
+        number: CountAt { out: no, at: na },
     })
 }
 

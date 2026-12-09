@@ -324,6 +324,9 @@ fn establishes(catalog: &LoadedCatalog, origin: &str, channel: &str, tree: Node)
             origin: Text::from_bytes(origin.as_bytes()),
             channel: Text::from_bytes(channel.as_bytes()),
         },
+        Opt::Some {
+            value: Mag::from_u64(1),
+        },
         // Nothing here reads when the record happened or which run wrote it, and nobody signed
         // it.
         Stamp {

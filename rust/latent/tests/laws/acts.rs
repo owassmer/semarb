@@ -250,6 +250,7 @@ fn record(position: u64, channel: &str, ns: u64, identity: Opt<Digest>, root: No
         Flow::Stated {
             channel: text(channel),
         },
+        Opt::None,
         common::stamp(ns),
         Writer {
             run: Mag::from_u64(1),

@@ -502,6 +502,16 @@ pub enum Template {
     },
 }
 
+/// Where a frame states its number in its writer's sequence of deliveries: the number, and the
+/// subscription the writer numbers within, where it numbers each of a stream's subscriptions
+/// apart (Kalshi numbers each `sid`'s messages from one). A writer that numbers its deliveries
+/// consecutively makes a number skipped a delivery missed, and that is what lets a book folded
+/// from changes be the venue's book (`view`'s book law).
+pub struct SequenceSlot {
+    pub subscription: Opt<CountAt>,
+    pub number: CountAt,
+}
+
 /// One thing a message of a kind establishes.
 pub struct Output {
     /// The chain of lists from the root to the group this is given once for each of: each a
@@ -512,6 +522,8 @@ pub struct Output {
     /// The instant the entry is valid at, where the message says one.
     pub valid: Opt<InstantAt>,
     pub written: Template,
+    /// Where the frame states its number in its writer's sequence of deliveries, where it does.
+    pub sequence: Opt<SequenceSlot>,
     /// The passages that license what this output establishes: at least one.
     pub by: Vec<Citation>,
 }

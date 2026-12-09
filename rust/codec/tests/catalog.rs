@@ -120,6 +120,9 @@ fn received(
             origin: Text::from_bytes(origin.as_bytes()),
             channel: Text::from_bytes(channel.as_bytes()),
         },
+        Opt::Some {
+            value: Mag::from_u64(1),
+        },
         // Nothing here reads when the record happened or which run wrote it.
         Stamp {
             wall_ns: Mag::from_u64(0),
@@ -141,6 +144,9 @@ fn sent(catalog: &LoadedCatalog, origin: &str, channel: &str, target: &str) -> E
         Flow::Sent {
             origin: Text::from_bytes(origin.as_bytes()),
             channel: Text::from_bytes(channel.as_bytes()),
+        },
+        Opt::Some {
+            value: Mag::from_u64(1),
         },
         // Nothing here reads when the record happened or which run wrote it, and nobody signed
         // it.
@@ -170,6 +176,9 @@ fn sent_frame(catalog: &LoadedCatalog, origin: &str, channel: &str, bytes: &[u8]
         Flow::Sent {
             origin: Text::from_bytes(origin.as_bytes()),
             channel: Text::from_bytes(channel.as_bytes()),
+        },
+        Opt::Some {
+            value: Mag::from_u64(1),
         },
         // Nothing here reads when the record happened or which run wrote it, and nobody signed
         // it.

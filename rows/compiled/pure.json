@@ -273814,6 +273814,38 @@
           }
         }
       ]
+    },
+    {
+      "kind": "venue",
+      "registry": "kalshi market",
+      "party": {
+        "registry": "party",
+        "code": "kalshi"
+      },
+      "by": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_orderbook"
+          },
+          "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+          "span": {
+            "start": 199,
+            "stop": 300
+          }
+        },
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_rulebook_v1_32_pdf"
+          },
+          "version": "707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259",
+          "span": {
+            "start": 0,
+            "stop": 1890515
+          }
+        }
+      ]
     }
   ],
   "terms": {

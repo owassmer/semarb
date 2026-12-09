@@ -1,0 +1,448 @@
+//! The book law, on Kalshi's own captured frames read by the catalog the desk reads: a market's
+//! book is the venue's snapshot of it and every change the venue states after it on one run of
+//! its sequence (a stream, and the subscription Kalshi numbers within on it). A delivery missed
+//! leaves the book unknown until the next snapshot; the stream's end ends what its runs say; two
+//! runs that disagree want the venue's read-back; a change that would rest less than nothing is no
+//! book; and a relay's statement of a book folds nothing. Each law stands beside the same frames
+//! changed where it turns.
+//!
+//! (This file makes an `Arrived` outside `intake`, as `catalog.rs` does, because the frames and
+//! the catalog that reads them are both here.)
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use codec::rows_description::LoadedCatalog;
+use exact::evidence::{Arrived, BootClock, Ends, Flow, Projected, Stamp, Unframed, Writer};
+use exact::history::{BookLevel, Occurrence, VenueEntry, Written};
+use exact::name::{Agreement, Protocol};
+use exact::num::{Mag, PosMag, Sign, Q};
+use exact::opt::Opt;
+use exact::text::Text;
+use exact::view::{writers, Advanced, Applied, Gave, Read, Reply, View, Wanted};
+use serde_json::Value;
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn full_catalog() -> LoadedCatalog {
+    let path = root().join("rows/compiled/full.json");
+    let bytes = fs::read(&path).expect("rows/compiled/full.json is in the tree");
+    match LoadedCatalog::from_json_bytes(&bytes) {
+        Ok(loaded) => loaded,
+        Err(err) => panic!("{} is not in force: {err}", path.display()),
+    }
+}
+
+fn fixture(name: &str) -> Value {
+    let path = root()
+        .join("rows/evidence/fixtures")
+        .join(format!("{name}.json"));
+    let bytes = fs::read(&path).expect("the fixture is in the tree");
+    serde_json::from_slice(&bytes).expect("a fixture is JSON")
+}
+
+const ORIGIN: &str = "kalshi";
+const CHANNEL: &str = "kalshi/trade-api/ws/v2;use_yes_price=true";
+
+/// The run of the tape's appender that wrote every record here, the tape's first.
+fn the_writer() -> Writer {
+    Writer {
+        run: Mag::from_u64(0),
+        clock: BootClock {
+            host: Text::from_bytes(b"a host"),
+            boot: Text::from_bytes(b"a boot"),
+            clock: Text::from_bytes(b"a clock"),
+        },
+    }
+}
+
+fn stamp(ns: u64) -> Stamp {
+    Stamp {
+        wall_ns: Mag::from_u64(ns),
+        monotonic_ns: Mag::from_u64(ns),
+    }
+}
+
+/// A view of the empty prefix under the catalog's descriptions and terms, and its writers or
+/// none; and the grammar Kalshi's book channel is read in.
+fn a_view(with_writers: bool) -> (View, String) {
+    let catalog = full_catalog();
+    let grammar = match catalog.received_channel(ORIGIN, CHANNEL) {
+        Some(meta) => meta.grammar.clone(),
+        None => panic!("the catalog holds no channel {ORIGIN} | {CHANNEL}"),
+    };
+    let (descriptions, known, terms) = catalog.into_view_parts();
+    let known = if with_writers {
+        known
+    } else {
+        writers(Vec::new()).expect("no statement is a table of writers")
+    };
+    (View::under(descriptions, known, terms), grammar)
+}
+
+/// A captured frame, with its subscription's number and its own number in the subscription
+/// changed to these, and its change of quantity to this where it states one.
+fn frame(name: &str, sid: u64, seq: u64, change: Option<&str>) -> Value {
+    let mut payload = fixture(name)["payload"].clone();
+    payload["sid"] = Value::from(sid);
+    payload["seq"] = Value::from(seq);
+    if let Some(change) = change {
+        payload["msg"]["delta_fp"] = Value::from(change);
+    }
+    payload
+}
+
+fn snapshot(sid: u64, seq: u64) -> Value {
+    frame("kalshi/orderbook_snapshot_populated", sid, seq, None)
+}
+
+/// Kalshi's change of the yes side at 0.29 (bids), by -0.06 as captured.
+fn bid_change(sid: u64, seq: u64, change: Option<&str>) -> Value {
+    frame("kalshi/orderbook_delta", sid, seq, change)
+}
+
+/// Kalshi's change of the no side at 0.37 on the yes scale (asks), by +1.00 as captured.
+fn ask_change(sid: u64, seq: u64) -> Value {
+    frame("kalshi/orderbook_delta_no", sid, seq, None)
+}
+
+/// A desk's view and the records it has taken, each record the next on the tape.
+struct Tape {
+    view: Option<View>,
+    grammar: String,
+    next: u64,
+    listing: Option<(Agreement, Protocol)>,
+}
+
+impl Tape {
+    fn new(with_writers: bool) -> Tape {
+        let (view, grammar) = a_view(with_writers);
+        Tape {
+            view: Some(view),
+            grammar,
+            next: 0,
+            listing: None,
+        }
+    }
+
+    /// A frame arrived on a stream of the tape, applied to the view.
+    fn received(&mut self, stream: u64, payload: &Value) {
+        let bytes = serde_json::to_vec(payload).expect("a payload is JSON");
+        let root = match codec::project_grammar_node(&self.grammar, &bytes) {
+            Ok(node) => node,
+            Err(err) => panic!("not of the grammar {}: {err}", self.grammar),
+        };
+        let arrived = Arrived::from_delivered(
+            Mag::from_u64(self.next),
+            Flow::Received {
+                origin: Text::from_bytes(ORIGIN.as_bytes()),
+                channel: Text::from_bytes(CHANNEL.as_bytes()),
+            },
+            Opt::Some {
+                value: Mag::from_u64(stream),
+            },
+            stamp(1_000 + self.next),
+            the_writer(),
+            Opt::None,
+            Opt::None,
+            Projected::Tree { root },
+        );
+        let view = self.view.take().expect("the tape holds its view");
+        match view.apply(arrived) {
+            Applied::After { now, gave, .. } => {
+                if let Gave::World { held } = &gave {
+                    for one in held {
+                        if let Written::Venue {
+                            listing,
+                            entry: VenueEntry::BookSnapshot { protocol, .. },
+                        } = &one.stated().occurrence().written
+                        {
+                            self.listing = Some((listing.clone(), protocol.clone()));
+                        }
+                    }
+                } else {
+                    panic!("Kalshi's book frame was not as described");
+                }
+                self.view = Some(now);
+            }
+            Applied::NotAfter { .. } | Applied::Ahead { .. } => panic!("the record is the next"),
+        }
+        self.next += 1;
+    }
+
+    /// A record that is no frame, saying what has ended.
+    fn ends(&mut self, ends: Ends) {
+        let unframed = Unframed::from_delivered(
+            Mag::from_u64(self.next),
+            stamp(1_000 + self.next),
+            the_writer(),
+            false,
+            ends,
+        );
+        let view = self.view.take().expect("the tape holds its view");
+        match view.advance(unframed) {
+            Advanced::After { now, .. } => self.view = Some(now),
+            Advanced::NotAfter { .. } | Advanced::Ahead { .. } => panic!("the record is the next"),
+        }
+        self.next += 1;
+    }
+
+    /// The reply to a read of the market's book under the order protocol, as the first snapshot
+    /// taken named them.
+    fn book(&self) -> Reply {
+        let (listing, protocol) = self
+            .listing
+            .clone()
+            .expect("a snapshot named the market and its protocol");
+        let view = self.view.as_ref().expect("the tape holds its view");
+        view.reply(&Read::Book { listing, protocol })
+    }
+}
+
+/// The one book a reply fixes.
+fn fixed(reply: &Reply) -> &Occurrence {
+    match reply {
+        Reply::Fixed { entries } => {
+            assert_eq!(entries.len(), 1, "a book is read as one entry");
+            &entries[0]
+        }
+        Reply::NotFixed { .. } => panic!("the book was not read fixed"),
+    }
+}
+
+fn sides(book: &Occurrence) -> (&[BookLevel], &[BookLevel]) {
+    let Written::Venue {
+        listing: _,
+        entry: VenueEntry::BookSnapshot { bids, asks, .. },
+    } = &book.written
+    else {
+        panic!("a book is read as a snapshot of it");
+    };
+    (bids, asks)
+}
+
+/// How many levels each side of the captured snapshot states: its yes side and its no side.
+fn levels_captured() -> (usize, usize) {
+    let payload = &fixture("kalshi/orderbook_snapshot_populated")["payload"]["msg"];
+    let count = |side: &str| {
+        payload[side]
+            .as_array()
+            .map(Vec::len)
+            .expect("a side is a list")
+    };
+    (count("yes_dollars_fp"), count("no_dollars_fp"))
+}
+
+fn ratio(numer: u64, denom: u64) -> Q {
+    Q::from_ratio(
+        Sign::Pos,
+        Mag::from_u64(numer),
+        PosMag::from_u64(denom).expect("not zero"),
+    )
+}
+
+/// What rests at a price on a side, or nothing where no level is there.
+fn resting(side: &[BookLevel], price: &Q) -> Option<Q> {
+    side.iter()
+        .find(|level| level.price == *price)
+        .map(|level| level.qty.clone())
+}
+
+fn wants_coverage(reply: &Reply) -> bool {
+    matches!(
+        reply,
+        Reply::NotFixed {
+            wants: Wanted::Coverage { .. }
+        }
+    )
+}
+
+/// A market's book is Kalshi's snapshot of it and every change after it on the run: the yes
+/// side's levels are its bids and the no side's its asks on the yes scale, each change moves its
+/// level by what it states, and the book is filed at the exchange's clock of the last change. The
+/// levels come back by price, the least first.
+#[test]
+fn a_book_is_its_snapshot_and_every_change_after_it_on_one_run() {
+    let mut tape = Tape::new(true);
+    tape.received(3, &snapshot(1, 1));
+    let first = tape.book();
+    let (bids, asks) = sides(fixed(&first));
+    let (yes_levels, no_levels) = levels_captured();
+    assert_eq!(
+        bids.len(),
+        yes_levels,
+        "the snapshot's yes levels are the bids"
+    );
+    assert_eq!(
+        asks.len(),
+        no_levels,
+        "the snapshot's no levels are the asks"
+    );
+    assert!(resting(bids, &ratio(29, 100)) == Some(ratio(268_826, 100)));
+    assert!(resting(asks, &ratio(37, 100)) == Some(ratio(1_189_530, 100)));
+    assert!(bids
+        .windows(2)
+        .all(|pair| matches!(pair[0].price.compare(&pair[1].price), exact::num::Cmp::Less)));
+
+    tape.received(3, &ask_change(1, 2));
+    tape.received(3, &bid_change(1, 3, None));
+    let after = tape.book();
+    let book = fixed(&after);
+    let (bids, asks) = sides(book);
+    assert!(
+        resting(asks, &ratio(37, 100)) == Some(ratio(1_189_630, 100)),
+        "+1.00 at 0.37 on the asks"
+    );
+    assert!(
+        resting(bids, &ratio(29, 100)) == Some(ratio(268_820, 100)),
+        "-0.06 at 0.29 on the bids"
+    );
+    assert!(
+        book.key.seq
+            == Opt::Some {
+                value: Mag::from_u64(34_123_693_402)
+            },
+        "the book is not filed at the exchange's clock of its last change"
+    );
+}
+
+/// A number that is not the next is a delivery missed: the book is not known from there until
+/// Kalshi's next snapshot of it on the run, which re-anchors it. The control: the same change
+/// numbered next folds.
+#[test]
+fn a_delivery_missed_leaves_the_book_unknown_until_the_next_snapshot() {
+    let mut tape = Tape::new(true);
+    tape.received(3, &snapshot(1, 1));
+    tape.received(3, &bid_change(1, 3, None));
+    assert!(
+        wants_coverage(&tape.book()),
+        "a book was read across a delivery missed"
+    );
+    tape.received(3, &snapshot(1, 4));
+    let anchored = tape.book();
+    let (bids, _) = sides(fixed(&anchored));
+    assert!(
+        resting(bids, &ratio(29, 100)) == Some(ratio(268_826, 100)),
+        "the next snapshot did not re-anchor the book as it stated it"
+    );
+
+    let mut control = Tape::new(true);
+    control.received(3, &snapshot(1, 1));
+    control.received(3, &bid_change(1, 2, None));
+    let folded = control.book();
+    let (bids, _) = sides(fixed(&folded));
+    assert!(resting(bids, &ratio(29, 100)) == Some(ratio(268_820, 100)));
+}
+
+/// A change Kalshi states before any snapshot of the market on the run folds into nothing, and
+/// the snapshot after it is the book as it states it.
+#[test]
+fn a_change_before_a_snapshot_folds_nothing() {
+    let mut tape = Tape::new(true);
+    tape.received(3, &snapshot(1, 1));
+    let mut other = Tape::new(true);
+    other.listing = tape.listing.clone();
+    other.received(3, &bid_change(1, 1, None));
+    assert!(
+        wants_coverage(&other.book()),
+        "a change before any snapshot was read as a book"
+    );
+    other.received(3, &snapshot(1, 2));
+    let book = other.book();
+    let (bids, _) = sides(fixed(&book));
+    assert!(resting(bids, &ratio(29, 100)) == Some(ratio(268_826, 100)));
+}
+
+/// The end of the stream a run comes on ends what it says, and so does the stop of the writer's
+/// run that held it. The control: another stream's end leaves the book as it was.
+#[test]
+fn the_end_of_a_stream_ends_what_its_runs_say() {
+    let mut tape = Tape::new(true);
+    tape.received(3, &snapshot(1, 1));
+    tape.ends(Ends::Stream {
+        stream: Mag::from_u64(9),
+    });
+    fixed(&tape.book());
+    tape.ends(Ends::Stream {
+        stream: Mag::from_u64(3),
+    });
+    assert!(
+        wants_coverage(&tape.book()),
+        "a book was read past the end of its stream"
+    );
+
+    let mut stopped = Tape::new(true);
+    stopped.received(3, &snapshot(1, 1));
+    stopped.ends(Ends::Run {
+        run: Mag::from_u64(0),
+    });
+    assert!(
+        wants_coverage(&stopped.book()),
+        "a book was read past its writer's stop"
+    );
+}
+
+/// Two runs that fold one book alike fix it; where one has folded a change the other has not,
+/// they disagree, and what would fix the book is Kalshi's read-back of it. Once the other folds
+/// the change too, they agree again.
+#[test]
+fn two_runs_that_disagree_want_the_venue_s_read_back() {
+    let mut tape = Tape::new(true);
+    tape.received(3, &snapshot(1, 1));
+    tape.received(5, &snapshot(1, 1));
+    fixed(&tape.book());
+    tape.received(3, &bid_change(1, 2, None));
+    assert!(
+        matches!(
+            tape.book(),
+            Reply::NotFixed {
+                wants: Wanted::ReadBack { .. }
+            }
+        ),
+        "two runs that disagree fixed the book"
+    );
+    tape.received(5, &bid_change(1, 2, None));
+    let agreed = tape.book();
+    let (bids, _) = sides(fixed(&agreed));
+    assert!(resting(bids, &ratio(29, 100)) == Some(ratio(268_820, 100)));
+}
+
+/// A change that would leave less than nothing resting at a level is no book Kalshi keeps: the
+/// book is not known until the next snapshot. The control: a change that leaves exactly nothing
+/// removes the level.
+#[test]
+fn a_change_that_would_rest_less_than_nothing_is_no_book() {
+    let mut tape = Tape::new(true);
+    tape.received(3, &snapshot(1, 1));
+    tape.received(3, &bid_change(1, 2, Some("-5000.00")));
+    assert!(
+        wants_coverage(&tape.book()),
+        "a level resting less than nothing was read as a book"
+    );
+
+    let mut control = Tape::new(true);
+    control.received(3, &snapshot(1, 1));
+    control.received(3, &bid_change(1, 2, Some("-2688.26")));
+    let emptied = control.book();
+    let (bids, _) = sides(fixed(&emptied));
+    assert!(
+        resting(bids, &ratio(29, 100)).is_none(),
+        "a level left with nothing still rests"
+    );
+    assert_eq!(bids.len(), levels_captured().0 - 1);
+}
+
+/// Only the venue's own statement of its book folds: under no statement of who writes Kalshi's
+/// markets' logs, Kalshi's book frames are reportive and fold nothing. The control is every law
+/// above, under the catalog's writers.
+#[test]
+fn a_book_no_writer_states_folds_nothing() {
+    let mut tape = Tape::new(false);
+    tape.received(3, &snapshot(1, 1));
+    assert!(
+        wants_coverage(&tape.book()),
+        "a reportive statement of a book fixed it"
+    );
+}

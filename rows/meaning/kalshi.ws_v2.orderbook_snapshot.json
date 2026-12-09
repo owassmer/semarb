@@ -111,6 +111,7 @@
       "condition": {"kind": "always"},
       "key": {"registry": "kalshi orderbook snapshot", "first": "market_ticker", "more": [], "at": null, "seq": "clock"},
       "valid": null,
+      "sequence": {"subscription": "sid", "number": "seq"},
       "written": {
         "kind": "venue",
         "listing": {"kind": "at", "key": "market_ticker"},
