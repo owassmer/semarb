@@ -5223,12 +5223,21 @@ fn ended_holds(
                     Opt::None => whole(reserve),
                     Opt::Some { value: debit } => {
                         let covered = attested_after(kept, &order.account, &on, &ended.record);
-                        let funding = if covered { Q::zero() } else { debit.clone() };
-                        holding(funding, debit)
+                        holding(held_against_account(covered, &debit), debit)
                     }
                 },
             }
         }
+    }
+}
+
+/// What an ended order still holds against its account: nothing once a later attestation holds
+/// its fills, what its filled quantity can take until then.
+fn held_against_account(covered: bool, debit: &Q) -> Q {
+    if covered {
+        Q::zero()
+    } else {
+        debit.clone()
     }
 }
 

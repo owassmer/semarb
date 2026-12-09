@@ -278,6 +278,13 @@ pub enum Condition {
         count: CountAt,
         is: Mag,
     },
+    /// The number binding reads exactly zero (`is` true), or exactly a number other than zero
+    /// (`is` false); neither where the number is not said. Kalshi's reply to an order taken
+    /// immediate-or-cancel states its final remaining count, zero where the order filled whole.
+    IsZero {
+        number: NumberAt,
+        is: bool,
+    },
     /// The key binding gives this code, in the binding's own registry.
     IsCode {
         key: KeyAt,

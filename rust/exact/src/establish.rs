@@ -203,6 +203,14 @@ fn is_this_flag(held: Option<bool>, is: bool) -> bool {
     }
 }
 
+/// Whether a number is said, and is zero exactly where `is` is true.
+fn is_this_zero(held: Option<Q>, is: bool) -> bool {
+    match held {
+        Some(value) => value.is_zero() == is,
+        None => false,
+    }
+}
+
 fn is_this_count(held: Option<Mag>, is: &Mag) -> bool {
     match held {
         Some(count) => count == *is,
@@ -262,6 +270,7 @@ fn holds(condition: &Condition, env: &[Values]) -> bool {
         Condition::IsBasis { basis, is } => is_this_basis(env, *basis, *is),
         Condition::IsDirection { direction, is } => is_this_direction(env, *direction, *is),
         Condition::IsCount { count, is } => is_this_count(count_at(env, *count), is),
+        Condition::IsZero { number, is } => is_this_zero(number_at(env, *number), *is),
         Condition::IsCode { key, is } => is_this_code(key_at(env, *key), is.bytes()),
         Condition::Both { left, right } => {
             let of_left = holds(left, env);
@@ -1865,6 +1874,22 @@ mod tests {
         assert!(*venue_entry(&all.given[1]).1 == offer);
         assert!(*venue_entry(&all.given[2]).1 == offer);
         assert_eq!(all.given[2].occurrence.key.id.registry(), b"offers");
+    }
+
+    /// A test of a number against zero holds where the number is said and is zero exactly as the
+    /// test asks: zero is zero, any other number is not, and a number not said is neither, so an
+    /// output under the test is given for no frame that leaves the number out.
+    #[test]
+    fn a_number_is_zero_or_not_only_where_it_is_said() {
+        use super::is_this_zero;
+        let zero = || Some(crate::num::Q::zero());
+        let one = || Some(crate::num::Q::from_u64(1));
+        assert!(is_this_zero(zero(), true));
+        assert!(!is_this_zero(zero(), false));
+        assert!(is_this_zero(one(), false));
+        assert!(!is_this_zero(one(), true));
+        assert!(!is_this_zero(None, true), "unsaid is not zero");
+        assert!(!is_this_zero(None, false), "unsaid is not other than zero");
     }
 
     /// Where a part an entry needs is not said, the entry is not given there, and it is given

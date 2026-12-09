@@ -1074,6 +1074,7 @@ fn condition_is_placed(condition: &Condition, env: &[Counts]) -> bool {
         Condition::IsBasis { basis, is: _ } => is_basis(env, *basis),
         Condition::IsDirection { direction, is: _ } => is_direction(env, *direction),
         Condition::IsCount { count, is: _ } => is_count(env, *count),
+        Condition::IsZero { number, is: _ } => is_number(env, *number),
         Condition::IsCode { key, is: _ } => is_key(env, *key),
         Condition::Both { left, right } => {
             let of_left = condition_is_placed(left, env);
