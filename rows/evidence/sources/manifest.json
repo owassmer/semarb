@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 366,
-  "total_bytes": 18526728,
+  "document_count": 367,
+  "total_bytes": 18613187,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -7126,6 +7126,18 @@
       "http_or_ftp_status": 200,
       "content_type": "application/x-sh",
       "bytes": 7461
+    },
+    {
+      "doc_key": "pmus_events_openapi",
+      "sha256": "b7e3aa1277b9bd7454392a57e1399847000a2143100dc598cf15d81ea616588b",
+      "file": "b7e3aa1277b9bd7454392a57e1399847000a2143100dc598cf15d81ea616588b.json",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US / QCX",
+      "url": "https://docs.polymarket.us/api-reference/oapi-schemas/events-schema.json",
+      "fetched_utc": "2026-12-09T09:08:42.339805+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "application/json",
+      "bytes": 86459
     }
   ]
 }
