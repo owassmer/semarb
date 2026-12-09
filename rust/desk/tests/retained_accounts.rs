@@ -284,9 +284,19 @@ fn readiness_waits_for_a_marked_reply_that_establishes_a_fact() {
         thread::sleep(Duration::from_millis(10));
     }
     let observed = fs::read_to_string(ready);
-    let _ = desk.kill();
-    desk.wait().unwrap();
     tape.close().unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = desk.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= until {
+            desk.kill().unwrap();
+            break desk.wait().unwrap();
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
     fs::remove_dir_all(scratch).unwrap();
     assert_eq!(observed.unwrap().trim().parse::<u64>().unwrap(), last - 2);
+    assert!(status.success(), "the desk exits after the tape is sealed");
 }
