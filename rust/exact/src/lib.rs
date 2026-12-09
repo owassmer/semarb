@@ -43,6 +43,7 @@ pub mod name;
 pub mod num;
 pub mod opt;
 mod ordered;
+pub mod payout;
 pub mod row;
 pub mod schema;
 pub mod terms;
