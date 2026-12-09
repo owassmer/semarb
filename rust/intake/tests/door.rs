@@ -567,7 +567,7 @@ fn a_use_counts_only_from_the_run_that_tied_the_act() {
     assert!(act.standing() == Standing::Eligible);
     assert!(matches!(
         act.tied(),
-        Opt::Some { value: TiedBy { run, key: Opt::None, at: _ } } if *run == Mag::from_u64(0)
+        Opt::Some { value: TiedBy { run, key: Opt::None, at: _, reading: _ } } if *run == Mag::from_u64(0)
     ));
     fs::remove_dir_all(&directory).unwrap();
 }

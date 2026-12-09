@@ -7,6 +7,7 @@ import SemArb.World.Witnesses
 import SemArb.World.Statement
 import SemArb.World.Judgment
 import SemArb.World.Act
+import SemArb.World.ActWitnesses
 import SemArb.World.Query
 import SemArb.Realization.Desk
 import SemArb.Realization.Latent

@@ -5,38 +5,53 @@
 //! subscription), named by the origin and the interest's kind; or an origin's request and reply,
 //! one per origin, for the requests that open no interest, whose one state, answered, is
 //! terminal. A protocol is not a document: one origin may state one protocol's steps across many.
-//! Each step says what it asks of its origin (`StepEffect`): information alone, which binds the
-//! desk to nothing there and moves no cash there, whatever the origin keeps to answer it; or a
-//! change of state.
+//! Each step says what it asks of its origin (`StepEffect`): information alone, or a change of
+//! state. That is what the client asks, by the origin's own statement of the step. It is not what
+//! the step costs, which the pay terms and schedules say, nor what the origin does unasked, which
+//! is evidence of its own.
 //!
 //! A pay term is `Schema.lean`'s `Conduct.pay` on a step's cause: the asset, and the amount as an
 //! expression over the step's named numbers, by their quantity names. A **schedule** says that the
 //! pay terms of the protocols it covers are the whole of what the origin charges for their steps,
 //! with the passages that make it so: the schedule's own text, and where that does not say it is
-//! exhaustive, the clause of the origin's agreement, or the regulation, that makes it the
-//! statement of fees. So the cost of a step is fixed by closure: under a schedule, a step of a
-//! covered protocol is charged exactly its pay terms, and a step no pay term is on is charged
-//! nothing; a step of a protocol no schedule covers has no cost the terms fix, whatever terms are
-//! on it, since nothing says they are all. A schedule covers the protocols of one agreement and
-//! every account under it, at the revision in hand: an origin that serves under two agreements
-//! names a protocol for each. That is the premise the closure rests on, and these terms do not
-//! establish it: every credential a row admits acts under the agreement whose protocol the row
-//! names, so two credentials on one route under different terms are a row named wrongly. And the
-//! terms are the revision in hand when the view is made, so until terms arrive as records, a
-//! replay of an earlier tape is judged under today's terms and not under the terms usable at its
-//! own cut. The fold admits an act under the law of information only where the
-//! terms in hand fix that it costs nothing.
+//! exhaustive, the origin's rule or agreement clause that makes the fees it posts the fees. So the
+//! cost of a step is fixed by closure: under a schedule, a step of a covered protocol is charged
+//! exactly its pay terms, and a step no pay term is on is charged nothing; a step of a protocol no
+//! schedule covers has no cost the terms fix, whatever terms are on it, since nothing says they
+//! are all. A source's own statement that its use is free, scoped as it scopes it, is such a
+//! schedule, with no pay terms.
+//!
+//! The closure rests on premises these terms do not establish:
+//!
+//! - A schedule covers the protocols of one agreement and every account under it, at the revision
+//!   in hand. An origin that serves under two agreements names a protocol for each, and every
+//!   credential a row admits acts under the agreement whose protocol the row names, so two
+//!   credentials on one route under different terms are a row named wrongly.
+//! - No charge beyond the schedule has been agreed with or communicated to the account. Only its
+//!   holder can say so, and the cash law checks it posting by posting.
+//! - Who pays a charge is the terms' to say, never the request's authentication: a request that
+//!   names no account can still put a charge on the desk (S3 bills an unsigned read to the
+//!   bucket's owner). So a read that names no account is closed by its source's terms like any
+//!   other.
+//! - The terms are the revision in hand when the view is made. Until terms arrive as records, a
+//!   replay of an earlier tape is judged under today's terms and not under the terms usable at its
+//!   own cut.
+//!
+//! The fold admits an act under the law of information only where the terms in hand fix that it
+//! costs nothing.
 //!
 //! The terms are written as plain data, which anyone may put together (`ProtocolWritten`,
 //! `ScheduleWritten`, `PayWritten`), and `in_force` makes them the terms in force where they are a
 //! set: no protocol twice; in each, no state twice and no step twice, each step's states its
 //! protocol's, and each step's code in its protocol's registry, since a step's code is a name only
-//! within its protocol; each protocol a schedule covers one the terms state, and none covered by
-//! two; each pay term of a step there is, its expression reading only its inputs; and every
+//! within its protocol; each protocol a schedule covers one the terms state, and none covered more
+//! than once; each pay term of a step there is, its expression reading only its inputs; and every
 //! protocol, step, schedule and pay term citing at least one passage, since a term that rests on
-//! no passage is no term. Whether a passage is the one that governs the agreement and revision in
-//! hand is the archive's provenance, which the citation's digest names. The view takes the terms
-//! at construction, as it takes the descriptions, until terms arrive as records.
+//! no passage is no term. Where they are not a set, `first_fault` names the first term that breaks
+//! a rule, by its place among them, and the rule it breaks. Whether a passage is the one that
+//! governs the agreement and revision in hand is the archive's provenance, which the citation's
+//! digest names. The view takes the terms at construction, as it takes the descriptions, until
+//! terms arrive as records.
 //!
 //! Where these differ from `Schema.lean`: a step holds only what the laws here read, its states
 //! and what it asks. Its sender's role, its fields' specifications, its validity and what it
@@ -52,12 +67,14 @@ use crate::num::Q;
 use crate::opt::Opt;
 use crate::text::{same_bytes, Text};
 
-/// What a step asks of its origin.
+/// What a step asks of its origin, by the origin's own statement of it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StepEffect {
-    /// Information alone: it binds the desk to nothing at the origin and moves no cash there,
-    /// whatever the origin keeps to answer it (an HTTP request by a safe method, RFC 9110
-    /// section 9.2.1; a subscription's commands, whose subscription lasts as long as its stream).
+    /// Information alone: the client requests no change of state at the origin. For HTTP, a safe
+    /// method says so (RFC 9110 section 9.2.1), or the origin's own statement that an operation of
+    /// another method only returns information; a subscription's commands ask for its stream,
+    /// which lasts as long as the stream. This says nothing of what the step costs, which the pay
+    /// terms fix under a schedule, nor of what the origin does unasked.
     Informs,
     /// A change of state at the origin: an order placed or cancelled, a transfer.
     Acts,
@@ -115,6 +132,56 @@ pub struct Terms {
     pay: Vec<PayWritten>,
 }
 
+/// A rule of what makes written terms a set.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// A protocol is said twice, or a state or a step twice in one protocol.
+    SaidTwice,
+    /// A protocol, a step, a schedule or a pay term cites no passage.
+    Uncited,
+    /// A step leaves or reaches a state its protocol does not state.
+    NotItsProtocolsState,
+    /// A step's code is not in its protocol's registry.
+    NotInItsRegistry,
+    /// A schedule covers a protocol the terms do not state.
+    NoSuchProtocol,
+    /// A protocol is covered more than once: by two schedules, or twice by one.
+    CoveredTwice,
+    /// A pay term is on no step the terms state.
+    NoSuchStep,
+    /// A pay term's amount reads past the inputs it names.
+    PastItsInputs,
+}
+
+/// Where written terms first break a rule: the term, by its place among them, and the rule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// The protocol at this place.
+    Protocol { at: usize, rule: Rule },
+    /// A state of a protocol, by the protocol's place and its own.
+    State {
+        protocol: usize,
+        at: usize,
+        rule: Rule,
+    },
+    /// A step of a protocol, by the protocol's place and its own.
+    Step {
+        protocol: usize,
+        at: usize,
+        rule: Rule,
+    },
+    /// The schedule at this place.
+    Schedule { at: usize, rule: Rule },
+    /// A protocol a schedule covers, by the schedule's place and its place in the schedule.
+    Covered {
+        schedule: usize,
+        at: usize,
+        rule: Rule,
+    },
+    /// The pay term at this place.
+    Pay { at: usize, rule: Rule },
+}
+
 fn both(left: bool, right: bool) -> bool {
     if left {
         right
@@ -169,17 +236,6 @@ fn protocol_before(protocols: &[ProtocolWritten], before: usize, protocol: &Code
     found
 }
 
-fn protocols_are_distinct(protocols: &[ProtocolWritten]) -> bool {
-    let mut twice = false;
-    let mut i: usize = 0;
-    while i < protocols.len() {
-        let again = protocol_before(protocols, i, &protocols[i].protocol);
-        twice = either(twice, again);
-        i += 1;
-    }
-    !twice
-}
-
 fn state_before(states: &[StateWritten], before: usize, code: &[u8]) -> bool {
     let mut found = false;
     let mut j: usize = 0;
@@ -189,17 +245,6 @@ fn state_before(states: &[StateWritten], before: usize, code: &[u8]) -> bool {
         j += 1;
     }
     found
-}
-
-fn states_are_distinct(states: &[StateWritten]) -> bool {
-    let mut twice = false;
-    let mut i: usize = 0;
-    while i < states.len() {
-        let again = state_before(states, i, states[i].code.bytes());
-        twice = either(twice, again);
-        i += 1;
-    }
-    !twice
 }
 
 fn is_state(states: &[StateWritten], code: &[u8]) -> bool {
@@ -217,47 +262,12 @@ fn step_before(steps: &[StepWritten], before: usize, step: &Code) -> bool {
     found
 }
 
-fn steps_are_distinct(steps: &[StepWritten]) -> bool {
-    let mut twice = false;
-    let mut i: usize = 0;
-    while i < steps.len() {
-        let again = step_before(steps, i, &steps[i].step);
-        twice = either(twice, again);
-        i += 1;
-    }
-    !twice
-}
-
 /// The state a step leaves, where it leaves one, is a state of its protocol.
 fn leaves_a_state(states: &[StateWritten], from: &Opt<Text>) -> bool {
     match from {
         Opt::None => true,
         Opt::Some { value } => is_state(states, value.bytes()),
     }
-}
-
-/// A step's states are its protocol's, and its code is in its protocol's registry.
-fn step_is_of(protocol: &Code, states: &[StateWritten], step: &StepWritten) -> bool {
-    let left = leaves_a_state(states, &step.from);
-    let reached = is_state(states, step.to.bytes());
-    let named = same_bytes(step.step.registry.bytes(), protocol.code.bytes());
-    let cited = !step.passages.is_empty();
-    both(both(left, reached), both(named, cited))
-}
-
-fn protocol_is_sound(written: &ProtocolWritten) -> bool {
-    let distinct = both(
-        states_are_distinct(&written.states),
-        steps_are_distinct(&written.steps),
-    );
-    let mut all = both(distinct, !written.passages.is_empty());
-    let mut i: usize = 0;
-    while i < written.steps.len() {
-        let of_it = step_is_of(&written.protocol, &written.states, &written.steps[i]);
-        all = both(all, of_it);
-        i += 1;
-    }
-    all
 }
 
 /// Whether a protocol written is this protocol and has a step of this code.
@@ -333,12 +343,6 @@ fn reads_within(expr: &ScalarExpr<usize>, gathered: usize) -> bool {
     }
 }
 
-fn pay_is_sound(protocols: &[ProtocolWritten], pay: &PayWritten) -> bool {
-    let of_a_step = step_is_there(protocols, &pay.protocol, &pay.step);
-    let within = reads_within(&pay.amount, pay.inputs.len());
-    both(both(of_a_step, within), !pay.passages.is_empty())
-}
-
 /// One where two names are one, and none where they are not.
 fn one_if(same: bool) -> usize {
     if same {
@@ -371,62 +375,220 @@ fn times_covered(schedules: &[ScheduleWritten], protocol: &Code) -> usize {
     count
 }
 
-/// A protocol a schedule covers is one the terms state, and no schedule but this one, once, covers
-/// it.
-fn covered_once(protocols: &[ProtocolWritten], schedules: &[ScheduleWritten], code: &Code) -> bool {
-    let stated = protocol_before(protocols, protocols.len(), code);
-    let once = times_covered(schedules, code) == 1;
-    both(stated, once)
+// Which term first breaks a rule. Each term's own rules are read in one order, and the terms in
+// theirs, so the fault named is the first in that order.
+
+/// The fault found so far, or else this one.
+fn or_first(so_far: Option<Fault>, next: Option<Fault>) -> Option<Fault> {
+    match so_far {
+        Some(fault) => Some(fault),
+        None => next,
+    }
 }
 
-fn schedule_is_sound(
+/// The rule a protocol itself breaks, where it breaks one: it was said before, or cites nothing.
+fn protocol_rule(twice: bool, cited: bool) -> Option<Rule> {
+    if twice {
+        Some(Rule::SaidTwice)
+    } else if cited {
+        None
+    } else {
+        Some(Rule::Uncited)
+    }
+}
+
+/// The rule a step breaks, where it breaks one.
+fn step_rule(twice: bool, of_its_states: bool, named: bool, cited: bool) -> Option<Rule> {
+    if twice {
+        Some(Rule::SaidTwice)
+    } else if !of_its_states {
+        Some(Rule::NotItsProtocolsState)
+    } else if !named {
+        Some(Rule::NotInItsRegistry)
+    } else if cited {
+        None
+    } else {
+        Some(Rule::Uncited)
+    }
+}
+
+/// The rule a protocol a schedule covers breaks, where it breaks one.
+fn covered_rule(stated: bool, once: bool) -> Option<Rule> {
+    if !stated {
+        Some(Rule::NoSuchProtocol)
+    } else if once {
+        None
+    } else {
+        Some(Rule::CoveredTwice)
+    }
+}
+
+/// The rule a pay term breaks, where it breaks one.
+fn pay_rule(of_a_step: bool, within: bool, cited: bool) -> Option<Rule> {
+    if !of_a_step {
+        Some(Rule::NoSuchStep)
+    } else if !within {
+        Some(Rule::PastItsInputs)
+    } else if cited {
+        None
+    } else {
+        Some(Rule::Uncited)
+    }
+}
+
+/// The fault of a state of the protocol at `protocol`, where the protocol said it before.
+fn state_fault(written: &ProtocolWritten, protocol: usize, at: usize) -> Option<Fault> {
+    let twice = state_before(&written.states, at, written.states[at].code.bytes());
+    if twice {
+        Some(Fault::State {
+            protocol,
+            at,
+            rule: Rule::SaidTwice,
+        })
+    } else {
+        None
+    }
+}
+
+/// The fault of a step of the protocol at `protocol`, where it breaks a rule.
+fn step_fault(written: &ProtocolWritten, protocol: usize, at: usize) -> Option<Fault> {
+    let step = &written.steps[at];
+    let twice = step_before(&written.steps, at, &step.step);
+    let left = leaves_a_state(&written.states, &step.from);
+    let reached = is_state(&written.states, step.to.bytes());
+    let named = same_bytes(step.step.registry.bytes(), written.protocol.code.bytes());
+    let cited = !step.passages.is_empty();
+    match step_rule(twice, both(left, reached), named, cited) {
+        Some(rule) => Some(Fault::Step { protocol, at, rule }),
+        None => None,
+    }
+}
+
+/// The fault of the protocol at `at` itself, where it breaks a rule.
+fn protocol_own_fault(at: usize, twice: bool, cited: bool) -> Option<Fault> {
+    match protocol_rule(twice, cited) {
+        Some(rule) => Some(Fault::Protocol { at, rule }),
+        None => None,
+    }
+}
+
+/// The first fault of the protocol at `at`: its own, then its states', then its steps'.
+fn protocol_fault(protocols: &[ProtocolWritten], at: usize) -> Option<Fault> {
+    let written = &protocols[at];
+    let twice = protocol_before(protocols, at, &written.protocol);
+    let cited = !written.passages.is_empty();
+    let mut found = protocol_own_fault(at, twice, cited);
+    let mut j: usize = 0;
+    while j < written.states.len() {
+        found = or_first(found, state_fault(written, at, j));
+        j += 1;
+    }
+    let mut k: usize = 0;
+    while k < written.steps.len() {
+        found = or_first(found, step_fault(written, at, k));
+        k += 1;
+    }
+    found
+}
+
+/// The fault of a protocol a schedule covers, where it is none the terms state or is covered more
+/// than once.
+fn covered_fault(
     protocols: &[ProtocolWritten],
     schedules: &[ScheduleWritten],
-    schedule: &ScheduleWritten,
-) -> bool {
-    let mut all = !schedule.passages.is_empty();
-    let mut i: usize = 0;
-    while i < schedule.protocols.len() {
-        let this = covered_once(protocols, schedules, &schedule.protocols[i]);
-        all = both(all, this);
-        i += 1;
+    schedule: usize,
+    at: usize,
+) -> Option<Fault> {
+    let code = &schedules[schedule].protocols[at];
+    let stated = protocol_before(protocols, protocols.len(), code);
+    let once = times_covered(schedules, code) == 1;
+    match covered_rule(stated, once) {
+        Some(rule) => Some(Fault::Covered { schedule, at, rule }),
+        None => None,
     }
-    all
 }
 
-/// These protocols, schedules and pay terms as the terms in force, where they are a set.
+/// The fault of the schedule at `at` itself, where it cites no passage.
+fn schedule_own_fault(at: usize, cited: bool) -> Option<Fault> {
+    if cited {
+        None
+    } else {
+        Some(Fault::Schedule {
+            at,
+            rule: Rule::Uncited,
+        })
+    }
+}
+
+/// The first fault of the schedule at `at`: its own, then that of each protocol it covers.
+fn schedule_fault(
+    protocols: &[ProtocolWritten],
+    schedules: &[ScheduleWritten],
+    at: usize,
+) -> Option<Fault> {
+    let cited = !schedules[at].passages.is_empty();
+    let mut found = schedule_own_fault(at, cited);
+    let mut j: usize = 0;
+    while j < schedules[at].protocols.len() {
+        found = or_first(found, covered_fault(protocols, schedules, at, j));
+        j += 1;
+    }
+    found
+}
+
+/// The fault of the pay term at `at`, where it breaks a rule.
+fn pay_fault(protocols: &[ProtocolWritten], pay: &[PayWritten], at: usize) -> Option<Fault> {
+    let term = &pay[at];
+    let of_a_step = step_is_there(protocols, &term.protocol, &term.step);
+    let within = reads_within(&term.amount, term.inputs.len());
+    let cited = !term.passages.is_empty();
+    match pay_rule(of_a_step, within, cited) {
+        Some(rule) => Some(Fault::Pay { at, rule }),
+        None => None,
+    }
+}
+
+/// The first term of written terms that breaks a rule of what makes them a set, in their order:
+/// the protocols, each with its states and steps, then the schedules, then the pay terms. None
+/// where they are a set.
+pub fn first_fault(
+    protocols: &[ProtocolWritten],
+    schedules: &[ScheduleWritten],
+    pay: &[PayWritten],
+) -> Option<Fault> {
+    let mut found: Option<Fault> = None;
+    let mut i: usize = 0;
+    while i < protocols.len() {
+        found = or_first(found, protocol_fault(protocols, i));
+        i += 1;
+    }
+    let mut k: usize = 0;
+    while k < schedules.len() {
+        found = or_first(found, schedule_fault(protocols, schedules, k));
+        k += 1;
+    }
+    let mut j: usize = 0;
+    while j < pay.len() {
+        found = or_first(found, pay_fault(protocols, pay, j));
+        j += 1;
+    }
+    found
+}
+
+/// These protocols, schedules and pay terms as the terms in force, where they are a set: where no
+/// term of them breaks a rule (`first_fault`).
 pub fn in_force(
     protocols: Vec<ProtocolWritten>,
     schedules: Vec<ScheduleWritten>,
     pay: Vec<PayWritten>,
 ) -> Option<Terms> {
-    let mut sound = protocols_are_distinct(&protocols);
-    let mut i: usize = 0;
-    while i < protocols.len() {
-        let this = protocol_is_sound(&protocols[i]);
-        sound = both(sound, this);
-        i += 1;
-    }
-    let mut k: usize = 0;
-    while k < schedules.len() {
-        let this = schedule_is_sound(&protocols, &schedules, &schedules[k]);
-        sound = both(sound, this);
-        k += 1;
-    }
-    let mut j: usize = 0;
-    while j < pay.len() {
-        let this = pay_is_sound(&protocols, &pay[j]);
-        sound = both(sound, this);
-        j += 1;
-    }
-    if sound {
-        Some(Terms {
+    match first_fault(&protocols, &schedules, &pay) {
+        Some(_) => None,
+        None => Some(Terms {
             protocols,
             schedules,
             pay,
-        })
-    } else {
-        None
+        }),
     }
 }
 
@@ -493,28 +655,55 @@ impl Inputs<usize> for Read {
     }
 }
 
-/// This named number, where it is of the quantity, or what was found so far.
-fn field_if(field: &NamedNumber, quantity: &Code, so_far: Option<Q>) -> Option<Q> {
+/// What a step's readings of one quantity come to.
+enum Said {
+    /// None of its named numbers is of the quantity.
+    Unsaid,
+    /// Every one of them that is says this value.
+    One { value: Q },
+    /// Two of them say different values, so the step says no one value of it.
+    Disagree,
+}
+
+/// What the readings so far come to, with one more named number, where it is of the quantity.
+fn said_with(so_far: Said, field: &NamedNumber, quantity: &Code) -> Said {
     if names(
         quantity,
         field.quantity.id().registry(),
         field.quantity.id().code(),
     ) {
-        Some(field.value.clone())
+        match so_far {
+            Said::Unsaid => Said::One {
+                value: field.value.clone(),
+            },
+            Said::One { value } => {
+                if value == field.value {
+                    Said::One { value }
+                } else {
+                    Said::Disagree
+                }
+            }
+            Said::Disagree => Said::Disagree,
+        }
     } else {
         so_far
     }
 }
 
-/// The step's named number of a quantity, where the step says one.
+/// The step's named number of a quantity, where the step says it and every reading of it agrees.
+/// Readings that disagree leave it unsaid, so a pay term that reads it fixes no charge, in
+/// whatever order the row lists them.
 fn field_of(fields: &[NamedNumber], quantity: &Code) -> Option<Q> {
-    let mut found: Option<Q> = None;
+    let mut said = Said::Unsaid;
     let mut i: usize = 0;
     while i < fields.len() {
-        found = field_if(&fields[i], quantity, found);
+        said = said_with(said, &fields[i], quantity);
         i += 1;
     }
-    found
+    match said {
+        Said::One { value } => Some(value),
+        Said::Unsaid | Said::Disagree => None,
+    }
 }
 
 /// What a pay term charges on a step with these named numbers, where every number it reads is
@@ -607,7 +796,8 @@ impl Terms {
 
     /// Whether the terms in hand fix that a step costs nothing: a schedule covers its protocol,
     /// and every pay term on its cause charges zero on the step's named numbers, where there are
-    /// any. A term that reads a number the step does not say fixes no charge.
+    /// any. A term that reads a number the step does not say, or says two values of, fixes no
+    /// charge.
     pub fn charges_nothing(
         &self,
         protocol: &Protocol,

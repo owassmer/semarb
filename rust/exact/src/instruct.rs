@@ -35,9 +35,9 @@
 //! family, each a theorem of `Query.lean` or `Statement.lean`, and a member is here once what it
 //! reads is something the view holds. One is, so far:
 //!
-//! - **information**: the step the act asks only informs, asking for information and asking no
-//!   change of state at the origin, and the origin's pay terms in hand fix that it costs nothing.
-//!   So its effect does not outlive its sending, and its use settles it.
+//! - **information**: the step the act asks only informs, asking no change of state at the origin
+//!   by the origin's own statement of the step, and the origin's terms in hand fix that it costs
+//!   nothing. So no financial exposure of it remains once it is sent, and its use settles it.
 //!
 //! The laws of an act that moves cash read its funding and its venue's fees, and come with them.
 //! Until a law is here, no instruction of an act that needs it is admitted.
@@ -66,8 +66,10 @@
 //!   last wait (`before`), and what became of the write: whole, with the reading taken after the
 //!   call returned, or failed, with why. `before` is the one check of the right: the commitment
 //!   was durable before the right existed, and the right existed before `before` was read, so a
-//!   `before` within the deadline bounds the commitment within it. `before` and the reading
-//!   after the call enclose entry, once the call has returned.
+//!   `before` within the deadline bounds the commitment within it. For the same reason `before`
+//!   is at or after the tie's own reading, so an attempt that states one before it is not the use
+//!   the right permits. `before` and the reading after the call enclose entry, once the call has
+//!   returned.
 //! - **a withhold**: the right used without a write, and why: the readiness sample was past the
 //!   deadline (which leaves whether the commitment was on time unsettled, unless something else
 //!   evidences it); the transport could not enter the write; or the run carries no such act.
@@ -131,8 +133,8 @@ pub struct Intent {
 /// What an instruction rests on: the law whose hypotheses it asserts of its act.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Claim {
-    /// The step the act asks only informs, and the origin's pay terms in hand fix that it costs
-    /// nothing.
+    /// The step the act asks only informs, asking no change of state at the origin, and the
+    /// origin's terms in hand fix that it costs nothing.
     Informs,
 }
 
@@ -247,14 +249,16 @@ pub enum Standing {
 }
 
 /// What a tie binds an act to: the run that wrote the tie, by the tape's name for it (the place
-/// of the record that began the run); the venue's key the act goes under, where it has one; and
-/// the place of the tie's own record, which names the act among those tied, since an act is tied
-/// at most once.
+/// of the record that began the run); the venue's key the act goes under, where it has one; the
+/// place of the tie's own record, which names the act among those tied, since an act is tied at
+/// most once; and the tie's own reading, on the tying run's clock, after which the right's use is
+/// read, since the tie was durable before the right existed.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TiedBy {
     pub run: Mag,
     pub key: Opt<Scoped>,
     pub at: Mag,
+    pub reading: Mag,
 }
 
 /// An act as the desk's log keeps it: what it is; what it asks of its origin, as the fold read it
@@ -1130,8 +1134,8 @@ mod tests {
     use crate::opt::Opt;
     use crate::schema::{ByteSpan, Digest};
     use crate::terms::{
-        in_force, PayWritten, ProtocolWritten, ScheduleWritten, StateWritten, StepEffect,
-        StepWritten, Terms,
+        first_fault, in_force, Fault, PayWritten, ProtocolWritten, Rule, ScheduleWritten,
+        StateWritten, StepEffect, StepWritten, Terms,
     };
     use crate::text::Text;
     use crate::tree::{Member, Node};
@@ -1319,39 +1323,145 @@ mod tests {
         assert!(lasts(&unknown, &in_hand));
     }
 
-    /// Terms are a set: no pay term of a step there is not, no state a step names that its
-    /// protocol lacks, no step's code outside its protocol's registry, no schedule of a protocol
-    /// there is not, no protocol under two schedules, and no term that cites no passage.
+    /// The first fault of written terms, where they have one; and `in_force` refuses them exactly
+    /// where they have one.
+    fn fault_of(
+        protocols: Vec<ProtocolWritten>,
+        schedules: Vec<ScheduleWritten>,
+        pay: Vec<PayWritten>,
+    ) -> Option<Fault> {
+        let fault = first_fault(&protocols, &schedules, &pay);
+        let made = in_force(protocols, schedules, pay);
+        assert!(made.is_some() == fault.is_none());
+        fault
+    }
+
+    /// Terms are a set: no protocol said twice, nor a state or a step twice in one; no state a
+    /// step names that its protocol lacks; no step's code outside its protocol's registry; no
+    /// schedule of a protocol there is not, and no protocol covered twice; no pay term of a step
+    /// there is not, or reading past its inputs; and no term that cites no passage. Where they are
+    /// not, the first term that breaks a rule is named by its place, with the rule.
     #[test]
     fn terms_are_a_set() {
         let stray_term = vec![free("a venue request", "GetPositions")];
-        assert!(in_force(protocols(), Vec::new(), stray_term).is_none());
+        let on_no_step = Fault::Pay {
+            at: 0,
+            rule: Rule::NoSuchStep,
+        };
+        assert!(fault_of(protocols(), Vec::new(), stray_term) == Some(on_no_step));
+        let step_fault = |rule: Rule| Fault::Step {
+            protocol: 0,
+            at: 0,
+            rule,
+        };
         let mut strays = protocols();
         strays[0].steps[0].to = held("closed");
-        assert!(in_force(strays, Vec::new(), Vec::new()).is_none());
+        let stray_state = step_fault(Rule::NotItsProtocolsState);
+        assert!(fault_of(strays, Vec::new(), Vec::new()) == Some(stray_state));
         let mut misnamed = protocols();
         misnamed[0].steps[0].step = code("another protocol", "GetBalances");
-        assert!(in_force(misnamed, Vec::new(), Vec::new()).is_none());
+        let misnamed_step = step_fault(Rule::NotInItsRegistry);
+        assert!(fault_of(misnamed, Vec::new(), Vec::new()) == Some(misnamed_step));
         let mut twice = protocols();
         twice.push(protocols().remove(0));
-        assert!(in_force(twice, Vec::new(), Vec::new()).is_none());
+        let said_twice = Fault::Protocol {
+            at: 2,
+            rule: Rule::SaidTwice,
+        };
+        assert!(fault_of(twice, Vec::new(), Vec::new()) == Some(said_twice));
+        let mut state_twice = protocols();
+        state_twice[0].states.push(StateWritten {
+            code: held("answered"),
+            terminal: true,
+        });
+        let state_said_twice = Fault::State {
+            protocol: 0,
+            at: 1,
+            rule: Rule::SaidTwice,
+        };
+        assert!(fault_of(state_twice, Vec::new(), Vec::new()) == Some(state_said_twice));
+        let covered_fault = |rule: Rule| Fault::Covered {
+            schedule: 0,
+            at: 0,
+            rule,
+        };
         let of_nothing_stated = vec![covering("a venue's transfers")];
-        assert!(in_force(protocols(), of_nothing_stated, Vec::new()).is_none());
+        let no_such_protocol = covered_fault(Rule::NoSuchProtocol);
+        assert!(fault_of(protocols(), of_nothing_stated, Vec::new()) == Some(no_such_protocol));
         let under_two = vec![covering("a venue request"), covering("a venue request")];
-        assert!(in_force(protocols(), under_two, Vec::new()).is_none());
-        assert!(in_force(protocols(), vec![covering("a venue request")], Vec::new()).is_some());
+        let covered_twice = covered_fault(Rule::CoveredTwice);
+        assert!(fault_of(protocols(), under_two, Vec::new()) == Some(covered_twice));
+        assert!(fault_of(protocols(), vec![covering("a venue request")], Vec::new()).is_none());
         let mut uncited_schedule = covering("a venue request");
         uncited_schedule.passages = Vec::new();
-        assert!(in_force(protocols(), vec![uncited_schedule], Vec::new()).is_none());
+        let schedule_uncited = Fault::Schedule {
+            at: 0,
+            rule: Rule::Uncited,
+        };
+        assert!(
+            fault_of(protocols(), vec![uncited_schedule], Vec::new()) == Some(schedule_uncited)
+        );
         let mut uncited_term = free("a venue request", "GetBalances");
         uncited_term.passages = Vec::new();
-        assert!(in_force(protocols(), Vec::new(), vec![uncited_term]).is_none());
+        let term_uncited = Fault::Pay {
+            at: 0,
+            rule: Rule::Uncited,
+        };
+        assert!(fault_of(protocols(), Vec::new(), vec![uncited_term]) == Some(term_uncited));
+        let mut past_inputs = free("a venue request", "GetBalances");
+        past_inputs.amount = ScalarExpr::Input { name: 0 };
+        let reads_past = Fault::Pay {
+            at: 0,
+            rule: Rule::PastItsInputs,
+        };
+        assert!(fault_of(protocols(), Vec::new(), vec![past_inputs]) == Some(reads_past));
         let mut uncited_step = protocols();
         uncited_step[0].steps[0].passages = Vec::new();
-        assert!(in_force(uncited_step, Vec::new(), Vec::new()).is_none());
+        let step_uncited = step_fault(Rule::Uncited);
+        assert!(fault_of(uncited_step, Vec::new(), Vec::new()) == Some(step_uncited));
         let mut uncited_protocol = protocols();
         uncited_protocol[1].passages = Vec::new();
-        assert!(in_force(uncited_protocol, Vec::new(), Vec::new()).is_none());
+        let protocol_uncited = Fault::Protocol {
+            at: 1,
+            rule: Rule::Uncited,
+        };
+        assert!(fault_of(uncited_protocol, Vec::new(), Vec::new()) == Some(protocol_uncited));
+        // The first in their order is the one named: an uncited protocol before a stray pay term.
+        let mut both_wrong = protocols();
+        both_wrong[1].passages = Vec::new();
+        let stray_term = vec![free("a venue request", "GetPositions")];
+        assert!(fault_of(both_wrong, Vec::new(), stray_term) == Some(protocol_uncited));
+    }
+
+    /// A quantity a request says twice is one value where its readings agree, and none where they
+    /// disagree: a pay term that reads it then fixes no charge, in whichever order the readings
+    /// come, so the verdict does not turn on how a row lists them.
+    #[test]
+    fn a_quantity_said_twice_is_one_value_or_none() {
+        let count = |value: u64| NamedNumber {
+            quantity: Quantity::of(Scoped::of(b"quantity", b"count")),
+            value: Q::from_u64(value),
+        };
+        // Nothing where the count is zero, and the count otherwise: a charge that turns on which
+        // reading is taken.
+        let mut by_count = free("a venue request", "GetBalances");
+        by_count.inputs = vec![code("quantity", "count")];
+        by_count.amount = ScalarExpr::IfLe {
+            a: Box::new(ScalarExpr::Input { name: 0 }),
+            b: Box::new(ScalarExpr::Const { value: Q::zero() }),
+            when_le: Box::new(ScalarExpr::Const { value: Q::zero() }),
+            otherwise: Box::new(ScalarExpr::Input { name: 0 }),
+        };
+        let in_hand = scheduled(vec![by_count]);
+        let free_with = |fields: Vec<NamedNumber>| {
+            let read = asked("a venue request", "GetBalances", fields);
+            admits(&read, &Claim::Informs, &in_hand)
+        };
+        assert!(free_with(vec![count(0)]));
+        assert!(!free_with(vec![count(5)]));
+        assert!(free_with(vec![count(0), count(0)]));
+        assert!(!free_with(vec![count(5), count(0)]));
+        assert!(!free_with(vec![count(0), count(5)]));
     }
 
     fn boot(of: &str) -> BootClock {

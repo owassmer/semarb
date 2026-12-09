@@ -1033,31 +1033,48 @@ fn given_in(
     }
 }
 
+/// Whether a row names the account its request acts for, and the frame, with the credential it
+/// goes under, does not say it.
+fn account_unsaid(slot: &Opt<NameSlot>, said: &Opt<Agreement>) -> bool {
+    match slot {
+        Opt::None => false,
+        Opt::Some { value: _ } => !is_said(said),
+    }
+}
+
 /// What a frame the desk sends asks of its origin, where its row says what its frames ask: the
 /// one step of one protocol the row names, with each part the frame says. A part the frame does
 /// not say is not said, and the request is given all the same, since it is the frame's: the
-/// claim's law reads what it needs of it.
+/// claim's law reads what it needs of it. The account is the one exception. Where the row names
+/// the account the origin acts for, a frame that does not say it (a read of an authenticated
+/// account sent under no credential) asks for no account the origin acts for, and no agreement's
+/// terms apply to it, so it asks nothing a law can read.
 pub fn requested(described: &Row, bound: &Scope) -> Option<DeskEntry> {
     match &described.written().request {
         Opt::None => None,
         Opt::Some { value } => {
             let around: Vec<Values> = Vec::new();
             let env = within(&around, &bound.values);
-            Some(DeskEntry::Requested {
-                protocol: Protocol::of(Scoped::of(
-                    value.protocol.registry.bytes(),
-                    value.protocol.code.bytes(),
-                )),
-                step: Step::of(Scoped::of(
-                    value.step.registry.bytes(),
-                    value.step.code.bytes(),
-                )),
-                interest: optional_interest_of(&value.interest, &env),
-                account: optional_agreement_of(&value.account, &env),
-                listing: optional_agreement_of(&value.listing, &env),
-                side: optional_side_of(&value.side, &env),
-                fields: named_of(&value.fields, &env),
-            })
+            let account = optional_agreement_of(&value.account, &env);
+            if account_unsaid(&value.account, &account) {
+                None
+            } else {
+                Some(DeskEntry::Requested {
+                    protocol: Protocol::of(Scoped::of(
+                        value.protocol.registry.bytes(),
+                        value.protocol.code.bytes(),
+                    )),
+                    step: Step::of(Scoped::of(
+                        value.step.registry.bytes(),
+                        value.step.code.bytes(),
+                    )),
+                    interest: optional_interest_of(&value.interest, &env),
+                    account,
+                    listing: optional_agreement_of(&value.listing, &env),
+                    side: optional_side_of(&value.side, &env),
+                    fields: named_of(&value.fields, &env),
+                })
+            }
         }
     }
 }

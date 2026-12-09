@@ -107,8 +107,10 @@
 //!   recorded is the one. The right is the run's that wrote the tie, and dies with it: a use
 //!   stated by any other run holds no right and changes nothing, so the act's effect stays open
 //!   until the venue settles it. The fold says of each use whether it was the one the right
-//!   permits at its reading; a use that was not is the custodian's defect, and the act stands as
-//!   the use says all the same.
+//!   permits: read at or after the tie's own reading, since the tie was durable before the right
+//!   existed, and within the deadline, under a scope the tying run has stated it carries. A use
+//!   that was not is the custodian's defect, and the act stands as the use says all the same,
+//!   since a write entered may have reached the venue whatever its statement says of time.
 //! - **An admitted act expires** at the first record that proves its deadline over, and is
 //!   given as expired there. A closed act (refused, spent, withheld, settled) goes once its
 //!   deadline is over, since no law reads it after: until then the same bytes again are the act
@@ -1512,6 +1514,7 @@ fn tied(
         run: writer.run.clone(),
         key: tie.key.clone(),
         at: place.clone(),
+        reading: reading.clone(),
     };
     let Taken { rest, value } = take(acts, &key);
     match value {
@@ -1549,6 +1552,16 @@ fn tied(
     }
 }
 
+/// Whether a reading is at or after the reading of the tie that bound an act, where a tie bound
+/// it: the tie was durable before the right existed, and the right existed before the reading its
+/// use was judged at.
+fn read_after_its_tie(tied: &Opt<TiedBy>, reading: &Mag) -> bool {
+    match tied {
+        Opt::Some { value } => !mag_under(reading, &value.reading),
+        Opt::None => false,
+    }
+}
+
 /// An attempt judged at its place, where the record was written by this run. Only the run that
 /// tied the act holds the right it uses. The use leaves open an act whose effect outlives its
 /// sending, and settles one whose effect does not, which then goes where its deadline is over
@@ -1578,7 +1591,9 @@ fn attempted(
     match value {
         Some(entry) => {
             let on_time = within(entry.deadline(), &writer.clock, &attempt.before);
-            let permitted = both(on_time, carries(holdings, entry.act()));
+            let after_its_tie = read_after_its_tie(entry.tied(), &attempt.before);
+            let in_its_scope = carries(holdings, entry.act());
+            let permitted = both(both(on_time, after_its_tie), in_its_scope);
             let used = if permitted {
                 Used::Permitted
             } else {
@@ -1826,9 +1841,10 @@ pub enum Used {
     /// The act was eligible, and the use was the one the right permits.
     Permitted,
     /// The act was eligible, and the use was not the one the right permits: an attempt judged
-    /// at a reading past the deadline, or a withhold as late at a reading within it. That is the
-    /// custodian's defect. The act stands as the use says all the same, since what was done was
-    /// done.
+    /// at a reading past the deadline or before its own tie's, or under a scope its run has not
+    /// stated it carries; a withhold as late at a reading within the deadline, or for the run's
+    /// scope within it. That is the custodian's defect. The act stands as the use says all the
+    /// same, since what was done was done.
     NotPermitted,
     /// The act named was not eligible here, so no right of it was held, and nothing changes.
     NoRight,
@@ -2517,6 +2533,20 @@ mod tests {
         }
     }
 
+    /// A read of the account the credential it goes under authenticates: the venue acts for that
+    /// account, so the row names the account by the credential.
+    fn account_request() -> Description {
+        let mut read = request("a venue request", "GetAccount");
+        if let Opt::Some { value } = &mut read.request {
+            value.account = Opt::Some {
+                value: NameSlot::Credential {
+                    registry: held("the venue's credentials"),
+                },
+            };
+        }
+        read
+    }
+
     /// A request the desk sends: its method, which no law reads, and the place of its first sent
     /// part, which framing writes in the unit it reads back. It asks one step of a protocol.
     fn request(protocol: &str, step: &str) -> Description {
@@ -2556,9 +2586,10 @@ mod tests {
         }
     }
 
-    /// Four channels of two rows, and three the desk sends on. The venue speaks on two, its book
+    /// Four channels of two rows, and four the desk sends on. The venue speaks on two, its book
     /// and its refusals, and a relay on the other two, of the same. The desk asks the venue for
-    /// its balances and its positions, each a read, and places orders.
+    /// its balances, its positions and the account its credential authenticates, each a read, and
+    /// places orders.
     fn descriptions() -> Descriptions {
         let channel = |name: &str, party: &str, row: usize| Channel {
             flow: received(name),
@@ -2582,6 +2613,7 @@ mod tests {
                 sent("the venue's balances", 2),
                 sent("the venue's positions", 3),
                 sent("the venue's orders", 4),
+                sent("the venue's account", 5),
             ],
             vec![
                 level(),
@@ -2589,14 +2621,15 @@ mod tests {
                 request("a venue request", "GetBalances"),
                 request("a venue request", "GetPositions"),
                 request("a venue order", "CreateOrder"),
+                account_request(),
             ],
         )
         .expect("the descriptions are in force")
     }
 
-    /// The venue's terms: its request and reply, whose two reads only inform, and its orders,
-    /// whose create acts. It charges nothing for a read of balances or for an order's create, and
-    /// 5 USD for a read of positions.
+    /// The venue's terms: its request and reply, whose three reads only inform, and its orders,
+    /// whose create acts. It charges nothing for a read of balances or of the account, or for an
+    /// order's create, and 5 USD for a read of positions.
     fn the_terms() -> Terms {
         let step = |protocol: &str, name: &str, to: &str, effect: StepEffect| StepWritten {
             step: code(protocol, name),
@@ -2633,6 +2666,12 @@ mod tests {
                         step(
                             "a venue request",
                             "GetPositions",
+                            "answered",
+                            StepEffect::Informs,
+                        ),
+                        step(
+                            "a venue request",
+                            "GetAccount",
                             "answered",
                             StepEffect::Informs,
                         ),
@@ -3610,6 +3649,7 @@ mod tests {
         match seen.act(&digest(11)).map(|entry| entry.tied().clone()) {
             Some(Opt::Some { value }) => {
                 assert!(value.run == Mag::from_u64(1) && matches!(value.key, Opt::None));
+                assert!(value.reading == Mag::from_u64(500));
             }
             Some(Opt::None) | None => panic!("the tie bound the act to its run"),
         }
@@ -3667,7 +3707,7 @@ mod tests {
         assert!(seen.act(&digest(11)).is_none());
     }
 
-    /// `permitted_attempt_under_a_held_key`, `held_after_step` and `holds_grow`: a run carries
+    /// `permitted_attempt_in_a_held_scope`, `held_after_step` and `holds_grow`: a run carries
     /// what it has stated it carries, and nothing else. An attempt is the use the right permits
     /// only under the origin and credential the tying run stated, since a run cannot sign under a
     /// key it does not hold, and a withhold for the run's scope only outside them. The view gives
@@ -3714,6 +3754,47 @@ mod tests {
         ));
         let (seen, _) = advanced_by(seen, unframed(4, 960, run_on(4, first_boot()), true));
         assert!(seen.holdings().is_empty());
+    }
+
+    /// `permitted_attempt_read_after_its_tie`: the tie was durable before the right existed, and
+    /// the right before the reading its use was judged at, so an attempt that states a reading
+    /// before its own tie's, on that clock, is not the use the right permits. The act stands as the
+    /// use says all the same, since a write was entered.
+    #[test]
+    fn a_use_is_read_after_its_tie() {
+        let use_at = |before: u64| {
+            let (seen, gave) = applied(
+                eligible_and_carried(),
+                custody(3, 950, first_boot(), an_attempt(11, before)),
+            );
+            (matches!(used(&gave), Used::Permitted), standing(&seen, 11))
+        };
+        assert!(use_at(400) == (false, Some(Standing::Settled)));
+        assert!(use_at(499) == (false, Some(Standing::Settled)));
+        assert!(use_at(500) == (true, Some(Standing::Settled)));
+        assert!(use_at(900) == (true, Some(Standing::Settled)));
+    }
+
+    /// An act whose row names the account the venue acts for by the credential it goes under is
+    /// refused under no credential: it asks for no account, and no agreement's terms apply to it.
+    /// Under a credential the same read is admitted, and a read whose row names no account is
+    /// admitted under none.
+    #[test]
+    fn an_account_read_goes_under_its_credential() {
+        let under = |credential: Opt<Text>| {
+            let mut act = sending("the venue's account");
+            act.credential = credential;
+            instructing(act, on(first_boot(), 1_000))
+        };
+        let (seen, gave) = applied(a_desk_s_view(), instructed(0, 100, 11, &under(Opt::None)));
+        assert!(matches!(judged(&gave), Judged::Refused));
+        let keyed = Opt::Some {
+            value: held("a key's public identifier"),
+        };
+        let (seen, gave) = applied(seen, instructed(1, 110, 12, &under(keyed)));
+        assert!(matches!(judged(&gave), Judged::Admitted));
+        let (_, gave) = applied(seen, instructed(2, 120, 13, &a_read(1_000)));
+        assert!(matches!(judged(&gave), Judged::Admitted));
     }
 
     /// `right_used_at_most_once` and `withheld_never_attempted`: the first use of the right is

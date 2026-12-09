@@ -36,7 +36,8 @@ use exact::num::{Mag, PosMag, PosQ, Q};
 use exact::opt::Opt;
 use exact::schema::{ByteSpan, Digest};
 use exact::terms::{
-    PayWritten, ProtocolWritten, ScheduleWritten, StateWritten, StepEffect, StepWritten, Terms,
+    Fault, PayWritten, ProtocolWritten, Rule, ScheduleWritten, StateWritten, StepEffect,
+    StepWritten, Terms,
 };
 use exact::text::Text;
 use exact::tree::{held_under, Held, Member, Node, Segment};
@@ -3097,12 +3098,89 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
     for (i, term) in pay_arr.iter().enumerate() {
         pay.push(parse_pay(term, &format!("{path}.pay[{i}]"))?);
     }
+    if let Some(fault) = exact::terms::first_fault(&protocols, &schedules, &pay) {
+        return Err(terms_fault(path, fault, &protocols, &schedules, &pay));
+    }
     exact::terms::in_force(protocols, schedules, pay).ok_or_else(|| {
         DescriptionError::new(
             path,
-            "exact::terms::in_force rejected the terms: a protocol, or a state or a step of one, said twice; a step whose states are not its protocol's or whose code is not in its protocol's registry; a schedule of a protocol not stated, or a protocol under two schedules; or a pay term on no step stated, or reading past its inputs",
+            "exact::terms::in_force refused terms in which exact::terms::first_fault found no fault",
         )
     })
+}
+
+/// The error for the first term of the catalog's terms that breaks a rule, as
+/// `exact::terms::first_fault` finds it: its path, its name, and the rule it breaks.
+fn terms_fault(
+    path: &str,
+    fault: Fault,
+    protocols: &[ProtocolWritten],
+    schedules: &[ScheduleWritten],
+    pay: &[PayWritten],
+) -> DescriptionError {
+    let named = |code: &Code| String::from_utf8_lossy(code.code.bytes()).into_owned();
+    let (at, term, rule) = match fault {
+        Fault::Protocol { at, rule } => (
+            format!("{path}.protocols[{at}]"),
+            format!("protocol `{}`", named(&protocols[at].protocol)),
+            rule,
+        ),
+        Fault::State { protocol, at, rule } => (
+            format!("{path}.protocols[{protocol}].states[{at}]"),
+            format!(
+                "state `{}` of protocol `{}`",
+                String::from_utf8_lossy(protocols[protocol].states[at].code.bytes()),
+                named(&protocols[protocol].protocol)
+            ),
+            rule,
+        ),
+        Fault::Step { protocol, at, rule } => (
+            format!("{path}.protocols[{protocol}].steps[{at}]"),
+            format!(
+                "step `{}` of protocol `{}`",
+                named(&protocols[protocol].steps[at].step),
+                named(&protocols[protocol].protocol)
+            ),
+            rule,
+        ),
+        Fault::Schedule { at, rule } => (
+            format!("{path}.schedules[{at}]"),
+            format!("schedule {at}"),
+            rule,
+        ),
+        Fault::Covered { schedule, at, rule } => (
+            format!("{path}.schedules[{schedule}].protocols[{at}]"),
+            format!(
+                "protocol `{}` of schedule {schedule}",
+                named(&schedules[schedule].protocols[at])
+            ),
+            rule,
+        ),
+        Fault::Pay { at, rule } => (
+            format!("{path}.pay[{at}]"),
+            format!(
+                "pay term on step `{}` of protocol `{}`",
+                named(&pay[at].step),
+                named(&pay[at].protocol)
+            ),
+            rule,
+        ),
+    };
+    DescriptionError::new(at, format!("{term} {}", breaks(rule)))
+}
+
+/// What a term that breaks a rule of `exact::terms::first_fault` does.
+fn breaks(rule: Rule) -> &'static str {
+    match rule {
+        Rule::SaidTwice => "is said twice",
+        Rule::Uncited => "cites no passage",
+        Rule::NotItsProtocolsState => "leaves or reaches a state its protocol does not state",
+        Rule::NotInItsRegistry => "has a code outside its protocol's registry",
+        Rule::NoSuchProtocol => "is no protocol the terms state",
+        Rule::CoveredTwice => "is covered more than once, by two schedules or twice by one",
+        Rule::NoSuchStep => "is on no step the terms state",
+        Rule::PastItsInputs => "reads past the inputs it names",
+    }
 }
 
 /// A schedule: the protocols whose pay terms it makes the whole of what the origin charges for
@@ -3227,8 +3305,55 @@ fn parse_pay(node: &Node, path: &str) -> Result<PayWritten, DescriptionError> {
 mod tests {
     //! The reader's own claims, where no catalog in the tree reaches them.
 
-    use super::{parse_group, BindingType, GroupBindingSlot};
+    use super::{parse_group, parse_terms, BindingType, GroupBindingSlot};
     use crate::tree::parse_json_node;
+
+    /// Terms that are no set are refused at the first term that breaks a rule, named by its path
+    /// in the catalog and its own name, with the rule: a protocol that cites no passage, and in a
+    /// protocol that cites one, its step that cites none. Cited throughout, they are in force.
+    #[test]
+    fn terms_that_are_no_set_are_refused_at_their_first_fault() {
+        let cited = r#"[{"source": {"registry": "sources", "code": "a venue's API"},
+            "version": "0303030303030303030303030303030303030303030303030303030303030303",
+            "span": {"start": 0, "stop": 10}}]"#;
+        let step = |passages: &str| {
+            format!(
+                r#"{{"step": {{"registry": "a venue request", "code": "GetBalances"}},
+                    "to": "answered", "effect": {{"kind": "informs"}}, "passages": {passages}}}"#
+            )
+        };
+        let terms = |protocol_passages: &str, step_passages: &str| {
+            let written = format!(
+                r#"{{"protocols": [{{"protocol": {{"registry": "protocol", "code": "a venue request"}},
+                    "states": [{{"code": "answered", "terminal": true}}],
+                    "steps": [{}], "passages": {protocol_passages}}}],
+                  "schedules": [], "pay": []}}"#,
+                step(step_passages)
+            );
+            let node = parse_json_node(written.as_bytes()).expect("the terms are JSON");
+            parse_terms(&node, "$.terms")
+        };
+        let refusal = |protocol_passages: &str, step_passages: &str| match terms(
+            protocol_passages,
+            step_passages,
+        ) {
+            Err(refused) => refused,
+            Ok(_) => panic!("the terms are refused"),
+        };
+        let refused = refusal("[]", "[]");
+        assert_eq!(refused.path, "$.terms.protocols[0]");
+        assert_eq!(
+            refused.detail,
+            "protocol `a venue request` cites no passage"
+        );
+        let refused = refusal(cited, "[]");
+        assert_eq!(refused.path, "$.terms.protocols[0].steps[0]");
+        assert_eq!(
+            refused.detail,
+            "step `GetBalances` of protocol `a venue request` cites no passage"
+        );
+        assert!(terms(cited, cited).is_ok());
+    }
 
     /// A carried place takes its place among its group's bindings of its type, as
     /// `exact::row::compile` counts it: a count after a carried record is the group's second
