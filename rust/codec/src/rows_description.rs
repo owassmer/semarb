@@ -36,8 +36,8 @@ use exact::num::{Mag, PosMag, PosQ, Q};
 use exact::opt::Opt;
 use exact::schema::{ByteSpan, Digest};
 use exact::terms::{
-    Fault, FillPayWritten, PayWritten, ProtocolWritten, Rule, ScheduleWritten, StateWritten,
-    StepEffect, StepWritten, Terms,
+    DrawWritten, Fault, FillPayWritten, PayWritten, ProtocolWritten, Rule, ScheduleWritten,
+    StateWritten, StepEffect, StepWritten, Terms,
 };
 use exact::text::Text;
 use exact::tree::{held_under, Held, Member, Node, Segment};
@@ -3536,16 +3536,64 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
     for (i, term) in fill_pay_arr.iter().enumerate() {
         fill_pay.push(parse_fill_pay(term, &format!("{path}.fillPay[{i}]"))?);
     }
-    if let Some(fault) = exact::terms::first_fault(&protocols, &schedules, &pay, &fill_pay) {
+    let draws_arr = req_array(m, "draws", path)?;
+    let mut draws = Vec::with_capacity(draws_arr.len());
+    for (i, term) in draws_arr.iter().enumerate() {
+        draws.push(parse_draw(term, &format!("{path}.draws[{i}]"))?);
+    }
+    let fault = match exact::terms::first_fault(&protocols, &schedules, &pay, &fill_pay) {
+        Some(fault) => Some(fault),
+        None => exact::terms::first_draw_fault(&protocols, &draws),
+    };
+    if let Some(fault) = fault {
         return Err(terms_fault(
-            path, fault, &protocols, &schedules, &pay, &fill_pay,
+            path, fault, &protocols, &schedules, &pay, &fill_pay, &draws,
         ));
     }
-    exact::terms::in_force(protocols, schedules, pay, fill_pay).ok_or_else(|| {
-        DescriptionError::new(
-            path,
-            "exact::terms::in_force refused terms in which exact::terms::first_fault found no fault",
-        )
+    exact::terms::in_force(protocols, schedules, pay, fill_pay)
+        .and_then(|terms| terms.with_draws(draws))
+        .ok_or_else(|| {
+            DescriptionError::new(
+                path,
+                "exact::terms refused terms in which exact::terms::first_fault and first_draw_fault found no fault",
+            )
+        })
+}
+
+/// What a fill draws on buying power: the protocol of its order, the side of its listing's book,
+/// whether it opens a position or closes one, the asset of the pool's buying power, and the draw,
+/// an expression over the fill's quantity (input 0) and price (input 1).
+fn parse_draw(node: &Node, path: &str) -> Result<DrawWritten, DescriptionError> {
+    let m = expect_object(node, path)?;
+    let protocol = parse_code(
+        req_member(m, "protocol", path)?,
+        &format!("{path}.protocol"),
+    )?;
+    let side = match req_str(m, "side", path)? {
+        "buy" => Side::Buy,
+        "sell" => Side::Sell,
+        other => {
+            return Err(DescriptionError::new(
+                format!("{path}.side"),
+                format!("a side is buy or sell, not {other:?}"),
+            ));
+        }
+    };
+    let opens = req_bool(m, "opens", path)?;
+    let asset = parse_code(req_member(m, "asset", path)?, &format!("{path}.asset"))?;
+    let amount = parse_scalar_expr(
+        req_member(m, "amount", path)?,
+        &mut |at_m: &[Member], at: &str| req_usize(at_m, "input", at),
+        &format!("{path}.amount"),
+    )?;
+    let passages = parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?;
+    Ok(DrawWritten {
+        protocol,
+        side,
+        opens,
+        asset,
+        amount,
+        passages,
     })
 }
 
@@ -3558,6 +3606,7 @@ fn terms_fault(
     schedules: &[ScheduleWritten],
     pay: &[PayWritten],
     fill_pay: &[FillPayWritten],
+    draws: &[DrawWritten],
 ) -> DescriptionError {
     let named = |code: &Code| String::from_utf8_lossy(code.code.bytes()).into_owned();
     let (at, term, rule) = match fault {
@@ -3612,6 +3661,19 @@ fn terms_fault(
                 "charge on the {} fills of protocol `{}`",
                 named(&fill_pay[at].role),
                 named(&fill_pay[at].protocol)
+            ),
+            rule,
+        ),
+        Fault::Draw { at, rule } => (
+            format!("{path}.draws[{at}]"),
+            format!(
+                "draw of the {} fills that {} of protocol `{}`",
+                match draws[at].side {
+                    Side::Buy => "buy",
+                    Side::Sell => "sell",
+                },
+                if draws[at].opens { "open" } else { "close" },
+                named(&draws[at].protocol)
             ),
             rule,
         ),
@@ -3814,7 +3876,7 @@ mod tests {
                 r#"{{"protocols": [{{"protocol": {{"registry": "protocol", "code": "a venue request"}},
                     "states": [{{"code": "answered", "terminal": true}}],
                     "steps": [{}], "passages": {protocol_passages}}}],
-                  "schedules": [], "pay": [], "fillPay": []}}"#,
+                  "schedules": [], "pay": [], "fillPay": [], "draws": []}}"#,
                 step(step_passages)
             );
             let node = parse_json_node(written.as_bytes()).expect("the terms are JSON");

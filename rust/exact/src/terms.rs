@@ -64,7 +64,7 @@ use alloc::vec::Vec;
 
 use crate::amount::{Inputs, ScalarExpr};
 use crate::description::{Citation, Code};
-use crate::history::NamedNumber;
+use crate::history::{NamedNumber, Side};
 use crate::name::{Protocol, Role, State, Step};
 use crate::num::Q;
 use crate::opt::Opt;
@@ -138,6 +138,23 @@ pub struct FillPayWritten {
     pub passages: Vec<Citation>,
 }
 
+/// What a fill of an order on one side of its listing's book does to the buying power of the pool
+/// it is funded from, as the venue states it: the order's protocol; the side of the book, `Buy` or
+/// `Sell` (on a venue whose listing is one instrument, that instrument's book); whether the fill
+/// opens a position or closes one; the asset the pool's buying power is in; how much buying power
+/// the fill takes, an expression over its quantity (input 0) and price (input 1), negative where
+/// it frees buying power; and the passages that state it. Buying power, not cash: a venue that
+/// holds margin against a short takes the margin, as PMUS takes $1.00 a contract from a sale of
+/// YES not held, and gives the proceeds back.
+pub struct DrawWritten {
+    pub protocol: Code,
+    pub side: Side,
+    pub opens: bool,
+    pub asset: Code,
+    pub amount: ScalarExpr<usize>,
+    pub passages: Vec<Citation>,
+}
+
 /// A schedule as it is written: the protocols whose steps' pay terms it makes the whole of what
 /// the origin charges for them, under one agreement, and the passages that make it so.
 pub struct ScheduleWritten {
@@ -152,6 +169,7 @@ pub struct Terms {
     schedules: Vec<ScheduleWritten>,
     pay: Vec<PayWritten>,
     fill_pay: Vec<FillPayWritten>,
+    draws: Vec<DrawWritten>,
 }
 
 /// A rule of what makes written terms a set.
@@ -210,6 +228,8 @@ pub enum Fault {
     Pay { at: usize, rule: Rule },
     /// The charge on fills at this place.
     FillPay { at: usize, rule: Rule },
+    /// What fills draw on buying power, the term at this place.
+    Draw { at: usize, rule: Rule },
 }
 
 fn both(left: bool, right: bool) -> bool {
@@ -760,6 +780,111 @@ fn charge_or_nothing(charged: Opt<Q>, is_covered: bool) -> Opt<Q> {
     }
 }
 
+fn same_side(left: Side, right: Side) -> bool {
+    match left {
+        Side::Buy => match right {
+            Side::Buy => true,
+            Side::Sell => false,
+        },
+        Side::Sell => match right {
+            Side::Buy => false,
+            Side::Sell => true,
+        },
+    }
+}
+
+fn same_bool(left: bool, right: bool) -> bool {
+    if left {
+        right
+    } else {
+        !right
+    }
+}
+
+/// Whether a draw term is of this protocol, side and opening.
+fn draw_is_of(term: &DrawWritten, protocol: &Code, side: Side, opens: bool) -> bool {
+    let of_protocol = same_code(&term.protocol, protocol);
+    let of_side = both(same_side(term.side, side), same_bool(term.opens, opens));
+    both(of_protocol, of_side)
+}
+
+/// Whether a draw term before this place is of this protocol, side and opening.
+fn draw_before(
+    draws: &[DrawWritten],
+    before: usize,
+    protocol: &Code,
+    side: Side,
+    opens: bool,
+) -> bool {
+    let mut found = false;
+    let mut j: usize = 0;
+    while j < before {
+        let same = draw_is_of(&draws[j], protocol, side, opens);
+        found = either(found, same);
+        j += 1;
+    }
+    found
+}
+
+/// The fault of the draw term at `at`, where it breaks a rule: its protocol is none the terms
+/// state; a draw of the same protocol, side and opening came before it; its amount reads past the
+/// fill's two numbers; or it cites no passage. The rules are a charge on fills' rules.
+fn draw_fault(protocols: &[ProtocolWritten], draws: &[DrawWritten], at: usize) -> Option<Fault> {
+    let term = &draws[at];
+    let stated = protocol_before(protocols, protocols.len(), &term.protocol);
+    let twice = draw_before(draws, at, &term.protocol, term.side, term.opens);
+    let within = reads_within(&term.amount, 2);
+    let cited = !term.passages.is_empty();
+    match fill_pay_rule(stated, twice, within, cited) {
+        Some(rule) => Some(Fault::Draw { at, rule }),
+        None => None,
+    }
+}
+
+/// The first draw term that breaks a rule over these protocols, in their order. None where they
+/// are a set.
+pub fn first_draw_fault(protocols: &[ProtocolWritten], draws: &[DrawWritten]) -> Option<Fault> {
+    let mut found: Option<Fault> = None;
+    let mut d: usize = 0;
+    while d < draws.len() {
+        found = or_first(found, draw_fault(protocols, draws, d));
+        d += 1;
+    }
+    found
+}
+
+/// Whether a draw term is of this protocol, side and opening, by the protocol's name.
+fn draw_names(term: &DrawWritten, protocol: &Protocol, side: Side, opens: bool) -> bool {
+    let of_protocol = names(
+        &term.protocol,
+        protocol.id().registry(),
+        protocol.id().code(),
+    );
+    let of_side = both(same_side(term.side, side), same_bool(term.opens, opens));
+    both(of_protocol, of_side)
+}
+
+/// What this draw term takes from buying power for a fill of this quantity at this price, where
+/// it is of the fill's protocol, side and opening; or what was found so far.
+fn drawn_if(
+    term: &DrawWritten,
+    protocol: &Protocol,
+    side: Side,
+    opens: bool,
+    qty: &Q,
+    price: &Q,
+    so_far: Opt<Q>,
+) -> Opt<Q> {
+    if draw_names(term, protocol, side, opens) {
+        let values = and_value(and_value(Vec::new(), qty.clone()), price.clone());
+        Opt::Some {
+            value: term.amount.eval(&Read { values }),
+        }
+    } else {
+        so_far
+    }
+}
+
 /// The first term of written terms that breaks a rule of what makes them a set, in their order:
 /// the protocols, each with its states and steps, then the schedules, then the pay terms, then
 /// the charges on fills. None where they are a set.
@@ -808,6 +933,7 @@ pub fn in_force(
             schedules,
             pay,
             fill_pay,
+            draws: Vec::new(),
         }),
     }
 }
@@ -1061,7 +1187,36 @@ impl Terms {
             schedules: Vec::new(),
             pay: Vec::new(),
             fill_pay: Vec::new(),
+            draws: Vec::new(),
         }
+    }
+
+    /// These terms with what fills draw on buying power, where the draws are a set over these
+    /// terms' protocols (`first_draw_fault`).
+    pub fn with_draws(self, draws: Vec<DrawWritten>) -> Option<Terms> {
+        match first_draw_fault(&self.protocols, &draws) {
+            Some(_) => None,
+            None => Some(Terms {
+                protocols: self.protocols,
+                schedules: self.schedules,
+                pay: self.pay,
+                fill_pay: self.fill_pay,
+                draws,
+            }),
+        }
+    }
+
+    /// What a fill of an order of this protocol, on this side of its listing's book, opening a
+    /// position or closing one, of this quantity at this price, takes from the buying power of the
+    /// pool it is funded from, where the terms state it; negative where it frees buying power.
+    pub fn draw(&self, protocol: &Protocol, side: Side, opens: bool, qty: &Q, price: &Q) -> Opt<Q> {
+        let mut drawn: Opt<Q> = Opt::None;
+        let mut i: usize = 0;
+        while i < self.draws.len() {
+            drawn = drawn_if(&self.draws[i], protocol, side, opens, qty, price, drawn);
+            i += 1;
+        }
+        drawn
     }
 
     /// What the terms in hand charge a fill of an interest of a protocol, in its liquidity role,

@@ -2443,6 +2443,35 @@ def requests_and_terms(
             }
         )
 
+    # What fills draw on buying power: a protocol's fills on one side of the listing's book, opening
+    # a position or closing one, an amount over the fill's quantity (input 0) and price (input 1) in
+    # the pool's asset, cited. Buying power by the venue's own collateral rule, not cash: a venue
+    # that holds margin against a short takes the margin and gives back the proceeds.
+    draws: list[dict[str, Any]] = []
+    for draw in sources_cfg.get("draws", []):
+        unread = sorted(set(draw) - {"origin", "kind", "side", "opens", "asset", "amount", "why", "by"})
+        if unread:
+            raise ValueError(f"a draw on buying power stated with members no reader reads: {unread}")
+        name = f"{draw['origin']} {draw['kind']}"
+        if name not in protocols:
+            raise ValueError(f"a draw on the fills of {name!r}, which is no protocol")
+        if draw["side"] not in ("buy", "sell"):
+            raise ValueError(f"{name}: a draw's side is buy or sell, not {draw['side']!r}")
+        if not isinstance(draw["opens"], bool):
+            raise ValueError(f"{name}: a draw says whether its fills open a position, true or false")
+        if not draw.get("by"):
+            raise ValueError(f"{name}: a draw of {draw['side']} fills cites no passage")
+        draws.append(
+            {
+                "protocol": code_of("protocol", name),
+                "side": draw["side"],
+                "opens": draw["opens"],
+                "asset": code_of("asset", draw["asset"]),
+                "amount": copy.deepcopy(draw["amount"]),
+                "passages": [resolve_citation_spec(manifest, spec) for spec in draw["by"]],
+            }
+        )
+
     terms = {
         "protocols": [
             {
@@ -2455,6 +2484,7 @@ def requests_and_terms(
         ],
         "pay": [],
         "fillPay": fill_pay,
+        "draws": draws,
         "schedules": schedules,
     }
     return requests, terms, notes

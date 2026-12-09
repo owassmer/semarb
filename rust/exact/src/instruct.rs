@@ -1145,7 +1145,7 @@ mod tests {
     use crate::amount::ScalarExpr;
     use crate::description::{Citation, Code};
     use crate::evidence::BootClock;
-    use crate::history::{DeskEntry, NamedNumber};
+    use crate::history::{DeskEntry, NamedNumber, Side};
     use crate::name::Role;
     use crate::name::{Protocol, Quantity, Scoped, Step};
     use crate::num::{Mag, Q};
@@ -1153,8 +1153,8 @@ mod tests {
     use crate::opt::Opt;
     use crate::schema::{ByteSpan, Digest};
     use crate::terms::{
-        first_fault, in_force, Fault, FillPayWritten, PayWritten, ProtocolWritten, Rule,
-        ScheduleWritten, StateWritten, StepEffect, StepWritten, Terms,
+        first_draw_fault, first_fault, in_force, DrawWritten, Fault, FillPayWritten, PayWritten,
+        ProtocolWritten, Rule, ScheduleWritten, StateWritten, StepEffect, StepWritten, Terms,
     };
     use crate::text::Text;
     use crate::tree::{Member, Node};
@@ -1345,6 +1345,113 @@ mod tests {
     /// A rational of a whole numerator over a positive denominator.
     fn ratio(sign: Sign, numer: u64, denom: u64) -> Q {
         Q::from_u64_ratio(sign, numer, PosMag::from_u64(denom).expect("positive"))
+    }
+
+    /// A draw of the order protocol's fills on one side, opening or closing, over the fill's
+    /// quantity (input 0) and price (input 1).
+    fn draw(side: Side, opens: bool, amount: ScalarExpr<usize>) -> DrawWritten {
+        DrawWritten {
+            protocol: code("protocol", "a venue order"),
+            side,
+            opens,
+            asset: code("iso4217", "USD"),
+            amount,
+            passages: vec![passage()],
+        }
+    }
+
+    /// What a fill draws on the buying power of its pool, by its side and whether it opens a
+    /// position, as PMUS's Collateral and Margin page states it: 100 contracts bought at $0.60 take
+    /// $60; 100 sold short at $0.60 take $40, the $100 margin less the $60 proceeds; 100 sold to
+    /// close a long free $60. A side and opening no term states shows no draw. And draws are a
+    /// set: of a protocol the terms state, one per side and opening, reading only the fill's two
+    /// numbers, and cited.
+    #[test]
+    fn a_fill_draws_on_buying_power_by_its_side_and_opening() {
+        let input = |name: usize| ScalarExpr::Input { name };
+        let times = |a: ScalarExpr<usize>, b: ScalarExpr<usize>| ScalarExpr::Mul {
+            a: Box::new(a),
+            b: Box::new(b),
+        };
+        let one_less_price = ScalarExpr::Add {
+            a: Box::new(ScalarExpr::Const {
+                value: Q::from_u64(1),
+            }),
+            b: Box::new(ScalarExpr::Neg {
+                a: Box::new(input(1)),
+            }),
+        };
+        let long = draw(Side::Buy, true, times(input(0), input(1)));
+        let short = draw(Side::Sell, true, times(input(0), one_less_price));
+        let closing = draw(
+            Side::Sell,
+            false,
+            ScalarExpr::Neg {
+                a: Box::new(times(input(0), input(1))),
+            },
+        );
+        let terms = in_force(protocols(), Vec::new(), Vec::new(), Vec::new())
+            .expect("the terms are a set")
+            .with_draws(vec![long, short, closing])
+            .expect("the draws are a set");
+        let order = Protocol::of(Scoped::of(b"protocol", b"a venue order"));
+        let hundred = Q::from_u64(100);
+        let at_60 = ratio(Sign::Pos, 60, 100);
+        let drawn = |side: Side, opens: bool| terms.draw(&order, side, opens, &hundred, &at_60);
+        assert!(
+            drawn(Side::Buy, true)
+                == Opt::Some {
+                    value: Q::from_u64(60)
+                }
+        );
+        assert!(
+            drawn(Side::Sell, true)
+                == Opt::Some {
+                    value: Q::from_u64(40)
+                }
+        );
+        assert!(
+            drawn(Side::Sell, false)
+                == Opt::Some {
+                    value: Q::from_u64(60).neg()
+                }
+        );
+        assert!(drawn(Side::Buy, false) == Opt::None, "no term states it");
+        let fault = |draws: Vec<DrawWritten>| first_draw_fault(&protocols(), &draws);
+        let mut stray = draw(Side::Buy, true, input(0));
+        stray.protocol = code("protocol", "a venue's transfers");
+        assert!(
+            fault(vec![stray])
+                == Some(Fault::Draw {
+                    at: 0,
+                    rule: Rule::NoSuchProtocol
+                })
+        );
+        assert!(
+            fault(vec![
+                draw(Side::Buy, true, input(0)),
+                draw(Side::Buy, true, input(1))
+            ]) == Some(Fault::Draw {
+                at: 1,
+                rule: Rule::SaidTwice
+            })
+        );
+        assert!(
+            fault(vec![draw(Side::Buy, true, input(2))])
+                == Some(Fault::Draw {
+                    at: 0,
+                    rule: Rule::PastItsInputs
+                })
+        );
+        let mut uncited = draw(Side::Buy, true, input(0));
+        uncited.passages = Vec::new();
+        assert!(
+            fault(vec![uncited])
+                == Some(Fault::Draw {
+                    at: 0,
+                    rule: Rule::Uncited
+                })
+        );
     }
 
     /// A charge on the order protocol's taker fills: Kalshi's standard trading fee, round up
