@@ -175,7 +175,7 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
     collect_json_files(&root, &root, &mut files);
     files.sort();
     // The count is of the tree as committed, so that a walk that finds fewer is seen.
-    assert_eq!(files.len(), 119, "expected all 119 archived fixtures");
+    assert_eq!(files.len(), 120, "expected all 120 archived fixtures");
 
     let mut binary_checked = 0usize;
     let mut json_checked = 0usize;
@@ -302,8 +302,8 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
 
     assert_eq!(
         (binary_checked, json_checked),
-        (27, 92),
-        "the 119 fixtures are 27 of raw bytes and 92 of JSON"
+        (27, 93),
+        "the 120 fixtures are 27 of raw bytes and 93 of JSON"
     );
 
     // What a fixture establishes under the descriptions in force is the count's question, and
@@ -477,8 +477,8 @@ fn every_top_level_venue_fixture_decodes_typed_grammars() {
     files.sort();
     assert_eq!(
         files.len(),
-        74,
-        "expected all 74 top-level captured fixtures"
+        75,
+        "expected all 75 top-level captured fixtures"
     );
 
     let catalog = catalog();

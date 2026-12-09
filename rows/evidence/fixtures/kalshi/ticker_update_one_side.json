@@ -1,0 +1,32 @@
+{
+  "captured_utc": "2026-12-09T08:24:35.410392+00:00",
+  "channel": "kalshi/trade-api/ws/v2",
+  "coordinate_basis": "Unsequenced 1s conflated top-of-book and volume/OI summary",
+  "encoding": "json",
+  "fixture_id": "kalshi/ticker_update_one_side",
+  "origin": "kalshi",
+  "payload": {
+    "msg": {
+      "dollar_open_interest": 25350,
+      "dollar_volume": 25350,
+      "last_trade_size_fp": "5882.35",
+      "market_id": "01a254b5-a76c-7b69-b68f-8eb2af817fd9",
+      "market_ticker": "KXMVECROSSCATEGORY-S2026SPELM2LBUKR3J4B5-PXPQFOLEP",
+      "open_interest_fp": "50700.40",
+      "price_dollars": "0.0063",
+      "time": "2026-12-09T08:24:34.458Z",
+      "ts": 1796804674,
+      "ts_ms": 1796804674458,
+      "volume_fp": "50700.40",
+      "yes_ask_dollars": "0.0075",
+      "yes_ask_size_fp": "1000.00",
+      "yes_bid_dollars": "0.0000",
+      "yes_bid_size_fp": "0.00"
+    },
+    "sending_ts_ms": 1796804675403,
+    "sid": 3,
+    "type": "ticker"
+  },
+  "payload_sha256": "87b055d1718cd1f949a7f9ec1f8dc07d3108a4825de43a54559bf895ad7d8fed",
+  "source_ref": "/Volumes/SemArbTape/tape_20261209T0825Z record 9527 (external-api-ws.kalshi.com:443, 523 bytes)"
+}

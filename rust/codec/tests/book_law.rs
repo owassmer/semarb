@@ -3,8 +3,11 @@
 //! its sequence (a stream, and the subscription Kalshi numbers within on it). A delivery missed
 //! leaves the book unknown until the next snapshot; the stream's end ends what its runs say; two
 //! runs that disagree want the venue's read-back; a change that would rest less than nothing is no
-//! book; and a relay's statement of a book folds nothing. Each law stands beside the same frames
-//! changed where it turns.
+//! book; and a relay's statement of a book folds nothing. A book Kalshi states whole in every
+//! message (its ticker, each market's best level on each side) is the latest statement by Kalshi's
+//! instant, while a stream that stated it is open, and two statements at one instant that differ
+//! want the read-back; a run that covers a book is read before any statement of its top. Each law
+//! stands beside the same frames changed where it turns.
 //!
 //! (This file makes an `Arrived` outside `intake`, as `catalog.rs` does, because the frames and
 //! the catalog that reads them are both here.)
@@ -14,9 +17,9 @@ use std::path::{Path, PathBuf};
 
 use codec::rows_description::LoadedCatalog;
 use exact::evidence::{Arrived, BootClock, Ends, Flow, Projected, Stamp, Unframed, Writer};
-use exact::history::{BookLevel, Occurrence, VenueEntry, Written};
+use exact::history::{BookExtent, BookLevel, Occurrence, VenueEntry, Written};
 use exact::name::{Agreement, Protocol};
-use exact::num::{Mag, PosMag, Sign, Q};
+use exact::num::{Int, Mag, PosMag, Sign, Q};
 use exact::opt::Opt;
 use exact::text::Text;
 use exact::view::{writers, Advanced, Applied, Gave, Read, Reply, View, Wanted};
@@ -508,4 +511,208 @@ fn a_book_no_writer_states_folds_nothing() {
         wants_coverage(&tape.book()),
         "a reportive statement of a book fixed it"
     );
+    let mut stated = Tape::new(false);
+    stated.received(3, &ticker(TICKED, None));
+    assert!(
+        wants_coverage(&stated.book()),
+        "a reportive statement of a book's top fixed it"
+    );
+}
+
+/// The market of the captured snapshot and deltas.
+const MARKET: &str = "KXBTC15M-26DEC071715-15";
+
+/// The instant Kalshi's captured ticker names, in milliseconds from the Unix epoch.
+const TICKED: u64 = 1_796_608_977_309;
+
+/// Kalshi's captured ticker (its market's best bid 508.27 contracts at 0.0005, its best ask 306 at
+/// 0.6530), at this millisecond, with this many contracts at its best bid where given.
+fn ticker(ms: u64, bid_size: Option<&str>) -> Value {
+    let mut payload = fixture("kalshi/ticker_update")["payload"].clone();
+    payload["msg"]["ts_ms"] = Value::from(ms);
+    if let Some(size) = bid_size {
+        payload["msg"]["yes_bid_size_fp"] = Value::from(size);
+    }
+    payload
+}
+
+fn is_fixed(reply: &Reply) -> bool {
+    matches!(reply, Reply::Fixed { .. })
+}
+
+/// How far the book read reaches.
+fn extent_of(book: &Occurrence) -> BookExtent {
+    let Written::Venue {
+        listing: _,
+        entry: VenueEntry::BookSnapshot { extent, .. },
+    } = &book.written
+    else {
+        panic!("a book is read as a snapshot of it");
+    };
+    *extent
+}
+
+/// Whether the book was read from a statement at this millisecond.
+fn read_at(book: &Occurrence, ms: u64) -> bool {
+    let at = Int::of(
+        Sign::Pos,
+        Mag::from_u64(
+            ms.checked_mul(1_000_000)
+                .expect("a millisecond of this era"),
+        ),
+    );
+    matches!(&book.key.at_utc, Opt::Some { value } if *value.ticks_ns() == at)
+}
+
+/// A book Kalshi states whole in every message is the latest statement, filed at its instant, for
+/// as long as a stream that stated it is open, since that stream would state its next change. The
+/// end of another stream leaves it; the end of the stream that stated it, or the stop of its
+/// writer's run, ends it.
+#[test]
+fn a_book_stated_whole_is_its_latest_statement_while_a_stream_that_stated_it_is_open() {
+    let mut tape = Tape::new(true);
+    tape.received(3, &ticker(TICKED, None));
+    let read = tape.book();
+    let book = fixed(&read);
+    let (bids, asks) = sides(book);
+    assert!(
+        extent_of(book) == BookExtent::Top,
+        "a ticker's book was read as reaching past its top"
+    );
+    assert!(resting(bids, &ratio(5, 10_000)) == Some(ratio(50_827, 100)));
+    assert!(resting(asks, &ratio(6_530, 10_000)) == Some(Q::from_u64(306)));
+    assert!(
+        read_at(book, TICKED),
+        "the book was not filed at the instant of the statement it was read from"
+    );
+
+    tape.received(3, &ticker(TICKED + 500, Some("100.00")));
+    let later = tape.book();
+    let book = fixed(&later);
+    assert!(
+        resting(sides(book).0, &ratio(5, 10_000)) == Some(Q::from_u64(100)),
+        "a later statement did not replace the book"
+    );
+    assert!(read_at(book, TICKED + 500));
+
+    tape.ends(Ends::Stream {
+        stream: Mag::from_u64(9),
+    });
+    assert!(
+        is_fixed(&tape.book()),
+        "the end of a stream that never stated the book ended it"
+    );
+    tape.ends(Ends::Stream {
+        stream: Mag::from_u64(3),
+    });
+    assert!(
+        wants_coverage(&tape.book()),
+        "a book was read past the end of every stream that stated it"
+    );
+
+    let mut stopped = Tape::new(true);
+    stopped.received(3, &ticker(TICKED, None));
+    stopped.ends(Ends::Run {
+        run: Mag::from_u64(0),
+    });
+    assert!(
+        wants_coverage(&stopped.book()),
+        "a book was read past its writer's stop"
+    );
+}
+
+/// The desk's two connections state one book, ordered by Kalshi's instant and not by arrival:
+/// the latest statement is the book whichever connection gave it, an earlier statement arriving
+/// after it changes nothing, and the book stands while either connection that stated it is open.
+#[test]
+fn two_connections_state_one_book_by_the_venue_s_instant() {
+    let mut tape = Tape::new(true);
+    tape.received(3, &ticker(TICKED, None));
+    tape.received(5, &ticker(TICKED + 500, Some("100.00")));
+    tape.received(3, &ticker(TICKED + 200, Some("50.00")));
+    let read = tape.book();
+    let book = fixed(&read);
+    assert!(
+        read_at(book, TICKED + 500),
+        "an earlier statement that arrived later replaced the book"
+    );
+    assert!(resting(sides(book).0, &ratio(5, 10_000)) == Some(Q::from_u64(100)));
+
+    tape.ends(Ends::Stream {
+        stream: Mag::from_u64(5),
+    });
+    let after = tape.book();
+    assert!(
+        is_fixed(&after),
+        "the latest statement went with its stream while another stream that stated the book is \
+         open"
+    );
+    assert!(read_at(fixed(&after), TICKED + 500));
+    tape.ends(Ends::Stream {
+        stream: Mag::from_u64(3),
+    });
+    assert!(wants_coverage(&tape.book()));
+}
+
+/// Two statements at one instant that show the book differently leave it not known, and what
+/// would fix it is Kalshi's read-back; a later statement fixes it again. On the run of 9 December
+/// this was 9 of 1,304,968 instants both connections stated, each a market that changed twice
+/// within a millisecond. The control: two statements at one instant that agree fix the book.
+#[test]
+fn statements_at_one_instant_that_differ_want_the_venue_s_read_back() {
+    let mut tape = Tape::new(true);
+    tape.received(3, &ticker(TICKED, None));
+    tape.received(5, &ticker(TICKED, Some("100.00")));
+    assert!(
+        matches!(
+            tape.book(),
+            Reply::NotFixed {
+                wants: Wanted::ReadBack { .. }
+            }
+        ),
+        "two statements at one instant that differ fixed the book"
+    );
+    tape.received(3, &ticker(TICKED + 1, Some("100.00")));
+    let read = tape.book();
+    assert!(
+        is_fixed(&read),
+        "a later statement did not fix the book again"
+    );
+    assert!(read_at(fixed(&read), TICKED + 1));
+
+    let mut control = Tape::new(true);
+    control.received(3, &ticker(TICKED, None));
+    control.received(5, &ticker(TICKED, None));
+    assert!(
+        is_fixed(&control.book()),
+        "two statements at one instant that agree did not fix the book"
+    );
+}
+
+/// Where a run of Kalshi's sequence covers a book, the run's fold is what is read: it holds every
+/// change, where a ticker may skip some. A ticker of the market still stands beside it, and is
+/// what is read once the run's stream ends.
+#[test]
+fn a_run_that_covers_a_book_is_read_before_any_statement_of_its_top() {
+    let mut tape = Tape::new(true);
+    tape.received(3, &snapshot(1, 1));
+    tape.received(5, &of_market(ticker(TICKED, None), MARKET));
+    let read = tape.book();
+    let book = fixed(&read);
+    assert!(
+        extent_of(book) == BookExtent::Whole,
+        "a statement of the top was read where a run covers the whole book"
+    );
+    assert_eq!(sides(book).0.len(), levels_captured().0);
+    tape.ends(Ends::Stream {
+        stream: Mag::from_u64(3),
+    });
+    let after = tape.book();
+    assert!(
+        is_fixed(&after),
+        "the ticker did not stand once the run ended"
+    );
+    let top = fixed(&after);
+    assert!(extent_of(top) == BookExtent::Top);
+    assert!(read_at(top, TICKED));
 }

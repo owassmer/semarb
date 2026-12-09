@@ -382,13 +382,22 @@ pub struct LevelSlots {
     pub qty: NumberSlot,
 }
 
-/// The levels of one side of a book: the elements of a list of the output's group at which
-/// `when` holds, each read as a level. Their places are read from the element's group, so the
-/// output's own group is one group outward there.
-pub struct Levels {
-    pub list: usize,
-    pub when: Condition,
-    pub each: LevelSlots,
+/// How a row reads the levels of one side of a book. Either way the side is a list of levels; the
+/// row reads it from a list of the frame, or from members of the output's own group where the
+/// venue states a side by its best level alone.
+pub enum Levels {
+    /// The elements of a list of the output's group at which `when` holds, each read as a level.
+    /// Their places are read from the element's group, so the output's own group is one group
+    /// outward there.
+    List {
+        list: usize,
+        when: Condition,
+        each: LevelSlots,
+    },
+    /// At most one level, read from the output's own group: the side's best level, where `when`
+    /// holds and the level rests something. Where `when` does not hold, or no contract rests at
+    /// the best price, the side has no level, since no order rests on it at any price.
+    One { when: Condition, level: LevelSlots },
 }
 
 /// What a leg of a trade delivered.

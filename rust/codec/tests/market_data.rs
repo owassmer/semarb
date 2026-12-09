@@ -792,3 +792,182 @@ fn a_book_as_wide_as_its_writer_makes_it_is_read_on_a_small_stack() {
         .expect("the snapshot is read on a 2 MB stack");
     assert_eq!(read, (WIDE, WIDE));
 }
+
+// Kalshi's ticker. Its page states that "Changes are combined and sent on a flush scheduled every
+// second: each flush sends one message per changed market, carrying its current values, so
+// intermediate values are not sent", and that every trade or book change is on the `trade` and
+// `orderbook_delta` channels. So a ticker is Kalshi's statement of the top of a market's book as
+// of the instant it names, which may be up to a second old when it is sent, and which numbers no
+// deliveries: nothing on one connection shows a ticker missed, and the desk's two connections are
+// each other's witness. On the run of 9 December from 08:25 UTC (about 1.35 million tickers on
+// each connection, 71,300 markets, `.scratch/ticker_pairs.py`), every (market, instant) both
+// connections stated showed one top but 9 in 1,304,968, each a market that changed twice within a
+// millisecond; a ticker one connection skipped was followed by a later one on it in all but the
+// tape's first and last seconds; and Kalshi queued a ticker 722 ms after its instant at the
+// median and 1,204 ms at most.
+
+/// The one statement of a book's top among what a frame establishes.
+fn the_top<'a>(found: &[&'a Occurrence]) -> Book<'a> {
+    assert_eq!(found.len(), 1, "a ticker establishes one entry");
+    let Written::Venue {
+        listing,
+        entry:
+            VenueEntry::BookSnapshot {
+                protocol,
+                bids,
+                asks,
+                extent,
+            },
+    } = &found[0].written
+    else {
+        panic!("the entry is not a venue's book");
+    };
+    assert_eq!(listing.id().registry(), b"kalshi market");
+    assert!(
+        *extent == BookExtent::Top,
+        "Kalshi's ticker states the best level of each side, and no level beyond it"
+    );
+    Book {
+        listing: listing.id().code(),
+        protocol: protocol.id().code(),
+        bids,
+        asks,
+    }
+}
+
+/// A millisecond since the Unix epoch, in nanoseconds.
+fn millisecond(ms: u64) -> Int {
+    Int::of(
+        Sign::Pos,
+        Mag::from_u64(
+            ms.checked_mul(1_000_000)
+                .expect("a millisecond of this era"),
+        ),
+    )
+}
+
+/// Kalshi's ticker (`kalshi.ws_v2.ticker`) is its market's statement of the top of its book under
+/// its order protocol: the best yes bid and the contracts at it, and the best yes ask and the
+/// contracts at it, each side at most one level, reaching no further than the top. It numbers no
+/// deliveries, so it is filed under the market at the instant Kalshi says the update happened,
+/// to the millisecond on Kalshi's clock, and nothing else places it.
+#[test]
+fn a_kalshi_ticker_is_its_market_s_top_of_book() {
+    let catalog = full_catalog();
+    let captured = fixture("kalshi/ticker_update");
+    let result = establishes(&catalog, &captured, &captured["payload"]);
+    let found = occurrences(&result);
+    let top = the_top(&found);
+    let market = "KXMVECROSSCATEGORY-S2026SNJCSRPXWLBVIRAU-QRN4EMD7Y";
+    assert_eq!(top.listing, market.as_bytes());
+    assert_eq!(top.protocol, b"kalshi order");
+    assert!(
+        top.bids.len() == 1
+            && top.bids[0].price == ratio(5, 10_000)
+            && top.bids[0].qty == ratio(50_827, 100),
+        "the best bid is 508.27 contracts at 0.0005"
+    );
+    assert!(
+        top.asks.len() == 1
+            && top.asks[0].price == ratio(6_530, 10_000)
+            && top.asks[0].qty == Q::from_u64(306),
+        "the best ask is 306 contracts at 0.6530"
+    );
+    let key = &found[0].key;
+    assert_eq!(key.id.registry(), b"kalshi ticker");
+    assert_eq!(
+        key.id.code(),
+        format!("{}:{market}", market.len()).as_bytes(),
+        "a ticker is filed under its market alone"
+    );
+    assert!(
+        matches!(key.seq, Opt::None),
+        "a ticker numbers no deliveries"
+    );
+    assert!(
+        matches!(&key.at_utc, Opt::Some { value } if *value.ticks_ns() == millisecond(1_796_608_977_309)),
+        "the ticker was not filed at the instant Kalshi says the update happened"
+    );
+}
+
+/// A side with no contracts at its best price has no level, since then no order rests on it at
+/// any price. Kalshi writes such a bid as 0.0000 and such an ask as 1.0000, each at 0.00
+/// contracts: on the run above, a size of 0.00 came with exactly those prices, about 2 million
+/// times, and never otherwise. The frame is one Kalshi sent at 08:24:35 UTC on 9 December.
+#[test]
+fn a_kalshi_ticker_side_with_no_contracts_at_its_best_price_has_no_level() {
+    let catalog = full_catalog();
+    let captured = fixture("kalshi/ticker_update_one_side");
+    let result = establishes(&catalog, &captured, &captured["payload"]);
+    let top = the_top(&occurrences(&result));
+    assert!(
+        top.bids.is_empty(),
+        "a side with no contracts at its best price was read as a level"
+    );
+    assert!(
+        top.asks.len() == 1
+            && top.asks[0].price == ratio(75, 10_000)
+            && top.asks[0].qty == Q::from_u64(1_000),
+        "the best ask is 1,000 contracts at 0.0075"
+    );
+}
+
+/// The same ticker changed where the law turns: the prices and counts are the frame's; a side
+/// left with no contracts is no level and leaves the other side as it was; an update at another
+/// millisecond is another statement; and what the ticker says of volume and open interest, its
+/// subscription and when Kalshi queued it move nothing of the book or its key.
+#[test]
+fn a_kalshi_ticker_turns_on_its_own_fields() {
+    let catalog = full_catalog();
+    let captured = fixture("kalshi/ticker_update");
+    let first = establishes(&catalog, &captured, &captured["payload"]);
+    let found_first = occurrences(&first);
+
+    let mut repriced = captured["payload"].clone();
+    repriced["msg"]["yes_bid_dollars"] = Value::from("0.0100");
+    repriced["msg"]["yes_ask_size_fp"] = Value::from("5.00");
+    let changed = establishes(&catalog, &captured, &repriced);
+    let top = the_top(&occurrences(&changed));
+    assert!(
+        top.bids[0].price == ratio(1, 100),
+        "the bid's price was not read from the frame"
+    );
+    assert!(
+        top.asks[0].qty == Q::from_u64(5),
+        "the ask's count was not read from the frame"
+    );
+
+    let mut emptied = captured["payload"].clone();
+    emptied["msg"]["yes_bid_dollars"] = Value::from("0.0000");
+    emptied["msg"]["yes_bid_size_fp"] = Value::from("0.00");
+    let one_sided = establishes(&catalog, &captured, &emptied);
+    let top = the_top(&occurrences(&one_sided));
+    assert!(
+        top.bids.is_empty(),
+        "a bid side with no contracts was read as a level"
+    );
+    assert!(
+        top.asks.len() == 1 && top.asks[0].qty == Q::from_u64(306),
+        "emptying the bid side moved the ask side"
+    );
+
+    let mut later = captured["payload"].clone();
+    later["msg"]["ts_ms"] = Value::from(1_796_608_977_310_u64);
+    let at_later = establishes(&catalog, &captured, &later);
+    assert!(
+        occurrences(&at_later)[0].key != found_first[0].key,
+        "an update at another millisecond was filed under the same key"
+    );
+
+    let mut traded = captured["payload"].clone();
+    traded["msg"]["volume_fp"] = Value::from("9999.00");
+    traded["msg"]["open_interest_fp"] = Value::from("1.00");
+    traded["msg"]["dollar_volume"] = Value::from(9_999);
+    traded["sid"] = Value::from(7);
+    traded["sending_ts_ms"] = Value::from(1_796_608_978_999_u64);
+    let same = establishes(&catalog, &captured, &traded);
+    assert!(
+        occurrences(&same)[0] == found_first[0],
+        "what the ticker says of volume, its subscription or when it was queued moved its book"
+    );
+}

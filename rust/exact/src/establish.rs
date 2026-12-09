@@ -26,8 +26,8 @@ use crate::amount::Inputs;
 use crate::description::{
     BasisAt, BasisSlot, CodeSlot, Condition, CountAt, CountSlot, DigestAt, DirectionAt,
     ExerciseTemplate, ExtentSlot, FlagAt, FlagSlot, InstantAt, IssuerTemplate, KeeperTemplate, Key,
-    KeyAt, KeyPart, Legs, Levels, NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, Output,
-    ParamSlot, PartiesTemplate, Place, ProvisionSlot, ReportTemplate, SequenceSlot, SideAt,
+    KeyAt, KeyPart, Legs, LevelSlots, Levels, NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot,
+    Output, ParamSlot, PartiesTemplate, Place, ProvisionSlot, ReportTemplate, SequenceSlot, SideAt,
     SideSlot, StatedDimension, TargetSlot, Template, TextAt, TextSlot, UnitSlot, ValueSlot,
     VenueTemplate, VersionSlot,
 };
@@ -608,11 +608,8 @@ fn key_of(key: &Key, env: &[Values]) -> Option<EntryKey> {
 // Lists. What is read at an element is read from the element's group, with the output's own
 // group one group outward.
 
-fn level_of(levels: &Levels, inner: &[Values]) -> Option<BookLevel> {
-    match both_said(
-        number_of(&levels.each.price, inner),
-        number_of(&levels.each.qty, inner),
-    ) {
+fn level_of(each: &LevelSlots, inner: &[Values]) -> Option<BookLevel> {
+    match both_said(number_of(&each.price, inner), number_of(&each.qty, inner)) {
         Some(pair) => Some(BookLevel {
             price: pair.left,
             qty: pair.right,
@@ -625,13 +622,14 @@ fn level_of(levels: &Levels, inner: &[Values]) -> Option<BookLevel> {
 /// level whose price or quantity is not said leaves the side without its levels.
 fn and_level(
     so_far: Option<Vec<BookLevel>>,
-    levels: &Levels,
+    when: &Condition,
+    each: &LevelSlots,
     env: &[Values],
     element: &Scope,
 ) -> Option<Vec<BookLevel>> {
     let inner = within(env, &element.values);
-    if holds(&levels.when, &inner) {
-        match both_said(so_far, level_of(levels, &inner)) {
+    if holds(when, &inner) {
+        match both_said(so_far, level_of(each, &inner)) {
             Some(pair) => {
                 let Pair { left, right } = pair;
                 let mut held = left;
@@ -645,22 +643,84 @@ fn and_level(
     }
 }
 
-fn levels_in(levels: &Levels, env: &[Values], elements: &[Scope]) -> Option<Vec<BookLevel>> {
+fn levels_in(
+    when: &Condition,
+    each: &LevelSlots,
+    env: &[Values],
+    elements: &[Scope],
+) -> Option<Vec<BookLevel>> {
     let mut so_far: Option<Vec<BookLevel>> = Some(Vec::new());
     let mut i: usize = 0;
     while i < elements.len() {
-        so_far = and_level(so_far, levels, env, &elements[i]);
+        so_far = and_level(so_far, when, each, env, &elements[i]);
         i += 1;
     }
     so_far
 }
 
-/// One side's levels, where the list is said and each level in it is.
+/// One side's levels: where the row reads them from a list, the list is said and each level in it
+/// is; where it reads the side's best level alone, that level, as `best_level` takes it.
 fn levels_of(levels: &Levels, env: &[Values], own: &Scope) -> Option<Vec<BookLevel>> {
-    match &own.lists[levels.list] {
-        Opt::None => None,
-        Opt::Some { value } => levels_in(levels, env, value),
+    match levels {
+        Levels::List { list, when, each } => listed_levels(*list, when, each, env, own),
+        Levels::One { when, level } => best_level(holds(when, env), level_of(level, env)),
     }
+}
+
+/// The levels of a list of the output's group, where the list is said and each level in it is.
+fn listed_levels(
+    list: usize,
+    when: &Condition,
+    each: &LevelSlots,
+    env: &[Values],
+    own: &Scope,
+) -> Option<Vec<BookLevel>> {
+    match &own.lists[list] {
+        Opt::None => None,
+        Opt::Some { value } => levels_in(when, each, env, value),
+    }
+}
+
+/// A side stated by its best level alone: no level where the row's condition does not hold;
+/// otherwise its best level, as `best_side` takes it, and not said where the level's price or
+/// quantity is not.
+fn best_level(stated: bool, level: Option<BookLevel>) -> Option<Vec<BookLevel>> {
+    if stated {
+        match level {
+            Some(level) => side_of_best(level),
+            None => None,
+        }
+    } else {
+        Some(Vec::new())
+    }
+}
+
+/// A side whose best level is this one.
+fn side_of_best(level: BookLevel) -> Option<Vec<BookLevel>> {
+    let below = level.qty.is_negative();
+    let rests = level.qty.is_positive();
+    best_side(level, below, rests)
+}
+
+/// A side by its best level: the level where it rests something; no level where no contract
+/// rests at the best price, since then none rests on the side at any price; and not said where
+/// the level would rest less than nothing, which no book holds.
+fn best_side(level: BookLevel, below: bool, rests: bool) -> Option<Vec<BookLevel>> {
+    if below {
+        None
+    } else if rests {
+        Some(with_level(Vec::new(), level))
+    } else {
+        Some(Vec::new())
+    }
+}
+
+/// These levels and one more. A list of known length is built by pushes: `vec!` with elements
+/// reaches the extracted model as a type it has no definition of.
+fn with_level(levels: Vec<BookLevel>, level: BookLevel) -> Vec<BookLevel> {
+    let mut out = levels;
+    out.push(level);
+    out
 }
 
 fn leg_of(legs: &Legs, inner: &[Values]) -> Option<LegDelivery> {
@@ -1539,7 +1599,7 @@ mod tests {
     }
 
     fn side_of_book(list: usize) -> Levels {
-        Levels {
+        Levels::List {
             list,
             when: Condition::Always,
             each: LevelSlots {

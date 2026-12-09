@@ -554,7 +554,7 @@ fn venue_with(market: &str, trade: &str) -> (Description, Node) {
             },
         )
     };
-    let side_of = |list: usize| Levels {
+    let side_of = |list: usize| Levels::List {
         list,
         when: Condition::Always,
         each: LevelSlots {

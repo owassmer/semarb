@@ -2999,6 +2999,9 @@ fn parse_number_slot(
     Ok(NumberSlot { inputs, expr })
 }
 
+/// A side's levels: `{"list": N, "when": C, "each": {"price", "qty"}}`, the elements of the
+/// group's list N at which C holds; or `{"when": C, "one": {"price", "qty"}}`, the side's best
+/// level alone, read from the output's own group.
 fn parse_levels(
     node: &Node,
     env: &[&GroupLabels],
@@ -3006,6 +3009,42 @@ fn parse_levels(
     path: &str,
 ) -> Result<Levels, DescriptionError> {
     let m = expect_object(node, path)?;
+    let listed = opt_member(m, "list", path)?.is_some();
+    let one = opt_member(m, "one", path)?;
+    match (listed, one) {
+        (true, None) => parse_listed_levels(m, env, cur, path),
+        (false, Some(one)) => {
+            // The output's own group is the last of `env`, so its places are read as they are.
+            let when = parse_condition(req_member(m, "when", path)?, env, &format!("{path}.when"))?;
+            let level = parse_level_slots(one, env, &format!("{path}.one"))?;
+            Ok(Levels::One { when, level })
+        }
+        (true, Some(_)) | (false, None) => Err(DescriptionError::new(
+            path,
+            "a side's levels are read from a list (`list` and `each`) or as its best level alone \
+             (`one`), one of the two",
+        )),
+    }
+}
+
+/// A level's price and quantity: `{"price": EXPR, "qty": EXPR}`.
+fn parse_level_slots(
+    node: &Node,
+    env: &[&GroupLabels],
+    path: &str,
+) -> Result<LevelSlots, DescriptionError> {
+    let m = expect_object(node, path)?;
+    let price = parse_number_slot(req_member(m, "price", path)?, env, &format!("{path}.price"))?;
+    let qty = parse_number_slot(req_member(m, "qty", path)?, env, &format!("{path}.qty"))?;
+    Ok(LevelSlots { price, qty })
+}
+
+fn parse_listed_levels(
+    m: &[Member],
+    env: &[&GroupLabels],
+    cur: &GroupLabels,
+    path: &str,
+) -> Result<Levels, DescriptionError> {
     let list = req_usize(m, "list", path)?;
     let Some(el_labels) = cur.lists.get(list) else {
         return Err(DescriptionError::new(
@@ -3021,22 +3060,12 @@ fn parse_levels(
         &inner_env,
         &format!("{path}.when"),
     )?;
-    let each_m = expect_object(req_member(m, "each", path)?, &format!("{path}.each"))?;
-    let price = parse_number_slot(
-        req_member(each_m, "price", &format!("{path}.each"))?,
+    let each = parse_level_slots(
+        req_member(m, "each", path)?,
         &inner_env,
-        &format!("{path}.each.price"),
+        &format!("{path}.each"),
     )?;
-    let qty = parse_number_slot(
-        req_member(each_m, "qty", &format!("{path}.each"))?,
-        &inner_env,
-        &format!("{path}.each.qty"),
-    )?;
-    Ok(Levels {
-        list,
-        when,
-        each: LevelSlots { price, qty },
-    })
+    Ok(Levels::List { list, when, each })
 }
 
 fn parse_legs(

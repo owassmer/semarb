@@ -37,11 +37,11 @@ use crate::amount::{ScalarExpr, Shapes};
 use crate::description::{
     BasisAt, BasisSlot, Binding, Choice, CodeSlot, Condition, Coordinate, CountAt, CountSlot,
     Description, DigestAt, DirectionAt, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant,
-    InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt, KeyPart, Legs, Levels, Made, Measure,
-    NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part,
-    PartiesTemplate, Place, ProvisionSlot, ReportTemplate, Request, SequenceSlot, Shape, SideAt,
-    SideSlot, StatedDimension, TargetSlot, Template, TextAt, TextSlot, Token, UnitSlot, Unsaid,
-    ValueSlot, VenueTemplate, VersionSlot,
+    InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt, KeyPart, Legs, LevelSlots, Levels, Made,
+    Measure, NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot,
+    Part, PartiesTemplate, Place, ProvisionSlot, ReportTemplate, Request, SequenceSlot, Shape,
+    SideAt, SideSlot, StatedDimension, TargetSlot, Template, TextAt, TextSlot, Token, UnitSlot,
+    Unsaid, ValueSlot, VenueTemplate, VersionSlot,
 };
 use crate::name::{Asset, Scoped};
 use crate::opt::Opt;
@@ -1259,18 +1259,37 @@ fn sequence_is_placed(slot: &Opt<SequenceSlot>, env: &[Counts]) -> bool {
     }
 }
 
-/// A side's levels: the list is one the group has, and what is read at each element is placed
-/// from the element's group.
+/// A side's levels: read from a list, the list is one the group has and what is read at each
+/// element is placed from the element's group; read as the side's best level alone, what is read
+/// is placed from the output's own group.
 fn levels_are_placed(levels: &Levels, here: &Counted, env: &[Counts]) -> bool {
-    if levels.list < here.lists.len() {
-        let inner = enclosed(env, here.lists[levels.list].own);
-        let when = condition_is_placed(&levels.when, &inner);
-        let price = number_is_placed(&levels.each.price, &inner);
-        let qty = number_is_placed(&levels.each.qty, &inner);
-        both(when, both(price, qty))
+    match levels {
+        Levels::List { list, when, each } => listed_levels_are_placed(*list, when, each, here, env),
+        Levels::One { when, level } => level_is_placed(when, level, env),
+    }
+}
+
+fn listed_levels_are_placed(
+    list: usize,
+    when: &Condition,
+    each: &LevelSlots,
+    here: &Counted,
+    env: &[Counts],
+) -> bool {
+    if list < here.lists.len() {
+        let inner = enclosed(env, here.lists[list].own);
+        level_is_placed(when, each, &inner)
     } else {
         false
     }
+}
+
+/// A level's condition, price and quantity are placed in these groups.
+fn level_is_placed(when: &Condition, level: &LevelSlots, env: &[Counts]) -> bool {
+    let stated = condition_is_placed(when, env);
+    let price = number_is_placed(&level.price, env);
+    let qty = number_is_placed(&level.qty, env);
+    both(stated, both(price, qty))
 }
 
 fn legs_are_placed(legs: &Legs, here: &Counted, env: &[Counts]) -> bool {
@@ -1732,11 +1751,22 @@ fn extended(path: &[usize], list: usize) -> Vec<usize> {
     inner
 }
 
-/// A level's price and quantity are the subject's.
+/// A level's price and quantity are the subject's: read at each element of a list, or in the
+/// output's own group.
 fn levels_are_measured(levels: &Levels, root: &Counted, path: &[usize]) -> bool {
-    let inner = extended(path, levels.list);
-    let price = number_is_a_price(&levels.each.price, root, &inner);
-    let qty = number_is_a_quantity(&levels.each.qty, root, &inner);
+    match levels {
+        Levels::List {
+            list,
+            when: _,
+            each,
+        } => level_is_measured(each, root, &extended(path, *list)),
+        Levels::One { when: _, level } => level_is_measured(level, root, path),
+    }
+}
+
+fn level_is_measured(level: &LevelSlots, root: &Counted, path: &[usize]) -> bool {
+    let price = number_is_a_price(&level.price, root, path);
+    let qty = number_is_a_quantity(&level.qty, root, path);
     both(price, qty)
 }
 
@@ -2439,7 +2469,7 @@ mod tests {
             },
             instants: Vec::new(),
         };
-        let side = |price: NumberSlot, qty: NumberSlot| Levels {
+        let side = |price: NumberSlot, qty: NumberSlot| Levels::List {
             list: 0,
             when: Condition::Always,
             each: LevelSlots { price, qty },

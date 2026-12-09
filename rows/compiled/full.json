@@ -34055,10 +34055,15 @@
                     "key": "market_ticker",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "text"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "market_ticker",
+                        "kind": "key",
+                        "registry": "kalshi market",
+                        "written": "text"
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -34077,10 +34082,24 @@
                     "key": "yes_bid_dollars",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "text"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "bid_price",
+                        "kind": "number",
+                        "written": "text",
+                        "exponents": {
+                          "kind": "none"
+                        },
+                        "scale": {
+                          "num": 1,
+                          "den": 1
+                        },
+                        "measure": {
+                          "kind": "subjectPrice"
+                        }
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -34088,10 +34107,24 @@
                     "key": "yes_ask_dollars",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "text"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "ask_price",
+                        "kind": "number",
+                        "written": "text",
+                        "exponents": {
+                          "kind": "none"
+                        },
+                        "scale": {
+                          "num": 1,
+                          "den": 1
+                        },
+                        "measure": {
+                          "kind": "subjectPrice"
+                        }
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -34151,10 +34184,24 @@
                     "key": "yes_bid_size_fp",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "text"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "bid_qty",
+                        "kind": "number",
+                        "written": "text",
+                        "exponents": {
+                          "kind": "none"
+                        },
+                        "scale": {
+                          "num": 1,
+                          "den": 1
+                        },
+                        "measure": {
+                          "kind": "subjectQuantity"
+                        }
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -34162,10 +34209,24 @@
                     "key": "yes_ask_size_fp",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "text"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "ask_qty",
+                        "kind": "number",
+                        "written": "text",
+                        "exponents": {
+                          "kind": "none"
+                        },
+                        "scale": {
+                          "num": 1,
+                          "den": 1
+                        },
+                        "measure": {
+                          "kind": "subjectQuantity"
+                        }
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -34199,14 +34260,28 @@
                     "key": "ts_ms",
                     "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "numeral",
+                      "kind": "token",
+                      "read": {
+                        "label": "ts_ms",
+                        "kind": "number",
                         "written": "number",
                         "exponents": {
                           "kind": "none"
+                        },
+                        "scale": {
+                          "num": 1,
+                          "den": 1
+                        },
+                        "measure": {
+                          "kind": "stated",
+                          "numerator": {
+                            "kind": "count"
+                          },
+                          "denominator": null
                         }
-                      }
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -34469,9 +34544,139 @@
             }
           }
         },
-        "instants": []
+        "instants": [
+          {
+            "label": "updated_at",
+            "clock": {
+              "registry": "clock",
+              "code": "kalshi"
+            },
+            "precision": {
+              "stepNs": 1000000
+            },
+            "made": {
+              "kind": "count",
+              "count": "ts_ms",
+              "step": {
+                "stepNs": 1000000
+              }
+            }
+          }
+        ]
       },
-      "outputs": []
+      "outputs": [
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_ws_ticker"
+              },
+              "version": "7e78de8e590da7e26efd0f53df7b142396687157f018a4d69d1a0542441fea50",
+              "span": {
+                "start": 590,
+                "stop": 962
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_ws_ticker"
+              },
+              "version": "7e78de8e590da7e26efd0f53df7b142396687157f018a4d69d1a0542441fea50",
+              "span": {
+                "start": 4103,
+                "stop": 4413
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_ws_ticker"
+              },
+              "version": "7e78de8e590da7e26efd0f53df7b142396687157f018a4d69d1a0542441fea50",
+              "span": {
+                "start": 5965,
+                "stop": 6291
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_ws_ticker"
+              },
+              "version": "7e78de8e590da7e26efd0f53df7b142396687157f018a4d69d1a0542441fea50",
+              "span": {
+                "start": 6845,
+                "stop": 7034
+              }
+            }
+          ],
+          "scope": [],
+          "condition": {
+            "kind": "always"
+          },
+          "key": {
+            "registry": "kalshi ticker",
+            "first": "market_ticker",
+            "more": [],
+            "at": "updated_at",
+            "seq": null
+          },
+          "valid": "updated_at",
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "market_ticker"
+            },
+            "entry": {
+              "kind": "bookSnapshot",
+              "protocol": {
+                "kind": "stated",
+                "code": {
+                  "registry": "protocol",
+                  "code": "kalshi order"
+                }
+              },
+              "bids": {
+                "when": {
+                  "kind": "always"
+                },
+                "one": {
+                  "price": {
+                    "kind": "input",
+                    "binding": "bid_price"
+                  },
+                  "qty": {
+                    "kind": "input",
+                    "binding": "bid_qty"
+                  }
+                }
+              },
+              "asks": {
+                "when": {
+                  "kind": "always"
+                },
+                "one": {
+                  "price": {
+                    "kind": "input",
+                    "binding": "ask_price"
+                  },
+                  "qty": {
+                    "kind": "input",
+                    "binding": "ask_qty"
+                  }
+                }
+              },
+              "extent": {
+                "kind": "stated",
+                "extent": "top"
+              }
+            }
+          }
+        }
+      ]
     },
     {
       "rowId": {

@@ -1,0 +1,126 @@
+{
+  "fields": {
+    "msg.market_ticker": {
+      "kind": "token",
+      "read": {"label": "market_ticker", "kind": "key", "registry": "kalshi market", "written": "text"}
+    },
+    "msg.yes_bid_dollars": {
+      "kind": "token",
+      "read": {
+        "label": "bid_price",
+        "kind": "number",
+        "written": "text",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "subjectPrice"}
+      }
+    },
+    "msg.yes_ask_dollars": {
+      "kind": "token",
+      "read": {
+        "label": "ask_price",
+        "kind": "number",
+        "written": "text",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "subjectPrice"}
+      }
+    },
+    "msg.yes_bid_size_fp": {
+      "kind": "token",
+      "read": {
+        "label": "bid_qty",
+        "kind": "number",
+        "written": "text",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "subjectQuantity"}
+      }
+    },
+    "msg.yes_ask_size_fp": {
+      "kind": "token",
+      "read": {
+        "label": "ask_qty",
+        "kind": "number",
+        "written": "text",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "subjectQuantity"}
+      }
+    },
+    "msg.ts_ms": {
+      "kind": "token",
+      "read": {
+        "label": "ts_ms",
+        "kind": "number",
+        "written": "number",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "stated", "numerator": {"kind": "count"}, "denominator": null}
+      }
+    }
+  },
+  "instants": {
+    "": [
+      {
+        "label": "updated_at",
+        "clock": {"registry": "clock", "code": "kalshi"},
+        "precision": {"stepNs": 1000000},
+        "made": {"kind": "count", "count": "ts_ms", "step": {"stepNs": 1000000}}
+      }
+    ]
+  },
+  "outputs": [
+    {
+      "by": [
+        {
+          "doc_key": "kalshi_ws_ticker",
+          "from": "- Changes are combined and sent on a flush scheduled every second: each flush sends",
+          "through": "use the `trade` or `orderbook_delta` channel"
+        },
+        {
+          "doc_key": "kalshi_ws_ticker",
+          "from": "- name: yes_bid_dollars",
+          "through": "description: Best ask price for yes side in dollars"
+        },
+        {
+          "doc_key": "kalshi_ws_ticker",
+          "from": "- name: yes_bid_size_fp",
+          "through": "description: Fixed-point contracts at best ask (2 decimals)"
+        },
+        {
+          "doc_key": "kalshi_ws_ticker",
+          "from": "- name: ts_ms",
+          "through": "milliseconds)"
+        }
+      ],
+      "scope": [],
+      "condition": {"kind": "always"},
+      "key": {"registry": "kalshi ticker", "first": "market_ticker", "more": [], "at": "updated_at", "seq": null},
+      "valid": "updated_at",
+      "written": {
+        "kind": "venue",
+        "listing": {"kind": "at", "key": "market_ticker"},
+        "entry": {
+          "kind": "bookSnapshot",
+          "protocol": {"kind": "stated", "code": {"registry": "protocol", "code": "kalshi order"}},
+          "bids": {
+            "when": {"kind": "always"},
+            "one": {
+              "price": {"kind": "input", "binding": "bid_price"},
+              "qty": {"kind": "input", "binding": "bid_qty"}
+            }
+          },
+          "asks": {
+            "when": {"kind": "always"},
+            "one": {
+              "price": {"kind": "input", "binding": "ask_price"},
+              "qty": {"kind": "input", "binding": "ask_qty"}
+            }
+          },
+          "extent": {"kind": "stated", "extent": "top"}
+        }
+      }
+    }
+  ]
+}
