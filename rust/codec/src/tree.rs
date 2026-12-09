@@ -337,6 +337,161 @@ pub fn http_request_node(
     })
 }
 
+/// The three-letter names of the week's days and of the months, as RFC 9110 section 5.6.7's
+/// HTTP-date writes them, and the day names its obsolete rfc850-date writes whole.
+const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const DAY_NAMES_LONG: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Whether a token is exactly `count` ASCII digits.
+fn digits_of(token: &str, count: usize) -> bool {
+    token.len() == count && token.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// A month's number, 1 to 12, by its three-letter name written whole.
+fn month_number(token: &str) -> Option<usize> {
+    MONTHS
+        .iter()
+        .position(|name| *name == token)
+        .map(|place| place + 1)
+}
+
+/// A time of day as HTTP-date writes it, `HH:MM:SS`: its three numbers' digits.
+fn time_of_day(token: &str) -> Option<[&str; 3]> {
+    let parts: Vec<&str> = token.split(':').collect();
+    match parts.as_slice() {
+        [hour, minute, second]
+            if digits_of(hour, 2) && digits_of(minute, 2) && digits_of(second, 2) =>
+        {
+            Some([hour, minute, second])
+        }
+        _ => None,
+    }
+}
+
+/// An HTTP-date's fields as a tree: its form, its year (`year` for four digits, `yy` for the two
+/// an rfc850-date writes, which a recipient reads in its own year), month, day, hour, minute and
+/// second, each a number.
+fn date_node(
+    form: &str,
+    year_key: &[u8],
+    year: &str,
+    month: usize,
+    day: &str,
+    time: [&str; 3],
+) -> Node {
+    let number = |digits: &str| Node::Number {
+        bytes: Text::of(digits.as_bytes().to_vec()),
+    };
+    Node::Object {
+        members: vec![
+            member(b"form", node_text(form.as_bytes())),
+            member(year_key, number(year)),
+            member(b"month", number(&month.to_string())),
+            member(b"day", number(day)),
+            member(b"hour", number(time[0])),
+            member(b"minute", number(time[1])),
+            member(b"second", number(time[2])),
+        ],
+    }
+}
+
+/// Whether a token is a day's name, of these, followed by a comma.
+fn day_name_with_comma(token: &str, names: &[&str]) -> bool {
+    names.iter().any(|name| format!("{name},") == token)
+}
+
+/// A Retry-After field (RFC 9110 section 10.2.3): an HTTP-date sliced into its fields, in the
+/// IMF-fixdate form or either obsolete form section 5.6.7 says a recipient must accept, each cut
+/// at its separators and its tokens compared whole; and otherwise the field's text as written,
+/// which is delay-seconds or neither form.
+fn retry_after_node(value: &str) -> Node {
+    let tokens: Vec<&str> = value.split(' ').collect();
+    let sliced = match tokens.as_slice() {
+        // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT".
+        [day_name, day, month, year, time, zone]
+            if *zone == "GMT"
+                && day_name_with_comma(day_name, &DAY_NAMES)
+                && digits_of(day, 2)
+                && digits_of(year, 4) =>
+        {
+            match (month_number(month), time_of_day(time)) {
+                (Some(month), Some(time)) => {
+                    Some(date_node("IMF-fixdate", b"year", year, month, day, time))
+                }
+                (Some(_) | None, Some(_) | None) => None,
+            }
+        }
+        // rfc850-date: "Sunday, 06-Nov-94 08:49:37 GMT".
+        [day_name, date, time, zone]
+            if *zone == "GMT" && day_name_with_comma(day_name, &DAY_NAMES_LONG) =>
+        {
+            let parts: Vec<&str> = date.split('-').collect();
+            match (parts.as_slice(), time_of_day(time)) {
+                ([day, month, year], Some(time)) if digits_of(day, 2) && digits_of(year, 2) => {
+                    month_number(month)
+                        .map(|month| date_node("rfc850-date", b"yy", year, month, day, time))
+                }
+                _ => None,
+            }
+        }
+        // asctime-date with a one-digit day: "Sun Nov  6 08:49:37 1994".
+        [day_name, month, "", day, time, year]
+            if DAY_NAMES.contains(day_name) && digits_of(day, 1) && digits_of(year, 4) =>
+        {
+            match (month_number(month), time_of_day(time)) {
+                (Some(month), Some(time)) => {
+                    Some(date_node("asctime-date", b"year", year, month, day, time))
+                }
+                (Some(_) | None, Some(_) | None) => None,
+            }
+        }
+        // asctime-date with a two-digit day: "Sun Nov 16 08:49:37 1994".
+        [day_name, month, day, time, year]
+            if DAY_NAMES.contains(day_name) && digits_of(day, 2) && digits_of(year, 4) =>
+        {
+            match (month_number(month), time_of_day(time)) {
+                (Some(month), Some(time)) => {
+                    Some(date_node("asctime-date", b"year", year, month, day, time))
+                }
+                (Some(_) | None, Some(_) | None) => None,
+            }
+        }
+        _ => None,
+    };
+    match sliced {
+        Some(node) => node,
+        None => node_text(value.as_bytes()),
+    }
+}
+
+/// A response header's value as the tree holds it: its text, a Retry-After sliced where it is an
+/// HTTP-date, and the texts of a header written more than once as a list.
+fn header_value(name: &str, vals: Vec<&str>) -> Node {
+    match vals.as_slice() {
+        [one] => {
+            if name == "retry-after" {
+                retry_after_node(one)
+            } else {
+                node_text(one.as_bytes())
+            }
+        }
+        _ => Node::Array {
+            items: vals.into_iter().map(|v| node_text(v.as_bytes())).collect(),
+        },
+    }
+}
+
 /// Build an owned [`Node`] representing a paired HTTP exchange (`request`, `status`, `headers`,
 /// `body`) matching `exact::description` (§5 of the settled exchange-tree contract).
 ///
@@ -365,13 +520,7 @@ pub fn http_exchange_node(
     }
     let mut header_members = Vec::with_capacity(grouped.len());
     for (k, vals) in grouped {
-        let value = if vals.len() == 1 {
-            node_text(vals[0].as_bytes())
-        } else {
-            Node::Array {
-                items: vals.into_iter().map(|v| node_text(v.as_bytes())).collect(),
-            }
-        };
+        let value = header_value(&k, vals);
         header_members.push(member(k.as_bytes(), value));
     }
 
@@ -406,13 +555,7 @@ pub fn http_response_node(status: u16, headers: &[(String, String)], body: Node)
     }
     let mut header_members = Vec::with_capacity(grouped.len());
     for (k, vals) in grouped {
-        let value = if vals.len() == 1 {
-            node_text(vals[0].as_bytes())
-        } else {
-            Node::Array {
-                items: vals.into_iter().map(|v| node_text(v.as_bytes())).collect(),
-            }
-        };
+        let value = header_value(&k, vals);
         header_members.push(Member {
             key: Text::of(k.into_bytes()),
             value,
@@ -1206,4 +1349,114 @@ fn slice_path_in_place(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod retry_after_tests {
+    //! A Retry-After field as the tree holds it: an HTTP-date sliced in each of the three forms
+    //! RFC 9110 section 5.6.7 has a recipient accept, and anything else kept as written.
+
+    use super::{retry_after_node, Node};
+
+    /// What a sliced field holds under a key, as written.
+    fn field(node: &Node, key: &str) -> Option<String> {
+        let Node::Object { members } = node else {
+            return None;
+        };
+        members
+            .iter()
+            .find(|member| member.key.bytes() == key.as_bytes())
+            .and_then(|member| match &member.value {
+                Node::Number { bytes } | Node::Text { bytes } => {
+                    Some(String::from_utf8(bytes.bytes().to_vec()).expect("ASCII"))
+                }
+                Node::Object { .. } | Node::Array { .. } | Node::Flag { .. } | Node::Null => None,
+            })
+    }
+
+    fn fields(node: &Node, keys: &[&str]) -> Vec<Option<String>> {
+        keys.iter().map(|key| field(node, key)).collect()
+    }
+
+    fn written(node: &Node) -> Option<String> {
+        match node {
+            Node::Text { bytes } => Some(String::from_utf8(bytes.bytes().to_vec()).expect("ASCII")),
+            Node::Object { .. }
+            | Node::Array { .. }
+            | Node::Number { .. }
+            | Node::Flag { .. }
+            | Node::Null => None,
+        }
+    }
+
+    /// RFC 9110's own example date, in each form: IMF-fixdate, rfc850-date (whose two-digit year
+    /// the recipient reads), and asctime-date with one-digit and two-digit days. Delay-seconds,
+    /// another zone, and a day written in one digit where two are due are kept as written.
+    #[test]
+    fn a_retry_after_date_is_sliced_in_each_form_a_recipient_accepts() {
+        let keys = [
+            "form", "year", "yy", "month", "day", "hour", "minute", "second",
+        ];
+        let some = |values: [Option<&str>; 8]| -> Vec<Option<String>> {
+            values
+                .iter()
+                .map(|value| value.map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(
+            fields(&retry_after_node("Sun, 06 Nov 1994 08:49:37 GMT"), &keys),
+            some([
+                Some("IMF-fixdate"),
+                Some("1994"),
+                None,
+                Some("11"),
+                Some("06"),
+                Some("08"),
+                Some("49"),
+                Some("37"),
+            ])
+        );
+        assert_eq!(
+            fields(&retry_after_node("Sunday, 06-Nov-94 08:49:37 GMT"), &keys),
+            some([
+                Some("rfc850-date"),
+                None,
+                Some("94"),
+                Some("11"),
+                Some("06"),
+                Some("08"),
+                Some("49"),
+                Some("37"),
+            ])
+        );
+        assert_eq!(
+            fields(&retry_after_node("Sun Nov  6 08:49:37 1994"), &keys),
+            some([
+                Some("asctime-date"),
+                Some("1994"),
+                None,
+                Some("11"),
+                Some("6"),
+                Some("08"),
+                Some("49"),
+                Some("37"),
+            ])
+        );
+        assert_eq!(
+            field(&retry_after_node("Sun Nov 16 08:49:37 1994"), "day"),
+            Some("16".to_owned())
+        );
+        for kept in [
+            "120",
+            "soon",
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+            "Sun, 6 Nov 1994 08:49:37 GMT",
+        ] {
+            assert_eq!(
+                written(&retry_after_node(kept)),
+                Some(kept.to_owned()),
+                "{kept}"
+            );
+        }
+    }
 }

@@ -117,9 +117,11 @@ pub enum ListEnds {
     Flag { path: Vec<Text>, is: bool },
 }
 
-/// The paging of one reply row: the row, by its place among the descriptions, and its pages.
+/// The paging of one reply row: the row, by its place among the descriptions; the row of the
+/// request that asks its pages, by its place; and its pages.
 pub struct PagedRow {
     pub row: usize,
+    pub asked_by: usize,
     pub pages: Pages,
 }
 
@@ -1152,7 +1154,8 @@ impl Descriptions {
         } = self;
         let mut all = pages;
         for each in paged {
-            if each.row >= rows.len() || is_paged(&all, each.row, 0) {
+            if each.row >= rows.len() || each.asked_by >= rows.len() || is_paged(&all, each.row, 0)
+            {
                 return None;
             }
             all.push(each);
@@ -1162,6 +1165,24 @@ impl Descriptions {
             channels,
             pages: all,
         })
+    }
+
+    /// The paging of the list a request row asks, where the descriptions page one: the reply row
+    /// its pages are filed under, the request row, and how they are paged.
+    pub fn paging_asked_by(&self, request: usize) -> Option<&PagedRow> {
+        asked_by_from(&self.pages, request, 0)
+    }
+
+    /// The row a frame the desk sends on a flow is, by its place among the descriptions, where
+    /// its channel's telling leads to one.
+    pub fn sent_row(&self, flow: &Flow, frame: &Node) -> Option<usize> {
+        match channel_of(&self.channels, flow) {
+            Found::NotYet => None,
+            Found::At { place } => match kind_of(&self.channels[place].telling, frame) {
+                Kinded::Not { place: _ } => None,
+                Kinded::Row { row } => Some(row),
+            },
+        }
     }
 
     /// The page a frame states, where it is a frame of a reply row whose list is paged, its
@@ -1235,6 +1256,26 @@ fn is_paged(paged: &[PagedRow], row: usize, from: usize) -> bool {
     } else {
         false
     }
+}
+
+/// The paging a request row asks, from `from` on.
+fn asked_by_from(paged: &[PagedRow], request: usize, from: usize) -> Option<&PagedRow> {
+    if from < paged.len() {
+        if paged[from].asked_by == request {
+            Some(&paged[from])
+        } else {
+            asked_by_from(paged, request, from + 1)
+        }
+    } else {
+        None
+    }
+}
+
+/// The cursor a request the desk sends asks, as its frame holds it at the place its list's
+/// paging names in the reply's exchange (whose first step is the exchange's `request`): absent
+/// where it asks none, and none where what it holds there is no cursor.
+pub fn cursor_asked(pages: &Pages, request: &Node) -> Option<Opt<Text>> {
+    cursor_of(at_path(request, &pages.asked, 1))
 }
 
 /// The paging of a row, from `from` on.

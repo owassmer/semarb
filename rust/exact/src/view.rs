@@ -139,25 +139,26 @@ use alloc::vec::Vec;
 
 use crate::description::{Citation, Code};
 use crate::evidence::{
-    asks, establishes, Arrived, Assertion, BootClock, Descriptions, Ends, Establishes, Flow, Page,
-    Projected, Reading, Sequenced, Unframed, Writer,
+    asks, cursor_asked, establishes, Arrived, Assertion, BootClock, Descriptions, Ends,
+    Establishes, Flow, Page, Projected, Reading, Sequenced, Unframed, Writer,
 };
 use crate::history::{
     BookExtent, BookLevel, DeskEntry, EntryKey, Mechanism, Occurrence, Side, VenueEntry, Written,
 };
-use crate::instant::UtcInstant;
+use crate::instant::{civil, Date, Offset, Precision, Time, TimeOfDay, UtcInstant};
 use crate::instruct::{
-    admits, custody_from, instruction_from, lasts, numeral, within, Attempt, Custody, Deadline,
-    Holding, Instructed, Instruction, Intent, Opening, Standing, Tie, TiedBy, Why, Withhold, Word,
+    admits, custody_from, instruction_from, lasts, numeral, within, Answered, Attempt, Came,
+    Custody, Deadline, Holding, Instructed, Instruction, Intent, Opening, Returned, Standing, Tie,
+    TiedBy, Wait, Why, Withhold, Word, Wrote,
 };
-use crate::name::{Agreement, Party, Protocol, Scoped};
-use crate::num::{Cmp, Int, Mag, Sign, Q};
+use crate::name::{Agreement, Clock, Party, Protocol, Scoped};
+use crate::num::{Cmp, Int, Mag, PosMag, Sign, Q};
 use crate::opt::Opt;
 use crate::ordered::{first, get, put, take, take_first, Map, Taken};
 use crate::schema::Digest;
 use crate::terms::Terms;
 use crate::text::Text;
-use crate::tree::{Node, Segment};
+use crate::tree::{held_under, Held as Holds, Member, Node, Segment};
 
 /// A kind of log that a counterparty writes for a subject it names.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3306,6 +3307,7 @@ fn attempted(
     attempt: Attempt,
     writer: &Writer,
     scope: &Scope,
+    at: &Mag,
 ) -> Judging {
     let key = key_of(&attempt.instruction);
     let right = holds_right(&acts, &key, &writer.run);
@@ -3341,10 +3343,17 @@ fn attempted(
                 Standing::Settled
             };
             let over = over_in(&clocks, entry.deadline());
+            let wrote = match &attempt.returned {
+                Returned::Whole { after: _ } => Wrote::Whole {
+                    stream: attempt.stream.clone(),
+                    at: at.clone(),
+                },
+                Returned::Failed { reason: _ } => Wrote::Failed { at: at.clone() },
+            };
             let kept = if both(over, !lasting) {
                 rest
             } else {
-                put(rest, key, entry.standing_so(standing))
+                put(rest, key, entry.wrote_so(standing, wrote))
             };
             Judging {
                 acts: kept,
@@ -3490,9 +3499,14 @@ fn custodied(
                 &arrived.stamp().monotonic_ns,
                 arrived.position(),
             ),
-            Custody::Attempt { attempt } => {
-                attempted(acts, clocks, attempt, arrived.writer(), scope)
-            }
+            Custody::Attempt { attempt } => attempted(
+                acts,
+                clocks,
+                attempt,
+                arrived.writer(),
+                scope,
+                arrived.position(),
+            ),
             Custody::Withhold { withhold } => {
                 withheld(acts, clocks, withhold, arrived.writer(), scope)
             }
@@ -3604,6 +3618,616 @@ fn chained(
         }
     } else {
         Chained { chain, found }
+    }
+}
+
+/// What came of an act, as the fold's own facts say it: the fact it asked obtained, at the record
+/// of the answer that gave it; its request refused, by its answer's status, which is about the
+/// request alone (what the venue changed, or did not, only its own statements say); or lapsed
+/// without its fact.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Obtained { record: Mag },
+    Refused { record: Mag, status: Mag },
+    Lapsed { lapse: Lapse },
+}
+
+/// How an act lapsed without its fact: its answer gave none (a status that has the request asked
+/// again, or a success whose reply does not hold the page its request asked), with the wait it
+/// states; the stream its write went on ended before an answer; its right was used without a
+/// write; or its write failed.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Lapse {
+    Answered { answered: Answered },
+    StreamEnded { record: Mag },
+    Withheld,
+    WriteFailed { record: Mag },
+}
+
+/// What an object holds under a key, once: none where it is no object, holds the key nowhere, or
+/// holds it twice.
+fn member_named<'a>(node: &'a Node, key: &[u8]) -> Option<&'a Node> {
+    match node {
+        Node::Object { members } => match held_under(members, key) {
+            Holds::Once { value } => Some(value),
+            Holds::Never | Holds::Twice => None,
+        },
+        Node::Array { items: _ }
+        | Node::Text { bytes: _ }
+        | Node::Number { bytes: _ }
+        | Node::Flag { value: _ }
+        | Node::Null => None,
+    }
+}
+
+/// The natural number decimal digits write, from `from` on: none where a byte is no digit.
+fn digits_from(bytes: &[u8], from: usize, so_far: Mag) -> Option<Mag> {
+    if from < bytes.len() {
+        let byte = bytes[from];
+        let at_least_zero = byte >= 48;
+        let at_most_nine = byte <= 57;
+        if both(at_least_zero, at_most_nine) {
+            let next = so_far
+                .mul(&Mag::from_u64(10))
+                .add(&Mag::from_u64(u64::from(byte - 48)));
+            digits_from(bytes, from + 1, next)
+        } else {
+            None
+        }
+    } else {
+        Some(so_far)
+    }
+}
+
+/// The natural number a run of one or more decimal digits writes.
+fn natural_of(bytes: &[u8]) -> Option<Mag> {
+    if bytes.is_empty() {
+        None
+    } else {
+        digits_from(bytes, 0, Mag::zero())
+    }
+}
+
+/// The natural number a member of an object writes in decimal digits, as a number or a text.
+fn number_under(members: &[Member], key: &[u8]) -> Option<Mag> {
+    match held_under(members, key) {
+        Holds::Once { value } => match value {
+            Node::Number { bytes } | Node::Text { bytes } => natural_of(bytes.bytes()),
+            Node::Object { members: _ } | Node::Array { items: _ } | Node::Flag { value: _ } => {
+                None
+            }
+            Node::Null => None,
+        },
+        Holds::Never | Holds::Twice => None,
+    }
+}
+
+/// The first instant of a year, in nanoseconds from the epoch.
+fn new_year(year: &Mag) -> Option<Int> {
+    civil(
+        &Date {
+            year: year.clone(),
+            month: Mag::one(),
+            day: Mag::one(),
+        },
+        &Time::StartOfDay,
+        &Offset::Universal,
+    )
+}
+
+/// The year a reading of the UTC scale falls in, counting on from a year at or before it.
+fn year_from(at: &Int, year: Mag) -> Option<Mag> {
+    let next = year.add(&Mag::one());
+    match new_year(&next) {
+        Some(start) => match start.compare(at) {
+            Cmp::Less | Cmp::Equal => year_from(at, next),
+            Cmp::Greater => Some(year),
+        },
+        None => None,
+    }
+}
+
+/// The year a reading of a wall clock on the UTC scale falls in, nanoseconds from the epoch:
+/// counted on from the year its nanoseconds reach at 366 days a year, which is never after it.
+fn year_of(wall_ns: &Mag) -> Option<Mag> {
+    match PosMag::from_u64(366 * 86_400 * 1_000_000_000) {
+        Some(longest_year) => {
+            let since = wall_ns.div_rem(&longest_year).quot;
+            year_from(
+                &Int::of(Sign::Pos, wall_ns.clone()),
+                since.add(&Mag::from_u64(1970)),
+            )
+        }
+        None => None,
+    }
+}
+
+/// The year a two-digit year names, as RFC 9110 section 5.6.7 has a recipient read it in the
+/// year `now`: the year of `now`'s century with those last two digits, or the one a century
+/// before it where that would be more than fifty years in the future.
+fn year_of_two_digits(two_digits: &Mag, now: &Mag) -> Option<Mag> {
+    match PosMag::from_u64(100) {
+        Some(century) => {
+            let named = now
+                .div_rem(&century)
+                .quot
+                .mul(&Mag::from_u64(100))
+                .add(two_digits);
+            match named.minus(now) {
+                Some(ahead) => match ahead.compare(&Mag::from_u64(50)) {
+                    Cmp::Greater => named.minus(&Mag::from_u64(100)),
+                    Cmp::Less | Cmp::Equal => Some(named),
+                },
+                None => Some(named),
+            }
+        }
+        None => None,
+    }
+}
+
+/// The year an HTTP-date's fields name: four digits, or two read in the year of `written`.
+fn year_named(members: &[Member], written: &Mag) -> Option<Mag> {
+    match number_under(members, b"year") {
+        Some(year) => Some(year),
+        None => match number_under(members, b"yy") {
+            Some(two_digits) => match year_of(written) {
+                Some(now) => year_of_two_digits(&two_digits, &now),
+                None => None,
+            },
+            None => None,
+        },
+    }
+}
+
+/// The numbers of a date and a time of day a codec sliced.
+struct Fields {
+    year: Mag,
+    month: Mag,
+    day: Mag,
+    hour: Mag,
+    minute: Mag,
+    second: Mag,
+}
+
+/// The numbers an HTTP-date's fields hold, where each is there.
+fn fields_of(members: &[Member], written: &Mag) -> Option<Fields> {
+    let year = match year_named(members, written) {
+        Some(year) => year,
+        None => return None,
+    };
+    let month = match number_under(members, b"month") {
+        Some(month) => month,
+        None => return None,
+    };
+    let day = match number_under(members, b"day") {
+        Some(day) => day,
+        None => return None,
+    };
+    let hour = match number_under(members, b"hour") {
+        Some(hour) => hour,
+        None => return None,
+    };
+    let minute = match number_under(members, b"minute") {
+        Some(minute) => minute,
+        None => return None,
+    };
+    match number_under(members, b"second") {
+        Some(second) => Some(Fields {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+        }),
+        None => None,
+    }
+}
+
+/// The instant an HTTP-date names, as a codec sliced it into fields, on the replying origin's
+/// clock to the whole second: a four-digit year, or a two-digit one read in the year the record
+/// was written (RFC 9110 section 5.6.7); a month, a day, an hour, a minute and a second, of
+/// universal time.
+fn instant_of_date(members: &[Member], origin: &Text, written: &Mag) -> Option<UtcInstant> {
+    let Fields {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+    } = match fields_of(members, written) {
+        Some(fields) => fields,
+        None => return None,
+    };
+    let read = civil(
+        &Date { year, month, day },
+        &Time::At {
+            time: TimeOfDay {
+                hour,
+                minute,
+                second: Q::from_ratio(Sign::Pos, second, PosMag::one()),
+            },
+        },
+        &Offset::Universal,
+    );
+    match read {
+        Some(ns) => match PosMag::from_u64(1_000_000_000) {
+            Some(second_ns) => Some(UtcInstant::on(
+                Clock::of(Scoped::of(b"clock", origin.bytes())),
+                ns,
+                Precision::of(second_ns),
+            )),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// The wait a reply's Retry-After states (RFC 9110 section 10.2.3): none where it has none; a
+/// delay where it is delay-seconds; an instant where a codec sliced an HTTP-date from it; and a
+/// wait that cannot be read where it is in neither form, or held twice.
+fn wait_of(field: Option<&Node>, origin: &Text, written: &Mag) -> Wait {
+    match field {
+        None => Wait::Unstated,
+        Some(Node::Text { bytes }) => match natural_of(bytes.bytes()) {
+            Some(seconds) => Wait::Delay { seconds },
+            None => Wait::Unread,
+        },
+        Some(Node::Object { members }) => match instant_of_date(members, origin, written) {
+            Some(instant) => Wait::Until { instant },
+            None => Wait::Unread,
+        },
+        Some(
+            Node::Array { items: _ }
+            | Node::Number { bytes: _ }
+            | Node::Flag { value: _ }
+            | Node::Null,
+        ) => Wait::Unread,
+    }
+}
+
+/// The origin a flow is of: its channel, for the desk's own.
+fn origin_of(flow: &Flow) -> Text {
+    match flow {
+        Flow::Received { origin, channel: _ } | Flow::Sent { origin, channel: _ } => origin.clone(),
+        Flow::Stated { channel } => channel.clone(),
+    }
+}
+
+/// The answer a reply's exchange states: its HTTP status, and the wait its Retry-After states;
+/// none where the frame holds no status.
+fn answer_of(root: &Node, arrived: &Arrived) -> Option<Answered> {
+    let status = match member_named(root, b"status") {
+        Some(Node::Number { bytes }) => natural_of(bytes.bytes()),
+        Some(
+            Node::Object { members: _ }
+            | Node::Array { items: _ }
+            | Node::Text { bytes: _ }
+            | Node::Flag { value: _ }
+            | Node::Null,
+        )
+        | None => None,
+    };
+    match status {
+        Some(status) => {
+            let field = match member_named(root, b"headers") {
+                Some(headers) => member_named(headers, b"retry-after"),
+                None => None,
+            };
+            Some(Answered {
+                status,
+                wait: wait_of(field, &origin_of(arrived.flow()), &arrived.stamp().wall_ns),
+                record: arrived.position().clone(),
+            })
+        }
+        None => None,
+    }
+}
+
+/// The record of the use of an act written whole on a stream, where nothing has come back to it.
+fn awaiting_at(entry: &Instructed, stream: &Mag) -> Option<Mag> {
+    match entry.answer() {
+        Came::Awaited => match entry.wrote() {
+            Opt::Some { value } => match value {
+                Wrote::Whole {
+                    stream: written_on,
+                    at,
+                } => {
+                    if *written_on == *stream {
+                        Some(at.clone())
+                    } else {
+                        None
+                    }
+                }
+                Wrote::Failed { at: _ } => None,
+            },
+            Opt::None => None,
+        },
+        Came::Given { answered: _ } | Came::StreamEnded { record: _ } => None,
+    }
+}
+
+/// The act written on a stream earliest, of those nothing has come back to: its key and the
+/// record of its use.
+fn earliest_awaiting(
+    acts: &Map<Instructed>,
+    stream: &Mag,
+    best: Option<(Vec<u8>, Mag)>,
+) -> Option<(Vec<u8>, Mag)> {
+    match acts {
+        Map::Empty => best,
+        Map::Node {
+            key,
+            value,
+            height: _,
+            lower,
+            higher,
+        } => {
+            let best = earliest_awaiting(lower, stream, best);
+            let best = match awaiting_at(value, stream) {
+                Some(at) => match best {
+                    Some((held, held_at)) => {
+                        if mag_under(&at, &held_at) {
+                            Some((key.clone(), at))
+                        } else {
+                            Some((held, held_at))
+                        }
+                    }
+                    None => Some((key.clone(), at)),
+                },
+                None => best,
+            };
+            earliest_awaiting(higher, stream, best)
+        }
+    }
+}
+
+/// The acts with the answer a frame gives: a frame of a flow whose frames answer requests, which
+/// states an HTTP status, answers the act written earliest on its stream of those nothing has
+/// come back to, since a connection carries one exchange at a time.
+fn answered_on(
+    acts: Map<Instructed>,
+    descriptions: &Descriptions,
+    arrived: &Arrived,
+) -> Map<Instructed> {
+    if !descriptions.answers(arrived.flow()) {
+        return acts;
+    }
+    let stream = match arrived.stream() {
+        Opt::Some { value } => value.clone(),
+        Opt::None => return acts,
+    };
+    let answered = match arrived.frame() {
+        Projected::Tree { root } => answer_of(root, arrived),
+        Projected::NotOfItsGrammar => None,
+    };
+    match answered {
+        Some(answered) => match earliest_awaiting(&acts, &stream, None) {
+            Some((key, _)) => {
+                let Taken { rest, value } = take(acts, &key);
+                match value {
+                    Some(entry) => put(rest, key, entry.answered_so(Came::Given { answered })),
+                    None => rest,
+                }
+            }
+            None => acts,
+        },
+        None => acts,
+    }
+}
+
+/// Whether what a record ends ends the stream an act was written on, nothing having come back to
+/// it: its stream, or every stream of the run that tied it.
+fn ends_its_write(entry: &Instructed, ends: &Ends) -> bool {
+    match ends {
+        Ends::Nothing => false,
+        Ends::Stream { stream } => awaiting_at(entry, stream).is_some(),
+        Ends::Run { run } => {
+            let awaiting = match entry.answer() {
+                Came::Awaited => match entry.wrote() {
+                    Opt::Some { value } => match value {
+                        Wrote::Whole { stream: _, at: _ } => true,
+                        Wrote::Failed { at: _ } => false,
+                    },
+                    Opt::None => false,
+                },
+                Came::Given { answered: _ } | Came::StreamEnded { record: _ } => false,
+            };
+            let of_the_run = match entry.tied() {
+                Opt::Some { value } => value.run == *run,
+                Opt::None => false,
+            };
+            both(awaiting, of_the_run)
+        }
+    }
+}
+
+/// The keys of the acts whose write's stream a record ends, nothing having come back to them.
+fn ended_keys(acts: &Map<Instructed>, ends: &Ends, so_far: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    match acts {
+        Map::Empty => so_far,
+        Map::Node {
+            key,
+            value,
+            height: _,
+            lower,
+            higher,
+        } => {
+            let so_far = ended_keys(lower, ends, so_far);
+            let so_far = if ends_its_write(value, ends) {
+                let mut out = so_far;
+                out.push(key.clone());
+                out
+            } else {
+                so_far
+            };
+            ended_keys(higher, ends, so_far)
+        }
+    }
+}
+
+/// The acts, each of these keys with the end of its write's stream come back to it, from `from`
+/// on.
+fn streams_ended(
+    acts: Map<Instructed>,
+    keys: &[Vec<u8>],
+    from: usize,
+    record: &Mag,
+) -> Map<Instructed> {
+    if from < keys.len() {
+        let Taken { rest, value } = take(acts, &keys[from]);
+        let acts = match value {
+            Some(entry) => put(
+                rest,
+                keys[from].clone(),
+                entry.answered_so(Came::StreamEnded {
+                    record: record.clone(),
+                }),
+            ),
+            None => rest,
+        };
+        streams_ended(acts, keys, from + 1, record)
+    } else {
+        acts
+    }
+}
+
+/// The acts with the end of their write's stream come back to each one that record ends before
+/// any answer.
+fn unanswered_ended(acts: Map<Instructed>, ends: &Ends, record: &Mag) -> Map<Instructed> {
+    let keys = ended_keys(&acts, ends, Vec::new());
+    streams_ended(acts, &keys, 0, record)
+}
+
+/// Whether a status is within a class of statuses, from `low` to `high`.
+fn status_within(status: &Mag, low: u64, high: u64) -> bool {
+    let from_low = match status.compare(&Mag::from_u64(low)) {
+        Cmp::Less => false,
+        Cmp::Equal | Cmp::Greater => true,
+    };
+    let to_high = match status.compare(&Mag::from_u64(high)) {
+        Cmp::Greater => false,
+        Cmp::Less | Cmp::Equal => true,
+    };
+    both(from_low, to_high)
+}
+
+/// Whether a status refuses its request as the client's error, not to be repeated unmodified
+/// (RFC 9110 section 15.5): a 4xx other than 408, Request Timeout, and 429, Too Many Requests,
+/// which ask the request again.
+fn refuses(status: &Mag) -> bool {
+    let client_error = status_within(status, 400, 499);
+    let timed_out = *status == Mag::from_u64(408);
+    let too_many = *status == Mag::from_u64(429);
+    both(client_error, both(!timed_out, !too_many))
+}
+
+/// Whether a page of a reply row asking a cursor was filed at a record, from `from` on.
+fn page_filed(pages: &[Page], row: usize, cursor: &Opt<Text>, record: &Mag, from: usize) -> bool {
+    if from < pages.len() {
+        let page = &pages[from];
+        let of_the_row = page.row == row;
+        let asking_it = page.asked == *cursor;
+        let at_the_record = page.at == *record;
+        if both(of_the_row, both(asking_it, at_the_record)) {
+            true
+        } else {
+            page_filed(pages, row, cursor, record, from + 1)
+        }
+    } else {
+        false
+    }
+}
+
+/// Whether a success answered an act with the fact it asked: for a request of a page of a paged
+/// list, the page it asked, filed at the answer's record; for any other request, the success
+/// itself.
+fn obtained(
+    entry: &Instructed,
+    answered: &Answered,
+    descriptions: &Descriptions,
+    pages: &[Page],
+) -> bool {
+    let act = entry.act();
+    let flow = Flow::Sent {
+        origin: act.origin.clone(),
+        channel: act.channel.clone(),
+    };
+    match descriptions.sent_row(&flow, &act.frame) {
+        Some(row) => match descriptions.paging_asked_by(row) {
+            Some(paged) => match cursor_asked(&paged.pages, &act.frame) {
+                Some(cursor) => page_filed(pages, paged.row, &cursor, &answered.record, 0),
+                None => false,
+            },
+            None => true,
+        },
+        None => true,
+    }
+}
+
+/// What an answer made of an act: obtained, refused or lapsed.
+fn given(
+    entry: &Instructed,
+    answered: &Answered,
+    descriptions: &Descriptions,
+    pages: &[Page],
+) -> Outcome {
+    if status_within(&answered.status, 200, 299) {
+        if obtained(entry, answered, descriptions, pages) {
+            Outcome::Obtained {
+                record: answered.record.clone(),
+            }
+        } else {
+            Outcome::Lapsed {
+                lapse: Lapse::Answered {
+                    answered: answered.clone(),
+                },
+            }
+        }
+    } else if refuses(&answered.status) {
+        Outcome::Refused {
+            record: answered.record.clone(),
+            status: answered.status.clone(),
+        }
+    } else {
+        Outcome::Lapsed {
+            lapse: Lapse::Answered {
+                answered: answered.clone(),
+            },
+        }
+    }
+}
+
+/// What came of an act, where its facts say: none until its right is used and something comes
+/// back to its write.
+fn outcome_of(entry: &Instructed, descriptions: &Descriptions, pages: &[Page]) -> Option<Outcome> {
+    match entry.standing() {
+        Standing::Withheld => Some(Outcome::Lapsed {
+            lapse: Lapse::Withheld,
+        }),
+        Standing::Admitted
+        | Standing::Refused
+        | Standing::Spent
+        | Standing::Eligible
+        | Standing::Attempted
+        | Standing::Settled => match entry.wrote() {
+            Opt::None => None,
+            Opt::Some { value } => match value {
+                Wrote::Failed { at } => Some(Outcome::Lapsed {
+                    lapse: Lapse::WriteFailed { record: at.clone() },
+                }),
+                Wrote::Whole { stream: _, at: _ } => match entry.answer() {
+                    Came::Awaited => None,
+                    Came::StreamEnded { record } => Some(Outcome::Lapsed {
+                        lapse: Lapse::StreamEnded {
+                            record: record.clone(),
+                        },
+                    }),
+                    Came::Given { answered } => Some(given(entry, answered, descriptions, pages)),
+                },
+            },
+        },
     }
 }
 
@@ -3869,7 +4493,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
             } else {
                 let OfWorld { kept, gave, page } = of_world(&descriptions, &known, kept, &arrived);
                 Stepped {
-                    acts,
+                    acts: answered_on(acts, &descriptions, &arrived),
                     clocks,
                     kept,
                     gave,
@@ -3990,6 +4614,32 @@ impl View {
         match chained(&self.pages, row, selection, 0, None, None).chain {
             Some((_, Opt::Some { value })) => Opt::Some { value },
             Some((_, Opt::None)) | None => Opt::None,
+        }
+    }
+
+    /// The answer a reply gave to the request of an act the log keeps, where one has come back to
+    /// its write.
+    pub fn answer(&self, instruction: &Digest) -> Opt<Answered> {
+        match self.act(instruction) {
+            Some(entry) => match entry.answer() {
+                Came::Given { answered } => Opt::Some {
+                    value: answered.clone(),
+                },
+                Came::Awaited | Came::StreamEnded { record: _ } => Opt::None,
+            },
+            None => Opt::None,
+        }
+    }
+
+    /// What came of an act the log keeps, derived from the fold's own facts and never filed: none
+    /// until its right is used and something comes back to its write.
+    pub fn outcome(&self, instruction: &Digest) -> Opt<Outcome> {
+        match self.act(instruction) {
+            Some(entry) => match outcome_of(entry, &self.descriptions, &self.pages) {
+                Some(value) => Opt::Some { value },
+                None => Opt::None,
+            },
+            None => Opt::None,
         }
     }
 
@@ -4204,6 +4854,7 @@ impl View {
                         } else {
                             acts
                         };
+                        let acts = unanswered_ended(acts, unframed.ends(), unframed.position());
                         Advanced::After {
                             now: View {
                                 descriptions,
@@ -4266,6 +4917,126 @@ impl View {
                 book_reply(covered, whole, read, listing, protocol)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod answer_tests {
+    //! The answer a reply states: its status's class, and the wait its Retry-After states in either
+    //! of RFC 9110's forms, none, or one that cannot be read.
+
+    use super::{refuses, status_within, wait_of};
+    use crate::instant::{civil, Date, Offset, Time, TimeOfDay};
+    use crate::instruct::Wait;
+    use crate::num::{Int, Mag, PosMag, Sign, Q};
+    use crate::text::Text;
+    use crate::tree::{Member, Node};
+
+    fn text(written: &str) -> Node {
+        Node::Text {
+            bytes: Text::from_bytes(written.as_bytes()),
+        }
+    }
+
+    fn number(written: &str) -> Node {
+        Node::Number {
+            bytes: Text::from_bytes(written.as_bytes()),
+        }
+    }
+
+    /// An HTTP-date's fields as a codec slices them: 6 November, 08:49:37, of this year.
+    fn date(year_key: &str, year: &str) -> Node {
+        let field = |key: &str, value: &str| Member {
+            key: Text::from_bytes(key.as_bytes()),
+            value: number(value),
+        };
+        Node::Object {
+            members: vec![
+                field(year_key, year),
+                field("month", "11"),
+                field("day", "06"),
+                field("hour", "08"),
+                field("minute", "49"),
+                field("second", "37"),
+            ],
+        }
+    }
+
+    /// Nanoseconds from the epoch of 6 November of a year at 08:49:37 UTC.
+    fn the_sixth_of_november(year: u64) -> Int {
+        civil(
+            &Date {
+                year: Mag::from_u64(year),
+                month: Mag::from_u64(11),
+                day: Mag::from_u64(6),
+            },
+            &Time::At {
+                time: TimeOfDay {
+                    hour: Mag::from_u64(8),
+                    minute: Mag::from_u64(49),
+                    second: Q::from_ratio(Sign::Pos, Mag::from_u64(37), PosMag::one()),
+                },
+            },
+            &Offset::Universal,
+        )
+        .expect("a date")
+    }
+
+    fn until(wait: &Wait) -> Int {
+        match wait {
+            Wait::Until { instant } => instant.ticks_ns().clone(),
+            Wait::Unstated | Wait::Delay { seconds: _ } | Wait::Unread => {
+                panic!("a wait until an instant")
+            }
+        }
+    }
+
+    /// A reply states no wait, a delay in seconds, or an instant, in any of the three forms of
+    /// HTTP-date a recipient accepts (a two-digit year read in the year the record was written,
+    /// a century back where it would be more than fifty years ahead); a field in neither form, or
+    /// written twice, is a wait that cannot be read, never no wait.
+    #[test]
+    fn a_reply_states_a_wait_in_either_form_or_none_or_one_that_cannot_be_read() {
+        let origin = Text::from_bytes(b"a venue");
+        let written = match the_sixth_of_november(2026) {
+            Int::Of { sign: _, mag } => mag.into_mag(),
+            Int::Zero => panic!("after the epoch"),
+        };
+        assert!(wait_of(None, &origin, &written) == Wait::Unstated);
+        assert!(
+            wait_of(Some(&text("120")), &origin, &written)
+                == Wait::Delay {
+                    seconds: Mag::from_u64(120)
+                }
+        );
+        let four = wait_of(Some(&date("year", "1994")), &origin, &written);
+        assert!(until(&four) == the_sixth_of_november(1994));
+        let past = wait_of(Some(&date("yy", "94")), &origin, &written);
+        assert!(
+            until(&past) == the_sixth_of_november(1994),
+            "2094 would be more than fifty years ahead of 2026"
+        );
+        let ahead = wait_of(Some(&date("yy", "30")), &origin, &written);
+        assert!(until(&ahead) == the_sixth_of_november(2030));
+        assert!(wait_of(Some(&text("soon")), &origin, &written) == Wait::Unread);
+        let twice = Node::Array {
+            items: vec![text("1"), text("2")],
+        };
+        assert!(wait_of(Some(&twice), &origin, &written) == Wait::Unread);
+    }
+
+    /// A client error refuses its request, except a timeout and too many requests, which ask it
+    /// again; a success and a server error refuse nothing.
+    #[test]
+    fn a_client_error_refuses_its_request_save_a_timeout_and_too_many() {
+        assert!(refuses(&Mag::from_u64(400)));
+        assert!(refuses(&Mag::from_u64(404)));
+        assert!(!refuses(&Mag::from_u64(408)));
+        assert!(!refuses(&Mag::from_u64(429)));
+        assert!(!refuses(&Mag::from_u64(503)));
+        assert!(!refuses(&Mag::from_u64(200)));
+        assert!(status_within(&Mag::from_u64(204), 200, 299));
+        assert!(!status_within(&Mag::from_u64(300), 200, 299));
     }
 }
 

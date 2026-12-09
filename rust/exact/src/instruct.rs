@@ -137,6 +137,7 @@ use crate::decimal::digit;
 use crate::description::Code;
 use crate::evidence::BootClock;
 use crate::history::DeskEntry;
+use crate::instant::UtcInstant;
 use crate::name::Scoped;
 use crate::num::{Cmp, DivRem, Mag, PosMag, PosQ};
 use crate::opt::Opt;
@@ -305,10 +306,49 @@ pub struct TiedBy {
     pub reading: Mag,
 }
 
+/// How an act's write went once its right was used by entering it: whole on a stream, at the
+/// record that stated the use, or failed there.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Wrote {
+    Whole { stream: Mag, at: Mag },
+    Failed { at: Mag },
+}
+
+/// The wait a reply states before its request is asked again, as RFC 9110 section 10.2.3's
+/// Retry-After states one: none stated; a delay in seconds; an instant, which its date names; or
+/// a field there in neither of its forms, which is a wait that cannot be read and never no wait.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Wait {
+    Unstated,
+    Delay { seconds: Mag },
+    Until { instant: UtcInstant },
+    Unread,
+}
+
+/// The answer a reply gave to the request of an act: its status, the wait it states, and its
+/// record. The status is about the request (RFC 9110 section 15): whether it was understood and
+/// served. What the venue changed, or did not, only the venue's own statements say.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Answered {
+    pub status: Mag,
+    pub wait: Wait,
+    pub record: Mag,
+}
+
+/// What came back to an act's write: nothing yet; the reply's answer; or the end of the stream it
+/// was written on, at that record, before any reply.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Came {
+    Awaited,
+    Given { answered: Answered },
+    StreamEnded { record: Mag },
+}
+
 /// An act as the desk's log keeps it: what it is; what it asks of its origin, as the fold read it
 /// from the frame through its row at the instruction's record, once, where the row reads anything
-/// of it; its deadline; where it stands; whether its effect outlives its sending; and what its tie
-/// bound it to, where a tie reached it.
+/// of it; its deadline; where it stands; whether its effect outlives its sending; what its tie
+/// bound it to, where a tie reached it; how its write went, where its right was used by a write;
+/// and what came back to that write.
 pub struct Instructed {
     act: Intent,
     asks: Opt<DeskEntry>,
@@ -316,6 +356,8 @@ pub struct Instructed {
     standing: Standing,
     lasting: bool,
     tied: Opt<TiedBy>,
+    wrote: Opt<Wrote>,
+    answer: Came,
 }
 
 impl Instructed {
@@ -333,11 +375,23 @@ impl Instructed {
             standing,
             lasting,
             tied: Opt::None,
+            wrote: Opt::None,
+            answer: Came::Awaited,
         }
     }
 
     pub fn act(&self) -> &Intent {
         &self.act
+    }
+
+    /// How its write went, where its right was used by entering one.
+    pub fn wrote(&self) -> &Opt<Wrote> {
+        &self.wrote
+    }
+
+    /// What came back to its write.
+    pub fn answer(&self) -> &Came {
+        &self.answer
     }
 
     /// What its act asks of its origin, as read at the instruction's record: `History.lean`'s
@@ -375,6 +429,8 @@ impl Instructed {
             standing: _,
             lasting,
             tied,
+            wrote,
+            answer,
         } = self;
         Instructed {
             act,
@@ -383,6 +439,8 @@ impl Instructed {
             standing,
             lasting,
             tied,
+            wrote,
+            answer,
         }
     }
 
@@ -395,6 +453,8 @@ impl Instructed {
             standing: _,
             lasting,
             tied: _,
+            wrote,
+            answer,
         } = self;
         Instructed {
             act,
@@ -403,6 +463,56 @@ impl Instructed {
             standing,
             lasting,
             tied: Opt::Some { value: tied },
+            wrote,
+            answer,
+        }
+    }
+
+    /// The same act, standing so, its right used by entering a write that went so.
+    pub(crate) fn wrote_so(self, standing: Standing, wrote: Wrote) -> Instructed {
+        let Instructed {
+            act,
+            asks,
+            deadline,
+            standing: _,
+            lasting,
+            tied,
+            wrote: _,
+            answer,
+        } = self;
+        Instructed {
+            act,
+            asks,
+            deadline,
+            standing,
+            lasting,
+            tied,
+            wrote: Opt::Some { value: wrote },
+            answer,
+        }
+    }
+
+    /// The same act, with what came back to its write.
+    pub(crate) fn answered_so(self, answer: Came) -> Instructed {
+        let Instructed {
+            act,
+            asks,
+            deadline,
+            standing,
+            lasting,
+            tied,
+            wrote,
+            answer: _,
+        } = self;
+        Instructed {
+            act,
+            asks,
+            deadline,
+            standing,
+            lasting,
+            tied,
+            wrote,
+            answer,
         }
     }
 

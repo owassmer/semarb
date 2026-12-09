@@ -16,14 +16,14 @@ use desk::carried::{Carried, Connection, Owed, Wanted};
 use exact::evidence::{BootClock, Descriptions};
 use exact::instruct::{
     custody_to, instruction_to, Attempt, Claim, Connection as Via, Custody, Deadline, Instruction,
-    Intent, Returned, Why as Withheld, Withhold,
+    Intent, Returned, Wait, Why as Withheld, Withhold,
 };
 use exact::num::Mag;
 use exact::opt::Opt;
 use exact::terms::Terms;
 use exact::text::Text;
 use exact::tree::Node;
-use exact::view::{Desk as Channels, View, Writers};
+use exact::view::{Desk as Channels, Lapse, Outcome, View, Writers};
 use intake::door::{INSTRUCTS_ON, SENDS_ON};
 use intake::fold::Fold;
 use intake::recording::{self, Act, Opens};
@@ -846,6 +846,23 @@ fn a_request_of_a_page_answered_without_its_page_is_asked_again() {
         |stream| attempted(&receipt, &clock, &asked, stream),
     );
     reading.read_on(&receipt, &mut carried, start);
+    match reading.fold.view().outcome(&statement::identity(&asked)) {
+        Opt::Some {
+            value:
+                Outcome::Lapsed {
+                    lapse: Lapse::Answered { answered },
+                },
+        } => {
+            assert!(answered.status == Mag::from_u64(429));
+            assert!(
+                answered.wait == Wait::Unstated,
+                "Kalshi's 429 states no Retry-After"
+            );
+        }
+        Opt::Some { .. } | Opt::None => {
+            panic!("the view says the 429 answered the request without its page")
+        }
+    }
     let owes_second = |carried: &Carried, now: Instant| {
         carried
             .owed(now)
@@ -884,6 +901,15 @@ fn a_request_of_a_page_answered_without_its_page_is_asked_again() {
     );
     reading.read_on(&receipt, &mut carried, again);
     assert!(
+        matches!(
+            reading.fold.view().outcome(&statement::identity(&asked)),
+            Opt::Some {
+                value: Outcome::Obtained { .. }
+            }
+        ),
+        "the view says the answer gave the page the request asked"
+    );
+    assert!(
         !owes_second(&carried, again + Duration::from_secs(600)),
         "a request answered with its page is carried"
     );
@@ -900,6 +926,77 @@ fn a_request_of_a_page_answered_without_its_page_is_asked_again() {
         ),
         "the list is whole"
     );
+
+    tape.close().unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A request whose reply refuses it as the client's error has that outcome in the view: Kalshi
+/// answers the open markets' second page with 400, which is about the request, not about
+/// anything the venue changed.
+#[test]
+fn a_request_answered_with_a_client_error_is_refused() {
+    let directory = scratch("refused");
+    let catalog = catalog();
+    let clock = clock();
+    let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
+    let receipt = tape.receipt();
+    let set = recording::of(&catalog, KALSHI, false).unwrap();
+    let open = markets_of(&set, "open");
+    let mut carried = Carried::default();
+    carried.want(vec![Wanted {
+        origin: KALSHI.to_owned(),
+        credential: None,
+        act: open.clone(),
+    }]);
+    let mut reading = Reading::of(&directory, &catalog);
+    let http = first_to("external-api.kalshi.com:443");
+    receipt
+        .state(SENDS_ON, sink::holding(KALSHI, None), clock())
+        .unwrap();
+    receipt
+        .state(
+            SENDS_ON,
+            sink::opening(KALSHI, MARKETS_CHANNEL, &http.server, http.ordinal),
+            clock(),
+        )
+        .unwrap();
+    a_page(&receipt, &clock, &target_of(&open, None), "c1");
+    let start = Instant::now();
+    reading.read_on(&receipt, &mut carried, start);
+    let mut second = query_of(&open);
+    second.push(("cursor".to_owned(), "c1".to_owned()));
+    let next = carried
+        .owed(start)
+        .into_iter()
+        .find(|owed| query_of(&owed.wanted.act) == second)
+        .expect("the second page is owed");
+    let asked = public_instruction(&next.wanted.act, &http, LAST);
+    receipt.state(INSTRUCTS_ON, asked.clone(), clock()).unwrap();
+    carried.instructed(statement::identity(&asked), &next);
+    receipt
+        .state(
+            SENDS_ON,
+            sink::tie(statement::identity(&asked), Opt::None),
+            clock(),
+        )
+        .unwrap();
+    an_exchange(
+        &receipt,
+        &clock,
+        MARKETS_CHANNEL,
+        &target_of(&open, Some("c1")),
+        "400 Bad Request",
+        b"{\"error\":{\"code\":\"bad_request\",\"message\":\"bad request\"}}",
+        |stream| attempted(&receipt, &clock, &asked, stream),
+    );
+    reading.read_on(&receipt, &mut carried, start);
+    match reading.fold.view().outcome(&statement::identity(&asked)) {
+        Opt::Some {
+            value: Outcome::Refused { status, .. },
+        } => assert!(status == Mag::from_u64(400)),
+        Opt::Some { .. } | Opt::None => panic!("the view says the 400 refused the request"),
+    }
 
     tape.close().unwrap();
     fs::remove_dir_all(&directory).unwrap();

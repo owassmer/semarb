@@ -387,6 +387,12 @@ impl LoadedCatalog {
                         format!("its cursor is taken from {reply}, which is no row"),
                     ));
                 };
+                let Some(asked_by) = row_index_by_id.get(&row.row_id) else {
+                    return Err(DescriptionError::new(
+                        format!("$.rows[{}].takes", row.row_id),
+                        "the request row that takes a cursor is no row",
+                    ));
+                };
                 let texts = |keys: &[String]| -> Vec<Text> {
                     keys.iter()
                         .map(|key| Text::from_bytes(key.as_bytes()))
@@ -396,6 +402,7 @@ impl LoadedCatalog {
                 asked.extend(texts(&takes.path));
                 paged.push(PagedRow {
                     row: *at,
+                    asked_by: *asked_by,
                     pages: Pages {
                         asked,
                         returned: texts(path),
