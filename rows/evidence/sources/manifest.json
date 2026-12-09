@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 371,
-  "total_bytes": 18712596,
+  "document_count": 372,
+  "total_bytes": 18720161,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -7186,6 +7186,18 @@
       "http_or_ftp_status": 200,
       "content_type": "text/markdown; charset=utf-8",
       "bytes": 5903
+    },
+    {
+      "doc_key": "kalshi_pagination",
+      "sha256": "65a4676dc7f0dea7e2d6a641042025634698aa46f9d936d60a1ebdfb99bb8620",
+      "file": "65a4676dc7f0dea7e2d6a641042025634698aa46f9d936d60a1ebdfb99bb8620.md",
+      "origin": "kalshi",
+      "issuer": "KalshiEX LLC",
+      "url": "https://docs.kalshi.com/getting_started/pagination.md",
+      "fetched_utc": "2026-12-09T19:50:00.730692+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 7565
     }
   ]
 }

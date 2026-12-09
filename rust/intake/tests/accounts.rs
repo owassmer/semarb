@@ -7,14 +7,14 @@ use codec::transport::{http1, BodyEnd, Endpoints};
 use common::{clock, full, run, scratch, settings, KEY};
 use exact::description::Code;
 use exact::evidence::{Flow, Reading};
-use exact::history::Written;
+use exact::history::{Mechanism, Written};
 use exact::name::Agreement;
 use exact::num::{Int, Mag, PosMag, Sign, Q};
 use exact::opt::Opt;
 use exact::terms::DrawnOn;
 use exact::text::Text;
 use exact::tree::Segment;
-use exact::view::{CashWindow, Force, Gave, View};
+use exact::view::{CashWindow, Force, Gave, Range, Read, Reply, View};
 use intake::fold::{Fold, Took};
 use serde_json::Value;
 use tape::receipt::{self, Clock, Receipt};
@@ -237,6 +237,29 @@ fn the_account_capture_reconciles_through_the_keeper_view() {
     let [account] = accounts.as_slice() else {
         panic!("one PMUS account")
     };
+    let view = fold.view();
+    let end = view.pages().last().expect("the archived last page");
+    let Opt::Some { value: coverage } = view.coverage(&end.scope) else {
+        panic!("the cursor chain reaches PMUS's stated last page");
+    };
+    assert_eq!(coverage.records.len(), 71);
+    assert!(coverage.at == end.at);
+    let read = Read::Whole {
+        mechanism: Mechanism::Keeper {
+            account: account.clone(),
+        },
+        range: Range {
+            registry: Opt::None,
+            through: Opt::None,
+            list: Opt::Some {
+                value: end.scope.clone(),
+            },
+        },
+    };
+    let Reply::Fixed { entries } = view.reply(&read) else {
+        panic!("the keeper's entries over one completed traversal");
+    };
+    assert_eq!(entries.len(), 2676);
     let projection = balance();
     let movement = fold.view().cash_movement(
         account,
