@@ -69,7 +69,7 @@ pub trait Bound {
     /// The act: a tree in the grammar of what the desk sends on its channel, as the kernel keeps it.
     fn act(&self) -> &Node;
     /// The grammar of what the desk sends on the act's channel, as the catalog describes it.
-    fn grammar(&self) -> &str;
+    fn grammar(&self) -> &crate::Grammar;
     /// The origin the act is to, by its name in the catalog.
     fn origin(&self) -> &str;
     /// The channel the act goes on.
@@ -83,7 +83,7 @@ pub trait Bound {
 
 /// The unit an act is, for a stream over `transport` whose channel's sent units are in
 /// `grammar`; refused where its unit would not read back as exactly the act.
-pub fn unit(transport: &str, grammar: &str, act: &Node) -> Result<Unit, Refusal> {
+pub fn unit(transport: &str, grammar: &crate::Grammar, act: &Node) -> Result<Unit, Refusal> {
     match transport {
         transport::http1::TRANSPORT => http_request(grammar, act),
         transport::ws::TRANSPORT => message(grammar, act).map(Unit::Text),
@@ -99,11 +99,11 @@ pub fn unit(transport: &str, grammar: &str, act: &Node) -> Result<Unit, Refusal>
 
 /// A TWS request's payload, where the act is one: written by [`crate::ibkr_tws::Request`] and
 /// refused unless it reads back as exactly the act.
-fn session_request(grammar: &str, act: &Node) -> Result<Vec<u8>, Refusal> {
-    if grammar != crate::ibkr_tws::SENT_GRAMMAR {
+fn session_request(grammar: &crate::Grammar, act: &Node) -> Result<Vec<u8>, Refusal> {
+    if grammar.name() != crate::ibkr_tws::SENT_GRAMMAR {
         return Err(Refusal::UnknownVariant {
             field: "sent_grammar",
-            value: grammar.to_owned(),
+            value: grammar.name().to_owned(),
         });
     }
     let request = crate::ibkr_tws::request_of(act)?;
@@ -166,7 +166,7 @@ fn not_read_back(part: &'static str) -> Refusal {
 }
 
 /// An act on an HTTP channel: the request its tree states.
-fn http_request(grammar: &str, act: &Node) -> Result<Unit, Refusal> {
+fn http_request(grammar: &crate::Grammar, act: &Node) -> Result<Unit, Refusal> {
     let Node::Object { members } = act else {
         return Err(Refusal::BadFieldType {
             field: "request",
@@ -285,7 +285,7 @@ fn http_request(grammar: &str, act: &Node) -> Result<Unit, Refusal> {
 }
 
 /// An act on a WebSocket: the text of its message.
-fn message(grammar: &str, act: &Node) -> Result<String, Refusal> {
+fn message(grammar: &crate::Grammar, act: &Node) -> Result<String, Refusal> {
     let text = String::from_utf8(write_json_node(act)).map_err(|_| Refusal::InvalidUtf8)?;
     let read = project_grammar_node(grammar, text.as_bytes())?;
     if !same_tree(&read, act) {
@@ -338,7 +338,7 @@ fn bit_field(members: &[Member], key: &'static str, bits: u32) -> Result<u8, Ref
 }
 
 /// An act on NTP: the client's datagram, each field at its place and width.
-fn datagram(grammar: &str, act: &Node) -> Result<Vec<u8>, Refusal> {
+fn datagram(grammar: &crate::Grammar, act: &Node) -> Result<Vec<u8>, Refusal> {
     let Node::Object { members } = act else {
         return Err(Refusal::BadFieldType {
             field: "datagram",

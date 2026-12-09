@@ -3158,7 +3158,9 @@ mod sent_tests {
             act(61, vec![]),
             act(64, vec![]),
         ] {
-            let Ok(Unit::Session(payload)) = unit(TRANSPORT, SENT_GRAMMAR, &act) else {
+            let Ok(Unit::Session(payload)) =
+                unit(TRANSPORT, &crate::Grammar::named(SENT_GRAMMAR), &act)
+            else {
                 panic!("a TWS act is written as a session unit");
             };
             match project_request_node(&payload) {
@@ -3169,6 +3171,11 @@ mod sent_tests {
         let mut stray = (61 + PROTOBUF_MSG_ID_OFFSET).to_be_bytes().to_vec();
         stray.extend_from_slice(&[0x08, 0x01]);
         assert!(project_request_node(&stray).is_err());
-        assert!(unit(TRANSPORT, SENT_GRAMMAR, &act(99, vec![])).is_err());
+        assert!(unit(
+            TRANSPORT,
+            &crate::Grammar::named(SENT_GRAMMAR),
+            &act(99, vec![])
+        )
+        .is_err());
     }
 }

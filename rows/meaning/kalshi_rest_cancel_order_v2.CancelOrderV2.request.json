@@ -1,7 +1,0 @@
-{
-  "fields": {
-    "path.5": {"kind": "token", "read": {"label": "venue_order", "kind": "key", "registry": "kalshi order", "written": "text"}},
-    "query.subaccount.0": {"kind": "token", "read": {"label": "cancel_subaccount", "kind": "key", "registry": "kalshi subaccount number", "written": "text"}},
-    "query.market_ticker.0": {"kind": "token", "read": {"label": "cancel_market", "kind": "key", "registry": "kalshi market", "written": "text"}}
-  }
-}

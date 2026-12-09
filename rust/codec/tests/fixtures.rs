@@ -73,7 +73,7 @@ fn token_at<'a>(root: &'a Node, path: &[Segment]) -> &'a [u8] {
 }
 
 /// The grammar a fixture's channel is written in: its reader, found by the channel's whole name.
-fn grammar_of(catalog: &LoadedCatalog, w: &Value) -> String {
+fn grammar_of(catalog: &LoadedCatalog, w: &Value) -> codec::Grammar {
     let origin = w["origin"].as_str().expect("a fixture states its origin");
     let channel = w["channel"].as_str().expect("a fixture states its channel");
     match catalog.received_channel(origin, channel) {
@@ -201,7 +201,7 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
         // read by that place, which the fixture states, and by nothing in its bytes.
         let first_received = w.get("received_unit").and_then(|n| n.as_u64()) == Some(1);
         let read = if first_received {
-            codec::project_handshake_node(&meta.grammar, &bytes)
+            codec::project_handshake_node(meta.grammar.name(), &bytes)
         } else {
             project_grammar_node(&meta.grammar, &bytes)
         };
@@ -311,9 +311,11 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
 
     // Spot-check exact verbatim tokens on Coinbase, ForecastEx, and NWS + ForecastEx CSV & S3 XML & CME FTP via project_grammar_node!
     let cb_l2 = load_fixture_json("coinbase/ws_l2_update_cde.json");
-    let cb_node =
-        project_grammar_node(coinbase_ws_advanced::GRAMMAR_PUBLIC, &payload_bytes(&cb_l2))
-            .expect("cb_l2 node");
+    let cb_node = project_grammar_node(
+        &codec::Grammar::named(coinbase_ws_advanced::GRAMMAR_PUBLIC),
+        &payload_bytes(&cb_l2),
+    )
+    .expect("cb_l2 node");
     assert_eq!(read_str(&cb_node, &["timestamp", "year"]), "2026");
     assert_eq!(read_str(&cb_node, &["timestamp", "month"]), "12");
     assert_eq!(read_str(&cb_node, &["timestamp", "day"]), "07");
@@ -332,7 +334,7 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
     // ForecastEx's pairs file for 6 December as published, read whole by its grammar. Its first
     // row's `pair_time` is `2026-12-05T16:15:17.204388944-06:00`.
     let fx_pairs = project_grammar_node(
-        catalog_sources::GRAMMAR_FORECASTEX_S3,
+        &codec::Grammar::named(catalog_sources::GRAMMAR_FORECASTEX_S3),
         &source_document("forecastex_s3_pairs_20261206"),
     )
     .expect("the pairs file");
@@ -354,8 +356,11 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
     assert_eq!(first_pair_time("offsetMinutes"), b"00");
 
     let fx_csv = b"event_contract,subtype,date,expiration_date,settlement_price\nACD_1226_432.0,YES,2026-12-07,2026-12-31T17:00:00-06:00,0.45\n";
-    let fx_csv_node =
-        project_grammar_node(catalog_sources::GRAMMAR_FORECASTEX_S3, fx_csv).expect("fx csv node");
+    let fx_csv_node = project_grammar_node(
+        &codec::Grammar::named(catalog_sources::GRAMMAR_FORECASTEX_S3),
+        fx_csv,
+    )
+    .expect("fx csv node");
     match fx_csv_node.follow(&[
         key_seg("rows"),
         Segment::Position { position: 0 },
@@ -374,8 +379,11 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
     }
 
     let fx_xml = b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>prices/daily_prices_20261207.csv</Key></Contents></ListBucketResult>";
-    let fx_listing = project_grammar_node(aws_s3::GRAMMAR_LIST_OBJECTS_V2, fx_xml)
-        .expect("the bucket's listing");
+    let fx_listing = project_grammar_node(
+        &codec::Grammar::named(aws_s3::GRAMMAR_LIST_OBJECTS_V2),
+        fx_xml,
+    )
+    .expect("the bucket's listing");
     assert_eq!(
         token_at(
             &fx_listing,
@@ -403,7 +411,11 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
         csv,
     )
     .expect("cme csv node");
-    assert!(project_grammar_node(catalog_sources::GRAMMAR_CME_FTP, csv).is_err());
+    assert!(project_grammar_node(
+        &codec::Grammar::named(catalog_sources::GRAMMAR_CME_FTP),
+        csv
+    )
+    .is_err());
     assert!(codec::project_transfer_node(
         catalog_sources::GRAMMAR_CME_FTP,
         "RETR",
@@ -413,8 +425,11 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
     .is_err());
 
     let nws_obs = load_fixture_json("sources/nws_knyc_observation.json");
-    let nws_node = project_grammar_node(primary_sources::GRAMMAR_NWS_API, &payload_bytes(&nws_obs))
-        .expect("nws node");
+    let nws_node = project_grammar_node(
+        &codec::Grammar::named(primary_sources::GRAMMAR_NWS_API),
+        &payload_bytes(&nws_obs),
+    )
+    .expect("nws node");
     assert_eq!(
         read_str(&nws_node, &["properties", "timestamp", "offsetDirection"]),
         "+"
@@ -426,7 +441,7 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
     // (whole-frame refusal, zero partial trees).
     assert!(matches!(
         project_grammar_node(
-            coinbase_ws_advanced::GRAMMAR_PUBLIC,
+            &codec::Grammar::named(coinbase_ws_advanced::GRAMMAR_PUBLIC),
             br#"{"channel":"heartbeats","timestamp":""}"#,
         ),
         Err(Refusal::BadFraming {
@@ -747,7 +762,7 @@ fn every_top_level_venue_fixture_decodes_typed_grammars() {
                     Some(SourceInstant::UnixMillis(_))
                 ));
             }
-            rel_k if grammar == kalshi_ws_v2::GRAMMAR => {
+            rel_k if grammar.name() == kalshi_ws_v2::GRAMMAR => {
                 let p = kalshi_ws_v2::decode(&payload_bytes(&w)).expect(rel_k);
                 match rel_k {
                     "kalshi/ticker_update.json" => {
@@ -832,8 +847,8 @@ fn every_top_level_venue_fixture_decodes_typed_grammars() {
                 ));
             }
             rel_p
-                if grammar == pmus_ws_retail::GRAMMAR_MARKETS
-                    || grammar == pmus_ws_retail::GRAMMAR_PRIVATE =>
+                if grammar.name() == pmus_ws_retail::GRAMMAR_MARKETS
+                    || grammar.name() == pmus_ws_retail::GRAMMAR_PRIVATE =>
             {
                 let p = pmus_ws_retail::decode(&payload_bytes(&w)).expect(rel_p);
                 match rel_p {

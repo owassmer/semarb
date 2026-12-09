@@ -109,9 +109,9 @@ pub enum Read {
 /// The reader of one stream's frames, in the order the stream has them.
 pub struct Stream {
     /// The grammar of what the origin sends.
-    received: String,
+    received: crate::Grammar,
     /// The grammar of what the desk sends: its acts.
-    sent: String,
+    sent: crate::Grammar,
     state: State,
 }
 
@@ -165,15 +165,15 @@ impl Stream {
     fn in_grammars(transport: &str, received: &str, sent: &str) -> Result<Stream, SetUp> {
         let (state, _) = state_of(transport)?;
         Ok(Stream {
-            received: received.to_owned(),
-            sent: sent.to_owned(),
+            received: crate::Grammar::named(received),
+            sent: crate::Grammar::named(sent),
             state,
         })
     }
 
     /// What a frame the stream received is.
     pub fn received(&mut self, kind: u8, bytes: &[u8]) -> Read {
-        let grammar = self.received.as_str();
+        let grammar = &self.received;
         match &mut self.state {
             State::Http1(http) => http.received(grammar, kind, bytes),
             State::Ws(ws) => ws.received(grammar, kind, bytes),
@@ -185,7 +185,7 @@ impl Stream {
 
     /// What a frame the desk sent on the stream is, at its record.
     pub fn sent(&mut self, record: u64, kind: u8, bytes: &[u8]) -> Read {
-        let grammar = self.sent.as_str();
+        let grammar = &self.sent;
         match &mut self.state {
             State::Http1(http) => http.sent(grammar, record, kind, bytes),
             State::Ws(ws) => ws.sent(grammar, kind, bytes),
@@ -319,7 +319,7 @@ struct Asked {
     /// The request's body, and the sent grammar it was read in, to be read again for the
     /// exchange's tree: the same bytes in the same grammar, because a tree is not copied.
     body: Vec<u8>,
-    grammar: String,
+    grammar: crate::Grammar,
     /// The key the request's credentials were made with, where its head names one.
     credential: Option<Text>,
 }
@@ -335,7 +335,7 @@ struct Http1 {
 }
 
 impl Http1 {
-    fn received(&mut self, grammar: &str, kind: u8, bytes: &[u8]) -> Read {
+    fn received(&mut self, grammar: &crate::Grammar, kind: u8, bytes: &[u8]) -> Read {
         match kind {
             transport::http1::ADDRESSES => addresses(bytes),
             transport::http1::PEER_VERIFICATION => peer_verification(bytes),
@@ -390,7 +390,7 @@ impl Http1 {
         }
     }
 
-    fn sent(&mut self, grammar: &str, record: u64, kind: u8, bytes: &[u8]) -> Read {
+    fn sent(&mut self, grammar: &crate::Grammar, record: u64, kind: u8, bytes: &[u8]) -> Read {
         match kind {
             transport::http1::REQUEST_PART => {
                 if self.request_record.is_none() {
@@ -414,7 +414,7 @@ impl Http1 {
     }
 
     /// The request the desk sent is whole: its tree, and it is what the next response answers.
-    fn request(&mut self, grammar: &str, end: &[u8]) -> Result<Node, Refusal> {
+    fn request(&mut self, grammar: &crate::Grammar, end: &[u8]) -> Result<Node, Refusal> {
         let request = whole_unit(&mut self.request);
         let record = self.request_record.take();
         self.asked = None;
@@ -445,7 +445,7 @@ impl Http1 {
             method: head.method,
             target: head.target,
             body: body.to_vec(),
-            grammar: grammar.to_owned(),
+            grammar: grammar.clone(),
             credential,
         });
         Ok(tree)
@@ -453,7 +453,7 @@ impl Http1 {
 
     /// The response is whole: the exchange's tree, the request it answers and the response, its
     /// body decoded in its content coding and read in the channel's grammar.
-    fn exchange(&mut self, grammar: &str, end: &[u8]) -> Result<Node, Refusal> {
+    fn exchange(&mut self, grammar: &crate::Grammar, end: &[u8]) -> Result<Node, Refusal> {
         let body = whole_unit(&mut self.body);
         let response = self.response.take();
         let asked = self.asked.take();
@@ -503,7 +503,7 @@ impl Http1 {
 }
 
 /// The tree of a request's body in the sent grammar, where the request has one.
-fn body_tree(grammar: &str, body: &[u8]) -> Result<Option<Node>, Refusal> {
+fn body_tree(grammar: &crate::Grammar, body: &[u8]) -> Result<Option<Node>, Refusal> {
     if body.is_empty() {
         Ok(None)
     } else {
@@ -557,7 +557,7 @@ impl Ws {
         }
     }
 
-    fn received(&mut self, grammar: &str, kind: u8, bytes: &[u8]) -> Read {
+    fn received(&mut self, grammar: &crate::Grammar, kind: u8, bytes: &[u8]) -> Read {
         use transport::ws;
         match kind {
             ws::ADDRESSES => addresses(bytes),
@@ -602,7 +602,7 @@ impl Ws {
         }
     }
 
-    fn sent(&mut self, grammar: &str, kind: u8, bytes: &[u8]) -> Read {
+    fn sent(&mut self, grammar: &crate::Grammar, kind: u8, bytes: &[u8]) -> Read {
         use transport::ws;
         match kind {
             ws::UPGRADE_REQUEST => {
@@ -655,7 +655,7 @@ struct Tws {
 }
 
 impl Tws {
-    fn received(&mut self, grammar: &str, kind: u8, bytes: &[u8]) -> Read {
+    fn received(&mut self, grammar: &crate::Grammar, kind: u8, bytes: &[u8]) -> Read {
         use transport::tws;
         match kind {
             tws::ADDRESSES => addresses(bytes),
@@ -671,7 +671,7 @@ impl Tws {
                     credential: None,
                     tree: end_of_unit(bytes).and_then(|()| {
                         if first {
-                            crate::project_handshake_node(grammar, &unit)
+                            crate::project_handshake_node(grammar.name(), &unit)
                         } else {
                             crate::project_grammar_node(grammar, &unit)
                         }
@@ -687,7 +687,7 @@ impl Tws {
         }
     }
 
-    fn sent(&mut self, grammar: &str, kind: u8, bytes: &[u8]) -> Read {
+    fn sent(&mut self, grammar: &crate::Grammar, kind: u8, bytes: &[u8]) -> Read {
         use transport::tws;
         match kind {
             tws::CLIENT_OPENING => own_bytes(b"opening", bytes),
@@ -769,7 +769,7 @@ struct Ftp {
 }
 
 impl Ftp {
-    fn received(&mut self, grammar: &str, kind: u8, bytes: &[u8]) -> Read {
+    fn received(&mut self, grammar: &crate::Grammar, kind: u8, bytes: &[u8]) -> Read {
         use transport::ftp;
         match kind {
             ftp::ADDRESSES | ftp::DATA_ADDRESSES => addresses(bytes),
@@ -820,7 +820,7 @@ impl Ftp {
     /// The transfer is at its end: its tree, the command that opened it, how it ended, and its
     /// content in the channel's grammar, read by that command. A transfer the control
     /// connection did not complete holds no whole content.
-    fn transfer(&mut self, grammar: &str, end: &[u8]) -> Result<Node, Refusal> {
+    fn transfer(&mut self, grammar: &crate::Grammar, end: &[u8]) -> Result<Node, Refusal> {
         let data = whole_unit(&mut self.data);
         let command = self.transfer.take();
         let end = TransferEnd::decode(end).map_err(|fault| fault.refusal("ftp_transfer_end"))?;
@@ -849,7 +849,7 @@ impl Ftp {
             }
         }
         let content =
-            crate::project_transfer_node(grammar, &command.verb, &command.argument, &data)?;
+            crate::project_transfer_node(grammar.name(), &command.verb, &command.argument, &data)?;
         Ok(Node::Object {
             members: vec![
                 member(b"command", command.node()),
@@ -867,7 +867,7 @@ struct Ntp {
     sent: Vec<u8>,
 }
 
-fn ntp_received(grammar: &str, kind: u8, bytes: &[u8]) -> Read {
+fn ntp_received(grammar: &crate::Grammar, kind: u8, bytes: &[u8]) -> Read {
     use transport::ntp;
     match kind {
         ntp::ADDRESSES => addresses(bytes),
@@ -883,7 +883,7 @@ fn ntp_received(grammar: &str, kind: u8, bytes: &[u8]) -> Read {
 mod tests;
 
 impl Ntp {
-    fn sent(&mut self, grammar: &str, kind: u8, bytes: &[u8]) -> Read {
+    fn sent(&mut self, grammar: &crate::Grammar, kind: u8, bytes: &[u8]) -> Read {
         use transport::ntp;
         match kind {
             ntp::CLIENT_DATAGRAM => {

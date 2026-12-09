@@ -1,0 +1,6 @@
+{
+  "why": "Kalshi's fixed-point contract count: a count of contracts written as a decimal string of at most two decimals, the least granularity 0.01 contracts. Wherever it stands it is a number of contracts; a component that holds it says what that number counts.",
+  "fields": {
+    "": {"kind": "token", "read": {"kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "count"}, "denominator": null}}}
+  }
+}

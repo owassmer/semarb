@@ -48,7 +48,7 @@
 //! use tape::gate::Gate;
 //! use tape::receipt::Reading;
 //!
-//! struct Right(Node);
+//! struct Right(Node, codec::Grammar);
 //!
 //! impl Gate for Right {
 //!     type Permit = ();
@@ -63,8 +63,8 @@
 //!     fn act(&self) -> &Node {
 //!         &self.0
 //!     }
-//!     fn grammar(&self) -> &str {
-//!         "kalshi/trade-api/ws/v2"
+//!     fn grammar(&self) -> &codec::Grammar {
+//!         &self.1
 //!     }
 //!     fn origin(&self) -> &str {
 //!         "kalshi"
@@ -84,7 +84,7 @@
 //! }
 //!
 //! fn send(connection: &mut wire::ws::Connection) {
-//!     let _ = connection.send(Right(Node::Null));
+//!     let _ = connection.send(Right(Node::Null, codec::Grammar::named("kalshi/trade-api/ws/v2")));
 //! }
 //! ```
 

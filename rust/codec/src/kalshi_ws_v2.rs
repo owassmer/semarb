@@ -566,91 +566,14 @@ pub fn extract_index_list(bytes: &[u8]) -> Result<Vec<String>, Refusal> {
 /// Project one Kalshi WS v2 JSON frame into the canonical §2 [`exact::tree::Node`]:
 /// - Parses embedded JSON text inside `msg.data` on `cfbenchmarks_value` and
 ///   `cfbenchmarks_value_5hz` (grammar-level nested encoding).
-/// - Slices Kalshi's RFC 3339 timestamps (`msg.ts` when text, `msg.time`, `msg.created_ts`,
-///   `msg.deleted_ts`, `msg.created_time`, `msg.last_update_time`, `msg.expiration_time`,
-///   `msg.updated_ts`, and milestone dates) into verbatim calendar field tokens (§3.3).
-pub fn project_node(bytes: &[u8]) -> Result<crate::tree::Node, Refusal> {
-    use crate::tree::{slice_datetime_fields, DateTimeGrammar, Node, SliceStep};
-    const DT_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
-        (
-            &[SliceStep::Key(b"msg"), SliceStep::Key(b"ts")],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[SliceStep::Key(b"msg"), SliceStep::Key(b"time")],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[SliceStep::Key(b"msg"), SliceStep::Key(b"created_ts")],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[SliceStep::Key(b"msg"), SliceStep::Key(b"deleted_ts")],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[SliceStep::Key(b"msg"), SliceStep::Key(b"created_time")],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[SliceStep::Key(b"msg"), SliceStep::Key(b"last_update_time")],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[SliceStep::Key(b"msg"), SliceStep::Key(b"expiration_time")],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[SliceStep::Key(b"msg"), SliceStep::Key(b"updated_ts")],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[
-                SliceStep::Key(b"msg"),
-                SliceStep::Key(b"milestone"),
-                SliceStep::Key(b"last_updated_ts"),
-            ],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[
-                SliceStep::Key(b"msg"),
-                SliceStep::Key(b"milestone"),
-                SliceStep::Key(b"start_date"),
-            ],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[
-                SliceStep::Key(b"msg"),
-                SliceStep::Key(b"milestone"),
-                SliceStep::Key(b"end_date"),
-            ],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[
-                SliceStep::Key(b"msg"),
-                SliceStep::Key(b"milestone"),
-                SliceStep::Key(b"details"),
-                SliceStep::Key(b"away_last_games"),
-                SliceStep::EachElement,
-                SliceStep::Key(b"date"),
-            ],
-            DateTimeGrammar::Rfc3339,
-        ),
-        (
-            &[
-                SliceStep::Key(b"msg"),
-                SliceStep::Key(b"milestone"),
-                SliceStep::Key(b"details"),
-                SliceStep::Key(b"home_last_games"),
-                SliceStep::EachElement,
-                SliceStep::Key(b"date"),
-            ],
-            DateTimeGrammar::Rfc3339,
-        ),
-    ];
+/// - Slices the date-times at the places its catalog states for this grammar (every place a
+///   payload of Kalshi's AsyncAPI document states a string of format date-time) into verbatim
+///   calendar field tokens (§3.3).
+pub fn project_node(
+    bytes: &[u8],
+    date_times: &[crate::tree::DateTimePlace],
+) -> Result<crate::tree::Node, Refusal> {
+    use crate::tree::{slice_datetime_places, Node};
     let mut node = crate::tree::parse_json_node(bytes)?;
     // Grammar-level nested JSON slicing: on `cfbenchmarks_value` / `cfbenchmarks_value_5hz`,
     // `msg.data` carries an embedded UTF-8 JSON object string.
@@ -691,6 +614,6 @@ pub fn project_node(bytes: &[u8]) -> Result<crate::tree::Node, Refusal> {
             }
         }
     }
-    slice_datetime_fields(&mut node, DT_PATHS)?;
+    slice_datetime_places(&mut node, date_times)?;
     Ok(node)
 }

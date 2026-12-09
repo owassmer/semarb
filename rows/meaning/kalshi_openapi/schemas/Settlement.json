@@ -1,0 +1,13 @@
+{
+  "why": "A settlement of the member's position in a market, as Kalshi's Settlement schema states it: the market, the contracts held on each side, and the revenue the settlement paid. Whose account it is depends on the request that read it, so its postings are its operation's statements.",
+  "fields": {
+    "ticker": {"kind": "token", "read": {"label": "settled_market", "kind": "key", "registry": "kalshi market", "written": "text"}},
+    "yes_count_fp": {"kind": "token", "read": {"label": "yes_count"}, "also": [
+      {"label": "yes_notional", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}}
+    ]},
+    "no_count_fp": {"kind": "token", "read": {"label": "no_count"}, "also": [
+      {"label": "no_notional", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}}
+    ]},
+    "revenue_dollars": {"kind": "token", "read": {"label": "revenue", "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}}}
+  }
+}

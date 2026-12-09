@@ -133,7 +133,7 @@ pub struct Right {
     clock: BootClock,
     /// The act's frame, in the grammar of what the desk sends on its channel.
     act: Node,
-    grammar: String,
+    grammar: codec::Grammar,
     origin: String,
     channel: String,
     credential: Option<String>,
@@ -323,7 +323,7 @@ impl Right {
             deadline: entry.deadline().clone(),
             clock: clock_of(receipt.writer()),
             act: act.frame.clone(),
-            grammar: grammar.to_owned(),
+            grammar: grammar.clone(),
             origin,
             channel,
             credential,
@@ -464,7 +464,7 @@ impl Bound for Right {
         &self.act
     }
 
-    fn grammar(&self) -> &str {
+    fn grammar(&self) -> &codec::Grammar {
         &self.grammar
     }
 

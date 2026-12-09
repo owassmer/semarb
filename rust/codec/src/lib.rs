@@ -195,16 +195,58 @@ impl NormalizedOperationKind {
     }
 }
 
+/// A grammar a channel's units are written in: the name of the codec's reader that makes their
+/// tree, and the places that reader slices a date-time at, as the catalog states them from the
+/// schemas' own formats (`grammars` in a compiled catalog). A reader whose places the catalog does
+/// not state slices by a table of its own ([`http_body_date_time_paths`]) or by its messages'
+/// structure, and its grammar holds none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grammar {
+    name: String,
+    date_times: Vec<tree::DateTimePlace>,
+}
+
+impl Grammar {
+    /// A grammar with the date-time places its catalog states.
+    pub fn new(name: impl Into<String>, date_times: Vec<tree::DateTimePlace>) -> Grammar {
+        Grammar {
+            name: name.into(),
+            date_times,
+        }
+    }
+
+    /// A grammar no catalog states date-time places for.
+    pub fn named(name: impl Into<String>) -> Grammar {
+        Grammar::new(name, Vec::new())
+    }
+
+    /// The reader's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The places its reader slices a date-time at, as the catalog states them.
+    pub fn date_times(&self) -> &[tree::DateTimePlace] {
+        &self.date_times
+    }
+}
+
+impl std::fmt::Display for Grammar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
 /// The date-time strings a grammar's projection of an HTTP body slices into calendar field
-/// tokens, each by its path from the body's root, by the grammar's whole name; none for a grammar
-/// no HTTP body is read in. A row of a reply in that grammar describes those places as sliced,
-/// and the row compiler states the same paths (`apis` in `rows/sources/<origin>.json`): `codec`'s
-/// catalog test holds the two equal.
+/// tokens by a table of its own, each by its path from the body's root, by the grammar's whole
+/// name; none for a grammar no HTTP body is read in, or whose places its catalog states
+/// ([`Grammar`]). A row of a reply in that grammar describes those places as sliced, and the row
+/// compiler states the same paths (`apis` in `rows/sources/<origin>.json`): `codec`'s catalog test
+/// holds the two equal.
 pub fn http_body_date_time_paths(
     grammar: &str,
 ) -> Option<&'static [(&'static [tree::SliceStep], tree::DateTimeGrammar)]> {
     match grammar {
-        kalshi_rest_v2::GRAMMAR => Some(kalshi_rest_v2::DATE_TIME_PATHS),
         pmus_rest_retail::GRAMMAR => Some(pmus_rest_retail::DATE_TIME_PATHS),
         coinbase_rest_v3::GRAMMAR => Some(coinbase_rest_v3::DATE_TIME_PATHS),
         primary_sources::GRAMMAR_NWS_API => Some(primary_sources::NWS_DATE_TIME_PATHS),
@@ -223,11 +265,11 @@ pub fn http_body_date_time_paths(
 /// by the channel's description (`ChannelMeta::grammar` in [`rows_description`]) and looked up
 /// there by the channel's whole bytes. Nothing here reads a channel's name: a name that is no
 /// grammar's is refused, and no part of a name selects a reader.
-pub fn project_grammar_node(grammar: &str, bytes: &[u8]) -> Result<exact::tree::Node, Refusal> {
-    match grammar {
-        kalshi_ws_v2::GRAMMAR => kalshi_ws_v2::project_node(bytes),
+pub fn project_grammar_node(grammar: &Grammar, bytes: &[u8]) -> Result<exact::tree::Node, Refusal> {
+    match grammar.name() {
+        kalshi_ws_v2::GRAMMAR => kalshi_ws_v2::project_node(bytes, grammar.date_times()),
         kalshi_ws_sbe_v1::GRAMMAR => kalshi_ws_sbe_v1::project_node(bytes),
-        kalshi_rest_v2::GRAMMAR => kalshi_rest_v2::project_node(bytes),
+        kalshi_rest_v2::GRAMMAR => kalshi_rest_v2::project_node(bytes, grammar.date_times()),
         pmus_ws_retail::GRAMMAR_MARKETS | pmus_ws_retail::GRAMMAR_PRIVATE => {
             pmus_ws_retail::project_node(bytes)
         }

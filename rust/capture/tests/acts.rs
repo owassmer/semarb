@@ -159,8 +159,11 @@ fn an_instruction(origin: &str, channel: &str, server: &str, frame: Node, last: 
 fn an_ntp_read(peer: &str, last: u64) -> Vec<u8> {
     let mut datagram = [0u8; 48];
     datagram[0] = 0x23;
-    let read =
-        codec::project_grammar_node(codec::primary_sources::GRAMMAR_NTP_V4, &datagram).unwrap();
+    let read = codec::project_grammar_node(
+        &codec::Grammar::named(codec::primary_sources::GRAMMAR_NTP_V4),
+        &datagram,
+    )
+    .unwrap();
     let Node::Object { members } = read else {
         panic!("a datagram reads as an object");
     };

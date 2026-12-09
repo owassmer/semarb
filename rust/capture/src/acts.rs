@@ -500,7 +500,7 @@ impl Bound for Written {
         &self.act
     }
 
-    fn grammar(&self) -> &str {
+    fn grammar(&self) -> &codec::Grammar {
         self.right.grammar()
     }
 

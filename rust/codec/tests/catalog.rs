@@ -319,8 +319,9 @@ fn each_kalshi_operation_is_one_channel_served_at_both_of_its_hosts() {
             meta.channel
         );
     }
-    // Fourteen operations, each a channel the desk reads and one it sends on.
-    assert_eq!(flows, 28);
+    // Every operation of Kalshi's OpenAPI document, at its 125 path templates, each a channel the
+    // desk reads and one it sends on.
+    assert_eq!(flows, 250);
 }
 
 /// Kalshi's socket: one channel, served at both of its production servers, whose connections each
@@ -393,11 +394,11 @@ fn kalshi_s_socket_is_every_message_its_document_states() {
 fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     let catalog = catalog();
     // The counts are of the tree as committed, so that a catalog that lost a channel or a row
-    // is seen: what 139 channels' origins send; what the desk sends on 136 of them (each
+    // is seen: what 250 channels' origins send; what the desk sends on 247 of them (each
     // request as its operation states it, every operation of the archived API documents at
     // every exchange instance they state, PMUS's four events reads among them, and every
     // stream's commands and subscriptions, Coinbase's subscribe and unsubscribe each its own
-    // row, Kalshi's socket's every command from its AsyncAPI document); and 512 rows.
+    // row, Kalshi's socket's every command from its AsyncAPI document); and 1338 rows.
     let flows = |kind: &str| {
         catalog
             .channels
@@ -405,17 +406,18 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
             .filter(|meta| meta.flow_kind == kind)
             .count()
     };
-    // Kalshi's demo is another exchange instance, so none of its 24 places is a channel of
-    // Kalshi's, and its two production hosts are one instance, so each of its fourteen
-    // operations is one channel served at both. Its socket is one channel, and its binary feed
+    // Kalshi's demo is another exchange instance, so none of its places is a channel of Kalshi's,
+    // and its two production hosts are one instance, so each of the 125 path templates its
+    // OpenAPI document states is one channel served at both. Its socket is one channel, and its binary feed
     // one more, the desk's commands sent on both.
     // TWS's requests are a sent flow of its own: the account read's four.
-    assert_eq!((flows("received"), flows("sent")), (139, 136));
-    assert_eq!(catalog.channels.len(), 275);
+    assert_eq!((flows("received"), flows("sent")), (250, 247));
+    assert_eq!(catalog.channels.len(), 497);
     // Kalshi's socket compiled whole from its AsyncAPI document: 39 kinds of message it sends and
     // 29 commands the desk does, in place of the rows transcribed from its pages and the commands
-    // of two scales.
-    assert_eq!(catalog.rows.len(), 512);
+    // of two scales; and Kalshi's REST compiled whole from its OpenAPI document, every one of its
+    // 147 operations in both directions.
+    assert_eq!(catalog.rows.len(), 1338);
     // The channels whose sent side is not yet described, by name: no stream on them can be
     // read, and that is stated here so that it is seen when it changes.
     let mut unsent: Vec<&str> = catalog
@@ -452,7 +454,11 @@ fn a_stream_s_subscription_is_as_its_documents_state_it() {
     let catalog = catalog();
     let written = |grammar: &str, act: &[u8]| -> Vec<u8> {
         let act = codec::tree::parse_json_node(act).expect("an act's tree");
-        match codec::encode::unit(codec::transport::ws::TRANSPORT, grammar, &act) {
+        match codec::encode::unit(
+            codec::transport::ws::TRANSPORT,
+            &codec::Grammar::named(grammar),
+            &act,
+        ) {
             Ok(codec::encode::Unit::Text(text)) => text.into_bytes(),
             other => panic!("a subscribe is written as a text message: {other:?}"),
         }
@@ -558,7 +564,11 @@ fn a_book_change_is_one_entry_under_one_key_however_its_price_is_written() {
         serde_json::to_vec(&frame).expect("a frame")
     };
     let read = |bytes: &[u8]| -> LevelRead {
-        let node = codec::project_grammar_node(SOCKET, bytes).expect("a frame of Kalshi's socket");
+        let grammar = match catalog.received_channel("kalshi", SOCKET) {
+            Some(meta) => &meta.grammar,
+            None => panic!("the catalog holds no channel kalshi | {SOCKET}"),
+        };
+        let node = codec::project_grammar_node(grammar, bytes).expect("a frame of Kalshi's socket");
         level_change(&received(&catalog, "kalshi", SOCKET, node, Opt::None))
     };
     let change = read(&payload("0.3700"));
@@ -596,7 +606,7 @@ fn kalshi_s_book_is_asked_on_the_yes_scale_and_its_index_feeds_for_every_index()
         let tree = codec::tree::parse_json_node(act.as_bytes()).expect("an act's tree");
         match codec::encode::unit(
             codec::transport::ws::TRANSPORT,
-            codec::kalshi_ws_v2::GRAMMAR,
+            &codec::Grammar::named(codec::kalshi_ws_v2::GRAMMAR),
             &tree,
         ) {
             Ok(codec::encode::Unit::Text(text)) => text.into_bytes(),
@@ -638,10 +648,11 @@ fn kalshi_s_book_is_asked_on_the_yes_scale_and_its_index_feeds_for_every_index()
     }
 }
 
-/// The date-time strings a grammar's projection slices are stated once, in `codec`, and the row
-/// compiler's copy of them for each API (`apis` in `rows/sources/<origin>.json`), from which
-/// every generated reply row's sliced places are computed, is that statement: equal path for path
-/// and grammar for grammar, in order.
+/// The date-time strings a grammar's projection slices are stated once. Where an API's entry
+/// (`apis` in `rows/sources/<origin>.json`) still states them, `codec`'s own table for its grammar
+/// is that statement: equal path for path and grammar for grammar, in order. Where it states none,
+/// the compiler finds them in the schemas' formats, the catalog states them, and `codec` holds no
+/// table of its own for that grammar.
 #[test]
 fn the_compiler_slices_what_the_codec_slices() {
     let mut files: Vec<std::path::PathBuf> = fs::read_dir(root().join("rows/sources"))
@@ -661,6 +672,13 @@ fn the_compiler_slices_what_the_codec_slices() {
     assert!(!apis.is_empty());
     for api in &apis {
         let grammar = api["grammar"].as_str().expect("a grammar");
+        if api.get("slicedDateTimes").is_none() {
+            assert!(
+                codec::http_body_date_time_paths(grammar).is_none(),
+                "{grammar}: its places come from the catalog, and codec holds no table of them"
+            );
+            continue;
+        }
         let Some(table) = codec::http_body_date_time_paths(grammar) else {
             panic!("{grammar} is no grammar an HTTP body is read in");
         };
@@ -1467,22 +1485,22 @@ fn every_request_states_whether_it_is_authenticated() {
         };
         stated.insert(code, authenticated);
     }
-    assert_eq!(stated.len(), 141, "requests");
+    assert_eq!(stated.len(), 225, "requests");
     assert_eq!(
         stated
             .values()
             .filter(|authenticated| **authenticated)
             .count(),
-        79,
+        120,
         "authenticated requests"
     );
     for (row, expected) in [
-        ("kalshi_rest_get_balance.GetBalance.request", true),
-        ("kalshi_rest_get_order.GetOrder.request", true),
-        ("kalshi_rest_get_deposits.GetDeposits.request", true),
-        ("kalshi_rest_create_order_v2.CreateOrderV2.request", true),
-        ("kalshi_rest_cancel_order_v2.CancelOrderV2.request", true),
-        ("kalshi_rest_get_markets.GetMarkets.request", false),
+        ("kalshi_openapi.GetBalance.request", true),
+        ("kalshi_openapi.GetOrder.request", true),
+        ("kalshi_openapi.GetDeposits.request", true),
+        ("kalshi_openapi.CreateOrderV2.request", true),
+        ("kalshi_openapi.CancelOrderV2.request", true),
+        ("kalshi_openapi.GetMarkets.request", false),
         (
             "pmus_portfolio_openapi.AccountService_GetAccountBalances.request",
             true,
@@ -2940,12 +2958,12 @@ fn kalshi_s_lists_page_by_the_cursor_their_replies_return() {
         |words: &[&str]| -> Vec<String> { words.iter().map(|word| (*word).to_owned()).collect() };
     for (request, reply) in [
         (
-            "kalshi_rest_get_markets.GetMarkets.request",
-            "kalshi_rest_get_markets.GetMarkets.200",
+            "kalshi_openapi.GetMarkets.request",
+            "kalshi_openapi.GetMarkets.200",
         ),
         (
-            "kalshi_rest_get_events.GetEvents.request",
-            "kalshi_rest_get_events.GetEvents.200",
+            "kalshi_openapi.GetEvents.request",
+            "kalshi_openapi.GetEvents.200",
         ),
     ] {
         let stated = [Takes {
@@ -2959,7 +2977,7 @@ fn kalshi_s_lists_page_by_the_cursor_their_replies_return() {
         assert_eq!(catalog.takes(request), &stated, "{request}");
     }
     assert!(catalog
-        .takes("kalshi_rest_get_series.GetSeriesList.request")
+        .takes("kalshi_openapi.GetSeriesList.request")
         .is_empty());
 }
 

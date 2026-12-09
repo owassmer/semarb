@@ -113,8 +113,9 @@ pub struct ChannelMeta {
     pub party_registry: String,
     pub party_code: String,
     /// The grammar the channel's units are written in, as the description states it: the
-    /// name of the codec's reader that makes their tree ([`crate::project_grammar_node`]).
-    pub grammar: String,
+    /// name of the codec's reader that makes their tree ([`crate::project_grammar_node`]), with
+    /// the places that reader slices a date-time at, as the catalog states them.
+    pub grammar: crate::Grammar,
     pub http_exchange: bool,
     /// Where the channel is served, as its publisher's documents state it: every place of one
     /// exchange instance that serves it. None where no document places it, and then no stream
@@ -319,6 +320,7 @@ impl LoadedCatalog {
             });
         }
 
+        let mut date_times = parse_grammars(req_array(root_m, "grammars", "$")?)?;
         let channels_arr = req_array(root_m, "channels", "$")?;
         let mut channel_metas = Vec::with_capacity(channels_arr.len());
         let mut exact_channels = Vec::with_capacity(channels_arr.len());
@@ -333,7 +335,11 @@ impl LoadedCatalog {
             let party = parse_code(party_node, &format!("{cp}.party"))?;
             let party_registry = String::from_utf8_lossy(party.registry.bytes()).into_owned();
             let party_code = String::from_utf8_lossy(party.code.bytes()).into_owned();
-            let grammar = req_str(cm, "grammar", &cp)?.to_owned();
+            let name = req_str(cm, "grammar", &cp)?;
+            let grammar = match date_times.get(name) {
+                Some(places) => crate::Grammar::new(name, places.clone()),
+                None => crate::Grammar::named(name),
+            };
             let http_exchange = req_bool(cm, "httpExchange", &cp)?;
             let servers = parse_servers(req_array(cm, "servers", &cp)?, &format!("{cp}.servers"))?;
             let telling_node = req_member(cm, "telling", &cp)?;
@@ -355,6 +361,17 @@ impl LoadedCatalog {
                 http_exchange,
                 servers,
             });
+        }
+
+        // Every grammar the catalog states date-time places for is a channel's.
+        for meta in &channel_metas {
+            date_times.remove(meta.grammar.name());
+        }
+        if let Some(stray) = date_times.keys().next() {
+            return Err(DescriptionError::new(
+                "$.grammars",
+                format!("date-time places stated for {stray}, the grammar of no channel"),
+            ));
         }
 
         for (idx, row) in rows.iter().enumerate() {
@@ -858,6 +875,58 @@ fn req_u64(members: &[Member], key: &str, path: &str) -> Result<u64, Description
 
 fn req_usize(members: &[Member], key: &str, path: &str) -> Result<usize, DescriptionError> {
     expect_usize(req_member(members, key, path)?, &format!("{path}.{key}"))
+}
+
+/// The date-time places a catalog states for each grammar's reader (`grammars`): each a path of
+/// steps from a unit's root (a key, or `*` for each element of a list) and the date-time grammar
+/// of its text, by the grammar's name. A grammar stated twice, an empty path, and a form no
+/// slicer reads are refused.
+fn parse_grammars(
+    entries: &[Node],
+) -> Result<BTreeMap<String, Vec<crate::tree::DateTimePlace>>, DescriptionError> {
+    use crate::tree::{DateTimeGrammar, PlaceStep};
+    let mut out = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let ep = format!("$.grammars[{index}]");
+        let em = expect_object(entry, &ep)?;
+        let name = req_str(em, "grammar", &ep)?;
+        let mut places = Vec::new();
+        for (at, place) in req_array(em, "dateTimes", &ep)?.iter().enumerate() {
+            let pp = format!("{ep}.dateTimes[{at}]");
+            let pm = expect_object(place, &pp)?;
+            let mut steps = Vec::new();
+            for (si, step) in req_array(pm, "path", &pp)?.iter().enumerate() {
+                let text = expect_str(step, &format!("{pp}.path[{si}]"))?;
+                steps.push(if text == "*" {
+                    PlaceStep::EachElement
+                } else {
+                    PlaceStep::Key(text.as_bytes().to_vec())
+                });
+            }
+            if steps.is_empty() {
+                return Err(DescriptionError::new(&pp, "a date-time place with no path"));
+            }
+            let form = match req_str(pm, "form", &pp)? {
+                "rfc3339" => DateTimeGrammar::Rfc3339,
+                "isoDate" => DateTimeGrammar::IsoDate,
+                "ibkrDateTime" => DateTimeGrammar::IbkrDateTime,
+                other => {
+                    return Err(DescriptionError::new(
+                        format!("{pp}.form"),
+                        format!("no slicer reads a date-time of form {other}"),
+                    ))
+                }
+            };
+            places.push((steps, form));
+        }
+        if out.insert(name.to_owned(), places).is_some() {
+            return Err(DescriptionError::new(
+                &ep,
+                format!("the date-time places of {name} are stated twice"),
+            ));
+        }
+    }
+    Ok(out)
 }
 
 // --- Primitive parsers (Code, Digest, Mag, PosMag, PosQ, Q, Citation, Token, Segment) ------------

@@ -1,0 +1,9 @@
+{
+  "why": "What the desk asks of the 5 Hz CF Benchmarks feed Kalshi carries: every index, by its own token for all of them.",
+  "message": {
+    "fields": {
+      "params.index_ids": {"presence": "always"},
+      "params.index_ids.*": {"kind": "token", "read": {"label": "indices", "kind": "keyOf", "registry": "kalshi.index_ids", "table": [{"token": {"kind": "text", "value": "all"}, "symbol": "all"}]}}
+    }
+  }
+}

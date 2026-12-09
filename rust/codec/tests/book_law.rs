@@ -78,7 +78,7 @@ fn stamp(ns: u64) -> Stamp {
 
 /// A view of the empty prefix under the catalog's descriptions and terms, and its writers or
 /// none; and the grammar Kalshi's book channel is read in.
-fn a_view(with_writers: bool) -> (View, String) {
+fn a_view(with_writers: bool) -> (View, codec::Grammar) {
     let catalog = full_catalog();
     let grammar = match catalog.received_channel(ORIGIN, CHANNEL) {
         Some(meta) => meta.grammar.clone(),
@@ -132,7 +132,7 @@ fn of_market(mut payload: Value, ticker: &str) -> Value {
 /// A desk's view and the records it has taken, each record the next on the tape.
 struct Tape {
     view: Option<View>,
-    grammar: String,
+    grammar: codec::Grammar,
     next: u64,
     listing: Option<(Agreement, Protocol)>,
     /// Every market and protocol a snapshot named, in the order first named.

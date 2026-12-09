@@ -1,0 +1,39 @@
+{
+  "why": "Each settlement Kalshi's settlements read states is two postings to the account the request asked about: the revenue it paid, and the redemption of every YES and NO pair held, at one dollar a pair. The asked subaccount's, or, where none is asked, the member's across all its subaccounts.",
+  "200": {
+    "outputs": [
+      {
+        "by": [{"doc_key": "kalshi_openapi", "from": "operationId: GetSettlements", "through": "summary: Get Settlements"}, {"doc_key": "kalshi_openapi", "from": "    Settlement:", "through": "settled_time:"}, {"doc_key": "kalshi_rulebook_v1_32_pdf"}],
+        "at": "body.settlements.*",
+        "condition": {"kind": "said", "place": "asked_subaccount"},
+        "key": {"registry": "kalshi settlement", "first": "settled_market", "more": [], "at": null, "seq": null},
+        "valid": null,
+        "written": {"kind": "keeper", "account": {"kind": "parts", "registry": "kalshi subaccount", "parts": [{"kind": "credential", "registry": "kalshi credential"}, {"kind": "at", "key": "asked_subaccount"}]}, "entry": {"kind": "posting", "term": {"source": {"kind": "at", "key": "settled_market"}, "locator": {"kind": "stated", "stated": "settlement"}}, "cause": {"kind": "at", "key": "settled_market"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "input", "binding": "revenue"}, "resultingBalance": null}}
+      },
+      {
+        "by": [{"doc_key": "kalshi_openapi", "from": "operationId: GetSettlements", "through": "summary: Get Settlements"}, {"doc_key": "kalshi_openapi", "from": "    Settlement:", "through": "settled_time:"}, {"doc_key": "kalshi_openapi", "from": "If omitted, defaults to all subaccounts", "through": "defaults to all subaccounts."}, {"doc_key": "kalshi_rulebook_v1_32_pdf"}],
+        "at": "body.settlements.*",
+        "condition": {"kind": "notSaid", "place": "asked_subaccount"},
+        "key": {"registry": "kalshi settlement", "first": "settled_market", "more": [], "at": null, "seq": null},
+        "valid": null,
+        "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "kalshi credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "at", "key": "settled_market"}, "locator": {"kind": "stated", "stated": "settlement"}}, "cause": {"kind": "at", "key": "settled_market"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "input", "binding": "revenue"}, "resultingBalance": null}}
+      },
+      {
+        "by": [{"doc_key": "kalshi_openapi", "from": "operationId: GetSettlements", "through": "summary: Get Settlements"}, {"doc_key": "kalshi_openapi", "from": "The outcome side this fill positioned the user for.", "through": "sell-yes produce 'no'."}, {"doc_key": "kalshi_rulebook_v1_32_pdf"}],
+        "at": "body.settlements.*",
+        "condition": {"kind": "said", "place": "asked_subaccount"},
+        "key": {"registry": "kalshi pair redemption", "first": "settled_market", "more": [], "at": null, "seq": null},
+        "valid": null,
+        "written": {"kind": "keeper", "account": {"kind": "parts", "registry": "kalshi subaccount", "parts": [{"kind": "credential", "registry": "kalshi credential"}, {"kind": "at", "key": "asked_subaccount"}]}, "entry": {"kind": "posting", "term": {"source": {"kind": "at", "key": "settled_market"}, "locator": {"kind": "stated", "stated": "settlement"}}, "cause": {"kind": "at", "key": "settled_market"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "least", "a": {"kind": "input", "binding": "yes_notional"}, "b": {"kind": "input", "binding": "no_notional"}}, "resultingBalance": null}}
+      },
+      {
+        "by": [{"doc_key": "kalshi_openapi", "from": "operationId: GetSettlements", "through": "summary: Get Settlements"}, {"doc_key": "kalshi_openapi", "from": "If omitted, defaults to all subaccounts", "through": "defaults to all subaccounts."}, {"doc_key": "kalshi_openapi", "from": "The outcome side this fill positioned the user for.", "through": "sell-yes produce 'no'."}, {"doc_key": "kalshi_rulebook_v1_32_pdf"}],
+        "at": "body.settlements.*",
+        "condition": {"kind": "notSaid", "place": "asked_subaccount"},
+        "key": {"registry": "kalshi pair redemption", "first": "settled_market", "more": [], "at": null, "seq": null},
+        "valid": null,
+        "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "kalshi credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "at", "key": "settled_market"}, "locator": {"kind": "stated", "stated": "settlement"}}, "cause": {"kind": "at", "key": "settled_market"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "least", "a": {"kind": "input", "binding": "yes_notional"}, "b": {"kind": "input", "binding": "no_notional"}}, "resultingBalance": null}}
+      }
+    ]
+  }
+}

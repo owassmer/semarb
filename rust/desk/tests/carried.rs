@@ -488,7 +488,7 @@ fn an_exchange_that_lapses_on_one_connection_is_asked_on_another() {
 }
 
 /// The request row that asks Kalshi's markets, and the channel they are read on.
-const MARKETS: &str = "kalshi_rest_get_markets.GetMarkets.request";
+const MARKETS: &str = "kalshi_openapi.GetMarkets.request";
 const MARKETS_CHANNEL: &str = "external-api.kalshi.com/trade-api/v2/markets";
 
 fn frame(kind: u8, bytes: &[u8]) -> Frame {

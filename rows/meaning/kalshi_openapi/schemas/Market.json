@@ -1,0 +1,72 @@
+{
+  "why": "A Kalshi market as its Market schema states it, wherever a reply carries one: GetMarkets' and GetHistoricalMarkets' lists, GetMarket's market, GetEvents' and GetEvent's nested markets. Its terms are the venue's statement of the listing at the instant it was last updated.",
+  "fields": {
+    "ticker": {"kind": "token", "read": {"label": "market", "kind": "key", "registry": "kalshi market", "written": "text"}},
+    "event_ticker": {"kind": "token", "read": {"label": "market_event", "kind": "key", "registry": "kalshi event", "written": "text"}},
+    "market_type": {"kind": "token", "read": {"label": "market_type", "kind": "keyOf", "registry": "kalshi market type", "table": [
+      {"token": {"kind": "text", "value": "binary"}, "symbol": "binary"},
+      {"token": {"kind": "text", "value": "scalar"}, "symbol": "scalar"}
+    ]}},
+    "notional_value_dollars": {"kind": "token", "read": {"label": "notional_value", "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "notional value"}}}}},
+    "strike_type": {"kind": "token", "read": {"label": "strike_type", "kind": "keyOf", "registry": "kalshi strike type", "table": [
+      {"token": {"kind": "text", "value": "greater"}, "symbol": "greater"},
+      {"token": {"kind": "text", "value": "greater_or_equal"}, "symbol": "greater_or_equal"},
+      {"token": {"kind": "text", "value": "less"}, "symbol": "less"},
+      {"token": {"kind": "text", "value": "less_or_equal"}, "symbol": "less_or_equal"},
+      {"token": {"kind": "text", "value": "between"}, "symbol": "between"},
+      {"token": {"kind": "text", "value": "functional"}, "symbol": "functional"},
+      {"token": {"kind": "text", "value": "custom"}, "symbol": "custom"},
+      {"token": {"kind": "text", "value": "structured"}, "symbol": "structured"}
+    ]}},
+    "floor_strike": {"kind": "token", "read": {"label": "floor_strike", "kind": "number", "written": "number", "exponents": {"kind": "upTo", "greatest": 308}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "floor strike"}}}}},
+    "cap_strike": {"kind": "token", "read": {"label": "cap_strike", "kind": "number", "written": "number", "exponents": {"kind": "upTo", "greatest": 308}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "cap strike"}}}}},
+    "settlement_timer_seconds": {"kind": "token", "read": {"label": "settlement_timer", "kind": "number", "written": "number", "exponents": {"kind": "upTo", "greatest": 308}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "settlement timer"}}}}},
+    "can_close_early": {"kind": "token", "read": {"label": "can_close_early", "kind": "flagOf", "table": [
+      {"token": {"kind": "flag", "value": true}, "symbol": true},
+      {"token": {"kind": "flag", "value": false}, "symbol": false}
+    ]}},
+    "settlement_bounds_type": {"kind": "token", "read": {"label": "settlement_bounds", "kind": "keyOf", "registry": "kalshi settlement bounds", "table": [
+      {"token": {"kind": "text", "value": "default"}, "symbol": "default"},
+      {"token": {"kind": "text", "value": "floor"}, "symbol": "floor"}
+    ]}},
+    "settlement_floor_dollars": {"kind": "token", "read": {"label": "settlement_floor", "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "settlement floor"}}}}},
+    "price_level_structure": {"kind": "token", "read": {"label": "price_level_structure", "kind": "key", "registry": "kalshi price level structure", "written": "text"}}
+  },
+  "instants": {
+    "": [
+      {"label": "market_updated", "clock": {"registry": "clock", "code": "kalshi"}, "precision": {"stepNs": 1000}, "made": {"kind": "slicedDateTime", "path": "updated_time"}},
+      {"label": "market_open", "clock": {"registry": "clock", "code": "kalshi"}, "precision": {"stepNs": 1000}, "made": {"kind": "slicedDateTime", "path": "open_time"}},
+      {"label": "market_close", "clock": {"registry": "clock", "code": "kalshi"}, "precision": {"stepNs": 1000}, "made": {"kind": "slicedDateTime", "path": "close_time"}},
+      {"label": "market_expected_expiration", "clock": {"registry": "clock", "code": "kalshi"}, "precision": {"stepNs": 1000}, "made": {"kind": "slicedDateTime", "path": "expected_expiration_time"}},
+      {"label": "market_latest_expiration", "clock": {"registry": "clock", "code": "kalshi"}, "precision": {"stepNs": 1000}, "made": {"kind": "slicedDateTime", "path": "latest_expiration_time"}}
+    ]
+  },
+  "outputs": [
+    {
+      "by": [
+        {"doc_key": "kalshi_openapi", "from": "    Market:", "through": "x-omitempty: false"}
+      ],
+      "at": "",
+      "condition": {"kind": "always"},
+      "key": {"registry": "kalshi market terms", "first": "market", "more": [], "at": "market_updated", "seq": null},
+      "valid": null,
+      "written": {"kind": "venue", "listing": {"kind": "at", "key": "market"}, "entry": {"kind": "listingTerms", "params": [
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "event"}}, "value": {"kind": "agreement", "agreement": {"kind": "at", "key": "market_event"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "market type"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "market_type"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "notional value"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "notional_value"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "strike type"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "strike_type"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "floor strike"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "floor_strike"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "cap strike"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "cap_strike"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "open time"}}, "value": {"kind": "instant", "at": "market_open"}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "close time"}}, "value": {"kind": "instant", "at": "market_close"}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "expected expiration"}}, "value": {"kind": "instant", "at": "market_expected_expiration"}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "latest expiration"}}, "value": {"kind": "instant", "at": "market_latest_expiration"}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "settlement timer"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "settlement_timer"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "can close early"}}, "value": {"kind": "flag", "flag": {"kind": "at", "flag": "can_close_early"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "settlement bounds"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "settlement_bounds"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "settlement floor"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "settlement_floor"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "price level structure"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "price_level_structure"}}}
+      ], "legs": null, "tradingState": null}}
+    }
+  ]
+}

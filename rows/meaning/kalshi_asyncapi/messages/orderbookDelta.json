@@ -121,7 +121,7 @@
           "through": "`0.70` (yes-leg)."
         }
       ],
-      "scope": [],
+      "at": "",
       "condition": {"kind": "always"},
       "key": {
         "registry": "kalshi orderbook delta",

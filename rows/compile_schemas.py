@@ -15,8 +15,14 @@ coordinates:
   2. Audited empirical schema departures (`rows/schema_departures.json`):
      - Strictly tape/fixture-proved divergences where a venue's live frames violate its own schema.
      - Omitted completely in `--mode pure` so pure venue schema fidelity can be measured honestly.
-  3. Orthogonal semantic meaning overlay (`rows/meaning/<rowId>.json`: one file per row, named by the row's
-     id, holding its `fields`, `instants` and `outputs`; a file named for no row is refused):
+  3. Orthogonal semantic meaning overlay, stated at the publisher's own types (`load_meaning`):
+     `rows/meaning/<doc_key>/{schemas,parameters,messages}/<Name>.json`, one file per component,
+     its places relative to the component and placed at every place a row holds it (each node a
+     `$ref` resolved is marked with the component it came from); `operations/<name>.json` for
+     what an operation states inline; and, until a venue's meaning is stated by component, a flat
+     `<rowId>.json` per row. Every component a row holds that no meaning covers is printed, by
+     name, with its row count (`uncovered:`). Each grammar's date-time places come from the
+     schemas' formats where its source states none, and the catalog states them (`grammars`):
      - Registries, scales/measures/exponents, closed semantic tables (`SideOf`/`BasisOf`/`FlagOf`/`CountOf`/
        `DirectionOf`), `also` secondary readings, `Unsaid` / `ListOrNone` citations, `Instant` definitions,
        `NotHeld` justifications for non-economic display fields, and `exactOutputs` / `outputs`.
@@ -214,6 +220,18 @@ class SchemaStore:
         self.wire_schemas = wire_schemas
         self._docs: dict[str, Any] = {}
         self._spans: dict[str, tuple[int, int]] = {}
+        # The document each parsed document is, by the parse's identity: a component is named by
+        # its document and its pointer.
+        self._key_of: dict[int, str] = {}
+
+    def component_id(self, owner_doc: Any, pointer: str) -> str | None:
+        """The component a local reference names: its document's key and its pointer, where the
+        pointer is into the document's `components` and the document is an archived one; none for a
+        reference of a transcribed wire schema, which is no publisher's component."""
+        key = self._key_of.get(id(owner_doc))
+        if key is None or not pointer.startswith("#/components/"):
+            return None
+        return f"{key}{pointer}"
 
     def load_doc(self, doc_key: str) -> tuple[Any, tuple[int, int]]:
         if doc_key in self._docs:
@@ -251,6 +269,7 @@ class SchemaStore:
             raise ValueError(f"unsupported schema file extension {ext} for {doc_key}")
         self._docs[doc_key] = parsed
         self._spans[doc_key] = span
+        self._key_of[id(parsed)] = doc_key
         return parsed, span
 
     def resolve_pointer(self, doc: Any, ref: str) -> Any:
@@ -291,8 +310,8 @@ class SchemaStore:
             if overlay:
                 merged = copy.deepcopy(base)
                 merged.update(overlay)
-                return merged
-            return base
+                return mark(merged, self.component_id(target_doc, ptr))
+            return mark(base, self.component_id(target_doc, ptr))
 
         if "$ref" in schema:
             ptr = schema["$ref"]
@@ -309,8 +328,8 @@ class SchemaStore:
                         merged["nullable"] = True
                     elif k not in merged:
                         merged[k] = v
-                return merged
-            return base
+                return mark(merged, self.component_id(owner_doc, ptr))
+            return mark(base, self.component_id(owner_doc, ptr))
 
         out = dict(schema)
 
@@ -320,8 +339,12 @@ class SchemaStore:
             merged_type: Any = out.get("type")
             merged_nullable = bool(out.get("nullable", False))
             merged_extra: dict[str, Any] = {}
+            # One branch is that branch's component; several merged are none of theirs.
+            sole_marks: list[str] = []
             for sub in out["allOf"]:
                 exp = self.expand_schema(sub, owner_doc, seen_refs)
+                if len(out["allOf"]) == 1:
+                    sole_marks = list(exp.get("_components", []))
                 if exp.get("nullable"):
                     merged_nullable = True
                 if "type" in exp and merged_type is None:
@@ -356,6 +379,8 @@ class SchemaStore:
             for k in ("description", "title", "x-enum-name"):
                 if k in out:
                     res[k] = out[k]
+            if sole_marks:
+                res["_components"] = sole_marks
             out = res
 
         # Normalize oneOf / anyOf ONLY when it represents nullable (T | null).
@@ -474,7 +499,13 @@ class SchemaStore:
             dk = spec["doc_key"]
             doc, span = self.load_doc(dk)
             messages = doc["components"]["messages"]
-            merged = merge_variants([self.expand_schema(messages[name]["payload"], doc) for name in spec["messages"]])
+            # Each payload is its message component, beside the schema component it refers to.
+            merged = merge_variants(
+                [
+                    mark(self.expand_schema(messages[name]["payload"], doc), f"{dk}#/components/messages/{name}")
+                    for name in spec["messages"]
+                ]
+            )
             for cut in spec.get("restrict", []):
                 merged = held_to(merged, cut["path"], cut["value"])
             for key, coordinate in spec.get("carries", {}).items():
@@ -544,9 +575,13 @@ class SchemaStore:
         item = doc["paths"][path_tpl]
         op = item[method.lower()]
         params: dict[tuple[str, str], dict[str, Any]] = {}
+        # The parameter component each parameter is, where it is one.
+        components: dict[tuple[str, str], list[str]] = {}
         for raw in list(item.get("parameters") or []) + list(op.get("parameters") or []):
             p = self.parameter(doc, raw)
             params[(p["in"], p["name"])] = p
+            named = self.component_id(doc, raw["$ref"]) if "$ref" in raw else None
+            components[(p["in"], p["name"])] = [named] if named else []
         segments: list[dict[str, Any]] = [
             {"literal": s} for s in server_base_segments(doc, doc_key)
         ]
@@ -568,7 +603,13 @@ class SchemaStore:
             (name,) = names
             if ("path", name) not in params:
                 raise KeyError(f"{doc_key} {path_tpl}: no parameter states the path's {{{name}}}")
-            segments.append({"param": name, "schema": self.expand_schema(params[("path", name)]["schema"], doc)})
+            segments.append(
+                {
+                    "param": name,
+                    "schema": self.expand_schema(params[("path", name)]["schema"], doc),
+                    "components": components[("path", name)],
+                }
+            )
         query = []
         for (where, name), p in params.items():
             if where == "query":
@@ -578,6 +619,7 @@ class SchemaStore:
                         "required": bool(p.get("required", False)),
                         "explode": p.get("explode", p.get("style", "form") == "form"),
                         "schema": self.expand_schema(p["schema"], doc),
+                        "components": components[(where, name)],
                     }
                 )
             elif where not in ("path", "header", "cookie"):
@@ -711,26 +753,29 @@ def build_http_request_schema(
         if "literal" in seg:
             path_items.append({"type": "string", "enum": [seg["literal"]], "x-enum-name": "path"})
         else:
-            path_items.append(as_text(seg["schema"]))
+            path_items.append(marked(as_text(seg["schema"]), seg.get("components", [])))
     query_props: dict[str, Any] = {}
     query_req: list[str] = []
     for q in query:
         sc = q["schema"]
+        # A parameter component is the parameter's value: a scalar's one value, a list's list, and
+        # a list written in one value that value's text.
+        named = q.get("components", [])
         if sc.get("type") == "array" and not q["explode"]:
             # A list written in one value (form style, not exploded: its items joined by commas,
             # OpenAPI 3 section 4.8.12.4) is that one value's text, whose items no row reads apart.
             query_props[q["name"]] = {
                 "type": "array",
-                "prefixItems": [{"type": "string"}],
+                "prefixItems": [marked({"type": "string"}, named)],
                 "minItems": 1,
                 "maxItems": 1,
             }
         elif sc.get("type") == "array":
-            query_props[q["name"]] = {"type": "array", "items": as_text(sc.get("items") or {})}
+            query_props[q["name"]] = marked({"type": "array", "items": as_text(sc.get("items") or {})}, named)
         else:
             query_props[q["name"]] = {
                 "type": "array",
-                "prefixItems": [as_text(sc)],
+                "prefixItems": [marked(as_text(sc), named)],
                 "minItems": 1,
                 "maxItems": 1,
             }
@@ -755,14 +800,37 @@ def build_http_request_schema(
     return {"type": "object", "properties": props, "required": required, "_closed": True}
 
 
+def mark(node: Any, component: str | None) -> Any:
+    """A schema node marked as the component it was resolved from, beside any it already is (a
+    reference to a reference is both)."""
+    if component is not None and isinstance(node, dict):
+        held = node.setdefault("_components", [])
+        if component not in held:
+            held.append(component)
+    return node
+
+
+def marked(node: dict[str, Any], components: list[str]) -> dict[str, Any]:
+    """A schema node marked as each of these components."""
+    for component in components:
+        mark(node, component)
+    return node
+
+
 def merge_variants(schemas: list[dict[str, Any]]) -> dict[str, Any]:
     """The messages several documented variants of one kind of message may be: each property any
     variant states, required where every variant requires it, and a property several state
-    merged the same way."""
+    merged the same way. A merged node is each component every variant at it is."""
     if not schemas:
         raise ValueError("no variant to merge")
     if len(schemas) == 1:
         return copy.deepcopy(schemas[0])
+    common = [c for c in schemas[0].get("_components", []) if all(c in s.get("_components", []) for s in schemas)]
+    return marked(merged_variants(schemas), common)
+
+
+def merged_variants(schemas: list[dict[str, Any]]) -> dict[str, Any]:
+    """`merge_variants` of two or more variants, before the components they share are marked."""
     objects = [s for s in schemas if isinstance(s.get("properties"), dict)]
     if len(objects) != len(schemas):
         if all(s == schemas[0] for s in schemas):
@@ -770,6 +838,7 @@ def merge_variants(schemas: list[dict[str, Any]]) -> dict[str, Any]:
         enums = [s.get("enum") for s in schemas]
         if all(isinstance(e, list) for e in enums) and all(s.get("type") == schemas[0].get("type") for s in schemas):
             merged = copy.deepcopy(schemas[0])
+            merged.pop("_components", None)
             merged["enum"] = list(dict.fromkeys(v for e in enums for v in e))
             return merged
         consts = [s.get("const") for s in schemas]
@@ -777,7 +846,9 @@ def merge_variants(schemas: list[dict[str, Any]]) -> dict[str, Any]:
             return {"type": schemas[0].get("type"), "enum": list(dict.fromkeys(consts))}
         types = {s.get("type") for s in schemas}
         if len(types) == 1:
-            merged = {k: v for k, v in schemas[0].items() if k not in ("enum", "const", "default", "description")}
+            merged = {
+                k: v for k, v in schemas[0].items() if k not in ("enum", "const", "default", "description", "_components")
+            }
             return merged
         # Variants that state one place in different forms (an object in one, a list in another)
         # and are told apart by nothing at it: a union the place's shape cannot read apart.
@@ -1145,20 +1216,33 @@ def make_sliced_datetime_shape(
 
 
 class LabelAllocator:
-    """Allocates unique semantic binding labels per group."""
+    """The binding labels of one group. A label a meaning states is reserved before anything is
+    named, claimed where its statement is compiled, and never renamed: a label stated twice in one
+    group is refused. A label the compiler names itself (a closed enum's, a date-time's parts)
+    avoids every label used or reserved."""
 
-    def __init__(self) -> None:
+    def __init__(self, reserved: set[str] | None = None) -> None:
         self.used: set[str] = set()
+        self.reserved: set[str] = set(reserved or ())
+        self.claimed: set[str] = set()
+
+    def claim(self, label: str) -> str:
+        if label in self.claimed or label in self.used:
+            raise ValueError(f"the label {label!r} is stated twice in one group")
+        self.claimed.add(label)
+        self.used.add(label)
+        return label
 
     def alloc(self, base: str) -> str:
         clean = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in base).strip("_")
         if not clean:
             clean = "b"
-        if clean not in self.used:
+        taken = self.used | self.reserved
+        if clean not in taken:
             self.used.add(clean)
             return clean
         i = 2
-        while f"{clean}_{i}" in self.used:
+        while f"{clean}_{i}" in taken:
             i += 1
         out = f"{clean}_{i}"
         self.used.add(out)
@@ -1184,7 +1268,7 @@ def compile_group(
     leading_map_key_label: str | None = None,
 ) -> dict[str, Any]:
     """Compile one JSON Schema node into a closed `exact::description::Group`."""
-    lalloc = LabelAllocator()
+    lalloc = LabelAllocator(stated_labels(meaning_fields, cur_path) if mode == "full" else set())
     if leading_map_key_label is not None:
         lalloc.used.add(leading_map_key_label)
     dt_label_map: dict[str, dict[str, str]] = {}
@@ -1222,11 +1306,17 @@ def compile_group(
         # 4. Meaning override: explicit Token / Binding
         if m_ov is not None and m_ov.get("kind") == "token":
             read_b = copy.deepcopy(m_ov["read"])
-            read_b["label"] = lalloc.alloc(read_b.get("label") or (path[-1] if path else "val"))
+            if read_b.get("label"):
+                read_b["label"] = lalloc.claim(read_b["label"])
+            else:
+                read_b["label"] = lalloc.alloc(path[-1] if path else "val")
             also_list = []
             for ab in m_ov.get("also", []):
                 ab2 = copy.deepcopy(ab)
-                ab2["label"] = lalloc.alloc(ab2.get("label") or f"{read_b['label']}_also")
+                if ab2.get("label"):
+                    ab2["label"] = lalloc.claim(ab2["label"])
+                else:
+                    ab2["label"] = lalloc.alloc(f"{read_b['label']}_also")
                 also_list.append(ab2)
             unsaid = None
             if m_ov.get("unsaid") is not None:
@@ -2054,11 +2144,18 @@ def generated_asyncapis(
                 "schema": {"source": "asyncapi3", "doc_key": dk, "messages": names, "direction": "received"},
                 "additional": {"kind": "absent"},
                 "fixtures": [],
-                "slicedDateTimes": {
-                    spec["path"]: spec["grammar"]
-                    for spec in entry.get("slicedDateTimes", [])
-                    if text_at(merged, step_path(spec["path"]))
-                },
+                # Where the entry states the places its grammar slices, those; and otherwise where
+                # the payload's schema states a date-time format (None: derived).
+                "slicedDateTimes": (
+                    None
+                    if entry.get("slicedDateTimes") is None
+                    else {
+                        spec["path"]: spec["grammar"]
+                        for spec in entry["slicedDateTimes"]
+                        if text_at(merged, step_path(spec["path"]))
+                    }
+                ),
+                "operation": (f"{dk}#operations/{value}", "message"),
             }
             if value in embedded:
                 row["embeddedJson"] = copy.deepcopy(embedded[value])
@@ -2091,6 +2188,8 @@ def generated_asyncapis(
             return {
                 "rowId": row_id,
                 "origin": entry["origin"],
+                "slicedDateTimes": None if entry.get("slicedDateTimes") is None else {},
+                "operation": (f"{dk}#operations/{row_id[len(prefix) + 1:]}", "message"),
                 "channels": list(sent_channels),
                 "schema": {
                     "source": "asyncapi3",
@@ -2293,10 +2392,15 @@ def schema_has_path(schema: Any, steps: list[str]) -> bool:
 
 
 def without_prose(value: Any) -> Any:
-    """A schema with its words for readers (`description`, `title`, `example`, `examples`) taken
-    out, so that two documents' statements of one operation are compared by what they admit."""
+    """A schema with its words for readers (`description`, `title`, `example`, `examples`) and the
+    components it was resolved from taken out, so that two documents' statements of one operation
+    are compared by what they admit."""
     if isinstance(value, dict):
-        return {k: without_prose(v) for k, v in value.items() if k not in ("description", "title", "example", "examples")}
+        return {
+            k: without_prose(v)
+            for k, v in value.items()
+            if k not in ("description", "title", "example", "examples", "_components")
+        }
     if isinstance(value, list):
         return [without_prose(v) for v in value]
     return value
@@ -2333,7 +2437,14 @@ def generated_apis(
         origin = api["origin"]
         grammar = api["grammar"]
         accept = api["accept"]
-        sliced = [(step_path(entry["path"]), entry["grammar"]) for entry in api["slicedDateTimes"]]
+        # Where its rows slice date-times: where an entry still states the places, those; and
+        # otherwise where each body's schema states a date-time format (None: derived).
+        stated_sliced = api.get("slicedDateTimes")
+        sliced = (
+            None
+            if stated_sliced is None
+            else [(step_path(entry["path"]), entry["grammar"]) for entry in stated_sliced]
+        )
         for superseded in api.get("superseded", []):
             old, new = superseded["document"], superseded["by"]
             if old in api["documents"] or new not in api["documents"]:
@@ -2467,6 +2578,8 @@ def generated_apis(
                         "fixtures": [],
                         "apiAccount": api.get("account"),
                         "apiUncredentialed": api.get("uncredentialed", {}),
+                        "slicedDateTimes": None if sliced is None else {},
+                        "operation": (f"{dk}#operations/{op_id}", "request"),
                     }
                 rows[request_row]["channels"].append(name)
                 sent_kinds.append({"token": {"kind": "text", "value": method.upper()}, "telling": {"kind": "row", "row": request_row}})
@@ -2474,8 +2587,8 @@ def generated_apis(
                 for code, reply in entry["replies"].items():
                     reply_row = f"{dk}.{op_id}.{code}"
                     if reply_row not in rows:
-                        sliced_here = {}
-                        if reply["body"] is not None:
+                        sliced_here: dict[str, str] | None = None if sliced is None else {}
+                        if reply["body"] is not None and sliced is not None:
                             for steps, dt_grammar in sliced:
                                 if schema_has_path(reply["body"], steps):
                                     sliced_here[".".join(["body"] + steps)] = dt_grammar
@@ -2495,6 +2608,7 @@ def generated_apis(
                             "additional": {"kind": "absent"},
                             "fixtures": [],
                             "slicedDateTimes": sliced_here,
+                            "operation": (f"{dk}#operations/{op_id}", code),
                         }
                     rows[reply_row]["channels"].append(name)
                     status_kinds.append({"token": {"kind": "number", "value": code}, "telling": {"kind": "row", "row": reply_row}})
@@ -3106,20 +3220,414 @@ class Remembered(dict):
         return super().get(key, default)
 
 
-def load_meaning(meaning_dir: pathlib.Path) -> dict[str, dict[str, Any]]:
-    """Each row's meaning, from its own file in `meaning_dir`: `<rowId>.json`, holding the row's
-    `fields`, `instants` and `outputs`. Anything else there is refused, so nothing meant for a row
-    is passed over unread."""
-    meaning: dict[str, dict[str, Any]] = {}
+# The kinds of a document's components a meaning is stated for, each a directory of
+# `rows/meaning/<doc_key>/`, and the directory of what an operation states inline.
+COMPONENT_KINDS = ("schemas", "parameters", "messages")
+MEANING_MEMBERS = {"fields", "instants", "outputs", "why"}
+
+
+def load_meaning(
+    meaning_dir: pathlib.Path, manifest: dict[str, dict[str, Any]]
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """The meaning stated in `meaning_dir`, in three kinds:
+
+    - each component's, from `<doc_key>/<kind>/<Name>.json` (kind schemas, parameters or messages),
+      by the component's identity `<doc_key>#/components/<kind>/<Name>`, its places relative to
+      the component;
+    - each operation's own, of what it states inline, from `<doc_key>/operations/<name>.json`, by
+      `<doc_key>#operations/<name>`, one section per row of it (`request`, a status, or `message`),
+      its places relative to the row;
+    - a row's whole, from a flat `<rowId>.json`, until its venue's meaning is stated by component.
+
+    Each holds `fields`, `instants` and `outputs` (and a `why`). Anything else is refused, as is a
+    directory for no archived document, so nothing meant is passed over unread."""
+    rows: dict[str, dict[str, Any]] = {}
+    components: dict[str, dict[str, Any]] = {}
+    operations: dict[str, dict[str, Any]] = {}
     for path in sorted(meaning_dir.iterdir()):
+        if path.is_dir():
+            if path.name not in manifest:
+                raise ValueError(f"{path}: meaning for {path.name!r}, which is no archived document")
+            for kind_dir in sorted(path.iterdir()):
+                if not kind_dir.is_dir() or kind_dir.name not in COMPONENT_KINDS + ("operations",):
+                    raise ValueError(f"{kind_dir}: a document's meaning is in {COMPONENT_KINDS + ('operations',)}")
+                for held_path in sorted(kind_dir.iterdir()):
+                    if not held_path.is_file() or held_path.suffix != ".json":
+                        raise ValueError(f"{held_path}: meaning is stated in <Name>.json files")
+                    held = json.loads(held_path.read_text(encoding="utf-8"))
+                    if kind_dir.name == "operations":
+                        for section, stated in held.items():
+                            if section == "why":
+                                continue
+                            unread = sorted(set(stated) - MEANING_MEMBERS)
+                            if unread:
+                                raise ValueError(f"{held_path}: {section}: {unread} are no members of a meaning")
+                        operations[f"{path.name}#operations/{held_path.stem}"] = held
+                    else:
+                        unread = sorted(set(held) - MEANING_MEMBERS)
+                        if unread:
+                            raise ValueError(f"{held_path}: {unread} are no members of a component's meaning")
+                        components[f"{path.name}#/components/{kind_dir.name}/{held_path.stem}"] = held
+            continue
         if not path.is_file() or path.suffix != ".json":
-            raise ValueError(f"{path}: the meaning directory holds only <rowId>.json files")
+            raise ValueError(f"{path}: the meaning directory holds documents' directories and <rowId>.json files")
         held = json.loads(path.read_text(encoding="utf-8"))
         unread = sorted(set(held) - {"fields", "instants", "outputs"})
         if unread:
             raise ValueError(f"{path}: {unread} are no members of a row's meaning")
-        meaning[path.stem] = held
-    return meaning
+        rows[path.stem] = held
+    return rows, components, operations
+
+
+def split_path(path: str) -> tuple[str, ...]:
+    """A place written with `.` between its steps, `""` for the root."""
+    return tuple(path.split(".")) if path else ()
+
+
+def group_of(place: tuple[str, ...]) -> tuple[str, ...]:
+    """The group a place is in: the element group of the innermost list or map it is in or is
+    (its path to the last `*`), the root's otherwise."""
+    for at in range(len(place), 0, -1):
+        if place[at - 1] == "*":
+            return place[:at]
+    return ()
+
+
+def stated_labels(meaning_fields: dict[str, Any], group: tuple[str, ...]) -> set[str]:
+    """Every label a meaning states for a reading in one group, each once: a label stated twice in
+    one group is refused."""
+    labels: set[str] = set()
+    for key, statement in dict.items(meaning_fields):
+        if group_of(split_path(key)) != group or not isinstance(statement, dict) or statement.get("kind") != "token":
+            continue
+        for read in [statement.get("read") or {}] + list(statement.get("also") or []):
+            label = read.get("label")
+            if label:
+                if label in labels:
+                    raise ValueError(f"the label {label!r} is stated twice in the group at {path_key(group) or '(root)'}")
+                labels.add(label)
+    return labels
+
+
+def occurrences(schema: Any, place: tuple[str, ...] = ()) -> list[tuple[str, tuple[str, ...]]]:
+    """Each component a row's schema holds, at each place it holds it, in order."""
+    found: list[tuple[str, tuple[str, ...]]] = []
+    if not isinstance(schema, dict):
+        return found
+    for component in schema.get("_components", []):
+        found.append((component, place))
+    for key, value in (schema.get("properties") or {}).items():
+        found += occurrences(value, place + (key,))
+    items = schema.get("items")
+    if isinstance(items, dict):
+        found += occurrences(items, place + ("*",))
+    elif isinstance(items, list):
+        for index, value in enumerate(items):
+            found += occurrences(value, place + (str(index),))
+    for index, value in enumerate(schema.get("prefixItems") or []):
+        found += occurrences(value, place + (str(index),))
+    if isinstance(schema.get("additionalProperties"), dict):
+        found += occurrences(schema["additionalProperties"], place + ("*",))
+    return found
+
+
+def string_places(schema: Any, place: tuple[str, ...] = ()) -> dict[tuple[str, ...], str]:
+    """Each place a row's schema states a string (or a string or null), with the format it states
+    there, `""` for none."""
+    out: dict[tuple[str, ...], str] = {}
+    if not isinstance(schema, dict):
+        return out
+    stated = schema.get("type")
+    if stated == "string" or (isinstance(stated, list) and "string" in stated):
+        out[place] = schema.get("format") or ""
+    for key, value in (schema.get("properties") or {}).items():
+        out.update(string_places(value, place + (key,)))
+    items = schema.get("items")
+    if isinstance(items, dict):
+        out.update(string_places(items, place + ("*",)))
+    elif isinstance(items, list):
+        for index, value in enumerate(items):
+            out.update(string_places(value, place + (str(index),)))
+    for index, value in enumerate(schema.get("prefixItems") or []):
+        out.update(string_places(value, place + (str(index),)))
+    if isinstance(schema.get("additionalProperties"), dict):
+        out.update(string_places(schema["additionalProperties"], place + ("*",)))
+    return out
+
+
+def list_chain(group: dict[str, Any], target: tuple[str, ...]) -> list[int] | None:
+    """The chain of lists from a row's root group to the group at `target` (a group path from the
+    row's root), each the list's index among its group's lists, counted as exact counts them: a
+    List, a Map and a ListOrNone each one list, depth first in member order, a tuple's parts
+    descended. None where no group is at `target`."""
+
+    def walk(shape: dict[str, Any], place: tuple[str, ...], count: list[int], chain: list[int]) -> list[int] | None:
+        kind = shape.get("kind")
+        if kind == "object":
+            for member in shape.get("members", []):
+                if member.get("kind") == "of":
+                    found = walk(member["shape"], place + (member["key"],), count, chain)
+                elif member.get("kind") == "listOrNone":
+                    index = count[0]
+                    count[0] += 1
+                    found = enter(member["element"], place + (member["key"], "*"), chain + [index])
+                else:
+                    found = None
+                if found is not None:
+                    return found
+            return None
+        if kind == "tuple":
+            for index, part in enumerate(shape.get("parts", [])):
+                found = walk(part, place + (str(index),), count, chain)
+                if found is not None:
+                    return found
+            return None
+        if kind in ("list", "map"):
+            index = count[0]
+            count[0] += 1
+            return enter(shape["element"], place + ("*",), chain + [index])
+        return None
+
+    def enter(held: dict[str, Any], place: tuple[str, ...], chain: list[int]) -> list[int] | None:
+        if place == target:
+            return chain
+        if target[: len(place)] != place:
+            return None
+        return walk(held["shape"], place, [0], chain)
+
+    return enter(group, (), [])
+
+
+def layered(leaf: dict[str, Any], outer: dict[str, Any]) -> dict[str, Any]:
+    """Two statements of one place, one from the component that is the place (the leaf, which
+    states the reading's form) and one from a component that holds it (which states what differs
+    there): the holder's members over the leaf's, and of a reading of the same kind its read keys
+    over the leaf's. A reading of another kind takes the leaf's place whole."""
+    merged = dict(leaf)
+    merged.update({k: v for k, v in outer.items() if k != "read"})
+    # A leaf that states only a form (`layer`) is completed by the statement that holds it.
+    if not outer.get("layer"):
+        merged.pop("layer", None)
+    if "read" in outer:
+        leaf_read = leaf.get("read") or {}
+        outer_read = outer["read"]
+        if leaf_read.get("kind") in (None, outer_read.get("kind")) or "kind" not in outer_read:
+            merged["read"] = {**leaf_read, **outer_read}
+        else:
+            merged["read"] = copy.deepcopy(outer_read)
+    return merged
+
+
+def component_group(occurrence: tuple[str, ...], relative: str, where: str) -> tuple[str, ...]:
+    """The group a component's meaning names (`""`, the group it sits in; else a group path from its
+    root, ending at a list's or a map's elements) at one place it occurs."""
+    if relative == "":
+        return group_of(occurrence)
+    steps = split_path(relative)
+    if steps[-1] != "*":
+        raise ValueError(f"{where}: {relative!r} is no group (a group path ends at `*`)")
+    return occurrence + steps
+
+
+def meaning_of_row(
+    row_id: str,
+    schema: Any,
+    operation: tuple[str, str] | None,
+    components: dict[str, dict[str, Any]],
+    operations: dict[str, dict[str, Any]],
+    legacy: dict[str, Any] | None,
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    """A row's meaning, from every component its schema holds at every place it holds it, the
+    operation's own section for the row, and a row's whole file where one is still stated.
+    Component places are placed under each occurrence; where two statements reach one place, the
+    one from the component that is the place is the leaf and the one that holds it is laid over it
+    (`layered`), the operation's own over both; two statements from one depth that differ are
+    refused. An output names its group by `at`, which the row's compiled shape resolves to its
+    scope. Returned with the components the row holds and those of them meaning is stated for."""
+    fields: dict[str, tuple[dict[str, Any], int, str]] = {}
+    instants: dict[str, list[dict[str, Any]]] = {}
+    outputs: list[dict[str, Any]] = []
+
+    def put(place: tuple[str, ...], statement: dict[str, Any], depth: int, source: str) -> None:
+        key = path_key(place)
+        held = fields.get(key)
+        if held is None:
+            fields[key] = (copy.deepcopy(statement), depth, source)
+            return
+        stated, stated_depth, stated_source = held
+        if stated_depth == depth:
+            if stated == statement:
+                return
+            raise ValueError(f"{row_id}: {key or '(root)'} is stated differently by {stated_source} and {source}")
+        leaf, outer = (stated, statement) if stated_depth > depth else (statement, stated)
+        fields[key] = (layered(leaf, outer), min(depth, stated_depth), f"{stated_source} and {source}")
+
+    def placed_instants(group: tuple[str, ...], specs: list[dict[str, Any]], base: tuple[str, ...]) -> None:
+        for spec in specs:
+            held = copy.deepcopy(spec)
+            made = held.get("made", {})
+            if made.get("kind") in ("slicedDateTime", "slicedDate"):
+                made["path"] = path_key(base + split_path(made["path"]))
+            instants.setdefault(path_key(group), []).append(held)
+
+    def placed_output(output: dict[str, Any], group: tuple[str, ...], source: str) -> None:
+        if "scope" in output:
+            raise ValueError(f"{source}: an output names its group by `at`, not by a scope's positions")
+        held = copy.deepcopy(output)
+        held.pop("at", None)
+        held["_at"] = group
+        held["_source"] = source
+        outputs.append(held)
+
+    held_components: list[str] = []
+    meant: list[str] = []
+    for component, place in occurrences(schema):
+        if component not in held_components:
+            held_components.append(component)
+        stated = components.get(component)
+        if stated is None:
+            continue
+        if component not in meant:
+            meant.append(component)
+        depth = len(place)
+        for relative, statement in stated.get("fields", {}).items():
+            put(place + split_path(relative), statement, depth, component)
+        for relative, specs in stated.get("instants", {}).items():
+            placed_instants(component_group(place, relative, component), specs, place)
+        for output in stated.get("outputs", []):
+            placed_output(output, component_group(place, output.get("at", ""), component), component)
+    if operation is not None:
+        name, section = operation
+        own = (operations.get(name) or {}).get(section)
+        if own is not None:
+            source = f"{name} {section}"
+            for relative, statement in own.get("fields", {}).items():
+                put(split_path(relative), statement, -1, source)
+            for relative, specs in own.get("instants", {}).items():
+                placed_instants(split_path(relative), specs, ())
+            for output in own.get("outputs", []):
+                at = split_path(output.get("at", ""))
+                if at and at[-1] != "*":
+                    raise ValueError(f"{source}: {output['at']!r} is no group (a group path ends at `*`)")
+                placed_output(output, at, source)
+    # A form no statement completed (`layer`) states nothing alone: its place is not read.
+    meaning = {
+        "fields": {key: statement for key, (statement, _, _) in fields.items() if not statement.get("layer")},
+        "instants": instants,
+        "outputs": outputs,
+    }
+    if legacy is not None:
+        if fields or instants or outputs:
+            raise ValueError(f"{row_id}: meaning stated both by its components or operation and by a row file")
+        meaning = copy.deepcopy(legacy)
+    return meaning, held_components, meant
+
+
+# The date-time grammars a schema's string formats name (OpenAPI 3 section 4.4, JSON Schema
+# Validation section 7.3.1: RFC 3339's date-time and full-date), as the compiler and codec name them.
+DATE_FORMATS = {"date-time": "rfc3339", "date": "iso_date"}
+# The same grammars as the catalog states them for codec.
+CATALOG_DATE_FORMS = {"rfc3339": "rfc3339", "iso_date": "isoDate", "ibkr_datetime": "ibkrDateTime"}
+
+
+def unit_roots(rspec: dict[str, Any]) -> list[tuple[str, ...]]:
+    """Where the units a row's grammar's reader reads sit in the row's tree: an HTTP exchange's
+    response body and its request's body (`codec::framing` reads both in the channel's grammar), a
+    request's body, and a message's root otherwise."""
+    schema = rspec["schema"]
+    if schema.get("wrap_http_exchange"):
+        return [("body",), ("request", "body")]
+    if schema["source"] in ("openapi_request", "wire_request"):
+        return [("body",)]
+    return [()]
+
+
+def date_time_places(
+    rows: list[dict[str, Any]],
+    raw_by_row: dict[str, Any],
+    row_grammars: dict[str, set[str]],
+) -> tuple[dict[str, dict[tuple[str, ...], str]], dict[str, dict[tuple[str, ...], str]]]:
+    """Where each grammar's reader slices a date-time, and so where each row describes one sliced.
+
+    A row whose source derives its places (`slicedDateTimes` null) slices where its schema states a
+    string in a date-time format. Its grammar's places are every such row's, each relative to the
+    unit its reader reads (an HTTP exchange's response and request bodies, a request's body, a
+    message), since the reader slices a unit before any row is told for it: the catalog states them
+    for codec. A place sliced in one grammar two ways, or stated a plain string by a row of a
+    grammar that slices it there, is refused, since the reader would slice what the row reads as
+    text; and each such row describes as sliced every place of its grammars at which its schema
+    states a string. A row whose source still states its places (a list in its entry or its row)
+    slices exactly those, by its reader's own table, and a grammar is read one way or the other,
+    never both."""
+    by_grammar: dict[str, dict[tuple[str, ...], str]] = {}
+    stated_in: set[str] = set()
+    strings: dict[str, dict[tuple[str, ...], str]] = {}
+    sliced: dict[str, dict[tuple[str, ...], str]] = {}
+    for rspec in rows:
+        rid = rspec["rowId"]
+        places = string_places(raw_by_row[rid])
+        strings[rid] = places
+        if not ("slicedDateTimes" in rspec and rspec["slicedDateTimes"] is None):
+            sliced[rid] = {split_path(path): form for path, form in (rspec.get("slicedDateTimes") or {}).items()}
+            stated_in.update(row_grammars.get(rid, set()))
+            continue
+        own = {place: DATE_FORMATS[fmt] for place, fmt in places.items() if fmt in DATE_FORMATS}
+        roots = unit_roots(rspec)
+        for grammar in sorted(row_grammars.get(rid, set())):
+            held = by_grammar.setdefault(grammar, {})
+            for place, form in own.items():
+                inside = [root for root in roots if place[: len(root)] == root]
+                if not inside:
+                    raise ValueError(f"{rid}: a date-time at {path_key(place)}, outside every unit {grammar} reads")
+                relative = place[len(inside[0]):]
+                if held.setdefault(relative, form) != form:
+                    raise ValueError(f"{grammar}: {path_key(relative)} is sliced as {held[relative]} and as {form}")
+    mixed = sorted(stated_in & set(by_grammar))
+    if mixed:
+        raise ValueError(f"grammars read both by stated date-time places and by formats: {mixed}")
+    conflicts: list[str] = []
+    for rspec in rows:
+        rid = rspec["rowId"]
+        if rid in sliced:
+            continue
+        mine: dict[tuple[str, ...], str] = {}
+        for grammar in sorted(row_grammars.get(rid, set())):
+            for relative, form in by_grammar.get(grammar, {}).items():
+                for root in unit_roots(rspec):
+                    place = root + relative
+                    fmt = strings[rid].get(place)
+                    if fmt is None:
+                        continue
+                    if fmt not in DATE_FORMATS:
+                        conflicts.append(
+                            f"{rid}: {path_key(place)} is a string of format {fmt or 'none'}, which {grammar} slices as {form}"
+                        )
+                        continue
+                    mine[place] = form
+        sliced[rid] = mine
+    if conflicts:
+        raise ValueError("a grammar slices a date-time where a row reads a plain string:\n  " + "\n  ".join(conflicts))
+    return by_grammar, sliced
+
+
+def grammar_entries(by_grammar: dict[str, dict[tuple[str, ...], str]]) -> list[dict[str, Any]]:
+    """Each grammar's date-time places as the catalog states them for codec: each place a path of
+    steps from the unit's root (`*` each element of a list), and its form."""
+    entries = []
+    for grammar in sorted(by_grammar):
+        places = by_grammar[grammar]
+        if not places:
+            continue
+        entries.append(
+            {
+                "grammar": grammar,
+                "dateTimes": [
+                    {"path": list(place), "form": CATALOG_DATE_FORMS[places[place]]}
+                    for place in sorted(places)
+                ],
+            }
+        )
+    return entries
 
 
 def table_list_places(shape: dict[str, Any], path: str = "") -> list[str]:
@@ -3409,8 +3917,10 @@ def compile_catalog(
     if mode == "full" and departures_path is not None and departures_path.exists():
         departures_by_row = json.loads(departures_path.read_text(encoding="utf-8")).get("rows", {})
     meaning_by_row: dict[str, dict[str, Any]] = {}
+    component_meaning: dict[str, dict[str, Any]] = {}
+    operation_meaning: dict[str, dict[str, Any]] = {}
     if mode == "full" and meaning_dir is not None and meaning_dir.exists():
-        meaning_by_row = load_meaning(meaning_dir)
+        meaning_by_row, component_meaning, operation_meaning = load_meaning(meaning_dir, manifest)
 
     store = SchemaStore(manifest, wire_schemas)
     http_channels, http_rows = derived_http_sent(sources_cfg, store)
@@ -3476,16 +3986,21 @@ def compile_catalog(
         )
 
     telling_paths_by_row, telling_keys_by_row = collect_telling_paths_by_row(channels_out)
+    # The grammars each row is read in: those of the flows that tell it.
+    row_grammars: dict[str, set[str]] = {}
+    for ch in channels_out:
+        for told in rows_told(ch["telling"]):
+            row_grammars.setdefault(told, set()).add(ch["grammar"])
 
-    rows_out = []
-    passages_by_row: dict[str, list[dict[str, Any]]] = {}
-    row_objs: dict[str, dict[str, Any]] = {}
+    # Each row's schema whole, before any is compiled: where a grammar slices a date-time is a
+    # statement about every row read in it.
+    raw_by_row: dict[str, Any] = {}
+    source_by_row: dict[str, tuple[str, tuple[int, int]]] = {}
     for rspec in sources_cfg["rows"]:
         rid = rspec["rowId"]
-        origin = rspec["origin"]
         raw_schema, schema_dk, schema_span = store.extract_source_schema(rspec["schema"])
         # Codec-projected embedded JSON fields (structural projection of wire string sub-grammars,
-        # analogous to slicedDateTimes — applied in both pure and full modes).
+        # applied in both pure and full modes).
         if rspec.get("embeddedJson"):
             emb_ops = [
                 {"op": "replace_schema", "path": p.split("."), "schema": sc}
@@ -3494,6 +4009,22 @@ def compile_catalog(
             raw_schema = apply_departures(raw_schema, emb_ops)
         if mode == "full" and rid in departures_by_row:
             raw_schema = apply_departures(raw_schema, departures_by_row[rid])
+        raw_by_row[rid] = raw_schema
+        source_by_row[rid] = (schema_dk, schema_span)
+    grammar_places, sliced_by_row = date_time_places(sources_cfg["rows"], raw_by_row, row_grammars)
+
+    rows_out = []
+    passages_by_row: dict[str, list[dict[str, Any]]] = {}
+    row_objs: dict[str, dict[str, Any]] = {}
+    # Each component a row holds, with the rows that hold it, and those meaning is stated for.
+    held_by: dict[str, list[str]] = {}
+    meant_components: set[str] = set()
+    legacy_read: list[str] = []
+    for rspec in sources_cfg["rows"]:
+        rid = rspec["rowId"]
+        origin = rspec["origin"]
+        raw_schema = raw_by_row[rid]
+        schema_dk, schema_span = source_by_row[rid]
 
         # What an object admits beyond its stated members: by the source's dialect where it has one
         # (each object's own `additionalProperties`, open unless it says otherwise), and otherwise
@@ -3511,11 +4042,23 @@ def compile_catalog(
         else:
             add_policy = {"kind": "absent"}
 
-        sliced_dt = {
-            tuple(p.split(".")): dt_kind
-            for p, dt_kind in rspec.get("slicedDateTimes", {}).items()
-        }
-        rm = meaning_by_row.get(rid, {})
+        sliced_dt = sliced_by_row[rid]
+        rm: dict[str, Any] = {}
+        if mode == "full":
+            operation = rspec.get("operation")
+            rm, held, meant = meaning_of_row(
+                rid,
+                raw_schema,
+                tuple(operation) if operation is not None else None,
+                component_meaning,
+                operation_meaning,
+                meaning_by_row.get(rid),
+            )
+            for component in held:
+                held_by.setdefault(component, []).append(rid)
+            meant_components.update(meant)
+            if rid in meaning_by_row:
+                legacy_read.append(rid)
         fields_read = Remembered(rm.get("fields", {}))
         instants_read = Remembered(rm.get("instants", {}))
         try:
@@ -3539,6 +4082,19 @@ def compile_catalog(
                 raise ValueError(f"{rid}: meaning stated at {unplaced}, places its row's shape does not have")
         for where in add_policy.get("typed", []):
             print(f"typed extras, closed: {rid}: {where}", file=sys.stderr)
+        # An output a component or an operation states names its group by path: its scope is the
+        # chain of lists to that group in this row's compiled shape.
+        row_outputs = []
+        for output in rm.get("outputs", []):
+            if "_at" in output:
+                output = dict(output)
+                at = output.pop("_at")
+                source = output.pop("_source")
+                chain = list_chain(group, at)
+                if chain is None:
+                    raise ValueError(f"{rid}: {source}: an output at {path_key(at) or '(root)'}, which is no group of the row")
+                output = {"scope": chain, **output}
+            row_outputs.append(output)
 
         if rspec.get("passages"):
             passages = [resolve_citation_spec(manifest, p) for p in rspec["passages"]]
@@ -3557,13 +4113,32 @@ def compile_catalog(
             "passages": passages,
             "fixtures": rspec["fixtures"],
             "group": group,
-            "outputs": licensed_outputs(manifest, rid, rm.get("outputs", [])) if mode == "full" else [],
+            "outputs": licensed_outputs(manifest, rid, row_outputs) if mode == "full" else [],
         }
         rows_out.append(row_obj)
         row_objs[rid] = row_obj
     unmeant = sorted(set(meaning_by_row) - set(row_objs))
     if unmeant:
         raise ValueError(f"meaning stated for no row: {', '.join(unmeant)}")
+    if mode == "full":
+        stray = sorted(set(component_meaning) - set(held_by))
+        if stray:
+            raise ValueError(f"meaning stated for components no row holds: {', '.join(stray)}")
+        operated = {tuple(r["operation"]) for r in sources_cfg["rows"] if r.get("operation") is not None}
+        stray = sorted(
+            f"{name} {section}"
+            for name, held in operation_meaning.items()
+            for section in held
+            if section != "why" and (name, section) not in operated
+        )
+        if stray:
+            raise ValueError(f"meaning stated for rows no operation has: {', '.join(stray)}")
+        # The work, by name: every component a row holds that no meaning is stated for, with how
+        # many rows hold it; and each row still meant by a row file of its own.
+        for component in sorted(set(held_by) - meant_components):
+            print(f"uncovered: {component}: {len(held_by[component])} rows", file=sys.stderr)
+        for rid in legacy_read:
+            print(f"row meaning, not yet by component: {rid}", file=sys.stderr)
     for row_id, origin in asked_by.items():
         if row_id in row_objs and row_objs[row_id]["origin"] != origin:
             raise ValueError(f"how {row_id} asks its lists is stated in {origin}'s sources, not its own")
@@ -3597,6 +4172,8 @@ def compile_catalog(
             "Exact.Evidence",
         ],
         "channels": channels_out,
+        # Where each grammar's reader slices a date-time, as its rows' schemas state the formats.
+        "grammars": grammar_entries(grammar_places),
         "rows": rows_out,
         "writers": [
             {

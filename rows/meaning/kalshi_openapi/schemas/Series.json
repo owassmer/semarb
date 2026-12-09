@@ -1,0 +1,28 @@
+{
+  "why": "A Kalshi series as its Series schema states it, wherever a reply carries one (GetSeriesList's list, GetSeries' series): its fee structure and multiplier, the terms every event and market of it is under unless an event's override stands over them, at the instant it was last updated.",
+  "fields": {
+    "ticker": {"kind": "token", "read": {"label": "series", "kind": "key", "registry": "kalshi series", "written": "text"}},
+    "fee_type": {"kind": "token", "read": {"label": "fee_type"}},
+    "fee_multiplier": {"kind": "token", "read": {"label": "fee_multiplier", "kind": "number", "written": "number", "exponents": {"kind": "upTo", "greatest": 308}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "term", "code": "fee multiplier"}}}}}
+  },
+  "instants": {
+    "": [
+      {"label": "series_updated", "clock": {"registry": "clock", "code": "kalshi"}, "precision": {"stepNs": 1000}, "made": {"kind": "slicedDateTime", "path": "last_updated_ts"}}
+    ]
+  },
+  "outputs": [
+    {
+      "by": [
+        {"doc_key": "kalshi_openapi", "from": "    Series:", "through": "x-omitempty: false"}
+      ],
+      "at": "",
+      "condition": {"kind": "always"},
+      "key": {"registry": "kalshi series terms", "first": "series", "more": [], "at": "series_updated", "seq": null},
+      "valid": null,
+      "written": {"kind": "venue", "listing": {"kind": "at", "key": "series"}, "entry": {"kind": "listingTerms", "params": [
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "fee formula"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "fee_type"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "fee multiplier"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "fee_multiplier"}}}
+      ], "legs": null, "tradingState": null}}
+    }
+  ]
+}

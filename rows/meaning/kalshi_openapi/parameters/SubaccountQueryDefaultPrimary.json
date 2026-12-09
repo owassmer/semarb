@@ -1,0 +1,6 @@
+{
+  "why": "The subaccount a request acts on or asks about, by its number (0 the primary, 1-63 the others). Left out, Kalshi takes the primary, or a restricted key's locked subaccount, which its operation's statements read.",
+  "fields": {
+    "": {"kind": "token", "read": {"label": "asked_subaccount", "kind": "key", "registry": "kalshi subaccount number", "written": "text"}}
+  }
+}

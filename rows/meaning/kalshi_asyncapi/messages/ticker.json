@@ -115,7 +115,7 @@
           }
         ]
       },
-      "scope": [],
+      "at": "",
       "condition": {"kind": "always"},
       "key": {"registry": "kalshi ticker", "first": "market_ticker", "more": [], "at": "updated_at", "seq": null},
       "valid": "updated_at",

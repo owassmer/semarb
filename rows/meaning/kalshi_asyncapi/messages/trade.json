@@ -94,7 +94,7 @@
           "through": "description: Unix timestamp in milliseconds"
         }
       ],
-      "scope": [],
+      "at": "",
       "condition": {"kind": "isFlag", "flag": "is_block_trade", "is": false},
       "key": {"registry": "kalshi trade", "first": "trade_id", "more": [], "at": "traded_at", "seq": null},
       "valid": "traded_at",

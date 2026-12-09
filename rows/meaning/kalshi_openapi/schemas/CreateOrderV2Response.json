@@ -1,0 +1,6 @@
+{
+  "why": "Kalshi's reply to a create, as CreateOrderV2Response states it: the order id Kalshi gave the order. The client order id it echoes is the request's own, which the request states.",
+  "fields": {
+    "order_id": {"kind": "token", "read": {"label": "order", "kind": "key", "registry": "kalshi order", "written": "text"}}
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "why": "A cancel names its order by Kalshi's order id (OrderIdPath) and its subaccount (SubaccountQueryDefaultPrimary), and the market the order is on, inline here.",
+  "request": {
+    "fields": {
+      "query.market_ticker.0": {"kind": "token", "read": {"label": "asked_market", "kind": "key", "registry": "kalshi market", "written": "text"}}
+    }
+  }
+}

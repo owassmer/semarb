@@ -1,30 +1,31 @@
 {
+  "why": "A fill of the member's as Kalshi's Fill schema states it, wherever a reply carries one (GetFills' and GetFillsHistorical's lists): the order it filled, its liquidity role, its count and prices and its fee, each a posting to the subaccount it was booked to, and the order's fill itself.",
   "fields": {
-    "body.fills.*.fill_id": {"kind": "token", "read": {"label": "fill", "kind": "key", "registry": "kalshi fill", "written": "text"}},
-    "body.fills.*.order_id": {"kind": "token", "read": {"label": "order", "kind": "key", "registry": "kalshi order", "written": "text"}},
-    "body.fills.*.ticker": {"kind": "token", "read": {"label": "market", "kind": "key", "registry": "kalshi market", "written": "text"}},
-    "body.fills.*.subaccount_number": {"kind": "token", "read": {"label": "fill_subaccount", "kind": "key", "registry": "kalshi subaccount number", "written": "number"}},
-    "body.fills.*.is_taker": {"kind": "token", "read": {"label": "role", "kind": "keyOf", "registry": "role", "table": [
+    "fill_id": {"kind": "token", "read": {"label": "fill", "kind": "key", "registry": "kalshi fill", "written": "text"}},
+    "order_id": {"kind": "token", "read": {"label": "order", "kind": "key", "registry": "kalshi order", "written": "text"}},
+    "ticker": {"kind": "token", "read": {"label": "market", "kind": "key", "registry": "kalshi market", "written": "text"}},
+    "subaccount_number": {"kind": "token", "read": {"label": "fill_subaccount", "kind": "key", "registry": "kalshi subaccount number", "written": "number"}},
+    "is_taker": {"kind": "token", "read": {"label": "role", "kind": "keyOf", "registry": "role", "table": [
       {"token": {"kind": "flag", "value": true}, "symbol": "taker"},
       {"token": {"kind": "flag", "value": false}, "symbol": "maker"}
     ]}},
-    "body.fills.*.count_fp": {"kind": "token", "read": {"label": "count", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "count"}, "denominator": null}}, "also": [
+    "count_fp": {"kind": "token", "read": {"label": "count"}, "also": [
       {"label": "fill_qty", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectQuantity"}}
     ]},
-    "body.fills.*.yes_price_dollars": {"kind": "token", "read": {"label": "yes_price", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": {"kind": "count"}}}, "also": [
+    "yes_price_dollars": {"kind": "token", "read": {"label": "yes_price", "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": {"kind": "count"}}}, "also": [
       {"label": "fill_price", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectPrice"}}
     ]},
-    "body.fills.*.no_price_dollars": {"kind": "token", "read": {"label": "no_price", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": {"kind": "count"}}}},
-    "body.fills.*.fee_cost": {"kind": "token", "read": {"label": "fee", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}}}
+    "no_price_dollars": {"kind": "token", "read": {"label": "no_price", "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": {"kind": "count"}}}},
+    "fee_cost": {"kind": "token", "read": {"label": "fee", "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}}}
   },
   "outputs": [
     {
       "by": [
-        {"doc_key": "kalshi_rest_get_fills", "from": "The outcome side this fill positioned the user for.", "through": "sell-yes produce 'no'."},
-        {"doc_key": "kalshi_rest_get_fills", "from": "String representation of the number of contracts bought or sold in", "through": "Fill price for the no side in fixed-point dollars"},
+        {"doc_key": "kalshi_openapi", "from": "The outcome side this fill positioned the user for.", "through": "sell-yes produce 'no'."},
+        {"doc_key": "kalshi_openapi", "from": "    Fill:", "through": "Fee cost in fixed-point dollars"},
         {"doc_key": "kalshi_rulebook_v1_32_pdf"}
       ],
-      "scope": [0],
+      "at": "",
       "condition": {"kind": "isCode", "key": "outcome_side", "is": "yes"},
       "key": {"registry": "kalshi fill", "first": "fill", "more": [], "at": null, "seq": null},
       "valid": null,
@@ -32,11 +33,11 @@
     },
     {
       "by": [
-        {"doc_key": "kalshi_rest_get_fills", "from": "The outcome side this fill positioned the user for.", "through": "sell-yes produce 'no'."},
-        {"doc_key": "kalshi_rest_get_fills", "from": "String representation of the number of contracts bought or sold in", "through": "Fill price for the no side in fixed-point dollars"},
+        {"doc_key": "kalshi_openapi", "from": "The outcome side this fill positioned the user for.", "through": "sell-yes produce 'no'."},
+        {"doc_key": "kalshi_openapi", "from": "    Fill:", "through": "Fee cost in fixed-point dollars"},
         {"doc_key": "kalshi_rulebook_v1_32_pdf"}
       ],
-      "scope": [0],
+      "at": "",
       "condition": {"kind": "isCode", "key": "outcome_side", "is": "no"},
       "key": {"registry": "kalshi fill", "first": "fill", "more": [], "at": null, "seq": null},
       "valid": null,
@@ -44,10 +45,10 @@
     },
     {
       "by": [
-        {"doc_key": "kalshi_rest_get_fills", "from": "description: Fee cost in fixed-point dollars", "through": "description: Fee cost in fixed-point dollars"},
+        {"doc_key": "kalshi_openapi", "from": "    Fill:", "through": "Fee cost in fixed-point dollars"},
         {"doc_key": "kalshi_fee_schedule_pdf"}
       ],
-      "scope": [0],
+      "at": "",
       "condition": {"kind": "always"},
       "key": {"registry": "kalshi fill fee", "first": "fill", "more": [], "at": null, "seq": null},
       "valid": null,
@@ -55,12 +56,10 @@
     },
     {
       "by": [
-        {"doc_key": "kalshi_rest_get_fills", "from": "Unique identifier for this fill (legacy field name, same as fill_id)", "through": "Unique identifier for the market (legacy field name, same as ticker)"},
-        {"doc_key": "kalshi_rest_get_fills", "from": "`outcome_side` describes directional exposure only; it does not", "through": "opposite directions."},
-        {"doc_key": "kalshi_rest_get_fills", "from": "String representation of the number of contracts bought or sold in", "through": "Fill price for the yes side in fixed-point dollars"},
+        {"doc_key": "kalshi_openapi", "from": "    Fill:", "through": "Fee cost in fixed-point dollars"},
         {"doc_key": "kalshi_openapi", "from": "If true, this fill was a taker (removed liquidity from the order book)", "through": "If true, this fill was a taker (removed liquidity from the order book)"}
       ],
-      "scope": [0],
+      "at": "",
       "condition": {"kind": "always"},
       "key": {"registry": "kalshi order fill", "first": "fill", "more": [], "at": null, "seq": null},
       "valid": null,

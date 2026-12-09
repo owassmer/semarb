@@ -1,0 +1,44 @@
+{
+  "why": "Kalshi's balance read attests a subaccount's available balance at the instant the reply says it was last updated. Which subaccount it is depends on what the request asked: the asked one, or, where none is asked and the reply carries the breakdown an unrestricted key gets, the primary (0).",
+  "200": {
+    "fields": {
+      "request.query.exchange_index.0": {"kind": "token", "read": {"label": "asked_pool", "kind": "key", "registry": "kalshi exchange index", "written": "text"}},
+      "body.balance_dollars": {"kind": "token", "read": {"label": "balance", "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}}},
+      "body.balance_breakdown.*.exchange_index": {"kind": "token", "read": {"label": "breakdown_pool", "kind": "key", "registry": "kalshi exchange index", "written": "number"}},
+      "body.updated_ts": {"kind": "token", "read": {"label": "updated_ts", "kind": "number", "written": "number", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "count"}, "denominator": null}}}
+    },
+    "instants": {
+      "": [
+        {"label": "balance_updated", "clock": {"registry": "clock", "code": "kalshi"}, "precision": {"stepNs": 1000000000}, "made": {"kind": "count", "count": "updated_ts", "step": {"stepNs": 1000000000}}}
+      ]
+    },
+    "outputs": [
+      {
+        "by": [
+          {"doc_key": "kalshi_openapi", "from": "operationId: GetBalance", "through": "summary: Get Balance"},
+          {"doc_key": "kalshi_openapi", "from": "Member's available balance as a fixed-point dollar string", "through": "is omitted."},
+          {"doc_key": "kalshi_openapi", "from": "Unix timestamp of the last update to the balance.", "through": "Unix timestamp of the last update to the balance."}
+        ],
+        "at": "",
+        "condition": {"kind": "both", "left": {"kind": "said", "place": "asked_subaccount"}, "right": {"kind": "notSaid", "place": "asked_pool"}},
+        "key": {"registry": "kalshi balance", "first": "asked_subaccount", "more": [], "at": "balance_updated", "seq": null},
+        "valid": null,
+        "written": {"kind": "keeper", "account": {"kind": "parts", "registry": "kalshi subaccount", "parts": [{"kind": "credential", "registry": "kalshi credential"}, {"kind": "at", "key": "asked_subaccount"}]}, "entry": {"kind": "attestation", "projection": {"kind": "stated", "code": {"registry": "quantity", "code": "balance"}}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "valuationBasis": {"kind": "stated", "code": {"registry": "quantity", "code": "cash"}}, "value": {"kind": "input", "binding": "balance"}, "inUnit": {"numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}, "prospectiveAct": null}}
+      },
+      {
+        "by": [
+          {"doc_key": "kalshi_openapi", "from": "operationId: GetBalance", "through": "summary: Get Balance"},
+          {"doc_key": "kalshi_openapi", "from": "Member's available balance as a fixed-point dollar string", "through": "is omitted."},
+          {"doc_key": "kalshi_openapi", "from": "Subaccount number (0 for primary, 1-63 for subaccounts). Defaults to 0.", "through": "pass their locked subaccount."},
+          {"doc_key": "kalshi_openapi", "from": "Balance for every exchange index, summed across all subaccounts", "through": "Omitted when access is restricted to a subaccount."},
+          {"doc_key": "kalshi_openapi", "from": "Unix timestamp of the last update to the balance.", "through": "Unix timestamp of the last update to the balance."}
+        ],
+        "at": "body.balance_breakdown.*",
+        "condition": {"kind": "both", "left": {"kind": "notSaid", "place": "asked_subaccount"}, "right": {"kind": "both", "left": {"kind": "notSaid", "place": "asked_pool"}, "right": {"kind": "isCode", "key": "breakdown_pool", "is": "0"}}},
+        "key": {"registry": "kalshi balance", "first": "breakdown_pool", "more": [], "at": "balance_updated", "seq": null},
+        "valid": null,
+        "written": {"kind": "keeper", "account": {"kind": "parts", "registry": "kalshi subaccount", "parts": [{"kind": "credential", "registry": "kalshi credential"}, {"kind": "stated", "code": {"registry": "kalshi subaccount number", "code": "0"}}]}, "entry": {"kind": "attestation", "projection": {"kind": "stated", "code": {"registry": "quantity", "code": "balance"}}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "valuationBasis": {"kind": "stated", "code": {"registry": "quantity", "code": "cash"}}, "value": {"kind": "input", "binding": "balance"}, "inUnit": {"numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}, "prospectiveAct": null}}
+      }
+    ]
+  }
+}

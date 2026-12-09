@@ -392,7 +392,13 @@ fn write_and_read(
     let transport_name = transport_of(catalog, origin, channel, grammar);
     let witness = make(Side::Read);
     let sent = make(Side::Sent);
-    let unit = encode::unit(transport_name, grammar, &sent)
+    // The grammar the catalog states for what the desk sends there, with its date-time places.
+    let described = match catalog.sent_channel(origin, channel) {
+        Some(meta) => meta.grammar.clone(),
+        None => return Err(format!("the catalog sends nothing on {origin} | {channel}")),
+    };
+    assert_eq!(described.name(), grammar, "the channel's sent grammar");
+    let unit = encode::unit(transport_name, &described, &sent)
         .map_err(|err| format!("not written: {err}"))?;
     // A request states its body's media type, and only where it has a body.
     if let Unit::Http { fields, body, .. } = &unit {
@@ -515,13 +521,13 @@ fn every_act_the_catalog_describes_is_written_and_read_back_as_itself() {
         failures.join("\n")
     );
     // The flows of what the desk sends, and the rows their tellings lead to (Coinbase's subscribe
-    // and unsubscribe each its own row on both of its sockets; Kalshi's fourteen operations each
-    // one channel served at both of its production hosts, its demo being another exchange
-    // instance, its deposits and withdrawals among them; Kalshi's socket compiled whole from its
+    // and unsubscribe each its own row on both of its sockets; every operation of Kalshi's OpenAPI
+    // document, each path template one channel served at both of its production hosts, its demo
+    // being another exchange instance; Kalshi's socket compiled whole from its
     // AsyncAPI document, 29 commands on each of its two channels, a subscribe for each of its
     // fifteen channels and an update for each of twelve actions; TWS's four account reads, as
-    // IBKR's protobuf frames, the summary's tags a list; PMUS's four events reads): 201 acts.
-    assert_eq!(written, 201, "acts written and read back");
+    // IBKR's protobuf frames, the summary's tags a list; PMUS's four events reads): 334 acts.
+    assert_eq!(written, 334, "acts written and read back");
 }
 
 /// The tape's place is the tape's: an act that holds `record` is not written.
@@ -533,7 +539,7 @@ fn an_act_holding_its_record_is_not_written() {
     .expect("JSON");
     let refused = encode::unit(
         transport::http1::TRANSPORT,
-        codec::kalshi_rest_v2::GRAMMAR,
+        &codec::Grammar::named(codec::kalshi_rest_v2::GRAMMAR),
         &act,
     );
     assert!(

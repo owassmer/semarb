@@ -257,7 +257,7 @@ fn message(cmd: &str) -> Node {
 struct Right {
     permits: bool,
     act: Node,
-    grammar: &'static str,
+    grammar: codec::Grammar,
     origin: &'static str,
     channel: &'static str,
     credential: Option<String>,
@@ -269,8 +269,8 @@ impl Bound for Right {
         &self.act
     }
 
-    fn grammar(&self) -> &str {
-        self.grammar
+    fn grammar(&self) -> &codec::Grammar {
+        &self.grammar
     }
 
     fn origin(&self) -> &str {
@@ -316,7 +316,7 @@ fn permitted(channel: &'static str, grammar: &'static str, act: Node) -> Right {
     Right {
         permits: true,
         act,
-        grammar,
+        grammar: codec::Grammar::named(grammar),
         origin: ORIGIN,
         channel,
         credential: None,
@@ -1716,7 +1716,7 @@ fn a_send_after_its_run_has_stopped_writes_nothing() {
     let mut datagram = [0u8; 48];
     datagram[0] = 0x23;
     let grammar = codec::primary_sources::GRAMMAR_NTP_V4;
-    let act = codec::project_grammar_node(grammar, &datagram).unwrap();
+    let act = codec::project_grammar_node(&codec::Grammar::named(grammar), &datagram).unwrap();
     unready(exchange.send(permitted("ntp/v4", grammar, act)));
     let mut received = [0u8; 64];
     assert!(
@@ -1746,7 +1746,7 @@ fn an_ntp_datagram_is_on_the_tape_whole() {
     datagram[0] = 0x23;
     // The act: the client's datagram as codec reads it.
     let grammar = codec::primary_sources::GRAMMAR_NTP_V4;
-    let act = codec::project_grammar_node(grammar, &datagram).unwrap();
+    let act = codec::project_grammar_node(&codec::Grammar::named(grammar), &datagram).unwrap();
     assert!(matches!(
         exchange.send(refused("ntp/v4", grammar, act.clone())),
         Err(NotEntered::Refused { .. })

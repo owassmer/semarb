@@ -112,7 +112,7 @@
           "through": "`0.70` (yes-leg)."
         }
       ],
-      "scope": [],
+      "at": "",
       "condition": {"kind": "always"},
       "key": {"registry": "kalshi orderbook snapshot", "first": "market_ticker", "more": [], "at": null, "seq": "clock"},
       "valid": null,

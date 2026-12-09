@@ -1,0 +1,10 @@
+{
+  "why": "An order's status, one of the three states of Kalshi's order protocol (\"kalshi order\"): resting, canceled, executed.",
+  "fields": {
+    "": {"kind": "token", "read": {"kind": "keyOf", "registry": "kalshi order", "table": [
+      {"token": {"kind": "text", "value": "resting"}, "symbol": "resting"},
+      {"token": {"kind": "text", "value": "canceled"}, "symbol": "canceled"},
+      {"token": {"kind": "text", "value": "executed"}, "symbol": "executed"}
+    ]}}
+  }
+}

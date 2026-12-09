@@ -1066,6 +1066,42 @@ pub enum SliceStep {
     EachElement,
 }
 
+/// One step of a place a catalog states a grammar's reader slices a date-time at: a member of an
+/// object, by its key, or each element of a list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaceStep {
+    Key(Vec<u8>),
+    EachElement,
+}
+
+/// A place a grammar's reader slices a date-time at, from the root of a unit it reads, and the
+/// date-time grammar of the text there, as the catalog states it from the schemas' formats.
+pub type DateTimePlace = (Vec<PlaceStep>, DateTimeGrammar);
+
+/// A step of a path to a date-time, whichever way the path is held.
+trait Step {
+    /// The key it names, or none where it is each element of a list.
+    fn key(&self) -> Option<&[u8]>;
+}
+
+impl Step for SliceStep {
+    fn key(&self) -> Option<&[u8]> {
+        match self {
+            SliceStep::Key(key) => Some(key),
+            SliceStep::EachElement => None,
+        }
+    }
+}
+
+impl Step for PlaceStep {
+    fn key(&self) -> Option<&[u8]> {
+        match self {
+            PlaceStep::Key(key) => Some(key),
+            PlaceStep::EachElement => None,
+        }
+    }
+}
+
 /// Which date-time string grammar to slice at a leaf [`Node::Text`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DateTimeGrammar {
@@ -1303,9 +1339,18 @@ pub fn slice_datetime_fields(
     Ok(())
 }
 
-fn slice_path_in_place(
+/// Slice the date-times at the places a catalog states for a unit's grammar, in place, as
+/// [`slice_datetime_fields`] does its own table's.
+pub fn slice_datetime_places(root: &mut Node, places: &[DateTimePlace]) -> Result<(), Refusal> {
+    for (path, grammar) in places {
+        slice_path_in_place(root, path, *grammar)?;
+    }
+    Ok(())
+}
+
+fn slice_path_in_place<S: Step>(
     node: &mut Node,
-    path: &[SliceStep],
+    path: &[S],
     grammar: DateTimeGrammar,
 ) -> Result<(), Refusal> {
     let Some((first, rest)) = path.split_first() else {
@@ -1320,8 +1365,8 @@ fn slice_path_in_place(
         return Ok(());
     };
 
-    match first {
-        SliceStep::Key(key) => {
+    match first.key() {
+        Some(key) => {
             if let Node::Object { members } = node {
                 let mut matches = 0usize;
                 for m in members.iter() {
@@ -1340,7 +1385,7 @@ fn slice_path_in_place(
                 }
             }
         }
-        SliceStep::EachElement => {
+        None => {
             if let Node::Array { items } = node {
                 for item in items.iter_mut() {
                     slice_path_in_place(item, rest, grammar)?;

@@ -307,10 +307,10 @@ impl Door {
 
     /// The grammar of what the desk sends an origin on a channel, as the catalog describes it,
     /// where it describes it: what an act on that channel is written in.
-    pub fn sent_grammar(&self, origin: &str, channel: &str) -> Option<&str> {
+    pub fn sent_grammar(&self, origin: &str, channel: &str) -> Option<&codec::Grammar> {
         self.catalog
             .sent_channel(origin, channel)
-            .map(|described| described.grammar.as_str())
+            .map(|described| &described.grammar)
     }
 
     /// The catalog the door reads streams by.

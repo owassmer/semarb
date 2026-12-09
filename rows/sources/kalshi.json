@@ -274,83 +274,8 @@
       "accept": [
         "application/json"
       ],
-      "slicedDateTimes": [
-        {
-          "path": "created_time",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "close_time",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "markets.*.created_time",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "markets.*.close_time",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "orders.*.last_update_time",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "order.last_update_time",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "fills.*.created_time",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "settlements.*.settled_time",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "series.*.last_updated_ts",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "events.*.last_updated_ts",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "events.*.markets.*.updated_time",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "events.*.markets.*.open_time",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "events.*.markets.*.close_time",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "events.*.markets.*.expected_expiration_time",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "events.*.markets.*.latest_expiration_time",
-          "grammar": "rfc3339"
-        }
-      ],
       "documents": [
-        "kalshi_rest_get_markets",
-        "kalshi_rest_get_events",
-        "kalshi_rest_get_series",
-        "kalshi_rest_get_balance",
-        "kalshi_rest_get_orders",
-        "kalshi_rest_get_order",
-        "kalshi_rest_get_fills",
-        "kalshi_rest_get_positions",
-        "kalshi_rest_get_settlements",
-        "kalshi_rest_get_deposits",
-        "kalshi_rest_get_withdrawals",
-        "kalshi_rest_create_order_v2",
-        "kalshi_rest_cancel_order_v2",
-        "kalshi_rest_amend_order_v2"
+        "kalshi_openapi"
       ],
       "otherInstances": [
         {
@@ -465,60 +390,6 @@
           "kalshi.predictions.sbe.v1"
         ]
       },
-      "slicedDateTimes": [
-        {
-          "path": "msg.ts",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "msg.time",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "msg.created_ts",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "msg.deleted_ts",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "msg.created_time",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "msg.last_update_time",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "msg.expiration_time",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "msg.updated_ts",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "msg.milestone.last_updated_ts",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "msg.milestone.start_date",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "msg.milestone.end_date",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "msg.milestone.details.away_last_games.*.date",
-          "grammar": "rfc3339"
-        },
-        {
-          "path": "msg.milestone.details.home_last_games.*.date",
-          "grammar": "rfc3339"
-        }
-      ],
       "embeddedJson": {
         "cfbenchmarks_value": {
           "msg.data": {
@@ -630,9 +501,9 @@
       ],
       "by": [
         {
-          "doc_key": "kalshi_rest_get_orders",
-          "from": "> Restricts the response to orders that have a certain status: resting, canceled, or executed.",
-          "through": "> Restricts the response to orders that have a certain status: resting, canceled, or executed."
+          "doc_key": "kalshi_openapi",
+          "from": "    OrderStatus:",
+          "through": "description: The status of an order"
         }
       ],
       "steps": [
@@ -648,7 +519,7 @@
           "why": "An accepted create may rest, fill whole, or end canceled: an immediate-or-cancel order's unfilled rest is canceled, as is the rest of an order that meets the member's own at the cross.",
           "operations": [
             {
-              "row": "kalshi_rest_create_order_v2.CreateOrderV2.request",
+              "row": "kalshi_openapi.CreateOrderV2.request",
               "request": {
                 "account": {
                   "kind": "parts",
@@ -736,9 +607,9 @@
               "through": "Fills ahead of your own order stand, then the rest of the incoming order is canceled"
             },
             {
-              "doc_key": "kalshi_rest_create_order_v2",
-              "from": "summary: Create Order (V2)",
-              "through": "operationId: CreateOrderV2"
+              "doc_key": "kalshi_openapi",
+              "from": "operationId: CreateOrderV2",
+              "through": "summary: Create Order (V2)"
             }
           ]
         },
@@ -754,9 +625,9 @@
           "effect": "acts",
           "by": [
             {
-              "doc_key": "kalshi_rest_amend_order_v2",
-              "from": "summary: Amend Order (V2)",
-              "through": "operationId: AmendOrderV2"
+              "doc_key": "kalshi_openapi",
+              "from": "operationId: AmendOrderV2",
+              "through": "summary: Amend Order (V2)"
             }
           ]
         },
@@ -771,7 +642,7 @@
           "effect": "acts",
           "operations": [
             {
-              "row": "kalshi_rest_cancel_order_v2.CancelOrderV2.request",
+              "row": "kalshi_openapi.CancelOrderV2.request",
               "request": {
                 "account": {
                   "kind": "parts",
@@ -783,26 +654,26 @@
                     },
                     {
                       "kind": "at",
-                      "key": "cancel_subaccount"
+                      "key": "asked_subaccount"
                     }
                   ]
                 },
                 "listing": {
                   "kind": "at",
-                  "key": "cancel_market"
+                  "key": "asked_market"
                 },
                 "interest": {
                   "kind": "at",
-                  "key": "venue_order"
+                  "key": "asked_order"
                 }
               }
             }
           ],
           "by": [
             {
-              "doc_key": "kalshi_rest_cancel_order_v2",
-              "from": "summary: Cancel Order (V2)",
-              "through": "operationId: CancelOrderV2"
+              "doc_key": "kalshi_openapi",
+              "from": "operationId: CancelOrderV2",
+              "through": "summary: Cancel Order (V2)"
             }
           ]
         },
@@ -819,8 +690,8 @@
           "why": "A trade that matches a resting order fills it in part, and it rests on, or whole.",
           "by": [
             {
-              "doc_key": "kalshi_rest_get_fills",
-              "from": "summary: Get Fills",
+              "doc_key": "kalshi_openapi",
+              "from": "operationId: GetFills\n",
               "through": "you have is matched."
             }
           ]
@@ -837,17 +708,17 @@
           "why": "Kalshi cancels a resting order on its own for three causes its schema states: the order's expiration time comes; trading is paused while the order has cancel_order_on_pause set; or an incoming order of the same member under maker self-trade prevention meets it. A read-back states only canceled, so the three are one move, each cause cited.",
           "by": [
             {
-              "doc_key": "kalshi_rest_create_order_v2",
-              "from": "Optional Unix timestamp in seconds for when the order expires.",
-              "through": "Optional Unix timestamp in seconds for when the order expires."
+              "doc_key": "kalshi_openapi",
+              "from": "Optional Unix timestamp in seconds for when the order expires. To place\n            an expiring order, set `time_in_force` to `good_till_canceled` and\n            provide this `expiration_time`.",
+              "through": "provide this `expiration_time`."
             },
             {
-              "doc_key": "kalshi_rest_create_order_v2",
-              "from": "If this flag is set to true, the order will be canceled if the order",
-              "through": "is open and trading on the exchange is paused for any reason."
+              "doc_key": "kalshi_openapi",
+              "start": 458617,
+              "stop": 458747
             },
             {
-              "doc_key": "kalshi_rest_create_order_v2",
+              "doc_key": "kalshi_openapi",
               "from": "`maker` cancels the resting maker order and continues",
               "through": "matching."
             }
@@ -867,14 +738,14 @@
       "why": "Kalshi's portfolio API states the member's own settlements and deposits, and Kalshi's rulebook makes Kalshi the exchange and clearing organization that holds the member's account: so what Kalshi's channels state of the member a key acts for, across its subaccounts, is the keeper's own record of it.",
       "by": [
         {
-          "doc_key": "kalshi_rest_get_settlements",
-          "from": "summary: Get Settlements",
-          "through": "operationId: GetSettlements"
+          "doc_key": "kalshi_openapi",
+          "from": "operationId: GetSettlements",
+          "through": "summary: Get Settlements"
         },
         {
-          "doc_key": "kalshi_rest_get_deposits",
-          "from": "summary: Get Deposits",
-          "through": "operationId: GetDeposits"
+          "doc_key": "kalshi_openapi",
+          "from": "operationId: GetDeposits",
+          "through": "summary: Get Deposits"
         },
         {
           "doc_key": "kalshi_rulebook_v1_32_pdf"
@@ -891,14 +762,14 @@
       "why": "Kalshi's portfolio API states a member's balance for the requested subaccount and each fill with the subaccount it was booked to, and Kalshi's rulebook makes Kalshi the exchange and clearing organization that holds the account: so what Kalshi's channels state of one subaccount of the member a key acts for is the keeper's own record of it.",
       "by": [
         {
-          "doc_key": "kalshi_rest_get_balance",
-          "from": "summary: Get Balance",
-          "through": "operationId: GetBalance"
+          "doc_key": "kalshi_openapi",
+          "from": "operationId: GetBalance",
+          "through": "summary: Get Balance"
         },
         {
-          "doc_key": "kalshi_rest_get_fills",
-          "from": "summary: Get Fills",
-          "through": "operationId: GetFills"
+          "doc_key": "kalshi_openapi",
+          "from": "operationId: GetFills\n",
+          "through": "summary: Get Fills"
         },
         {
           "doc_key": "kalshi_rulebook_v1_32_pdf"
@@ -970,12 +841,12 @@
     ]
   },
   "takes": {
-    "kalshi_rest_get_markets.GetMarkets.request": [
+    "kalshi_openapi.GetMarkets.request": [
       {
         "place": "query.cursor",
         "kind": "cursor",
         "from": {
-          "row": "kalshi_rest_get_markets.GetMarkets.200",
+          "row": "kalshi_openapi.GetMarkets.200",
           "place": "body.cursor"
         },
         "first": "leftOut",
@@ -983,24 +854,24 @@
         "why": "Kalshi pages its markets by a cursor: the first request leaves it out, each later one carries the cursor the previous response returned, exactly as returned, and the list has ended when the returned cursor is empty.",
         "by": [
           {
-            "doc_key": "kalshi_rest_get_markets",
-            "from": "Pagination cursor. Use the cursor value returned from the previous",
-            "through": "page."
+            "doc_key": "kalshi_openapi",
+            "from": "Pagination cursor. Use the cursor value returned from the previous response to get the next page of results. Leave empty for the",
+            "through": "first page."
           },
           {
-            "doc_key": "kalshi_rest_get_markets",
-            "start": 6963,
-            "stop": 7052
+            "doc_key": "kalshi_openapi",
+            "from": "Pass the cursor exactly as it was returned",
+            "through": "and stop when the returned `cursor` is empty."
           }
         ]
       }
     ],
-    "kalshi_rest_get_events.GetEvents.request": [
+    "kalshi_openapi.GetEvents.request": [
       {
         "place": "query.cursor",
         "kind": "cursor",
         "from": {
-          "row": "kalshi_rest_get_events.GetEvents.200",
+          "row": "kalshi_openapi.GetEvents.200",
           "place": "body.cursor"
         },
         "first": "leftOut",
@@ -1008,14 +879,14 @@
         "why": "Kalshi pages its events by a cursor: the first request leaves it out, each later one carries the cursor the previous response returned, and the returned cursor is empty when there are no more results.",
         "by": [
           {
-            "doc_key": "kalshi_rest_get_events",
+            "doc_key": "kalshi_openapi",
             "from": "Parameter to specify the pagination cursor. Use the cursor value",
             "through": "Leave empty for the first page."
           },
           {
-            "doc_key": "kalshi_rest_get_events",
-            "from": "Pagination cursor for the next page. Empty if there are no more",
-            "through": "results."
+            "doc_key": "kalshi_openapi",
+            "from": "Array of milestones related to the events.",
+            "through": "Empty if there are no more results."
           }
         ]
       }
@@ -2017,14 +1888,14 @@
       "why": "A bid buys YES at its price: a fill that opens a long YES position takes its count times the price from the member's available balance, which only fills, settlements and transfers move.",
       "by": [
         {
-          "doc_key": "kalshi_rest_create_order_v2",
+          "doc_key": "kalshi_openapi",
           "from": "Side of the book for an order or trade.",
           "through": "endpoint quotes everything from the YES side.)"
         },
         {
-          "doc_key": "kalshi_rest_get_balance",
-          "start": 4192,
-          "stop": 4248
+          "doc_key": "kalshi_openapi",
+          "from": "Balance only changes on fills, settlements and transfers",
+          "through": "Balance only changes on fills, settlements and transfers"
         }
       ]
     },
@@ -2039,7 +1910,7 @@
       "why": "An ask sells YES at its price, which is buying NO at one less the price: a fill that opens a long NO position takes its count times one less the price from the member's available balance.",
       "by": [
         {
-          "doc_key": "kalshi_rest_create_order_v2",
+          "doc_key": "kalshi_openapi",
           "from": "Side of the book for an order or trade.",
           "through": "endpoint quotes everything from the YES side.)"
         },
@@ -2049,9 +1920,9 @@
           "through": "buy-no and sell-yes both produce long no."
         },
         {
-          "doc_key": "kalshi_rest_get_balance",
-          "start": 4192,
-          "stop": 4248
+          "doc_key": "kalshi_openapi",
+          "from": "Balance only changes on fills, settlements and transfers",
+          "through": "Balance only changes on fills, settlements and transfers"
         }
       ]
     },
@@ -2066,14 +1937,14 @@
       "why": "An ask against a long YES position sells the YES held at the ask's price: a fill that closes it frees its count times the price to the member's available balance.",
       "by": [
         {
-          "doc_key": "kalshi_rest_create_order_v2",
+          "doc_key": "kalshi_openapi",
           "from": "Side of the book for an order or trade.",
           "through": "endpoint quotes everything from the YES side.)"
         },
         {
-          "doc_key": "kalshi_rest_get_balance",
-          "start": 4192,
-          "stop": 4248
+          "doc_key": "kalshi_openapi",
+          "from": "Balance only changes on fills, settlements and transfers",
+          "through": "Balance only changes on fills, settlements and transfers"
         }
       ]
     },
@@ -2088,7 +1959,7 @@
       "why": "A bid against a long NO position buys YES, which is selling the NO held at one less the price: a fill that closes it frees its count times one less the price to the member's available balance.",
       "by": [
         {
-          "doc_key": "kalshi_rest_create_order_v2",
+          "doc_key": "kalshi_openapi",
           "from": "Side of the book for an order or trade.",
           "through": "endpoint quotes everything from the YES side.)"
         },
@@ -2098,9 +1969,9 @@
           "through": "buy-no and sell-yes both produce long no."
         },
         {
-          "doc_key": "kalshi_rest_get_balance",
-          "start": 4192,
-          "stop": 4248
+          "doc_key": "kalshi_openapi",
+          "from": "Balance only changes on fills, settlements and transfers",
+          "through": "Balance only changes on fills, settlements and transfers"
         }
       ]
     }
@@ -2116,12 +1987,12 @@
       "why": "A create's count is the order's quantity in contracts and its price the order's limit, the YES price for both sides; an order's fill_count_fp, read as the quantity filled, is the number of its contracts filled so far.",
       "by": [
         {
-          "doc_key": "kalshi_rest_create_order_v2",
-          "from": "String representation of the order quantity in contracts.",
+          "doc_key": "kalshi_openapi",
+          "from": "    CreateOrderV2Request:",
           "through": "String representation of the order quantity in contracts."
         },
         {
-          "doc_key": "kalshi_rest_create_order_v2",
+          "doc_key": "kalshi_openapi",
           "from": "Price for the order in fixed-point dollars.",
           "through": "Price for the order in fixed-point dollars."
         },

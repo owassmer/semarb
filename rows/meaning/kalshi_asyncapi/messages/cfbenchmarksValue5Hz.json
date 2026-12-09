@@ -58,7 +58,7 @@
           "through": "Upstream publication timestamp of the tick (unix ms)"
         }
       ],
-      "scope": [],
+      "at": "",
       "condition": {"kind": "always"},
       "key": {"registry": "cf benchmarks index", "first": "index_id", "more": [], "at": "published_at", "seq": null},
       "valid": "published_at",
