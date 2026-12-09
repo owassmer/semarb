@@ -558,9 +558,14 @@ impl Following {
                 && matches!(&took, Took::Gave { gave: Gave::World { held }, .. } if !held.is_empty())
             {
                 if let Some(path) = self.ready.take() {
-                    std::fs::write(&path, format!("{}\n", delivered.record.seq.0)).map_err(
-                        |error| format!("record readiness at {}: {error}", path.display()),
-                    )?;
+                    let mut pending = path.as_os_str().to_owned();
+                    pending.push(".pending");
+                    let record = delivered.record.seq.0;
+                    std::fs::write(&pending, format!("{record}\n"))
+                        .and_then(|()| std::fs::rename(&pending, &path))
+                        .map_err(|error| {
+                            format!("record readiness at {}: {error}", path.display())
+                        })?;
                 }
             }
             if let Took::Gave {

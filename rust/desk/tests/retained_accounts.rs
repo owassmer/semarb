@@ -67,7 +67,7 @@ fn replay_reply(
     let path = reply["path"].as_str().unwrap();
     let status = reply["http_status"].as_u64().unwrap();
     let bytes = fs::read(archive.join(reply["file"].as_str().unwrap())).unwrap();
-    assert_eq!(reply["bytes"].as_u64(), u64::try_from(bytes.len()).ok());
+    assert_eq!(reply["bytes"].as_u64().unwrap(), bytes.len() as u64);
     let stream = receipt
         .open(
             origin,
@@ -205,25 +205,30 @@ fn the_normal_desk_reads_keeper_assertions_from_retained_order_histories() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report = String::from_utf8(output.stdout).unwrap();
-    for (channel, constitutive) in [
+    for (origin, channel, constitutive) in [
         (
-            "kalshi external-api.kalshi.com/trade-api/v2/portfolio/fills:",
-            624,
+            "kalshi",
+            "external-api.kalshi.com/trade-api/v2/portfolio/fills:",
+            "624",
         ),
         (
-            "kalshi external-api.kalshi.com/trade-api/v2/portfolio/settlements:",
-            267,
+            "kalshi",
+            "external-api.kalshi.com/trade-api/v2/portfolio/settlements:",
+            "267",
         ),
         (
-            "polymarket-us api.polymarket.us/v1/portfolio/activities:",
-            2676,
+            "polymarket-us",
+            "api.polymarket.us/v1/portfolio/activities:",
+            "2676",
         ),
     ] {
         assert!(
-            report.lines().any(|line| line
-                .trim_start()
-                .starts_with(&format!("Received {channel}"))
-                && line.contains(&format!("{constitutive} constitutive"))),
+            report.lines().any(|line| {
+                let mut fields = line.split_ascii_whitespace();
+                fields.by_ref().take(3).eq(["Received", origin, channel])
+                    && fields.by_ref().any(|field| field == "assertions")
+                    && fields.take(2).eq([constitutive, "constitutive"])
+            }),
             "{report}"
         );
     }
@@ -274,10 +279,7 @@ fn readiness_waits_for_a_marked_reply_that_establishes_a_fact() {
     assert!(!ready.exists(), "the authenticated response awaits a mark");
     receipt.sync().unwrap();
     let until = Instant::now() + Duration::from_secs(10);
-    while !fs::read_to_string(&ready).is_ok_and(|text| !text.is_empty())
-        && desk.try_wait().unwrap().is_none()
-        && Instant::now() < until
-    {
+    while !ready.exists() && desk.try_wait().unwrap().is_none() && Instant::now() < until {
         thread::sleep(Duration::from_millis(10));
     }
     let observed = fs::read_to_string(ready);
