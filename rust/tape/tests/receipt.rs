@@ -317,6 +317,45 @@ fn a_statement_stated_synced_is_on_the_tape_when_the_call_returns() {
     }
 }
 
+/// The cut of each mark a reader of the directory passes: how many records stand before it.
+fn mark_cuts(directory: &Path) -> Vec<u64> {
+    let mut reader = Reader::open(directory);
+    let mut cuts = Vec::new();
+    loop {
+        match reader.next_item().unwrap() {
+            Next::Record(_) => {}
+            Next::Marked { cut, .. } => cuts.push(cut.next.0),
+            Next::End(_) => return cuts,
+        }
+    }
+}
+
+/// Statements stated synced together make one trip to the drive: each is handed over in its
+/// order, one sync covers them all, and each has the witness of its own record. No mark falls
+/// between them, where a sync for each would set one after every statement.
+#[test]
+fn statements_stated_synced_together_share_one_sync_and_each_has_its_witness() {
+    let directory = scratch("state-synced-each");
+    let clock = clock();
+    let slow = Settings {
+        mark_every: Duration::from_secs(3_600),
+        ..settings(0)
+    };
+    let (tape, _) = receipt::open(&directory, &slow, run(), clock.clone()).unwrap();
+    let receipt = tape.receipt();
+    let ties: Vec<Vec<u8>> = (0..5u8).map(|tie| vec![tie]).collect();
+    let witnesses = receipt.state_synced_each("tie", ties).unwrap();
+    let places: Vec<Seq> = witnesses.iter().map(|witness| witness.record()).collect();
+    assert_eq!(places, (1..6).map(Seq).collect::<Vec<_>>());
+    assert!(witnesses
+        .iter()
+        .all(|witness| witness.witnesses(&receipt, witness.record())));
+    tape.close().unwrap();
+    let cuts = mark_cuts(&directory);
+    assert!(cuts.iter().all(|next| *next <= 1 || *next >= 6), "{cuts:?}");
+    fs::remove_dir_all(&directory).unwrap();
+}
+
 /// A statement stated synced that waits for room is stamped when it takes its place, after the
 /// wait the tape states, and not when its caller asked.
 #[test]

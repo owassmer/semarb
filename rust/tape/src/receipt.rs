@@ -463,18 +463,39 @@ impl Receipt {
     /// record is stamped by the appender as it takes its place, after any wait for room, so its
     /// stamp says when the commitment happened and not when its caller asked.
     pub fn state_synced(&self, channel: &str, bytes: Vec<u8>) -> Result<Synced, Shut> {
-        let stated = What::Stated {
-            run: self.run,
-            channel: channel.to_owned(),
-            bytes,
-        };
-        let record = self.shared.hand_when(self.run, When::Placed, stated)?;
+        let mut witnesses = self.state_synced_each(channel, vec![bytes])?;
+        Ok(witnesses
+            .pop()
+            .expect("one statement stated synced has one witness"))
+    }
+
+    /// State each of these statements on a channel, stamped as each takes its place, and return
+    /// once all of them are with the drive: they are handed over in their order, then one sync
+    /// covers them all, so statements stated together make one trip to the drive. The witness of
+    /// each, given once, in their order.
+    pub fn state_synced_each(
+        &self,
+        channel: &str,
+        statements: Vec<Vec<u8>>,
+    ) -> Result<Vec<Synced>, Shut> {
+        let mut records = Vec::with_capacity(statements.len());
+        for bytes in statements {
+            let stated = What::Stated {
+                run: self.run,
+                channel: channel.to_owned(),
+                bytes,
+            };
+            records.push(self.shared.hand_when(self.run, When::Placed, stated)?);
+        }
         // Every record handed over before the sync is with the drive when it returns.
         self.sync()?;
-        Ok(Synced {
-            tape: self.shared.tape,
-            record,
-        })
+        Ok(records
+            .into_iter()
+            .map(|record| Synced {
+                tape: self.shared.tape,
+                record,
+            })
+            .collect())
     }
 
     /// Return once every record handed over before this call is with the drive. The number of
