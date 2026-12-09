@@ -7,7 +7,10 @@
 //! - The opening is the transport's own, recorded whole once written. The first unit the session
 //!   receives is the server's reply to it, by its place. The API's start is made from that reply
 //!   by the caller, who knows the API's messages, and is the transport's own too, recorded whole
-//!   once written. The session is then ready.
+//!   once written. Then every unit the server sends is read, and on the tape, until the one the
+//!   caller says makes the session ready (for IBKR, its next valid order id: requests before it
+//!   may be dropped or close the session, by IBKR's own documentation). No request is written
+//!   before it. A server that does not say so within the time the caller gives ends the session.
 //! - A unit's bytes are handed over as they arrive, in parts no larger than the read buffer, then
 //!   its end. Nothing caps a unit: its length is its own, up to the 32 bits that state it.
 //! - A unit the desk sends is an act: a request, which enters the wire only under its right, written
@@ -38,14 +41,18 @@ use crate::tls::connect_tcp_with_timeout;
 
 const MAGIC: &[u8; 4] = b"API\0";
 
-/// How a session opens: the API versions the client speaks (`v{min}..{max}`, with any options),
-/// and the API's start, made from the server's reply to the opening.
-pub struct Start<'a, F>
+/// How a session opens: the API versions the client speaks (`v{min}..{max}`, with any options);
+/// the API's start, made from the server's reply to the opening; which unit the server sends after
+/// the start makes the session ready for requests; and how long it may take to send it.
+pub struct Start<'a, F, G>
 where
     F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+    G: FnMut(&[u8]) -> bool,
 {
     pub versions: &'a str,
     pub start_api: F,
+    pub ready: G,
+    pub ready_within: Duration,
 }
 
 /// What one read of the session brought, already on the tape.
@@ -130,18 +137,26 @@ impl Connection {
         crate::tls::ShutdownHandle::of(&self.sock)
     }
 
-    /// Open a stream, connect, and open the session: the opening, the server's reply, and the
-    /// API's start made from it.
-    pub fn connect<F>(
+    /// Open a stream, connect, and open the session: the opening, the server's reply, the API's
+    /// start made from it, and every unit the server sends until the one that makes the session
+    /// ready, each on the tape.
+    pub fn connect<F, G>(
         receipt: &Receipt,
         opening: &Opening<'_>,
         connect_addr: &str,
         connect_timeout: Duration,
-        start: Start<'_, F>,
+        start: Start<'_, F, G>,
     ) -> Result<Self, Error>
     where
         F: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+        G: FnMut(&[u8]) -> bool,
     {
+        let Start {
+            versions,
+            start_api,
+            mut ready,
+            ready_within,
+        } = start;
         let mut recording = Recording::open(receipt, opening, TRANSPORT)?;
         let sock = match connect_tcp_with_timeout(connect_addr, connect_timeout) {
             Ok(sock) => sock,
@@ -173,12 +188,12 @@ impl Connection {
             ordinal: opening.ordinal,
         };
 
-        let Ok(length) = u32::try_from(start.versions.len()) else {
+        let Ok(length) = u32::try_from(versions.len()) else {
             return Err(session.fail("the version range is longer than 32 bits state".to_owned()));
         };
         let mut opening_bytes = MAGIC.to_vec();
         opening_bytes.extend_from_slice(&length.to_be_bytes());
-        opening_bytes.extend_from_slice(start.versions.as_bytes());
+        opening_bytes.extend_from_slice(versions.as_bytes());
         session.own(CLIENT_OPENING, &opening_bytes, opening_bytes.clone())?;
 
         let mut reply = Vec::new();
@@ -188,7 +203,7 @@ impl Connection {
                 Event::Unit => break,
             }
         }
-        let unit = match (start.start_api)(&reply) {
+        let unit = match start_api(&reply) {
             Ok(unit) => unit,
             Err(reason) => {
                 session.recording.end(Why::Failed(reason.clone()))?;
@@ -201,6 +216,34 @@ impl Connection {
         let mut framed = length.to_be_bytes().to_vec();
         framed.extend_from_slice(&unit);
         session.own(SESSION_UNIT, &framed, unit)?;
+
+        // Hold every request until the server says the session is ready, reading what it sends
+        // meanwhile onto the tape; a server silent past the time given ends the session.
+        if let Err(error) = session.sock.set_read_timeout(Some(ready_within)) {
+            return Err(session.fail(format!("holding the session until it is ready: {error}")));
+        }
+        loop {
+            let mut sent = Vec::new();
+            loop {
+                match session.next(Some(&mut sent)) {
+                    Ok(Event::Part) => {}
+                    Ok(Event::Unit) => break,
+                    Err(Error::Fault(reason)) => {
+                        return Err(Error::Session(format!(
+                            "the server did not say the session is ready within {ready_within:?}: \
+                             {reason}"
+                        )))
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+            if ready(&sent) {
+                break;
+            }
+        }
+        if let Err(error) = session.sock.set_read_timeout(None) {
+            return Err(session.fail(format!("releasing the session's hold: {error}")));
+        }
         Ok(session)
     }
 

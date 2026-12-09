@@ -691,6 +691,25 @@ impl Socket<'_> {
     }
 }
 
+/// Whether a unit IBKR's gateway sends is its next valid order id, in either form the gateway writes
+/// a message (its protobuf frame, or the NUL-delimited text of the versions before it): IBKR's
+/// documentation makes that message the sign that the session is complete, and requests before it
+/// liable to be dropped or to close the session.
+pub(crate) fn is_next_valid_id(unit: &[u8]) -> bool {
+    let next_valid_id = |kind: &codec::ibkr_tws::InboundKind| {
+        matches!(kind, codec::ibkr_tws::InboundKind::NextValidId { .. })
+    };
+    let as_frame = match codec::ibkr_tws::decode_v228(unit) {
+        Ok(read) => next_valid_id(&read.kind),
+        Err(_) => false,
+    };
+    let as_text = match codec::ibkr_tws::decode_v187_text(unit) {
+        Ok(read) => next_valid_id(&read.kind),
+        Err(_) => false,
+    };
+    as_frame || as_text
+}
+
 /// A TWS API session's place: its stream's opening, the gateway's socket, and the slot the socket
 /// is held in for the stop.
 struct Session<'a> {
@@ -765,6 +784,8 @@ impl Session<'_> {
                 tws::Start {
                     versions: &start.versions,
                     start_api: |reply: &[u8]| start.start_api(reply),
+                    ready: is_next_valid_id,
+                    ready_within: owners.io_timeout,
                 },
             );
             let made = match begun {
@@ -1228,5 +1249,24 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
                 why: format!("{why}; and the abandon: {stopped}"),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_next_valid_id;
+
+    /// IBKR's next valid order id makes a session ready, in its protobuf frame (its kind, 9, plus
+    /// 200, then the order id as field 1) and in the text of the versions before it; its managed
+    /// accounts, in either form, and a unit of nothing, do not.
+    #[test]
+    fn a_session_is_ready_at_the_gateway_s_next_valid_id() {
+        assert!(is_next_valid_id(&[0, 0, 0, 209, 0x08, 0x01]));
+        assert!(is_next_valid_id(b"9\x001\x001\x00"));
+        assert!(!is_next_valid_id(b"15\x001\x00DUR416015\x00"));
+        assert!(!is_next_valid_id(&[
+            0, 0, 0, 215, 0x0a, 0x03, b'U', b'1', b'2'
+        ]));
+        assert!(!is_next_valid_id(&[]));
     }
 }

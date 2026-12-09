@@ -1336,10 +1336,79 @@ fn read_tws_unit(sock: &mut TcpStream) -> Vec<u8> {
     unit
 }
 
+const TWS_REPLY: &[u8] = b"187\x0020261206 22:03:11 EST\x00";
+const TWS_START_API: &[u8] = b"71\x002\x0097\x00\x00";
+const TWS_MANAGED: &[u8] = b"15\x001\x00DUR416015\x00";
+const TWS_NEXT_VALID_ID: &[u8] = b"9\x001\x001\x00";
+
+/// A TWS server's side of a session's opening: the client's opening read and checked, the reply
+/// written, and the API's start read and checked.
+fn tws_opened(sock: &mut TcpStream) {
+    let mut opening = [0u8; 8];
+    sock.read_exact(&mut opening).unwrap();
+    assert_eq!(&opening[..4], b"API\0");
+    let mut versions = vec![
+        0u8;
+        usize::try_from(u32::from_be_bytes([
+            opening[4], opening[5], opening[6], opening[7]
+        ]))
+        .unwrap()
+    ];
+    sock.read_exact(&mut versions).unwrap();
+    assert_eq!(versions, b"v100..187 +PACEAPI");
+    sock.write_all(&tws_unit(TWS_REPLY)).unwrap();
+    assert_eq!(read_tws_unit(sock), TWS_START_API);
+}
+
+/// Whether the client writes nothing for a while: what a read with that timeout finds.
+fn tws_client_quiet(sock: &mut TcpStream, for_how_long: Duration) -> bool {
+    sock.set_read_timeout(Some(for_how_long)).unwrap();
+    let mut early = [0u8; 1];
+    let quiet = match sock.read(&mut early) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+    };
+    sock.set_read_timeout(None).unwrap();
+    quiet
+}
+
+/// The test client's API start: made from the server's reply, which must be the test server's.
+type StartApi = fn(&[u8]) -> Result<Vec<u8>, String>;
+/// Whether a unit makes the test session ready: the test server's next valid id.
+type Ready = fn(&[u8]) -> bool;
+
+fn tws_start_api(reply: &[u8]) -> Result<Vec<u8>, String> {
+    if reply == TWS_REPLY {
+        Ok(TWS_START_API.to_vec())
+    } else {
+        Err(format!("a reply that is not the server's: {reply:?}"))
+    }
+}
+
+fn tws_ready(unit: &[u8]) -> bool {
+    unit == TWS_NEXT_VALID_ID
+}
+
+fn tws_start(ready_within: Duration) -> tws::Start<'static, StartApi, Ready> {
+    tws::Start {
+        versions: "v100..187 +PACEAPI",
+        start_api: tws_start_api,
+        ready: tws_ready,
+        ready_within,
+    }
+}
+
+/// A session opens, holds every request until the server says it is ready (its next valid id), and
+/// puts every unit on the tape in parts: those the server sent while the session was held as much as
+/// those after.
 #[test]
 fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
-    const REPLY: &[u8] = b"187\x0020261206 22:03:11 EST\x00";
-    const START_API: &[u8] = b"71\x002\x0097\x00\x00";
+    const REPLY: &[u8] = TWS_REPLY;
+    const START_API: &[u8] = TWS_START_API;
     // reqPositions as IBKR's protobuf frame: its kind, 61, plus 200, and no fields.
     const REQ_POSITIONS: &[u8] = &[0, 0, 1, 5];
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1350,23 +1419,15 @@ fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
     let big_server = big.clone();
     let server = thread::spawn(move || {
         let (mut sock, _) = listener.accept().unwrap();
-        let mut opening = [0u8; 8];
-        sock.read_exact(&mut opening).unwrap();
-        assert_eq!(&opening[..4], b"API\0");
-        let mut versions = vec![
-            0u8;
-            usize::try_from(u32::from_be_bytes([
-                opening[4], opening[5], opening[6], opening[7]
-            ]))
-            .unwrap()
-        ];
-        sock.read_exact(&mut versions).unwrap();
-        assert_eq!(versions, b"v100..187 +PACEAPI");
-        sock.write_all(&tws_unit(REPLY)).unwrap();
-        assert_eq!(read_tws_unit(&mut sock), START_API);
+        tws_opened(&mut sock);
+        sock.write_all(&tws_unit(TWS_MANAGED)).unwrap();
+        // Nothing comes from the client until the server says the session is ready.
+        assert!(
+            tws_client_quiet(&mut sock, Duration::from_millis(300)),
+            "a request reached the server before it said the session is ready"
+        );
+        sock.write_all(&tws_unit(TWS_NEXT_VALID_ID)).unwrap();
         assert_eq!(read_tws_unit(&mut sock), REQ_POSITIONS);
-        sock.write_all(&tws_unit(b"15\x001\x00DUR416015\x00"))
-            .unwrap();
         sock.write_all(&tws_unit(&big_server)).unwrap();
         // Half of a unit's length, and the session closes.
         sock.write_all(&[0, 0]).unwrap();
@@ -1377,16 +1438,7 @@ fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
         &opening("ibkr/tws-api"),
         &addr,
         secs(5),
-        tws::Start {
-            versions: "v100..187 +PACEAPI",
-            start_api: |reply: &[u8]| {
-                if reply == REPLY {
-                    Ok(START_API.to_vec())
-                } else {
-                    Err(format!("a reply that is not the server's: {reply:?}"))
-                }
-            },
-        },
+        tws_start(secs(5)),
     )
     .unwrap();
     let positions = || codec::tree::parse_json_node(br#"{"canonicalMsgId":61}"#).unwrap();
@@ -1395,7 +1447,7 @@ fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
     whole(session.send(permitted("ibkr/tws-api", grammar, positions())));
     let stream = session.stream().unwrap();
     let mut whole_units = 0;
-    while whole_units < 2 {
+    while whole_units < 1 {
         if session.recv().unwrap() == tws::Event::Unit {
             whole_units += 1;
         }
@@ -1420,7 +1472,12 @@ fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
         .collect();
     assert_eq!(
         received,
-        vec![REPLY.to_vec(), b"15\x001\x00DUR416015\x00".to_vec(), big]
+        vec![
+            REPLY.to_vec(),
+            TWS_MANAGED.to_vec(),
+            TWS_NEXT_VALID_ID.to_vec(),
+            big
+        ]
     );
     assert!(of_kind(&frames, Dir::In, UNIT_PART)
         .iter()
@@ -1437,6 +1494,34 @@ fn a_tws_session_opens_and_its_units_are_on_the_tape_in_parts() {
     assert_eq!(fault.reason, "the session closed within a unit's length");
     assert_eq!(fault.observed, vec![0, 0]);
     assert_eq!(end_of(&records, stream), Why::Failed(fault.reason));
+}
+
+/// A server that never says the session is ready opens no session: the client writes no request,
+/// and gives up once the time it gave has passed.
+#[test]
+fn a_tws_session_the_server_never_says_is_ready_opens_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        tws_opened(&mut sock);
+        sock.write_all(&tws_unit(TWS_MANAGED)).unwrap();
+        tws_client_quiet(&mut sock, Duration::from_millis(900))
+    });
+    let tape = TestTape::new("tws-never-ready");
+    let opened = tws::Connection::connect(
+        &tape.receipt(),
+        &opening("ibkr/tws-api"),
+        &addr,
+        secs(5),
+        tws_start(Duration::from_millis(300)),
+    );
+    assert!(matches!(opened, Err(tws::Error::Session(_))));
+    drop(opened);
+    assert!(
+        server.join().unwrap(),
+        "the client wrote a request to a session never ready"
+    );
 }
 
 // --- FTP -----------------------------------------------------------------------------------------
