@@ -435,7 +435,43 @@
           }
         ]
       },
-      "servers": []
+      "servers": [
+        {
+          "transport": "The WebSocket Protocol (RFC 6455), over TLS",
+          "scheme": "wss",
+          "host": "advanced-trade-ws-user.coinbase.com",
+          "port": {
+            "number": 443,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ietf_rfc6455_websocket"
+                },
+                "version": "765775326aee0ecca9b04bde3fd1f52932d498e33e34e428bd61b8a24da0fa3b",
+                "span": {
+                  "start": 33519,
+                  "stop": 33627
+                }
+              }
+            ]
+          },
+          "basePath": "",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "coinbase_ws_overview"
+              },
+              "version": "6afbd2e6a912f69a2186539ed7cbc2cc1649bd1e88abf72145243d4bf2472dea",
+              "span": {
+                "start": 673,
+                "stop": 746
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "flow": {
@@ -1767,8 +1803,74 @@
               "value": "subscribe"
             },
             "telling": {
-              "kind": "row",
-              "row": "coinbase.ws.command.subscribe"
+              "kind": "byToken",
+              "path": [
+                {
+                  "key": "channel"
+                }
+              ],
+              "kinds": [
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "heartbeats"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.subscribe.heartbeats"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "status"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.subscribe.status"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "ticker"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.subscribe.ticker"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "ticker_batch"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.subscribe.ticker_batch"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "level2"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.subscribe.level2"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "market_trades"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.subscribe.market_trades"
+                  }
+                }
+              ]
             }
           },
           {
@@ -1777,8 +1879,74 @@
               "value": "unsubscribe"
             },
             "telling": {
-              "kind": "row",
-              "row": "coinbase.ws.command.unsubscribe"
+              "kind": "byToken",
+              "path": [
+                {
+                  "key": "channel"
+                }
+              ],
+              "kinds": [
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "heartbeats"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.unsubscribe.heartbeats"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "status"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.unsubscribe.status"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "ticker"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.unsubscribe.ticker"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "ticker_batch"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.unsubscribe.ticker_batch"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "level2"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.unsubscribe.level2"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "market_trades"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.unsubscribe.market_trades"
+                  }
+                }
+              ]
             }
           }
         ]
@@ -1847,8 +2015,34 @@
               "value": "subscribe"
             },
             "telling": {
-              "kind": "row",
-              "row": "coinbase.ws_user.command.subscribe"
+              "kind": "byToken",
+              "path": [
+                {
+                  "key": "channel"
+                }
+              ],
+              "kinds": [
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "user"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws_user.command.subscribe.user"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "futures_balance_summary"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws_user.command.subscribe.futures_balance_summary"
+                  }
+                }
+              ]
             }
           },
           {
@@ -1857,13 +2051,75 @@
               "value": "unsubscribe"
             },
             "telling": {
-              "kind": "row",
-              "row": "coinbase.ws_user.command.unsubscribe"
+              "kind": "byToken",
+              "path": [
+                {
+                  "key": "channel"
+                }
+              ],
+              "kinds": [
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "user"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws_user.command.unsubscribe.user"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "futures_balance_summary"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws_user.command.unsubscribe.futures_balance_summary"
+                  }
+                }
+              ]
             }
           }
         ]
       },
-      "servers": []
+      "servers": [
+        {
+          "transport": "The WebSocket Protocol (RFC 6455), over TLS",
+          "scheme": "wss",
+          "host": "advanced-trade-ws-user.coinbase.com",
+          "port": {
+            "number": 443,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ietf_rfc6455_websocket"
+                },
+                "version": "765775326aee0ecca9b04bde3fd1f52932d498e33e34e428bd61b8a24da0fa3b",
+                "span": {
+                  "start": 33519,
+                  "stop": 33627
+                }
+              }
+            ]
+          },
+          "basePath": "",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "coinbase_ws_overview"
+              },
+              "version": "6afbd2e6a912f69a2186539ed7cbc2cc1649bd1e88abf72145243d4bf2472dea",
+              "span": {
+                "start": 673,
+                "stop": 746
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "flow": {
@@ -74958,7 +75214,7 @@
     {
       "rowId": {
         "registry": "semarb.rows",
-        "code": "coinbase.ws.command.subscribe"
+        "code": "coinbase.ws.command.subscribe.heartbeats"
       },
       "origin": "coinbase",
       "channels": [
@@ -74999,10 +75255,7 @@
               "key": "channel",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "text"
-                }
+                "kind": "telling"
               }
             },
             {
@@ -75013,23 +75266,6 @@
                 "kind": "notHeld",
                 "form": {
                   "kind": "text"
-                }
-              }
-            },
-            {
-              "kind": "of",
-              "key": "product_ids",
-              "presence": "mayBeLeftOut",
-              "shape": {
-                "kind": "list",
-                "element": {
-                  "shape": {
-                    "kind": "notHeld",
-                    "form": {
-                      "kind": "text"
-                    }
-                  },
-                  "instants": []
                 }
               }
             }
@@ -75062,7 +75298,7 @@
     {
       "rowId": {
         "registry": "semarb.rows",
-        "code": "coinbase.ws.command.unsubscribe"
+        "code": "coinbase.ws.command.unsubscribe.heartbeats"
       },
       "origin": "coinbase",
       "channels": [
@@ -75103,10 +75339,7 @@
               "key": "channel",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "text"
-                }
+                "kind": "telling"
               }
             },
             {
@@ -75117,23 +75350,6 @@
                 "kind": "notHeld",
                 "form": {
                   "kind": "text"
-                }
-              }
-            },
-            {
-              "kind": "of",
-              "key": "product_ids",
-              "presence": "mayBeLeftOut",
-              "shape": {
-                "kind": "list",
-                "element": {
-                  "shape": {
-                    "kind": "notHeld",
-                    "form": {
-                      "kind": "text"
-                    }
-                  },
-                  "instants": []
                 }
               }
             }
@@ -75166,7 +75382,1017 @@
     {
       "rowId": {
         "registry": "semarb.rows",
-        "code": "coinbase.ws_user.command.subscribe"
+        "code": "coinbase.ws.command.subscribe.status"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_status"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_status"
+          },
+          "version": "4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103",
+          "span": {
+            "start": 400,
+            "stop": 9644
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "subscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.unsubscribe.status"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_status"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_status"
+          },
+          "version": "4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103",
+          "span": {
+            "start": 400,
+            "stop": 9644
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "unsubscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.subscribe.ticker"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_ticker"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_ticker"
+          },
+          "version": "380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64",
+          "span": {
+            "start": 405,
+            "stop": 10548
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "subscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.unsubscribe.ticker"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_ticker"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_ticker"
+          },
+          "version": "380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64",
+          "span": {
+            "start": 405,
+            "stop": 10548
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "unsubscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.subscribe.ticker_batch"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_ticker_batch"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_ticker_batch"
+          },
+          "version": "84ad1262fbe00baac74bead159d9d3233a000223d7b34e412020db78fbe1445c",
+          "span": {
+            "start": 515,
+            "stop": 9643
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "subscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.unsubscribe.ticker_batch"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_ticker_batch"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_ticker_batch"
+          },
+          "version": "84ad1262fbe00baac74bead159d9d3233a000223d7b34e412020db78fbe1445c",
+          "span": {
+            "start": 515,
+            "stop": 9643
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "unsubscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.subscribe.level2"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_level2"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_level2"
+          },
+          "version": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213",
+          "span": {
+            "start": 585,
+            "stop": 9584
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "subscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.unsubscribe.level2"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_level2"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_level2"
+          },
+          "version": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213",
+          "span": {
+            "start": 585,
+            "stop": 9584
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "unsubscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.subscribe.market_trades"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_market_trades"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_market_trades"
+          },
+          "version": "c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771",
+          "span": {
+            "start": 458,
+            "stop": 9708
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "subscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.unsubscribe.market_trades"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_market_trades"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_market_trades"
+          },
+          "version": "c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771",
+          "span": {
+            "start": 458,
+            "stop": 9708
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "unsubscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws_user.command.subscribe.user"
       },
       "origin": "coinbase",
       "channels": [
@@ -75207,10 +76433,7 @@
               "key": "channel",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "text"
-                }
+                "kind": "telling"
               }
             },
             {
@@ -75270,7 +76493,7 @@
     {
       "rowId": {
         "registry": "semarb.rows",
-        "code": "coinbase.ws_user.command.unsubscribe"
+        "code": "coinbase.ws_user.command.unsubscribe.user"
       },
       "origin": "coinbase",
       "channels": [
@@ -75311,10 +76534,7 @@
               "key": "channel",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "text"
-                }
+                "kind": "telling"
               }
             },
             {
@@ -75332,6 +76552,174 @@
                   },
                   "instants": []
                 }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "unsubscribe"
+        },
+        "account": null,
+        "authenticated": true,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws_user.command.subscribe.futures_balance_summary"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/user"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_futures_balance"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_futures_balance"
+          },
+          "version": "dde29380ac1f05bd82eeb00f45075a5fbc5cb0314b4c26f791b8de0580ae0925",
+          "span": {
+            "start": 446,
+            "stop": 21988
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "subscribe"
+        },
+        "account": null,
+        "authenticated": true,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws_user.command.unsubscribe.futures_balance_summary"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/user"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_futures_balance"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_futures_balance"
+          },
+          "version": "dde29380ac1f05bd82eeb00f45075a5fbc5cb0314b4c26f791b8de0580ae0925",
+          "span": {
+            "start": 446,
+            "stop": 21988
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
               }
             },
             {
@@ -141199,7 +142587,7 @@
               "key": "series"
             },
             "entry": {
-              "kind": "listingTerms",
+              "kind": "agreementTerms",
               "params": [
                 {
                   "quantity": {
@@ -141233,9 +142621,7 @@
                     }
                   }
                 }
-              ],
-              "legs": null,
-              "tradingState": null
+              ]
             }
           }
         }
@@ -143065,7 +144451,7 @@
               "key": "series"
             },
             "entry": {
-              "kind": "listingTerms",
+              "kind": "agreementTerms",
               "params": [
                 {
                   "quantity": {
@@ -143099,9 +144485,7 @@
                     }
                   }
                 }
-              ],
-              "legs": null,
-              "tradingState": null
+              ]
             }
           }
         }
@@ -164196,7 +165580,7 @@
               "key": "event"
             },
             "entry": {
-              "kind": "listingTerms",
+              "kind": "agreementTerms",
               "params": [
                 {
                   "quantity": {
@@ -164278,9 +165662,7 @@
                     }
                   }
                 }
-              ],
-              "legs": null,
-              "tradingState": null
+              ]
             }
           }
         },
@@ -170533,7 +171915,7 @@
               "key": "event"
             },
             "entry": {
-              "kind": "listingTerms",
+              "kind": "agreementTerms",
               "params": [
                 {
                   "quantity": {
@@ -170615,9 +171997,7 @@
                     }
                   }
                 }
-              ],
-              "legs": null,
-              "tradingState": null
+              ]
             }
           }
         },
@@ -181092,7 +182472,7 @@
               "key": "event"
             },
             "entry": {
-              "kind": "listingTerms",
+              "kind": "agreementTerms",
               "params": [
                 {
                   "quantity": {
@@ -181174,9 +182554,7 @@
                     }
                   }
                 }
-              ],
-              "legs": null,
-              "tradingState": null
+              ]
             }
           }
         },
@@ -263839,7 +265217,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "settled",
           "written": {
             "kind": "keeper",
             "account": {
@@ -263951,7 +265329,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "settled",
           "written": {
             "kind": "keeper",
             "account": {
@@ -264042,7 +265420,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "settled",
           "written": {
             "kind": "keeper",
             "account": {
@@ -264161,7 +265539,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "settled",
           "written": {
             "kind": "keeper",
             "account": {
@@ -268370,14 +269748,28 @@
                               "key": "finalized_ts",
                               "presence": "mayBeLeftOutOrNull",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "numeral",
+                                "kind": "token",
+                                "read": {
+                                  "label": "finalized_ts",
+                                  "kind": "number",
                                   "written": "number",
                                   "exponents": {
                                     "kind": "none"
+                                  },
+                                  "scale": {
+                                    "num": "1",
+                                    "den": "1"
+                                  },
+                                  "measure": {
+                                    "kind": "stated",
+                                    "numerator": {
+                                      "kind": "count"
+                                    },
+                                    "denominator": null
                                   }
-                                }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             }
                           ],
@@ -268396,7 +269788,25 @@
                             }
                           }
                         },
-                        "instants": []
+                        "instants": [
+                          {
+                            "label": "deposit_finalized",
+                            "clock": {
+                              "registry": "clock",
+                              "code": "kalshi"
+                            },
+                            "precision": {
+                              "stepNs": 1000000000
+                            },
+                            "made": {
+                              "kind": "count",
+                              "count": "finalized_ts",
+                              "step": {
+                                "stepNs": 1000000000
+                              }
+                            }
+                          }
+                        ]
                       }
                     }
                   },
@@ -268487,7 +269897,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "deposit_finalized",
           "written": {
             "kind": "keeper",
             "account": {
@@ -273555,7 +274965,33 @@
                             }
                           }
                         },
-                        "instants": []
+                        "instants": [
+                          {
+                            "label": "filled_at",
+                            "clock": {
+                              "registry": "clock",
+                              "code": "kalshi"
+                            },
+                            "precision": {
+                              "stepNs": 1000
+                            },
+                            "made": {
+                              "kind": "dateTime",
+                              "year": "created_time_year",
+                              "month": "created_time_month",
+                              "day": "created_time_day",
+                              "hour": "created_time_hour",
+                              "minute": "created_time_minute",
+                              "second": "created_time_second",
+                              "offset": {
+                                "kind": "message",
+                                "direction": "created_time_offset_dir",
+                                "hours": "created_time_offset_hours",
+                                "minutes": "created_time_offset_minutes"
+                              }
+                            }
+                          }
+                        ]
                       }
                     }
                   },
@@ -273646,7 +275082,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "filled_at",
           "written": {
             "kind": "keeper",
             "account": {
@@ -273761,7 +275197,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "filled_at",
           "written": {
             "kind": "keeper",
             "account": {
@@ -273863,7 +275299,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "filled_at",
           "written": {
             "kind": "keeper",
             "account": {
@@ -273958,7 +275394,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "filled_at",
           "written": {
             "kind": "venue",
             "listing": {
@@ -474325,7 +475761,33 @@
                             }
                           }
                         },
-                        "instants": []
+                        "instants": [
+                          {
+                            "label": "filled_at",
+                            "clock": {
+                              "registry": "clock",
+                              "code": "kalshi"
+                            },
+                            "precision": {
+                              "stepNs": 1000
+                            },
+                            "made": {
+                              "kind": "dateTime",
+                              "year": "created_time_year",
+                              "month": "created_time_month",
+                              "day": "created_time_day",
+                              "hour": "created_time_hour",
+                              "minute": "created_time_minute",
+                              "second": "created_time_second",
+                              "offset": {
+                                "kind": "message",
+                                "direction": "created_time_offset_dir",
+                                "hours": "created_time_offset_hours",
+                                "minutes": "created_time_offset_minutes"
+                              }
+                            }
+                          }
+                        ]
                       }
                     }
                   },
@@ -474416,7 +475878,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "filled_at",
           "written": {
             "kind": "keeper",
             "account": {
@@ -474531,7 +475993,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "filled_at",
           "written": {
             "kind": "keeper",
             "account": {
@@ -474633,7 +476095,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "filled_at",
           "written": {
             "kind": "keeper",
             "account": {
@@ -474728,7 +476190,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "filled_at",
           "written": {
             "kind": "venue",
             "listing": {
@@ -567061,6 +568523,13 @@
                                     "value": "SPORTS_MARKET_TYPE_DRAWABLE_OUTCOME"
                                   },
                                   "symbol": "SPORTS_MARKET_TYPE_DRAWABLE_OUTCOME"
+                                },
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "SPORTS_MARKET_TYPE_UNSPECIFIED"
+                                  },
+                                  "symbol": "SPORTS_MARKET_TYPE_UNSPECIFIED"
                                 }
                               ]
                             },
@@ -591127,7 +592596,7 @@
               "key": "event"
             },
             "entry": {
-              "kind": "listingTerms",
+              "kind": "agreementTerms",
               "params": [
                 {
                   "quantity": {
@@ -591161,9 +592630,7 @@
                     }
                   }
                 }
-              ],
-              "legs": null,
-              "tradingState": null
+              ]
             }
           }
         },
@@ -591251,7 +592718,7 @@
               "key": "event"
             },
             "entry": {
-              "kind": "listingTerms",
+              "kind": "agreementTerms",
               "params": [
                 {
                   "quantity": {
@@ -591269,9 +592736,7 @@
                     }
                   }
                 }
-              ],
-              "legs": null,
-              "tradingState": null
+              ]
             }
           }
         },
@@ -711334,6 +712799,61 @@
               {
                 "source": {
                   "registry": "source",
+                  "code": "coinbase_ws_status"
+                },
+                "version": "4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103",
+                "span": {
+                  "start": 400,
+                  "stop": 9644
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_ticker"
+                },
+                "version": "380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64",
+                "span": {
+                  "start": 405,
+                  "stop": 10548
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_ticker_batch"
+                },
+                "version": "84ad1262fbe00baac74bead159d9d3233a000223d7b34e412020db78fbe1445c",
+                "span": {
+                  "start": 515,
+                  "stop": 9643
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_level2"
+                },
+                "version": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213",
+                "span": {
+                  "start": 585,
+                  "stop": 9584
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_market_trades"
+                },
+                "version": "c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771",
+                "span": {
+                  "start": 458,
+                  "stop": 9708
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
                   "code": "coinbase_ws_user"
                 },
                 "version": "c3b147524c524353c7550fcfaefe4e3008835ed4ae86262a479164bf72be8864",
@@ -711351,6 +712871,17 @@
                 "span": {
                   "start": 1646,
                   "stop": 1664
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_futures_balance"
+                },
+                "version": "dde29380ac1f05bd82eeb00f45075a5fbc5cb0314b4c26f791b8de0580ae0925",
+                "span": {
+                  "start": 446,
+                  "stop": 21988
                 }
               }
             ]
@@ -711450,6 +712981,61 @@
               {
                 "source": {
                   "registry": "source",
+                  "code": "coinbase_ws_status"
+                },
+                "version": "4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103",
+                "span": {
+                  "start": 400,
+                  "stop": 9644
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_ticker"
+                },
+                "version": "380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64",
+                "span": {
+                  "start": 405,
+                  "stop": 10548
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_ticker_batch"
+                },
+                "version": "84ad1262fbe00baac74bead159d9d3233a000223d7b34e412020db78fbe1445c",
+                "span": {
+                  "start": 515,
+                  "stop": 9643
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_level2"
+                },
+                "version": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213",
+                "span": {
+                  "start": 585,
+                  "stop": 9584
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_market_trades"
+                },
+                "version": "c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771",
+                "span": {
+                  "start": 458,
+                  "stop": 9708
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
                   "code": "coinbase_ws_user"
                 },
                 "version": "c3b147524c524353c7550fcfaefe4e3008835ed4ae86262a479164bf72be8864",
@@ -711467,6 +713053,17 @@
                 "span": {
                   "start": 1646,
                   "stop": 1664
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_futures_balance"
+                },
+                "version": "dde29380ac1f05bd82eeb00f45075a5fbc5cb0314b4c26f791b8de0580ae0925",
+                "span": {
+                  "start": 446,
+                  "stop": 21988
                 }
               }
             ]
@@ -711553,6 +713150,61 @@
           {
             "source": {
               "registry": "source",
+              "code": "coinbase_ws_status"
+            },
+            "version": "4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103",
+            "span": {
+              "start": 400,
+              "stop": 9644
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_ticker"
+            },
+            "version": "380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64",
+            "span": {
+              "start": 405,
+              "stop": 10548
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_ticker_batch"
+            },
+            "version": "84ad1262fbe00baac74bead159d9d3233a000223d7b34e412020db78fbe1445c",
+            "span": {
+              "start": 515,
+              "stop": 9643
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_level2"
+            },
+            "version": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213",
+            "span": {
+              "start": 585,
+              "stop": 9584
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_market_trades"
+            },
+            "version": "c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771",
+            "span": {
+              "start": 458,
+              "stop": 9708
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
               "code": "coinbase_ws_user"
             },
             "version": "c3b147524c524353c7550fcfaefe4e3008835ed4ae86262a479164bf72be8864",
@@ -711570,6 +713222,17 @@
             "span": {
               "start": 1646,
               "stop": 1664
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_futures_balance"
+            },
+            "version": "dde29380ac1f05bd82eeb00f45075a5fbc5cb0314b4c26f791b8de0580ae0925",
+            "span": {
+              "start": 446,
+              "stop": 21988
             }
           }
         ]
@@ -722258,6 +723921,7 @@
     ],
     "schedules": [
       {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",
@@ -722301,6 +723965,7 @@
         ]
       },
       {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",
@@ -722322,6 +723987,44 @@
         ]
       },
       {
+        "access": "public",
+        "protocols": [
+          {
+            "registry": "protocol",
+            "code": "coinbase request"
+          },
+          {
+            "registry": "protocol",
+            "code": "coinbase subscription"
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_advanced_api_faq"
+            },
+            "version": "2ea040f601e623ceaa04edfe4d1ca08098d0d97d599c090fb4ed709d35115d2b",
+            "span": {
+              "start": 210,
+              "stop": 823
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_overview"
+            },
+            "version": "6afbd2e6a912f69a2186539ed7cbc2cc1649bd1e88abf72145243d4bf2472dea",
+            "span": {
+              "start": 221,
+              "stop": 586
+            }
+          }
+        ]
+      },
+      {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",
@@ -722354,6 +724057,7 @@
         ]
       },
       {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",
@@ -722390,6 +724094,7 @@
         ]
       },
       {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",
@@ -722433,6 +724138,7 @@
         ]
       },
       {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",
@@ -722454,6 +724160,7 @@
         ]
       },
       {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",
@@ -722497,6 +724204,7 @@
         ]
       },
       {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",
@@ -722555,6 +724263,7 @@
         ]
       },
       {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",

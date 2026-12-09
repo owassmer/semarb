@@ -1909,10 +1909,12 @@ def generated_sent(sources_cfg: dict[str, Any], store: SchemaStore) -> tuple[lis
     rows: list[dict[str, Any]] = []
     for entry in sources_cfg.get("sent", []):
         prefix = entry["rowPrefix"]
-        kinds: list[tuple[str | None, str, dict[str, Any]]] = []
+        kinds: list[tuple[str | None, str, dict[str, Any], str, str | None]] = []
+        selector = None
         if "asyncapi" in entry:
             spec = entry["asyncapi"]
-            groups: dict[str | None, list[dict[str, str]]] = {}
+            selector = spec.get("channelSelector")
+            groups: dict[tuple[str | None, str | None], list[dict[str, str]]] = {}
             for dk in spec["documents"]:
                 doc, _ = store.load_doc(dk)
                 for m in doc.get("sendMessages") or []:
@@ -1920,18 +1922,25 @@ def generated_sent(sources_cfg: dict[str, Any], store: SchemaStore) -> tuple[lis
                     # A message is of each kind its documents state at the telling place: one
                     # message whose place admits several values is a variant of each of them.
                     values: list[str | None] = values_at(payload, spec["tellBy"]) if spec["tellBy"] else [None]
+                    selected = None
+                    if selector is not None:
+                        place = schema_at(payload, selector)
+                        selected = place.get("const", place.get("default")) if isinstance(place, dict) else None
+                        if not isinstance(selected, str) or not selected:
+                            raise ValueError(f"{dk}: the message {m['id']} states no channel at {selector}")
                     for value in values:
-                        groups.setdefault(value, []).append({"doc_key": dk, "message_id": m["id"]})
-            for value, messages in groups.items():
+                        groups.setdefault((value, selected), []).append({"doc_key": dk, "message_id": m["id"]})
+            for (value, selected), messages in groups.items():
                 name = value if value is not None else "message"
-                kinds.append((value, f"{prefix}.{name}", {"source": "asyncapi_send", "messages": messages}, name))
+                row_id = f"{prefix}.{name}.{selected}" if selected is not None else f"{prefix}.{name}"
+                kinds.append((value, row_id, {"source": "asyncapi_send", "messages": messages}, name, selected))
             tell_by = spec["tellBy"]
         else:
             tell_by = entry["wire"]["tellBy"]
             for wkey in entry["wire"]["keys"]:
                 value = const_at(store.expand_schema(store.wire_schemas[wkey]["schema"], store.wire_schemas[wkey]), tell_by) if tell_by else None
                 kinds.append(
-                    (value, f"{prefix}.{wkey}", {"source": "wire_schema", "wire_key": wkey}, value if value is not None else wkey)
+                    (value, f"{prefix}.{wkey}", {"source": "wire_schema", "wire_key": wkey}, value if value is not None else wkey, None)
                 )
         if tell_by:
             telling: dict[str, Any] = {
@@ -1939,16 +1948,30 @@ def generated_sent(sources_cfg: dict[str, Any], store: SchemaStore) -> tuple[lis
                 "path": [{"key": k} for k in tell_by],
                 "kinds": [
                     {"token": {"kind": "text", "value": value}, "telling": {"kind": "row", "row": row_id}}
-                    for value, row_id, _, _ in kinds
+                    for value, row_id, _, _, _ in kinds
                 ],
             }
+            if selector is not None:
+                commands: dict[str, list[dict[str, Any]]] = {}
+                for value, row_id, _, _, selected in kinds:
+                    if value is None or selected is None:
+                        raise ValueError(f"{prefix}: a channel selector needs a command and a channel")
+                    commands.setdefault(value, []).append({
+                        "token": {"kind": "text", "value": selected},
+                        "telling": {"kind": "row", "row": row_id},
+                    })
+                telling["kinds"] = [
+                    {"token": {"kind": "text", "value": value}, "telling": {
+                        "kind": "byToken", "path": [{"key": k} for k in selector], "kinds": variants,
+                    }} for value, variants in commands.items()
+                ]
         else:
             if len(kinds) != 1:
                 raise ValueError(f"{prefix}: {len(kinds)} kinds of message told apart by nothing")
             telling = {"kind": "row", "row": kinds[0][1]}
         for channel in entry["channels"]:
             channels.append(sent_flow(entry["origin"], channel, entry["grammar"], copy.deepcopy(telling)))
-        for _, row_id, schema, name in kinds:
+        for _, row_id, schema, name, _ in kinds:
             rows.append(
                 {
                     "rowId": row_id,
@@ -2939,22 +2962,27 @@ def requests_and_terms(
                 raise ValueError(f"{name}: the step {code!r} leaves a terminal state")
 
     schedules: list[dict[str, Any]] = []
-    closed: set[str] = set()
+    closed: set[tuple[str, bool]] = set()
+    access_modes = {"all": (False, True), "public": (False,), "account": (True,)}
     for schedule in sources_cfg.get("schedules", []):
+        access = schedule["access"]
+        if access not in access_modes:
+            raise ValueError(f"{schedule['origin']}: no charge scope {access!r}")
         codes = []
         for kind in schedule["protocols"]:
             name = f"{schedule['origin']} {kind}"
             if name not in protocols:
                 raise ValueError(f"a schedule of {name!r}, which has no step")
-            if name in closed:
-                raise ValueError(f"{name!r} is closed by two schedules")
-            closed.add(name)
+            under_access = {(name, keyed) for keyed in access_modes[access]}
+            if closed & under_access:
+                raise ValueError(f"{name!r} is closed by two schedules for the same access")
+            closed.update(under_access)
             codes.append(code_of("protocol", name))
         schedules.append(
-            {"protocols": codes, "passages": [resolve_citation_spec(manifest, p) for p in schedule["passages"]]}
+            {"access": access, "protocols": codes, "passages": [resolve_citation_spec(manifest, p) for p in schedule["passages"]]}
         )
     for name in protocols:
-        if name not in closed:
+        if (name, False) not in closed and (name, True) not in closed:
             notes.append(f"unadmitted: {name}: no schedule closes what its steps are charged")
 
     def stated_by(found: dict[str, Any]) -> list[dict[str, Any]]:

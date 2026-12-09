@@ -4500,10 +4500,26 @@ fn breaks(rule: Rule) -> &'static str {
     }
 }
 
+/// Which accesses the publisher's fee schedule governs.
+pub fn charge_scope(written: &[u8]) -> Option<exact::terms::ChargeScope> {
+    use exact::terms::ChargeScope;
+    match written {
+        b"all" => Some(ChargeScope::All),
+        b"public" => Some(ChargeScope::Public),
+        b"account" => Some(ChargeScope::Account),
+        _ => None,
+    }
+}
+
 /// A schedule: the protocols whose pay terms it makes the whole of what the origin charges for
 /// their steps, under one agreement, and the passages that make it so.
 fn parse_schedule(node: &Node, path: &str) -> Result<ScheduleWritten, DescriptionError> {
     let m = expect_object(node, path)?;
+    let access_at = format!("{path}.access");
+    let access = req_str(m, "access", path)?;
+    let access = charge_scope(access.as_bytes()).ok_or_else(|| {
+        DescriptionError::new(&access_at, "a charge scope is all, public or account")
+    })?;
     let protocols_arr = req_array(m, "protocols", path)?;
     let mut protocols = Vec::with_capacity(protocols_arr.len());
     for (i, protocol) in protocols_arr.iter().enumerate() {
@@ -4511,6 +4527,7 @@ fn parse_schedule(node: &Node, path: &str) -> Result<ScheduleWritten, Descriptio
     }
     let passages = parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?;
     Ok(ScheduleWritten {
+        access,
         protocols,
         passages,
     })

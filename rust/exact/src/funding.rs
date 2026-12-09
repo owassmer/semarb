@@ -391,6 +391,7 @@ mod tests {
         in_force(
             vec![protocol],
             vec![ScheduleWritten {
+                access: crate::terms::ChargeScope::All,
                 protocols: vec![code("protocol", "a venue order")],
                 passages: vec![passage()],
             }],

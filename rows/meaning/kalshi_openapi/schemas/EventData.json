@@ -34,13 +34,13 @@
       "condition": {"kind": "always"},
       "key": {"registry": "kalshi event terms", "first": "event", "more": [], "at": "event_updated", "seq": null},
       "valid": null,
-      "written": {"kind": "venue", "listing": {"kind": "at", "key": "event"}, "entry": {"kind": "listingTerms", "params": [
+      "written": {"kind": "venue", "listing": {"kind": "at", "key": "event"}, "entry": {"kind": "agreementTerms", "params": [
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "mutually exclusive"}}, "value": {"kind": "flag", "flag": {"kind": "at", "flag": "mutually_exclusive"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "collateral return"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "collateral_return"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "series"}}, "value": {"kind": "agreement", "agreement": {"kind": "at", "key": "series"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "fee formula"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "fee_type_override"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "fee multiplier"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "fee_multiplier_override"}}}
-      ], "legs": null, "tradingState": null}}
+      ]}}
     }
   ]
 }

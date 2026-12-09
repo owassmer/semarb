@@ -363,6 +363,7 @@ fn books(tape: &Path) -> ExitCode {
                                 | VenueEntry::Alias { .. }
                                 | VenueEntry::Refusal { .. }
                                 | VenueEntry::ListingTerms { .. }
+                                | VenueEntry::AgreementTerms { .. }
                                 | VenueEntry::Attestation { .. } => continue,
                             };
                             stated

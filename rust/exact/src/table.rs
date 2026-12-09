@@ -118,6 +118,7 @@ macro_rules! venue_entries {
             // said, which is not a listing of no legs.
             ListingTerms { params: params, trading_state: opt_state }
                 => VenueEntry::ListingTerms { params, legs: Opt::None, trading_state };
+            AgreementTerms { params: params } => VenueEntry::AgreementTerms { params };
             Attestation { projection: name(Quantity), value: quantified(projection) }
                 => VenueEntry::Attestation { projection, value };
         }

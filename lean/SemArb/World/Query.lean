@@ -118,6 +118,23 @@ theorem generating_factors
   · funext acc asset; exact hEnc acc asset t
   · funext pool; exact hHolds pool t
 
+/-! The keeper's cash and the coverage a tie-out requires. -/
+
+/-- Balance from an opening attestation and the signed postings of one account and asset. -/
+def keeperCash (opening : ℚ) (postings : List ℚ) : ℚ := opening + postings.sum
+
+/-- At a covered cut, all postings appear once. The remaining difference is exactly the sum
+of the postings outside the observed log, independently of the opening balance. -/
+theorem keeperCashResidual (opening : ℚ) (observed omitted : List ℚ) :
+    keeperCash opening (observed ++ omitted) - keeperCash opening observed = omitted.sum := by
+  simp [keeperCash, List.sum_append]
+
+/-- A zero difference leaves offsetting omitted postings possible. Coverage needs a separate
+witness from the keeper's account history. -/
+theorem keeperCashOffsettingOmissions (opening : ℚ) (observed : List ℚ) (amount : ℚ) :
+    keeperCash opening (observed ++ [amount, -amount]) = keeperCash opening observed := by
+  simp [keeperCash, List.sum_append]
+
 /-! ## 3. Economic prefix reachability and `Funded` -/
 
 /-- An economic transition system over states `S` (each carrying the current history/view, working

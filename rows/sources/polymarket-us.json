@@ -1099,6 +1099,7 @@
   "schedules": [
     {
       "origin": "polymarket-us",
+      "access": "all",
       "protocols": [
         "order"
       ],
@@ -1111,6 +1112,7 @@
     },
     {
       "origin": "polymarket-us",
+      "access": "all",
       "protocols": [
         "request",
         "subscription"

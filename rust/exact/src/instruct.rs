@@ -200,7 +200,12 @@ fn only_informs(effect: Opt<StepEffect>) -> bool {
 
 /// Whether a claim's law holds of what an act asks, under the terms in force. The funding law
 /// reads the view's base and reserves besides, so it is not decided here: the view judges it.
-pub fn admits(asked: &DeskEntry, claim: &Claim, terms_in_force: &Terms) -> bool {
+pub fn admits(
+    asked: &DeskEntry,
+    claim: &Claim,
+    terms_in_force: &Terms,
+    credentialed: bool,
+) -> bool {
     match claim {
         Claim::Funded => false,
         Claim::Informs => match asked {
@@ -215,7 +220,7 @@ pub fn admits(asked: &DeskEntry, claim: &Claim, terms_in_force: &Terms) -> bool 
                 terms: _,
             } => {
                 let informs = only_informs(terms_in_force.effect(protocol, step));
-                let free = terms_in_force.charges_nothing(protocol, step, fields);
+                let free = terms_in_force.charges_nothing(protocol, step, fields, credentialed);
                 both(informs, free)
             }
         },
@@ -1672,6 +1677,7 @@ mod tests {
     /// its steps.
     fn covering(protocol: &str) -> ScheduleWritten {
         ScheduleWritten {
+            access: crate::terms::ChargeScope::All,
             protocols: vec![code("protocol", protocol)],
             passages: vec![passage()],
         }
@@ -1684,6 +1690,7 @@ mod tests {
     /// The venue's terms with both its protocols under its schedule.
     fn scheduled(pay: Vec<PayWritten>) -> Terms {
         let schedule = ScheduleWritten {
+            access: crate::terms::ChargeScope::All,
             protocols: vec![
                 code("protocol", "a venue request"),
                 code("protocol", "a venue order"),
@@ -1713,10 +1720,20 @@ mod tests {
     fn a_read_that_costs_nothing_informs() {
         let read = asked("a venue request", "GetBalances", Vec::new());
         let in_hand = scheduled(Vec::new());
-        assert!(admits(&read, &Claim::Informs, &in_hand));
+        assert!(admits(&read, &Claim::Informs, &in_hand, false));
         assert!(!lasts(&read, &in_hand));
         let with_a_zero_term = scheduled(vec![free("a venue request", "GetBalances")]);
-        assert!(admits(&read, &Claim::Informs, &with_a_zero_term));
+        assert!(admits(&read, &Claim::Informs, &with_a_zero_term, false));
+    }
+
+    #[test]
+    fn a_public_read_schedule_applies_only_without_an_account() {
+        let read = asked("a venue request", "GetBalances", Vec::new());
+        let mut schedule = covering("a venue request");
+        schedule.access = crate::terms::ChargeScope::Public;
+        let public = terms(vec![schedule], Vec::new());
+        assert!(admits(&read, &Claim::Informs, &public, false));
+        assert!(!admits(&read, &Claim::Informs, &public, true));
     }
 
     /// It holds of no step that acts, whatever it costs, and of no step whose cost the terms in
@@ -1727,28 +1744,39 @@ mod tests {
     fn a_step_that_acts_or_has_no_fixed_cost_does_not_inform() {
         let order = asked("a venue order", "CreateOrder", Vec::new());
         let in_hand = scheduled(vec![free("a venue order", "CreateOrder")]);
-        assert!(!admits(&order, &Claim::Informs, &in_hand));
+        assert!(!admits(&order, &Claim::Informs, &in_hand, false));
         assert!(lasts(&order, &in_hand));
         let read = asked("a venue request", "GetBalances", Vec::new());
         assert!(!admits(
             &read,
             &Claim::Informs,
-            &terms(Vec::new(), Vec::new())
+            &terms(Vec::new(), Vec::new()),
+            false
         ));
         let unscheduled = terms(Vec::new(), vec![free("a venue request", "GetBalances")]);
-        assert!(!admits(&read, &Claim::Informs, &unscheduled));
+        assert!(!admits(&read, &Claim::Informs, &unscheduled, false));
         let only_orders = terms(vec![covering("a venue order")], Vec::new());
-        assert!(!admits(&read, &Claim::Informs, &only_orders));
+        assert!(!admits(&read, &Claim::Informs, &only_orders, false));
         let mut charged = free("a venue request", "GetBalances");
         charged.amount = ScalarExpr::Const { value: Q::one() };
-        assert!(!admits(&read, &Claim::Informs, &scheduled(vec![charged])));
+        assert!(!admits(
+            &read,
+            &Claim::Informs,
+            &scheduled(vec![charged]),
+            false
+        ));
         let mut by_count = free("a venue request", "GetBalances");
         by_count.inputs = vec![code("quantity", "count")];
         by_count.amount = ScalarExpr::Mul {
             a: Box::new(ScalarExpr::Input { name: 0 }),
             b: Box::new(ScalarExpr::Const { value: Q::zero() }),
         };
-        assert!(!admits(&read, &Claim::Informs, &scheduled(vec![by_count])));
+        assert!(!admits(
+            &read,
+            &Claim::Informs,
+            &scheduled(vec![by_count]),
+            false
+        ));
         let counted = asked(
             "a venue request",
             "GetBalances",
@@ -1766,7 +1794,8 @@ mod tests {
         assert!(admits(
             &counted,
             &Claim::Informs,
-            &scheduled(vec![by_count])
+            &scheduled(vec![by_count]),
+            false
         ));
         // A step the terms do not state is taken to outlive its sending.
         let unknown = asked("a venue request", "GetPositions", Vec::new());
@@ -1936,6 +1965,7 @@ mod tests {
         let taker = Role::of(Scoped::of(b"role", b"taker"));
         let maker = Role::of(Scoped::of(b"role", b"maker"));
         let covered = vec![ScheduleWritten {
+            access: crate::terms::ChargeScope::All,
             protocols: vec![code("protocol", "a venue order")],
             passages: vec![passage()],
         }];
@@ -2203,6 +2233,7 @@ mod tests {
         let taker = Role::of(Scoped::of(b"role", b"taker"));
         let maker = Role::of(Scoped::of(b"role", b"maker"));
         let covered = vec![ScheduleWritten {
+            access: crate::terms::ChargeScope::All,
             protocols: vec![code("protocol", "a venue order")],
             passages: vec![passage()],
         }];
@@ -2938,7 +2969,7 @@ mod tests {
         let in_hand = scheduled(vec![by_count]);
         let free_with = |fields: Vec<NamedNumber>| {
             let read = asked("a venue request", "GetBalances", fields);
-            admits(&read, &Claim::Informs, &in_hand)
+            admits(&read, &Claim::Informs, &in_hand, false)
         };
         assert!(free_with(vec![count(0)]));
         assert!(!free_with(vec![count(5)]));

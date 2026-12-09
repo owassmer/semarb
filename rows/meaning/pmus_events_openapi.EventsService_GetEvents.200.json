@@ -64,10 +64,10 @@
         "right": {"kind": "isCode", "key": "market_type", "is": "ASSET_PRICE_MARKET_TYPE_RANGE"}},
       "key": {"registry": "polymarket-us event terms", "first": "event", "more": [], "at": "event_updated", "seq": null},
       "valid": null,
-      "written": {"kind": "venue", "listing": {"kind": "at", "key": "event"}, "entry": {"kind": "listingTerms", "params": [
+      "written": {"kind": "venue", "listing": {"kind": "at", "key": "event"}, "entry": {"kind": "agreementTerms", "params": [
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "mutually exclusive"}}, "value": {"kind": "flag", "flag": {"kind": "stated", "flag": true}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "collectively exhaustive"}}, "value": {"kind": "flag", "flag": {"kind": "stated", "flag": true}}}
-      ], "legs": null, "tradingState": null}}
+      ]}}
     },
     {
       "by": [
@@ -85,9 +85,9 @@
             "right": {"kind": "isCode", "key": "market_type", "is": "ASSET_PRICE_MARKET_TYPE_ONE_TOUCH"}}}},
       "key": {"registry": "polymarket-us event terms", "first": "event", "more": [], "at": "event_updated", "seq": null},
       "valid": null,
-      "written": {"kind": "venue", "listing": {"kind": "at", "key": "event"}, "entry": {"kind": "listingTerms", "params": [
+      "written": {"kind": "venue", "listing": {"kind": "at", "key": "event"}, "entry": {"kind": "agreementTerms", "params": [
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "mutually exclusive"}}, "value": {"kind": "flag", "flag": {"kind": "stated", "flag": false}}}
-      ], "legs": null, "tradingState": null}}
+      ]}}
     },
     {
       "by": [

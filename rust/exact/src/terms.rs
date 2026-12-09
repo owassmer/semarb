@@ -272,7 +272,25 @@ pub struct Folded {
 
 /// A schedule as it is written: the protocols whose steps' pay terms it makes the whole of what
 /// the origin charges for them, under one agreement, and the passages that make it so.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ChargeScope {
+    All,
+    Public,
+    Account,
+}
+
+impl ChargeScope {
+    pub fn includes(self, credentialed: bool) -> bool {
+        match self {
+            ChargeScope::All => true,
+            ChargeScope::Public => !credentialed,
+            ChargeScope::Account => credentialed,
+        }
+    }
+}
+
 pub struct ScheduleWritten {
+    pub access: ChargeScope,
     pub protocols: Vec<Code>,
     pub passages: Vec<Citation>,
 }
@@ -690,11 +708,13 @@ fn times_in(schedule: &ScheduleWritten, protocol: &Code) -> usize {
 }
 
 /// How many times the schedules together cover a protocol.
-fn times_covered(schedules: &[ScheduleWritten], protocol: &Code) -> usize {
+fn times_covered(schedules: &[ScheduleWritten], protocol: &Code, credentialed: bool) -> usize {
     let mut count: usize = 0;
     let mut i: usize = 0;
     while i < schedules.len() {
-        count += times_in(&schedules[i], protocol);
+        if schedules[i].access.includes(credentialed) {
+            count += times_in(&schedules[i], protocol);
+        }
         i += 1;
     }
     count
@@ -850,7 +870,16 @@ fn covered_fault(
 ) -> Option<Fault> {
     let code = &schedules[schedule].protocols[at];
     let stated = protocol_before(protocols, protocols.len(), code);
-    let once = times_covered(schedules, code) == 1;
+    let access = schedules[schedule].access;
+    let public_once = either(
+        !access.includes(false),
+        times_covered(schedules, code, false) == 1,
+    );
+    let account_once = either(
+        !access.includes(true),
+        times_covered(schedules, code, true) == 1,
+    );
+    let once = both(public_once, account_once);
     match covered_rule(stated, once) {
         Some(rule) => Some(Fault::Covered { schedule, at, rule }),
         None => None,
@@ -2719,11 +2748,14 @@ fn covers(schedule: &ScheduleWritten, protocol: &Protocol) -> bool {
 }
 
 /// Whether some schedule covers a protocol.
-fn covered(schedules: &[ScheduleWritten], protocol: &Protocol) -> bool {
+fn covered(schedules: &[ScheduleWritten], protocol: &Protocol, credentialed: bool) -> bool {
     let mut found = false;
     let mut i: usize = 0;
     while i < schedules.len() {
-        let this = covers(&schedules[i], protocol);
+        let this = both(
+            schedules[i].access.includes(credentialed),
+            covers(&schedules[i], protocol),
+        );
         found = either(found, this);
         i += 1;
     }
@@ -3463,7 +3495,7 @@ impl Terms {
             most = charged_most(self, &self.fill_pay[i], protocol, qty, price, listing, most);
             i += 1;
         }
-        let is_covered = covered(&self.schedules, protocol);
+        let is_covered = covered(&self.schedules, protocol, true);
         most_or_unnamed(most, named, is_covered)
     }
 
@@ -3608,7 +3640,7 @@ impl Terms {
             );
             i += 1;
         }
-        let is_covered = covered(&self.schedules, protocol);
+        let is_covered = covered(&self.schedules, protocol, true);
         charge_of_found(found, is_covered)
     }
 
@@ -3632,6 +3664,7 @@ impl Terms {
         protocol: &Protocol,
         step: &Step,
         fields: &[NamedNumber],
+        credentialed: bool,
     ) -> bool {
         let mut all_zero = true;
         let mut i: usize = 0;
@@ -3639,6 +3672,6 @@ impl Terms {
             all_zero = and_term(all_zero, &self.pay[i], protocol, step, fields);
             i += 1;
         }
-        both(covered(&self.schedules, protocol), all_zero)
+        both(covered(&self.schedules, protocol, credentialed), all_zero)
     }
 }

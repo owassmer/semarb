@@ -182,6 +182,8 @@ inductive VenueEntry where
       (params : List (Name .quantity × ParamValue))
       (legs : List Leg)
       (tradingState : Option (Name .state))
+  /-- Terms of a governing agreement, such as an event or series. -/
+  | agreementTerms (params : List (Name .quantity × ParamValue))
   deriving DecidableEq
 
 /-- What a transfer rail writes. -/

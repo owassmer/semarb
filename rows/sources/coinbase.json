@@ -526,6 +526,7 @@
       ],
       "grammar": "coinbase/advanced-trade/ws/public",
       "asyncapi": {
+        "channelSelector": ["channel"],
         "documents": [
           "coinbase_ws_heartbeats",
           "coinbase_ws_status",
@@ -579,6 +580,7 @@
       ],
       "grammar": "coinbase/advanced-trade/ws/user",
       "asyncapi": {
+        "channelSelector": ["channel"],
         "documents": [
           "coinbase_ws_user",
           "coinbase_ws_futures_balance"
@@ -611,6 +613,26 @@
       }
     }
   ],
+  "schedules": [
+    {
+      "origin": "coinbase",
+      "access": "public",
+      "protocols": ["request", "subscription"],
+      "why": "The retail Advanced Trade API offers public market-data reads and subscriptions without an account credential. Its public communications have no account to charge. The volume-based trading schedule governs trading, and keyed access is governed by its own access terms.",
+      "passages": [
+        {
+          "doc_key": "coinbase_advanced_api_faq",
+          "from": "### What is Advanced Trade API?",
+          "through": "The same markets and liquidity as Coinbase Pro, the same volume-based fee structure."
+        },
+        {
+          "doc_key": "coinbase_ws_overview",
+          "from": "The WebSocket feed is publicly available",
+          "through": "User Order Data** provides updates for the orders of the user."
+        }
+      ]
+    }
+  ],
   "channelServers": {
     "coinbase|coinbase/advanced-trade/ws/public": [
       {
@@ -618,6 +640,18 @@
         "by": [
           {
             "doc_key": "coinbase_ws_asyncapi"
+          }
+        ]
+      }
+    ],
+    "coinbase|coinbase/advanced-trade/ws/user": [
+      {
+        "url": "wss://advanced-trade-ws-user.coinbase.com",
+        "by": [
+          {
+            "doc_key": "coinbase_ws_overview",
+            "from": "**User Order Data** Endpoint: `wss://advanced-trade-ws-user.coinbase.com`",
+            "through": "**User Order Data** Endpoint: `wss://advanced-trade-ws-user.coinbase.com`"
           }
         ]
       }

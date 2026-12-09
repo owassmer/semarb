@@ -17,7 +17,9 @@ use codec::rows_description::{Asked, LoadedCatalog};
 use exact::amount::Rounding;
 use exact::cumulative::{cumulative, Cumulative};
 use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading, Stamp, Writer};
-use exact::history::{BookExtent, DeskEntry, ExerciseEntry, KeeperEntry, Side, VenueEntry, Written};
+use exact::history::{
+    BookExtent, DeskEntry, ExerciseEntry, KeeperEntry, Side, VenueEntry, Written,
+};
 use exact::name::{Agreement, Asset, Protocol, Role};
 use exact::num::{Int, Mag, Part, PosMag, PosQ, Sign, Q};
 use exact::opt::Opt;
@@ -250,7 +252,6 @@ fn every_channel_is_served_where_its_publisher_places_it() {
             "api.dataengine.chain.link/api/v1/reports",
             "bison/reply",
             "cmegroup/fprf-ftp",
-            "coinbase/advanced-trade/ws/user",
             "forecastex-public-data.s3.amazonaws.com",
             "forecastex/public-s3/pairs",
             "forecastex/public-s3/prices",
@@ -419,7 +420,7 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     // of two scales; and Kalshi's REST compiled whole from its OpenAPI document, every one of its
     // 147 operations in both directions; its market lifecycle told one step deeper, by the event
     // each message is of, eight rows in place of one.
-    assert_eq!(catalog.rows.len(), 1345);
+    assert_eq!(catalog.rows.len(), 1357);
     // The channels whose sent side is not yet described, by name: no stream on them can be
     // read, and that is stated here so that it is seen when it changes.
     let mut unsent: Vec<&str> = catalog
@@ -958,23 +959,39 @@ fn kalshi_s_events_state_their_terms_and_their_markets_terms() {
         let mut stated = Vec::new();
         for assertion in &assertions {
             let occurrence = assertion.occurrence();
-            let Written::Venue {
-                listing,
-                entry:
-                    VenueEntry::ListingTerms {
-                        params,
-                        legs: _,
-                        trading_state,
-                    },
-            } = &occurrence.written
-            else {
+            let Written::Venue { listing, entry } = &occurrence.written else {
                 continue;
+            };
+            let params = match entry {
+                VenueEntry::AgreementTerms { params } => params,
+                VenueEntry::ListingTerms {
+                    params,
+                    legs: _,
+                    trading_state,
+                } => {
+                    assert!(matches!(trading_state, Opt::None), "no state of trading");
+                    params
+                }
+                VenueEntry::BookSnapshot { .. }
+                | VenueEntry::BookHidden { .. }
+                | VenueEntry::LevelNow { .. }
+                | VenueEntry::LevelChange { .. }
+                | VenueEntry::RowInserted { .. }
+                | VenueEntry::RowUpdated { .. }
+                | VenueEntry::RowDeleted { .. }
+                | VenueEntry::RowsReset { .. }
+                | VenueEntry::Trade { .. }
+                | VenueEntry::Fill { .. }
+                | VenueEntry::InterestStep { .. }
+                | VenueEntry::InterestState { .. }
+                | VenueEntry::Alias { .. }
+                | VenueEntry::Refusal { .. }
+                | VenueEntry::Attestation { .. } => continue,
             };
             assert!(
                 matches!(occurrence.key.at_utc, Opt::Some { .. }),
                 "terms are filed at the venue's own update time"
             );
-            assert!(matches!(trading_state, Opt::None), "no state of trading");
             stated.push((
                 utf8(occurrence.key.id.registry()),
                 utf8(listing.id().code()),
@@ -1165,23 +1182,39 @@ fn pmus_s_events_state_their_markets_terms_and_whether_exactly_one_pays() {
         let mut stated = Vec::new();
         for assertion in &assertions {
             let occurrence = assertion.occurrence();
-            let Written::Venue {
-                listing,
-                entry:
-                    VenueEntry::ListingTerms {
-                        params,
-                        legs: _,
-                        trading_state,
-                    },
-            } = &occurrence.written
-            else {
+            let Written::Venue { listing, entry } = &occurrence.written else {
                 continue;
+            };
+            let params = match entry {
+                VenueEntry::AgreementTerms { params } => params,
+                VenueEntry::ListingTerms {
+                    params,
+                    legs: _,
+                    trading_state,
+                } => {
+                    assert!(matches!(trading_state, Opt::None), "no state of trading");
+                    params
+                }
+                VenueEntry::BookSnapshot { .. }
+                | VenueEntry::BookHidden { .. }
+                | VenueEntry::LevelNow { .. }
+                | VenueEntry::LevelChange { .. }
+                | VenueEntry::RowInserted { .. }
+                | VenueEntry::RowUpdated { .. }
+                | VenueEntry::RowDeleted { .. }
+                | VenueEntry::RowsReset { .. }
+                | VenueEntry::Trade { .. }
+                | VenueEntry::Fill { .. }
+                | VenueEntry::InterestStep { .. }
+                | VenueEntry::InterestState { .. }
+                | VenueEntry::Alias { .. }
+                | VenueEntry::Refusal { .. }
+                | VenueEntry::Attestation { .. } => continue,
             };
             assert!(
                 matches!(occurrence.key.at_utc, Opt::Some { .. }),
                 "terms are filed at the venue's own update time"
             );
-            assert!(matches!(trading_state, Opt::None), "no state of trading");
             stated.push((
                 utf8(occurrence.key.id.registry()),
                 utf8(listing.id().code()),
@@ -1491,13 +1524,13 @@ fn every_request_states_whether_it_is_authenticated() {
         };
         stated.insert(code, authenticated);
     }
-    assert_eq!(stated.len(), 225, "requests");
+    assert_eq!(stated.len(), 237, "requests");
     assert_eq!(
         stated
             .values()
             .filter(|authenticated| **authenticated)
             .count(),
-        120,
+        122,
         "authenticated requests"
     );
     for (row, expected) in [
@@ -1527,6 +1560,13 @@ fn every_request_states_whether_it_is_authenticated() {
             true,
         ),
         ("kalshi.ws_v2.command.subscribe.orderbook_delta", true),
+        ("coinbase.ws.command.subscribe.heartbeats", false),
+        ("coinbase.ws.command.subscribe.level2", false),
+        ("coinbase.ws_user.command.subscribe.user", true),
+        (
+            "coinbase.ws_user.command.subscribe.futures_balance_summary",
+            true,
+        ),
     ] {
         assert_eq!(stated.get(row), Some(&expected), "{row}");
     }
@@ -3743,7 +3783,7 @@ fn kalshi_s_fills_are_charged_by_their_series_fee_through_the_order_s_fold() {
     for assertion in &assertions {
         if let Written::Venue {
             listing,
-            entry: VenueEntry::ListingTerms { params, .. },
+            entry: VenueEntry::AgreementTerms { params },
         } = &assertion.occurrence().written
         {
             if listing.id().code() == b"KXACMAGOTY" {

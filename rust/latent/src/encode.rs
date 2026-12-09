@@ -56,7 +56,7 @@ use crate::number::{count, count_of, integer, offset, positive, rational, since,
 use crate::subject::Subject;
 
 /// How many kinds of entry the model reads, each with its own weights.
-pub(crate) const KINDS: usize = 41;
+pub(crate) const KINDS: usize = 42;
 /// How many coordinates a record's row has.
 pub(crate) const WIDTH: usize = 64;
 /// How many kinds of set there are.
@@ -109,6 +109,7 @@ pub(crate) enum Kind {
     BookHidden,
     RowsReset,
     Alias,
+    AgreementTerms,
 }
 
 impl Kind {
@@ -155,6 +156,7 @@ impl Kind {
             Kind::BookHidden => 38,
             Kind::RowsReset => 39,
             Kind::Alias => 40,
+            Kind::AgreementTerms => 41,
         }
     }
 }
@@ -1277,6 +1279,10 @@ fn venue(b: &mut Builder, entry: &VenueEntry) -> Kind {
             b.opt_legs(legs);
             b.said(trading_state);
             Kind::ListingTerms
+        }
+        VenueEntry::AgreementTerms { params } => {
+            b.params(params);
+            Kind::AgreementTerms
         }
         VenueEntry::Attestation { projection, value } => {
             b.quantity(projection);

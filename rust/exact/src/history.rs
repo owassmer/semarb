@@ -331,6 +331,8 @@ pub enum VenueEntry {
         legs: Opt<Vec<Leg>>,
         trading_state: Opt<State>,
     },
+    /// Terms the venue states of a governing agreement, such as an event or a series.
+    AgreementTerms { params: Vec<Param> },
     /// The venue's own statement of a quantity of the listing that its logs determine, in
     /// what the listing's terms make that quantity.
     Attestation { projection: Quantity, value: Q },
