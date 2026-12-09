@@ -25,10 +25,7 @@
         "exponents": {"kind": "none"},
         "scale": {"num": 1, "den": 1},
         "measure": {"kind": "subjectPrice"}
-      },
-      "also": [
-        {"label": "price_level", "kind": "key", "registry": "kalshi price level", "written": "text"}
-      ]
+      }
     },
     "msg.delta_fp": {
       "kind": "token",
@@ -129,7 +126,7 @@
       "key": {
         "registry": "kalshi orderbook delta",
         "first": "market_ticker",
-        "more": ["book_side", "price_level"],
+        "more": ["book_side", {"kind": "number", "value": {"kind": "input", "binding": "price"}}],
         "at": null,
         "seq": "clock"
       },

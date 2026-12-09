@@ -23,11 +23,11 @@ use exact::description::{
     Additional, BasisAt, BasisSlot, Binding, Choice, Citation, Code, CodeSlot, Condition,
     Coordinate, CountAt, CountSlot, Description, DigestAt, Direction, DirectionAt,
     ExerciseTemplate, FlagAt, FlagSlot, Form, Group, Instant, InstantAt, IssuerTemplate,
-    KeeperTemplate, Key, KeyAt, KeyForm, LegSlots, Legs, LevelSlots, Levels, Made, Measure,
-    NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part,
-    PartiesTemplate, Place, Presence, ProvisionSlot, ReportTemplate, Request, SequenceSlot, Shape,
-    SideAt, SideSlot, StatedDimension, TargetSlot, Telling, Template, TextAt, TextSlot, Token,
-    Told, ToldByKey, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot, Written,
+    KeeperTemplate, Key, KeyAt, KeyForm, KeyPart, LegSlots, Legs, LevelSlots, Levels, Made,
+    Measure, NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot,
+    Part, PartiesTemplate, Place, Presence, ProvisionSlot, ReportTemplate, Request, SequenceSlot,
+    Shape, SideAt, SideSlot, StatedDimension, TargetSlot, Telling, Template, TextAt, TextSlot,
+    Token, Told, ToldByKey, UnitSlot, Unsaid, ValueSlot, VenueTemplate, VersionSlot, Written,
 };
 use exact::evidence::{establishes, in_force, Arrived, Channel, Descriptions, Establishes, Flow};
 use exact::history::{FixBasis, Side};
@@ -1713,11 +1713,22 @@ fn parse_binding(
                 env,
                 &format!("{path}.measure"),
             )?;
+            // A numeral written as the value's complement within a total: a decimal, the total.
+            let from_total = match opt_member(m, "fromTotal", path)? {
+                Some(Node::Null) | None => Opt::None,
+                Some(total) => Opt::Some {
+                    value: parse_token_number(
+                        expect_str(total, &format!("{path}.fromTotal"))?,
+                        &format!("{path}.fromTotal"),
+                    )?,
+                },
+            };
             Ok(Binding::Number {
                 written,
                 exponents,
                 scale,
                 measure,
+                from_total,
             })
         }
         "count" => {
@@ -2443,10 +2454,7 @@ fn parse_key(node: &Node, env: &[&GroupLabels], path: &str) -> Result<Key, Descr
     };
     let mut more = Vec::with_capacity(more_arr.len());
     for (i, mn) in more_arr.iter().enumerate() {
-        let lbl = expect_str(mn, &format!("{path}.more[{i}]"))?;
-        let (mo, ma) =
-            resolve_typed_in_scope(env, lbl, BindingType::Key, &format!("{path}.more[{i}]"))?;
-        more.push(KeyAt { out: mo, at: ma });
+        more.push(parse_key_part(mn, env, &format!("{path}.more[{i}]"))?);
     }
     let at = match opt_member(m, "at", path)? {
         Some(Node::Null) | None => Opt::None,
@@ -2479,6 +2487,33 @@ fn parse_key(node: &Node, env: &[&GroupLabels], path: &str) -> Result<Key, Descr
         at,
         seq,
     })
+}
+
+/// A key's part after its first: a key binding's label, its bytes as the frame writes them; or
+/// `{"kind": "number", "value": EXPR}`, a number's value over the number bindings in scope, so
+/// that one value is one part however it is written.
+fn parse_key_part(
+    node: &Node,
+    env: &[&GroupLabels],
+    path: &str,
+) -> Result<KeyPart, DescriptionError> {
+    if let Node::Text { .. } = node {
+        let label = expect_str(node, path)?;
+        let (out, at) = resolve_typed_in_scope(env, label, BindingType::Key, path)?;
+        return Ok(KeyPart::At {
+            key: KeyAt { out, at },
+        });
+    }
+    let m = expect_object(node, path)?;
+    match req_str(m, "kind", path)? {
+        "number" => Ok(KeyPart::Number {
+            slot: parse_number_slot(req_member(m, "value", path)?, env, &format!("{path}.value"))?,
+        }),
+        other => Err(DescriptionError::new(
+            format!("{path}.kind"),
+            format!("a key's part is a key binding's label or a number, not {other:?}"),
+        )),
+    }
 }
 
 fn parse_name_slot(

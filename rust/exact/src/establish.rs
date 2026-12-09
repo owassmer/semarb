@@ -26,7 +26,7 @@ use crate::amount::Inputs;
 use crate::description::{
     BasisAt, BasisSlot, CodeSlot, Condition, CountAt, CountSlot, DigestAt, DirectionAt,
     ExerciseTemplate, FlagAt, FlagSlot, InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt,
-    Legs, Levels, NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, Output, ParamSlot,
+    KeyPart, Legs, Levels, NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, Output, ParamSlot,
     PartiesTemplate, Place, ProvisionSlot, ReportTemplate, SequenceSlot, SideAt, SideSlot,
     StatedDimension, TargetSlot, Template, TextAt, TextSlot, UnitSlot, ValueSlot, VenueTemplate,
     VersionSlot,
@@ -40,7 +40,7 @@ use crate::instant::UtcInstant;
 use crate::name::{
     Agreement, Asset, Interest, Party, Protocol, Quantity, Role, Scoped, Source, State, Step,
 };
-use crate::num::{Mag, PosQ, Q};
+use crate::num::{Mag, PosMag, PosQ, Sign, Q};
 use crate::opt::Opt;
 use crate::row::Row;
 use crate::schema::{Digest, Param, ParamValue, PostingTarget, ProvisionId, SourceVersion};
@@ -472,13 +472,122 @@ fn and_part(so_far: Option<Vec<u8>>, part: Option<Scoped>) -> Option<Vec<u8>> {
     }
 }
 
+/// An identifier so far, and one more part's bytes, where both are said.
+fn and_bytes(so_far: Option<Vec<u8>>, part: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match both_said(so_far, part) {
+        Some(pair) => Some(with_part(pair.left, &pair.right)),
+        None => None,
+    }
+}
+
+/// Bytes so far, and more after them.
+fn with_bytes(so_far: Vec<u8>, more: &[u8]) -> Vec<u8> {
+    let mut out = so_far;
+    let mut i: usize = 0;
+    while i < more.len() {
+        out.push(more[i]);
+        i += 1;
+    }
+    out
+}
+
+/// A magnitude's last decimal digit, and the magnitude over ten.
+struct DigitStep {
+    digit: u8,
+    rest: Mag,
+}
+
+/// The decimal digit of a number under ten, counted up from `0`.
+fn digit_of(value: u64) -> u8 {
+    let mut digit: u8 = b'0';
+    let mut at: u64 = 0;
+    while at < value {
+        digit += 1;
+        at += 1;
+    }
+    digit
+}
+
+/// The decimal digit of a remainder under ten.
+fn digit_of_rem(rem: &Mag) -> u8 {
+    match rem {
+        Mag::Small { value } => digit_of(*value),
+        Mag::Wide { .. } => b'0',
+    }
+}
+
+fn digit_step(of: &Mag, ten: &PosMag) -> DigitStep {
+    let parts = of.div_rem(ten);
+    DigitStep {
+        digit: digit_of_rem(&parts.rem),
+        rest: parts.quot,
+    }
+}
+
+/// A magnitude's decimal digits, most significant first: one digit for zero.
+fn decimal_of(magnitude: &Mag) -> Vec<u8> {
+    let ten = PosMag::after(&Mag::from_u64(9));
+    let first = digit_step(magnitude, &ten);
+    let mut backwards: Vec<u8> = Vec::new();
+    backwards.push(first.digit);
+    let mut rest = first.rest;
+    while !rest.is_zero() {
+        let step = digit_step(&rest, &ten);
+        backwards.push(step.digit);
+        rest = step.rest;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut left: usize = backwards.len();
+    while left > 0 {
+        left -= 1;
+        out.push(backwards[left]);
+    }
+    out
+}
+
+fn sign_bytes(sign: Sign) -> Vec<u8> {
+    match sign {
+        Sign::Pos => Vec::new(),
+        Sign::Neg => alloc::vec![b'-'],
+    }
+}
+
+/// A number's bytes as a key's part: `-` where it is below zero, then its numerator in lowest
+/// terms, `/` and its denominator, each in decimal; `0` for zero. One value is one part, however
+/// a frame writes it.
+fn number_bytes(value: &Q) -> Vec<u8> {
+    match value {
+        Q::Zero => alloc::vec![b'0'],
+        Q::Of { sign, size } => {
+            let signed = sign_bytes(*sign);
+            let numerator = with_bytes(signed, &decimal_of(size.numer().as_mag()));
+            let over = with_bytes(numerator, b"/");
+            with_bytes(over, &decimal_of(size.denom().as_mag()))
+        }
+    }
+}
+
+/// A key part's bytes, where what it reads is said: a key binding's as the frame writes them, a
+/// number's as its value.
+fn part_bytes(part: &KeyPart, env: &[Values]) -> Option<Vec<u8>> {
+    match part {
+        KeyPart::At { key } => match key_at(env, *key) {
+            Some(scoped) => Some(with_bytes(Vec::new(), scoped.code())),
+            None => None,
+        },
+        KeyPart::Number { slot } => match number_of(slot, env) {
+            Some(value) => Some(number_bytes(&value)),
+            None => None,
+        },
+    }
+}
+
 /// A key's identifier, where each of its parts is said.
 fn identifier(key: &Key, env: &[Values]) -> Option<Vec<u8>> {
     let mut so_far = and_part(Some(Vec::new()), key_at(env, key.first));
     let mut i: usize = 0;
     while i < key.more.len() {
-        let part = key_at(env, key.more[i]);
-        so_far = and_part(so_far, part);
+        so_far = and_bytes(so_far, part_bytes(&key.more[i], env));
         i += 1;
     }
     so_far
@@ -1214,7 +1323,7 @@ mod tests {
     use crate::description::{
         Additional, BasisAt, BasisSlot, Binding, Choice, Citation, Code, CodeSlot, Condition,
         Description, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant, InstantAt, KeeperTemplate,
-        Key, KeyAt, LegSlots, Legs, LevelSlots, Levels, Made, Measure, NamePart, NameSlot,
+        Key, KeyAt, KeyPart, LegSlots, Legs, LevelSlots, Levels, Made, Measure, NamePart, NameSlot,
         NamedSlot, NumberAt, NumberSlot, Output, ParamSlot, Part, Place, Presence, ProvisionSlot,
         ReportTemplate, Shape, SideAt, SideSlot, StatedDimension, Template, TextAt, TextSlot,
         Token, UnitSlot, ValueSlot, VenueTemplate, Written,
@@ -1315,6 +1424,7 @@ mod tests {
             written: Written::Text,
             exponents: Exponents::None,
             scale: PosQ::one(),
+            from_total: Opt::None,
             measure,
         })
     }
@@ -1346,7 +1456,7 @@ mod tests {
         }
     }
 
-    fn key(registry: &str, first: KeyAt, more: Vec<KeyAt>) -> Key {
+    fn key(registry: &str, first: KeyAt, more: Vec<KeyPart>) -> Key {
         Key {
             registry: held(registry),
             first,
@@ -1461,7 +1571,9 @@ mod tests {
                 key: key(
                     "kalshi book snapshot",
                     KeyAt { out: 0, at: 1 },
-                    vec![KeyAt { out: 0, at: 0 }],
+                    vec![KeyPart::At {
+                        key: KeyAt { out: 0, at: 0 },
+                    }],
                 ),
                 valid: Opt::None,
                 written: Template::Venue {
@@ -2307,6 +2419,7 @@ mod tests {
                             written: Written::Number,
                             exponents: Exponents::None,
                             scale: PosQ::one(),
+                            from_total: Opt::None,
                             measure: Measure::Stated {
                                 numerator: StatedDimension::Count,
                                 denominator: Opt::None,

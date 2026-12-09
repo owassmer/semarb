@@ -241,6 +241,26 @@
           {
             "token": {
               "kind": "text",
+              "value": "orderbook_snapshot"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.orderbook_snapshot.no_leg"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "orderbook_delta"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.orderbook_delta.no_leg"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
               "value": "subscribed"
             },
             "telling": {
@@ -21983,6 +22003,703 @@
         "kalshi/orderbook_delta",
         "kalshi/orderbook_delta_no"
       ],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sid",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "seq",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "msg",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "market_ticker",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "market_id",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "clock",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "price_dollars",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "delta_fp",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "side",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "token",
+                      "read": {
+                        "label": "side",
+                        "kind": "keyOf",
+                        "registry": "kalshi.side",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "yes"
+                            },
+                            "symbol": "yes"
+                          },
+                          {
+                            "token": {
+                              "kind": "text",
+                              "value": "no"
+                            },
+                            "symbol": "no"
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "client_order_id",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "ts",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "object",
+                      "members": [
+                        {
+                          "kind": "of",
+                          "key": "year",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "token",
+                            "read": {
+                              "label": "ts_year",
+                              "kind": "count",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              }
+                            },
+                            "also": [],
+                            "unsaid": null
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "month",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "token",
+                            "read": {
+                              "label": "ts_month",
+                              "kind": "count",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              }
+                            },
+                            "also": [],
+                            "unsaid": null
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "day",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "token",
+                            "read": {
+                              "label": "ts_day",
+                              "kind": "count",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              }
+                            },
+                            "also": [],
+                            "unsaid": null
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "hour",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "token",
+                            "read": {
+                              "label": "ts_hour",
+                              "kind": "count",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              }
+                            },
+                            "also": [],
+                            "unsaid": null
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "minute",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "token",
+                            "read": {
+                              "label": "ts_minute",
+                              "kind": "count",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              }
+                            },
+                            "also": [],
+                            "unsaid": null
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "second",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "token",
+                            "read": {
+                              "label": "ts_second",
+                              "kind": "number",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              },
+                              "scale": {
+                                "num": 1,
+                                "den": 1
+                              },
+                              "measure": {
+                                "kind": "stated",
+                                "numerator": {
+                                  "kind": "count"
+                                },
+                                "denominator": null
+                              }
+                            },
+                            "also": [],
+                            "unsaid": null
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "offsetDirection",
+                          "presence": "always",
+                          "shape": {
+                            "kind": "token",
+                            "read": {
+                              "label": "ts_offset_dir",
+                              "kind": "directionOf",
+                              "table": [
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "Z"
+                                  },
+                                  "symbol": "universal"
+                                },
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "z"
+                                  },
+                                  "symbol": "universal"
+                                },
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "+"
+                                  },
+                                  "symbol": "ahead"
+                                },
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "-"
+                                  },
+                                  "symbol": "behind"
+                                }
+                              ]
+                            },
+                            "also": [],
+                            "unsaid": null
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "offsetHours",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "token",
+                            "read": {
+                              "label": "ts_offset_hours",
+                              "kind": "count",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              }
+                            },
+                            "also": [],
+                            "unsaid": null
+                          }
+                        },
+                        {
+                          "kind": "of",
+                          "key": "offsetMinutes",
+                          "presence": "mayBeLeftOut",
+                          "shape": {
+                            "kind": "token",
+                            "read": {
+                              "label": "ts_offset_minutes",
+                              "kind": "count",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              }
+                            },
+                            "also": [],
+                            "unsaid": null
+                          }
+                        }
+                      ],
+                      "additional": {
+                        "kind": "absent"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "ts_ms",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "subaccount",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "json_schema_2020_12_core"
+                    },
+                    "version": "03834e2a60caff313476df9913dac2ccf9a34aad569df570f8ab80db7bd6d24a",
+                    "span": {
+                      "start": 105537,
+                      "stop": 106415
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sending_ts_ms",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "unread",
+            "by": {
+              "source": {
+                "registry": "source",
+                "code": "json_schema_2020_12_core"
+              },
+              "version": "03834e2a60caff313476df9913dac2ccf9a34aad569df570f8ab80db7bd6d24a",
+              "span": {
+                "start": 105537,
+                "stop": 106415
+              }
+            }
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi.ws_v2.orderbook_snapshot.no_leg"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi",
+        "docKey": "kalshi_ws_orderbook"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_orderbook"
+          },
+          "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+          "span": {
+            "start": 962,
+            "stop": 1662
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "id",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sid",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "seq",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "msg",
+              "presence": "always",
+              "shape": {
+                "kind": "object",
+                "members": [
+                  {
+                    "kind": "of",
+                    "key": "market_ticker",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "market_id",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "text"
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "clock",
+                    "presence": "always",
+                    "shape": {
+                      "kind": "notHeld",
+                      "form": {
+                        "kind": "numeral",
+                        "written": "number",
+                        "exponents": {
+                          "kind": "none"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "yes_dollars_fp",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "list",
+                          "element": {
+                            "shape": {
+                              "kind": "notHeld",
+                              "form": {
+                                "kind": "text"
+                              }
+                            },
+                            "instants": []
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  },
+                  {
+                    "kind": "of",
+                    "key": "no_dollars_fp",
+                    "presence": "mayBeLeftOut",
+                    "shape": {
+                      "kind": "list",
+                      "element": {
+                        "shape": {
+                          "kind": "list",
+                          "element": {
+                            "shape": {
+                              "kind": "notHeld",
+                              "form": {
+                                "kind": "text"
+                              }
+                            },
+                            "instants": []
+                          }
+                        },
+                        "instants": []
+                      }
+                    }
+                  }
+                ],
+                "additional": {
+                  "kind": "unread",
+                  "by": {
+                    "source": {
+                      "registry": "source",
+                      "code": "json_schema_2020_12_core"
+                    },
+                    "version": "03834e2a60caff313476df9913dac2ccf9a34aad569df570f8ab80db7bd6d24a",
+                    "span": {
+                      "start": 105537,
+                      "stop": 106415
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "sending_ts_ms",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "numeral",
+                  "written": "number",
+                  "exponents": {
+                    "kind": "none"
+                  }
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "unread",
+            "by": {
+              "source": {
+                "registry": "source",
+                "code": "json_schema_2020_12_core"
+              },
+              "version": "03834e2a60caff313476df9913dac2ccf9a34aad569df570f8ab80db7bd6d24a",
+              "span": {
+                "start": 105537,
+                "stop": 106415
+              }
+            }
+          }
+        },
+        "instants": []
+      },
+      "outputs": []
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "kalshi.ws_v2.orderbook_delta.no_leg"
+      },
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi",
+        "docKey": "kalshi_ws_orderbook"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_orderbook"
+          },
+          "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+          "span": {
+            "start": 1007,
+            "stop": 1662
+          }
+        }
+      ],
+      "fixtures": [],
       "group": {
         "shape": {
           "kind": "object",

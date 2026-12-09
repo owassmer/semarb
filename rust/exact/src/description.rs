@@ -291,15 +291,23 @@ pub enum Condition {
 }
 
 /// The key an entry is filed under: its writer's identifier for it, in a registry the row
-/// states, made of one or more key bindings (each one's bytes after their length, so that no
-/// two lists of parts make one identifier); and the instant and the sequence number the writer
-/// states with it, where it states them.
+/// states, made of a key binding and the parts after it, each a key binding or a number's value
+/// (each part's bytes after their length, so that no two lists of parts make one identifier);
+/// and the instant and the sequence number the writer states with it, where it states them.
 pub struct Key {
     pub registry: Text,
     pub first: KeyAt,
-    pub more: Vec<KeyAt>,
+    pub more: Vec<KeyPart>,
     pub at: Opt<InstantAt>,
     pub seq: Opt<CountAt>,
+}
+
+/// A part of a key after its first: a key binding's bytes as the frame writes them, or a number's
+/// value, written so that one value is one part however a frame writes it (`0.70`, `0.7000`, and
+/// `1 − 0.30` read from another scale, alike).
+pub enum KeyPart {
+    At { key: KeyAt },
+    Number { slot: NumberSlot },
 }
 
 /// What fills a name: a key binding, a code the row states, or the credential that authenticated
@@ -702,12 +710,15 @@ pub enum Binding {
     /// A writer's code for a thing: the token's bytes, in this registry. What kind of thing it
     /// names is said by what it fills.
     Key { registry: Text, written: Written },
-    /// A decimal numeral: its value times the scale, in the measure the row names.
+    /// A decimal numeral: its value times the scale, in the measure the row names; and where the
+    /// numeral is written as the value's complement within a total (a binary contract's price on
+    /// its other leg), that total less it.
     Number {
         written: Written,
         exponents: Exponents,
         scale: PosQ,
         measure: Measure,
+        from_total: Opt<Q>,
     },
     /// A decimal numeral whose value is a natural number.
     Count {

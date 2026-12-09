@@ -16,6 +16,26 @@
           {
             "token": {
               "kind": "text",
+              "value": "orderbook_snapshot"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.orderbook_snapshot.no_leg"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
+              "value": "orderbook_delta"
+            },
+            "telling": {
+              "kind": "row",
+              "row": "kalshi.ws_v2.orderbook_delta.no_leg"
+            }
+          },
+          {
+            "token": {
+              "kind": "text",
               "value": "subscribed"
             },
             "telling": {
@@ -2003,6 +2023,78 @@
         "kalshi/orderbook_delta",
         "kalshi/orderbook_delta_no"
       ]
+    },
+    {
+      "rowId": "kalshi.ws_v2.orderbook_snapshot.no_leg",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_orderbook",
+        "message_id": "orderbookSnapshot"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {},
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_orderbook"
+          },
+          "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+          "span": {
+            "start": 962,
+            "stop": 1662
+          }
+        }
+      ],
+      "fixtures": []
+    },
+    {
+      "rowId": "kalshi.ws_v2.orderbook_delta.no_leg",
+      "origin": "kalshi",
+      "channels": [
+        "kalshi/trade-api/ws/v2"
+      ],
+      "schema": {
+        "source": "asyncapi",
+        "doc_key": "kalshi_ws_orderbook",
+        "message_id": "orderbookDelta"
+      },
+      "additional": {
+        "kind": "unread",
+        "by": {
+          "doc_key": "kalshi_ws_overview",
+          "start": 1811,
+          "stop": 1975
+        }
+      },
+      "slicedDateTimes": {
+        "msg.ts": "rfc3339"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "kalshi_ws_orderbook"
+          },
+          "version": "babc73b613e647346349fc197f460a57993cd9ae4283eb26a42ee3d558142e57",
+          "span": {
+            "start": 1007,
+            "stop": 1662
+          }
+        }
+      ],
+      "fixtures": []
     },
     {
       "rowId": "kalshi.ws_v2.market_created",

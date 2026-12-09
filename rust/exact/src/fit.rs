@@ -74,7 +74,7 @@ use crate::description::{
 use crate::history::{FixBasis, Side};
 use crate::instant::{civil, counted, Date, Offset, Time, TimeOfDay, UtcInstant};
 use crate::name::{Clock, Scoped};
-use crate::num::{Int, Mag, Sign, Q};
+use crate::num::{Int, Mag, PosQ, Sign, Q};
 use crate::opt::Opt;
 use crate::row::Row;
 use crate::schema::Digest;
@@ -445,6 +445,16 @@ fn bound(walking: Walking) -> Walked {
     Walked::As { walking }
 }
 
+/// A numeral's value: times the scale; and where it is written as the value's complement within a
+/// total, that total less it.
+fn read_value(numeral: &Q, scale: &PosQ, from_total: &Opt<Q>) -> Q {
+    let scaled = numeral.scaled(Sign::Pos, scale);
+    match from_total {
+        Opt::None => scaled,
+        Opt::Some { value } => value.sub(&scaled),
+    }
+}
+
 /// A token read as one binding: of the binding's kind and form, and bound; or not.
 fn fit_reading(kind: &Binding, node: &Node, walking: Walking) -> Walked {
     match kind {
@@ -462,11 +472,12 @@ fn fit_reading(kind: &Binding, node: &Node, walking: Walking) -> Walked {
             exponents,
             scale,
             measure: _,
+            from_total,
         } => match numeral(*written, *exponents, node) {
             Some(value) => bound(with_number(
                 walking,
                 Opt::Some {
-                    value: value.scaled(Sign::Pos, scale),
+                    value: read_value(&value, scale, from_total),
                 },
             )),
             None => not_here(),
@@ -645,6 +656,7 @@ fn unsaid_reading(kind: &Binding, walking: Walking) -> Walking {
             written: _,
             exponents: _,
             scale: _,
+            from_total: _,
             measure: _,
         } => with_number(walking, Opt::None),
         Binding::Count {
@@ -1777,6 +1789,7 @@ mod tests {
             written: Written::Text,
             exponents: Exponents::None,
             scale: PosQ::one(),
+            from_total: Opt::None,
             measure,
         }
     }
@@ -2318,6 +2331,7 @@ mod tests {
                         written: Written::Number,
                         exponents: Exponents::None,
                         scale: PosQ::one(),
+                        from_total: Opt::None,
                         measure: Measure::Stated {
                             numerator: crate::description::StatedDimension::Count,
                             denominator: Opt::None,
@@ -2339,6 +2353,7 @@ mod tests {
                                 written: Written::Either,
                                 exponents: Exponents::None,
                                 scale: PosQ::one(),
+                                from_total: Opt::None,
                                 measure: Measure::Stated {
                                     numerator: crate::description::StatedDimension::Ratio,
                                     denominator: Opt::None,
@@ -2519,6 +2534,7 @@ mod tests {
                         written: Written::Number,
                         exponents: Exponents::None,
                         scale: PosQ::one(),
+                        from_total: Opt::None,
                         measure: Measure::Stated {
                             numerator: crate::description::StatedDimension::Ratio,
                             denominator: Opt::None,

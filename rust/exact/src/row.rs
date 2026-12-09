@@ -37,8 +37,8 @@ use crate::amount::{ScalarExpr, Shapes};
 use crate::description::{
     BasisAt, BasisSlot, Binding, Choice, CodeSlot, Condition, Coordinate, CountAt, CountSlot,
     Description, DigestAt, DirectionAt, ExerciseTemplate, FlagAt, FlagSlot, Group, Instant,
-    InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt, Legs, Levels, Made, Measure, NamePart,
-    NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part,
+    InstantAt, IssuerTemplate, KeeperTemplate, Key, KeyAt, KeyPart, Legs, Levels, Made, Measure,
+    NamePart, NameSlot, NamedSlot, NumberAt, NumberSlot, OffsetFrom, Output, ParamSlot, Part,
     PartiesTemplate, Place, ProvisionSlot, ReportTemplate, Request, SequenceSlot, Shape, SideAt,
     SideSlot, StatedDimension, TargetSlot, Template, TextAt, TextSlot, Token, UnitSlot, Unsaid,
     ValueSlot, VenueTemplate, VersionSlot,
@@ -109,6 +109,7 @@ fn with_binding(so_far: Counts, kind: &Binding) -> Counts {
             written: _,
             exponents: _,
             scale: _,
+            from_total: _,
             measure: _,
         } => Counts {
             numbers: so_far.numbers + 1,
@@ -430,6 +431,7 @@ fn binding_has_one_reading(kind: &Binding) -> bool {
             written: _,
             exponents: _,
             scale: _,
+            from_total: _,
             measure: _,
         }
         | Binding::Count {
@@ -459,6 +461,7 @@ fn binding_chooses(kind: &Binding, token: &Token) -> bool {
             written: _,
             exponents: _,
             scale: _,
+            from_total: _,
             measure: _,
         }
         | Binding::Count {
@@ -786,6 +789,7 @@ fn with_number(
             written: _,
             exponents: _,
             scale: _,
+            from_total: _,
             measure,
         } => {
             let mut held = so_far;
@@ -1211,13 +1215,21 @@ fn key_is_placed(key: &Key, env: &[Counts]) -> bool {
     let mut all = is_key(env, key.first);
     let mut i: usize = 0;
     while i < key.more.len() {
-        let placed = is_key(env, key.more[i]);
+        let placed = key_part_is_placed(&key.more[i], env);
         all = both(all, placed);
         i += 1;
     }
     let timed = optional_instant_is_placed(&key.at, env);
     let numbered = optional_count_is_placed(&key.seq, env);
     both(all, both(timed, numbered))
+}
+
+/// Whether a key's part reads what is there: its key binding, or every number its value reads.
+fn key_part_is_placed(part: &KeyPart, env: &[Counts]) -> bool {
+    match part {
+        KeyPart::At { key } => is_key(env, *key),
+        KeyPart::Number { slot } => number_is_placed(slot, env),
+    }
 }
 
 fn optional_instant_is_placed(at: &Opt<InstantAt>, env: &[Counts]) -> bool {
@@ -1384,6 +1396,7 @@ fn binding_is_placed(kind: &Binding, env: &[Counts]) -> bool {
             written: _,
             exponents: _,
             scale: _,
+            from_total: _,
             measure,
         } => measure_is_placed(measure, env),
         Binding::Key {
@@ -2306,6 +2319,7 @@ mod tests {
             written: Written::Text,
             exponents: Exponents::None,
             scale: PosQ::one(),
+            from_total: Opt::None,
             measure,
         })
     }
@@ -2798,6 +2812,7 @@ mod tests {
             written: Written::Text,
             exponents: Exponents::None,
             scale: PosQ::one(),
+            from_total: Opt::None,
             measure,
         };
         // One token read as a quantity and also as a price.

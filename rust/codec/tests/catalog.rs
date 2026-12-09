@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use codec::rows_description::{Asked, LoadedCatalog};
 use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading, Stamp, Writer};
-use exact::history::{KeeperEntry, VenueEntry, Written};
+use exact::history::{KeeperEntry, Side, VenueEntry, Written};
 use exact::num::{Mag, PosMag, Sign, Q};
 use exact::opt::Opt;
 use exact::schema::PostingTarget;
@@ -404,8 +404,9 @@ fn the_catalog_compiled_from_schemas_alone_is_in_force() {
     assert_eq!((flows("received"), flows("sent")), (137, 134));
     assert_eq!(catalog.channels.len(), 271);
     // Kalshi's socket commands are rows of their own on its yes-scale channels, whose subscribe
-    // states use_yes_price true where the default-scale one states false: four more rows.
-    assert_eq!(catalog.rows.len(), 460);
+    // states use_yes_price true where the default-scale one states false: four more rows; and the
+    // default-scale socket's book frames, read on the yes scale: two more.
+    assert_eq!(catalog.rows.len(), 462);
     // The channels whose sent side is not yet described, by name: no stream on them can be
     // read, and that is stated here so that it is seen when it changes.
     let mut unsent: Vec<&str> = catalog
@@ -496,6 +497,106 @@ fn a_stream_s_subscription_is_as_its_documents_state_it() {
         "{}",
         said(&result)
     );
+}
+
+/// One change of a level a Kalshi book frame establishes, and the key it is filed under.
+struct LevelRead {
+    side: Side,
+    price: Q,
+    by: Q,
+    registry: String,
+    key: String,
+}
+
+fn level_change(got: &Establishes) -> LevelRead {
+    let Establishes::What { assertions } = got else {
+        panic!("{}", said(got));
+    };
+    let mut found: Vec<LevelRead> = Vec::new();
+    for assertion in assertions {
+        let occurrence = assertion.occurrence();
+        if let Written::Venue {
+            listing: _,
+            entry:
+                VenueEntry::LevelChange {
+                    protocol: _,
+                    side,
+                    price,
+                    by,
+                },
+        } = &occurrence.written
+        {
+            found.push(LevelRead {
+                side: *side,
+                price: price.clone(),
+                by: by.clone(),
+                registry: utf8(occurrence.key.id.registry()),
+                key: utf8(occurrence.key.id.code()),
+            });
+        }
+    }
+    assert_eq!(found.len(), 1, "one change of a level");
+    found.remove(0)
+}
+
+/// Kalshi's book frames on its two sockets are one change read on two scales: a no-side delta the
+/// yes-scale socket prices at the yes price 0.37 is the default-scale socket's no-leg 0.63
+/// (kalshi_order_direction, "Orderbook pricing convention"; the default-scale frame here is the
+/// captured yes-scale one with its price on the no leg, by that relation). Read each by its own
+/// channel's row, both give one change of the same level by the same amount, filed under one key
+/// whose price part is the yes price's value however it is written (0.3700 and 0.37 alike). The
+/// control is the yes-scale frame read as if the default-scale socket sent it: its price is the
+/// complement, a change of another level under another key.
+#[test]
+fn a_book_change_is_one_entry_under_one_key_whichever_socket_delivers_it() {
+    let catalog = full_catalog();
+    let fixture: serde_json::Value = serde_json::from_slice(
+        &fs::read(root().join("rows/evidence/fixtures/kalshi/orderbook_delta_no.json"))
+            .expect("the fixture"),
+    )
+    .expect("the fixture is JSON");
+    let payload = |price: &str| -> Vec<u8> {
+        let mut frame = fixture["payload"].clone();
+        frame["msg"]["price_dollars"] = serde_json::Value::from(price);
+        serde_json::to_vec(&frame).expect("a frame")
+    };
+    let read = |channel: &str, bytes: &[u8]| -> LevelRead {
+        let node = codec::project_grammar_node("kalshi/trade-api/ws/v2", bytes)
+            .expect("a frame of Kalshi's socket");
+        level_change(&received(&catalog, "kalshi", channel, node, Opt::None))
+    };
+    let yes_scale = "kalshi/trade-api/ws/v2;use_yes_price=true";
+    let default_scale = "kalshi/trade-api/ws/v2";
+    let on_yes = read(yes_scale, &payload("0.3700"));
+    let yes_price = Q::from_u64_ratio(Sign::Pos, 37, PosMag::from_u64(100).expect("not zero"));
+    assert!(
+        on_yes.price == yes_price,
+        "the yes-scale socket's price is the yes price"
+    );
+    assert!(matches!(on_yes.side, Side::Sell), "a no-side level sells");
+    for (name, other) in [
+        ("written shorter", read(yes_scale, &payload("0.37"))),
+        (
+            "the default-scale socket's",
+            read(default_scale, &payload("0.6300")),
+        ),
+    ] {
+        assert!(
+            other.side == on_yes.side && other.price == on_yes.price && other.by == on_yes.by,
+            "{name}: another entry"
+        );
+        assert_eq!(
+            (&other.registry, &other.key),
+            (&on_yes.registry, &on_yes.key),
+            "{name}: another key"
+        );
+    }
+    let misread = read(default_scale, &payload("0.3700"));
+    assert!(
+        misread.price != on_yes.price,
+        "the default scale was read as the yes scale"
+    );
+    assert_ne!(misread.key, on_yes.key);
 }
 
 /// Kalshi's two sockets are told apart by the scale their subscribe asks for: on the yes-scale

@@ -1,0 +1,215 @@
+{
+  "fields": {
+    "sid": {
+      "kind": "token",
+      "read": {"label": "sid", "kind": "count", "written": "number", "exponents": {"kind": "none"}}
+    },
+    "seq": {
+      "kind": "token",
+      "read": {"label": "seq", "kind": "count", "written": "number", "exponents": {"kind": "none"}}
+    },
+    "msg.market_ticker": {
+      "kind": "token",
+      "read": {"label": "market_ticker", "kind": "key", "registry": "kalshi market", "written": "text"}
+    },
+    "msg.clock": {
+      "kind": "token",
+      "read": {"label": "clock", "kind": "count", "written": "number", "exponents": {"kind": "none"}}
+    },
+    "msg.price_dollars": {
+      "kind": "token",
+      "read": {
+        "label": "price",
+        "kind": "number",
+        "written": "text",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "subjectPrice"}
+      },
+      "also": [
+        {
+          "label": "yes_price",
+          "kind": "number",
+          "written": "text",
+          "exponents": {"kind": "none"},
+          "scale": {"num": 1, "den": 1},
+          "measure": {"kind": "subjectPrice"},
+          "fromTotal": "1"
+        }
+      ]
+    },
+    "msg.delta_fp": {
+      "kind": "token",
+      "read": {
+        "label": "change",
+        "kind": "number",
+        "written": "text",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "subjectQuantity"}
+      }
+    },
+    "msg.side": {
+      "kind": "token",
+      "read": {
+        "label": "side",
+        "kind": "sideOf",
+        "table": [
+          {"token": {"kind": "text", "value": "yes"}, "symbol": "buy"},
+          {"token": {"kind": "text", "value": "no"}, "symbol": "sell"}
+        ]
+      },
+      "also": [
+        {
+          "label": "book_side",
+          "kind": "keyOf",
+          "registry": "kalshi book side",
+          "table": [
+            {"token": {"kind": "text", "value": "yes"}, "symbol": "yes"},
+            {"token": {"kind": "text", "value": "no"}, "symbol": "no"}
+          ]
+        }
+      ]
+    },
+    "msg.ts": {
+      "kind": "notHeld",
+      "form": {"kind": "any"},
+      "why": "deprecated by its publisher: ts_ms states the same instant to the millisecond; the codec slices this RFC 3339 text into its date and time parts"
+    },
+    "msg.ts_ms": {
+      "kind": "token",
+      "read": {
+        "label": "ts_ms",
+        "kind": "number",
+        "written": "number",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "stated", "numerator": {"kind": "count"}, "denominator": null}
+      }
+    }
+  },
+  "instants": {
+    "": [
+      {
+        "label": "changed_at",
+        "clock": {"registry": "clock", "code": "kalshi"},
+        "precision": {"stepNs": 1000000},
+        "made": {"kind": "count", "count": "ts_ms", "step": {"stepNs": 1000000}}
+      }
+    ]
+  },
+  "outputs": [
+    {
+      "by": [
+        {
+          "doc_key": "kalshi_ws_orderbook",
+          "from": "- A repeated `subscribe` must use the existing `update_interval_ms` (omitting it means `0`)",
+          "through": "then `subscribe` again"
+        },
+        {
+          "doc_key": "kalshi_ws_orderbook",
+          "from": "**Matching real-time updates across connections:**\nThese guarantees",
+          "through": "with clocks after it"
+        },
+        {
+          "doc_key": "kalshi_ws_orderbook",
+          "from": "- name: price_dollars",
+          "through": "description: Market side"
+        },
+        {
+          "doc_key": "kalshi_ws_orderbook",
+          "from": "- name: ts_ms",
+          "through": "(in milliseconds)"
+        },
+        {
+          "doc_key": "kalshi_order_direction",
+          "from": "* **`book_side`**",
+          "through": "always."
+        },
+        {
+          "doc_key": "kalshi_order_direction",
+          "from": "## Orderbook pricing convention",
+          "through": "`0.70` (yes-leg)."
+        }
+      ],
+      "scope": [],
+      "condition": {"kind": "isSide", "side": "side", "is": "buy"},
+      "key": {
+        "registry": "kalshi orderbook delta",
+        "first": "market_ticker",
+        "more": ["book_side", {"kind": "number", "value": {"kind": "input", "binding": "price"}}],
+        "at": null,
+        "seq": "clock"
+      },
+      "valid": "changed_at",
+      "sequence": {"subscription": "sid", "number": "seq"},
+      "written": {
+        "kind": "venue",
+        "listing": {"kind": "at", "key": "market_ticker"},
+        "entry": {
+          "kind": "levelChange",
+          "protocol": {"kind": "stated", "code": {"registry": "protocol", "code": "kalshi order"}},
+          "side": {"kind": "at", "side": "side"},
+          "price": {"kind": "input", "binding": "price"},
+          "by": {"kind": "input", "binding": "change"}
+        }
+      }
+    },
+    {
+      "by": [
+        {
+          "doc_key": "kalshi_ws_orderbook",
+          "from": "- A repeated `subscribe` must use the existing `update_interval_ms` (omitting it means `0`)",
+          "through": "then `subscribe` again"
+        },
+        {
+          "doc_key": "kalshi_ws_orderbook",
+          "from": "**Matching real-time updates across connections:**\nThese guarantees",
+          "through": "with clocks after it"
+        },
+        {
+          "doc_key": "kalshi_ws_orderbook",
+          "from": "- name: price_dollars",
+          "through": "description: Market side"
+        },
+        {
+          "doc_key": "kalshi_ws_orderbook",
+          "from": "- name: ts_ms",
+          "through": "(in milliseconds)"
+        },
+        {
+          "doc_key": "kalshi_order_direction",
+          "from": "* **`book_side`**",
+          "through": "always."
+        },
+        {
+          "doc_key": "kalshi_order_direction",
+          "from": "## Orderbook pricing convention",
+          "through": "`0.70` (yes-leg)."
+        }
+      ],
+      "scope": [],
+      "condition": {"kind": "isSide", "side": "side", "is": "sell"},
+      "key": {
+        "registry": "kalshi orderbook delta",
+        "first": "market_ticker",
+        "more": ["book_side", {"kind": "number", "value": {"kind": "input", "binding": "yes_price"}}],
+        "at": null,
+        "seq": "clock"
+      },
+      "valid": "changed_at",
+      "sequence": {"subscription": "sid", "number": "seq"},
+      "written": {
+        "kind": "venue",
+        "listing": {"kind": "at", "key": "market_ticker"},
+        "entry": {
+          "kind": "levelChange",
+          "protocol": {"kind": "stated", "code": {"registry": "protocol", "code": "kalshi order"}},
+          "side": {"kind": "at", "side": "side"},
+          "price": {"kind": "input", "binding": "yes_price"},
+          "by": {"kind": "input", "binding": "change"}
+        }
+      }
+    }
+  ]
+}
