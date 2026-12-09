@@ -161,6 +161,7 @@ inductive VenueEntry where
       (tradeId : ScopedName)
       (price : ℚ)
       (qty : ℚ)
+      (sizeInQuote : Option Bool)
       (deliveredLegs : List LegDelivery)
       (spawnedInterest : Option (Name .interest))
   /-- Lifecycle step of an interest (order, RFQ, quote, acceptance, cancel, expiry), carrying any

@@ -8,6 +8,7 @@ use crate::{PullReference, Refusal, SubjectKey};
 
 /// Grammar identifier.
 pub const GRAMMAR: &str = "coinbase/api/v3/brokerage";
+pub const WALLET_GRAMMAR: &str = "coinbase/api/v2";
 
 /// Documented product_type filter on `/api/v3/brokerage/market/products`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +187,29 @@ pub const DATE_TIME_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
         &[SliceStep::Key(b"account"), SliceStep::Key(b"updated_at")],
         DateTimeGrammar::Rfc3339,
     ),
+    (
+        &[
+            SliceStep::Key(b"orders"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"last_update_time"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
+            SliceStep::Key(b"order"),
+            SliceStep::Key(b"last_update_time"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
+            SliceStep::Key(b"fills"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"trade_time"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
 ];
 
 /// Project one Coinbase Advanced Trade REST v3 JSON body directly into [`Node`], with
@@ -193,5 +217,30 @@ pub const DATE_TIME_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
 pub fn project_node(bytes: &[u8]) -> Result<Node, Refusal> {
     let mut node = parse_json_node(bytes)?;
     slice_datetime_fields(&mut node, DATE_TIME_PATHS)?;
+    Ok(node)
+}
+
+pub const WALLET_DATE_TIME_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
+    (
+        &[
+            SliceStep::Key(b"data"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"created_at"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
+            SliceStep::Key(b"data"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"updated_at"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+];
+
+pub fn project_wallet_node(bytes: &[u8]) -> Result<Node, Refusal> {
+    let mut node = parse_json_node(bytes)?;
+    slice_datetime_fields(&mut node, WALLET_DATE_TIME_PATHS)?;
     Ok(node)
 }

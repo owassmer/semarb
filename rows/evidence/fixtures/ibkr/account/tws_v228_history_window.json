@@ -1,0 +1,94 @@
+{
+  "captured_utc": "2026-12-09T20:42:28.986817+00:00",
+  "source": "Live read-only IBKR Gateway 228. Account identifiers are masked at their original width. The execution request asked for the prior seven days and the completed-order request included TWS orders.",
+  "frames": [
+    {
+      "kind": "client_opening",
+      "hex": "4150490000000009763232382e2e323238"
+    },
+    {
+      "kind": "handshake",
+      "hex": "3232380032303236313230392031353a34323a32362045535400"
+    },
+    {
+      "kind": "session_unit",
+      "hex": "0000010f08c3d43a"
+    },
+    {
+      "kind": "received",
+      "hex": "000000d70a09553030303030303030"
+    },
+    {
+      "kind": "received",
+      "hex": "000000d10801"
+    },
+    {
+      "kind": "sent",
+      "hex": "000000d8"
+    },
+    {
+      "kind": "received",
+      "hex": "000000cc08ffffffffffffffffff01108e9eace4a53418b81022284d61726b65742064617461206661726d20636f6e6e656374696f6e206973204f4b3a75736661726d"
+    },
+    {
+      "kind": "received",
+      "hex": "000000cc08ffffffffffffffffff0110959eace4a53418bb102250484d44532064617461206661726d20636f6e6e656374696f6e20697320696e616374697665206275742073686f756c6420626520617661696c61626c652075706f6e2064656d616e642e7573686d6473"
+    },
+    {
+      "kind": "received",
+      "hex": "000000cc08ffffffffffffffffff01109a9eace4a53418ee10222b5365632d6465662064617461206661726d20636f6e6e656374696f6e206973204f4b3a7365636465666e6a"
+    },
+    {
+      "kind": "received",
+      "hex": "000000fd"
+    },
+    {
+      "kind": "sent",
+      "hex": "0000012b0800"
+    },
+    {
+      "kind": "received",
+      "hex": "0000012e"
+    },
+    {
+      "kind": "sent",
+      "hex": "000000cf084d12024007"
+    },
+    {
+      "kind": "received",
+      "hex": "000000ff084d"
+    },
+    {
+      "kind": "sent",
+      "hex": "00000105"
+    },
+    {
+      "kind": "received",
+      "hex": "00000106"
+    },
+    {
+      "kind": "sent",
+      "hex": "00000106084e1203416c6c1a44417661696c61626c6546756e64732c427579696e67506f7765722c4e65744c69717569646174696f6e2c546f74616c4361736856616c75652c536574746c656443617368"
+    },
+    {
+      "kind": "received",
+      "hex": "00000107084e12095530303030303030301a0e417661696c61626c6546756e6473220535392e30302a03555344"
+    },
+    {
+      "kind": "received",
+      "hex": "00000107084e12095530303030303030301a0b427579696e67506f776572220535392e30302a03555344"
+    },
+    {
+      "kind": "received",
+      "hex": "00000107084e12095530303030303030301a0e4e65744c69717569646174696f6e220535392e30302a03555344"
+    },
+    {
+      "kind": "received",
+      "hex": "00000107084e12095530303030303030301a0e546f74616c4361736856616c7565220535392e30302a03555344"
+    },
+    {
+      "kind": "received",
+      "hex": "00000108084e"
+    }
+  ]
+}

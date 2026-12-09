@@ -2,7 +2,8 @@
 
 Use `recorder.py install CONFIG` to install the launchd recorder. CONFIG names the workspace,
 tape volume, dotenv file, read-only capture flags, TWS client IDs and initially active
-`revision`. A successful replacement persists its pin in CONFIG after the matching desk
+`revision`. Optional `next_flags` apply to the next release and become its active `flags`
+at promotion. A successful replacement persists its pin in CONFIG after the matching desk
 reads a marked assertion. The `build` subcommand publishes the gated binary pair of one
 detached commit.
 """
@@ -101,6 +102,8 @@ def say(message: str) -> None:
 
 def active_config(path: Path, revision: str) -> dict:
     config = json.loads(path.read_text())
+    if revision != config["revision"] and "next_flags" in config:
+        config["flags"] = config.pop("next_flags")
     config.update(pin(revision))
     config["revision"] = revision
     return config
@@ -297,6 +300,9 @@ def supervise(config_path: Path) -> None:
     candidate = None
     worker = None
     attempted = active["revision"]
+    passed = None
+    candidate_retry = 0.0
+    candidate_pause = RETRY_MIN
     retry_at = 0.0
     pause = RETRY_MIN
     try:
@@ -315,40 +321,48 @@ def supervise(config_path: Path) -> None:
                 run.tend_desk(now)
 
             if candidate is not None:
-                cut = candidate.ready_cut()
-                if cut is not None:
+                if candidate.capture.poll() is not None or candidate.desk.poll() is not None:
+                    say(f"{candidate.tape}: candidate exited before promotion")
+                    candidate_pause = next_pause(candidate_pause, now - candidate.began)
+                    candidate.stop()
+                    candidate = None
+                    candidate_retry = time.monotonic() + candidate_pause
+                elif now >= candidate_retry and (cut := candidate.ready_cut()) is not None:
                     try:
                         publish(config_path, candidate.config)
                     except OSError as error:
                         say(f"{candidate.tape}: could not publish the pin: {error}")
-                        candidate.stop()
-                        candidate = None
+                        candidate_retry = now + RETRY_MIN
                     else:
                         say(f"{candidate.tape}: desk took cut {cut}; {candidate.revision[:12]} is active")
                         old, run = run, candidate
                         run.candidate = False
                         active, candidate = run.config, None
+                        passed = None
                         if old is not None:
                             old.stop()
-                elif candidate.capture.poll() is not None or candidate.desk.poll() is not None:
-                    say(f"{candidate.tape}: candidate exited before its first usable assertion")
-                    candidate.stop()
-                    candidate = None
 
             if worker is not None and worker.poll() is not None:
                 if worker.returncode == 0:
                     if candidate is not None:
                         candidate.stop()
                         candidate = None
-                    previous = run.client if run is not None else None
-                    selected = next(client for client in clients if client != previous)
-                    try:
-                        candidate = Run(active_config(config_path, attempted), selected, candidate=True)
-                    except (OSError, ValueError) as error:
-                        say(f"{attempted[:12]}: unable to start the candidate: {error}")
+                    passed = attempted
+                    candidate_retry = 0.0
+                    candidate_pause = RETRY_MIN
                 else:
                     say(f"{attempted[:12]}: release gate exited {worker.returncode}; see gate log")
                 worker = None
+
+            if passed is not None and candidate is None and now >= candidate_retry:
+                previous = run.client if run is not None else None
+                selected = next(client for client in clients if client != previous)
+                try:
+                    candidate = Run(active_config(config_path, passed), selected, candidate=True)
+                except (OSError, ValueError) as error:
+                    say(f"{passed[:12]}: unable to start the candidate: {error}")
+                    candidate_retry = time.monotonic() + candidate_pause
+                    candidate_pause = next_pause(candidate_pause, 0.0)
             if worker is None:
                 head = git(root, "rev-parse", "refs/heads/main")
                 if head != attempted:

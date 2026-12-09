@@ -844,15 +844,8 @@ fn statuses_are_sound(kinds: &[ToldByStatus], rows: &[Row], routes: &Routes) -> 
     let mut i = 0;
     while i < kinds.len() {
         let kind = &kinds[i];
-        if !kind.status.is_valid() {
+        if !kind.status.is_valid() || status_already_told(kinds, i) {
             return false;
-        }
-        let mut before = 0;
-        while before < i {
-            if kinds[before].status == kind.status {
-                return false;
-            }
-            before += 1;
         }
         if let Opt::Some { value: row } = &kind.row {
             if *row >= rows.len() || !way_is_as_told(&rows[*row].written().message.shape, routes) {
@@ -862,6 +855,17 @@ fn statuses_are_sound(kinds: &[ToldByStatus], rows: &[Row], routes: &Routes) -> 
         i += 1;
     }
     true
+}
+
+fn status_already_told(kinds: &[ToldByStatus], place: usize) -> bool {
+    let mut before = 0;
+    while before < place {
+        if kinds[before].status == kinds[place].status {
+            return true;
+        }
+        before += 1;
+    }
+    false
 }
 
 fn tokens_are_sound(kinds: &[Told], from: usize, rows: &[Row], routes: &Routes) -> bool {

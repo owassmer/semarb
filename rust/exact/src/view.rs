@@ -8241,9 +8241,24 @@ impl View {
         }
     }
 
+    /// Resolve a publisher's listing name only where the venue has declared it.
+    pub fn listing_named(&self, code: &Code) -> Option<Listing> {
+        self.listing(&Agreement::of(Scoped::of(code.registry.bytes(), code.code.bytes())))
+    }
+
     /// A power's final payout for a listing under the governing provision, in asset per unit.
     pub fn payout_fix(&self, listing: &Agreement, under: &FixedUnder, asset: &Code) -> Opt<Q> {
         final_fix(&self.kept, listing, under, asset)
+    }
+
+    /// Read a fix by the authority's scoped listing name, including a fix recorded before its
+    /// venue's listing declaration was acquired.
+    pub fn payout_fix_named(&self, listing: &Code, under: &FixedUnder, asset: &Code) -> Opt<Q> {
+        self.payout_fix(
+            &Agreement::of(Scoped::of(listing.registry.bytes(), listing.code.bytes())),
+            under,
+            asset,
+        )
     }
 
     /// Sum the keeper's constitutive balance postings by their effective times, once per key.

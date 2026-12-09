@@ -158,7 +158,11 @@ impl Custodian {
         let own = Own::open(&tape, feed, fold).map_err(Stopped::Own)?;
         let beginning = own.receipt().run().0 .0;
         let submissions = tape
-            .take_submissions(vec![INSTRUCTS_ON.to_owned(), DESK_SOURCE.to_owned()])
+            .take_submissions(vec![
+                INSTRUCTS_ON.to_owned(),
+                DESK_SOURCE.to_owned(),
+                intake::forecast::CHANNEL.to_owned(),
+            ])
             .map_err(Stopped::Submissions)?;
         Ok(Custodian {
             tape,

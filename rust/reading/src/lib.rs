@@ -28,5 +28,7 @@ pub mod prefill;
 #[cfg(feature = "encoder")]
 pub mod processor;
 pub mod relation;
+pub mod rules;
 pub mod safetensors;
 pub mod settlement;
+pub mod source_text;

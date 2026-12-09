@@ -17,13 +17,21 @@ def load_recorder():
     return module
 
 
-@pytest.mark.parametrize("outcome", ["gate rejected", "candidate exited", "receipt"])
+@pytest.mark.parametrize("outcome", [
+    "gate rejected", "awaiting mark", "startup failed", "candidate exited", "pin failed", "receipt",
+])
 def test_old_run_stays_until_a_gated_replacement_has_taken_a_cut(tmp_path, monkeypatch, outcome):
     recorder = load_recorder()
     old, new = "a" * 40, "b" * 40
     config = tmp_path / "recording.json"
-    config.write_text(json.dumps({"root": str(tmp_path), "revision": old, "clients": [11, 12]}))
+    old_flags = ["--server", "kalshi/old-book=wss.example"]
+    new_flags = ["--host", "kalshi=wss://wss.example"]
+    config.write_text(json.dumps({
+        "root": str(tmp_path), "revision": old, "clients": [11, 12],
+        "flags": old_flags, "next_flags": new_flags,
+    }))
     clock = 0
+    candidates = 0
     events = []
     handlers = {}
 
@@ -40,18 +48,28 @@ def test_old_run_stays_until_a_gated_replacement_has_taken_a_cut(tmp_path, monke
 
     class Run:
         def __init__(self, settings, client, *, candidate):
+            nonlocal candidates
             self.config = settings
             self.revision = settings["revision"]
             self.tape = self.revision
             self.client = client
             self.candidate = candidate
             self.began = clock
+            if candidate:
+                candidates += 1
+                assert settings["flags"] == new_flags
+                assert "next_flags" not in settings
+                if candidates == 1 and outcome == "startup failed":
+                    events.append(("startup failed", self.revision, client))
+                    raise OSError("temporary launch failure")
+            else:
+                assert settings["flags"] == old_flags
             events.append(("start", self.revision, client))
             self.capture = Process(lambda: None)
             self.desk = Process(self.desk_status)
 
         def desk_status(self):
-            if self.candidate and outcome == "candidate exited" and clock >= 3:
+            if self.candidate and outcome == "candidate exited" and candidates == 1 and clock > self.began:
                 return 1
             return None
 
@@ -59,7 +77,7 @@ def test_old_run_stays_until_a_gated_replacement_has_taken_a_cut(tmp_path, monke
             pass
 
         def ready_cut(self):
-            if self.candidate and outcome == "receipt" and clock >= 3:
+            if self.candidate and outcome != "awaiting mark" and clock > self.began:
                 events.append(("read", self.revision, 42))
                 return 42
             return None
@@ -69,7 +87,17 @@ def test_old_run_stays_until_a_gated_replacement_has_taken_a_cut(tmp_path, monke
 
     def gate(_root, revision):
         assert revision == new
+        events.append(("gate", revision))
         return Process(lambda: 1 if outcome == "gate rejected" else 0)
+
+    publish = recorder.publish
+
+    def publish_pin(path, settings):
+        if outcome == "pin failed" and ("pin failed", new) not in events:
+            assert json.loads(path.read_text())["revision"] == old
+            events.append(("pin failed", new))
+            raise OSError("temporary pin failure")
+        publish(path, settings)
 
     def sleep(_seconds):
         nonlocal clock
@@ -77,12 +105,13 @@ def test_old_run_stays_until_a_gated_replacement_has_taken_a_cut(tmp_path, monke
         if clock == 2:
             assert json.loads(config.read_text())["revision"] == old
             assert all(event[0] != "stop" for event in events)
-        if clock == 5:
+        if clock == 17:
             handlers[signal.SIGTERM]()
 
     monkeypatch.setattr(recorder, "Run", Run)
     monkeypatch.setattr(recorder, "git", lambda *_: new)
     monkeypatch.setattr(recorder, "build_in_background", gate)
+    monkeypatch.setattr(recorder, "publish", publish_pin)
     monkeypatch.setattr(recorder, "say", lambda _message: None)
     monkeypatch.setattr(recorder.signal, "signal", handlers.__setitem__)
     monkeypatch.setattr(recorder.subprocess, "Popen", lambda *_: SimpleNamespace(terminate=lambda: None))
@@ -91,16 +120,26 @@ def test_old_run_stays_until_a_gated_replacement_has_taken_a_cut(tmp_path, monke
 
     recorder.supervise(config)
 
-    expected = [("start", old, 11)]
-    if outcome == "receipt":
-        expected += [
-            ("start", new, 12), ("read", new, 42), ("stop", old, new), ("stop", new, new),
-        ]
-    elif outcome == "candidate exited":
-        expected += [("start", new, 12), ("stop", new, old), ("stop", old, old)]
+    expected = [("start", old, 11), ("gate", new)]
+    if outcome == "startup failed":
+        expected.append(("startup failed", new, 12))
+    if outcome == "candidate exited":
+        expected += [("start", new, 12), ("stop", new, old)]
+    if outcome != "gate rejected":
+        expected.append(("start", new, 12))
+    if outcome == "pin failed":
+        expected += [("read", new, 42), ("pin failed", new)]
+    promoted = outcome not in ("gate rejected", "awaiting mark")
+    if promoted:
+        expected += [("read", new, 42), ("stop", old, new), ("stop", new, new)]
+    elif outcome == "awaiting mark":
+        expected += [("stop", new, old), ("stop", old, old)]
     else:
-        expected += [("stop", old, old)]
+        expected.append(("stop", old, old))
     assert events == expected
+    written = json.loads(config.read_text())
+    assert written["flags"] == (new_flags if promoted else old_flags)
+    assert ("next_flags" in written) is not promoted
 
 
 def test_ready_requires_a_marked_cut_from_a_living_pair(tmp_path):

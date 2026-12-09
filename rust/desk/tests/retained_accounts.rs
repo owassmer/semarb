@@ -209,7 +209,10 @@ fn the_later_mark_supplies_the_retained_exact_settlement_to_the_issued_read() {
     assert_eq!(listing.id().code(), ticker.as_bytes());
     let text = |s: &str| Text::from_bytes(s.as_bytes());
     let target = || Target {
-        listing: listing.clone(),
+        listing: Code {
+            registry: Text::from_bytes(listing.id().registry()),
+            code: Text::from_bytes(listing.id().code()),
+        },
         under: FixedUnder {
             source: text("kalshi market"),
             locator: text("settlement"),

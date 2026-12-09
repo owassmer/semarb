@@ -1,0 +1,672 @@
+{
+  "fixture_id": "coinbase/account/usd_order_settlement",
+  "captured_utc": "2026-12-09T20:55:10.237629+00:00",
+  "source": "Coinbase HTTPS. USD account, one FILLED Advanced Trade order, two fills, and all three USD transaction pages in their published scope. Identifiers are replaced consistently. Amounts, transaction types, timestamps and cursor boundaries are retained.",
+  "exchanges": [
+    {
+      "target": "/api/v3/brokerage/market/products/USDT-USD",
+      "channel": "api.coinbase.com/api/v3/brokerage/market/products/{product_id}",
+      "body": {
+        "product_id": "USDT-USD",
+        "price": "0.99975",
+        "price_percentage_change_24h": "0.05704677835825",
+        "volume_24h": "36024622.64",
+        "volume_percentage_change_24h": "-4.85650765076446",
+        "base_increment": "0.01",
+        "quote_increment": "0.00001",
+        "quote_min_size": "1",
+        "quote_max_size": "10000000",
+        "base_min_size": "0.01",
+        "base_max_size": "10480600",
+        "base_name": "Tether",
+        "quote_name": "US Dollar",
+        "watched": false,
+        "is_disabled": false,
+        "new": false,
+        "status": "online",
+        "cancel_only": false,
+        "limit_only": false,
+        "post_only": false,
+        "trading_disabled": false,
+        "auction_mode": false,
+        "product_type": "SPOT",
+        "quote_currency_id": "USD",
+        "base_currency_id": "USDT",
+        "fcm_trading_session_details": null,
+        "mid_market_price": "",
+        "alias": "",
+        "alias_to": [],
+        "base_display_symbol": "USDT",
+        "quote_display_symbol": "USD",
+        "view_only": false,
+        "price_increment": "0.00001",
+        "display_name": "USDT-USD",
+        "product_venue": "CBE",
+        "approximate_quote_24h_volume": "36015616.48",
+        "new_at": "2023-01-01T00:00:00Z",
+        "market_cap": "",
+        "base_cbrn": "",
+        "quote_cbrn": "",
+        "product_cbrn": "",
+        "icon_color": "",
+        "icon_url": "",
+        "display_name_overwrite": "",
+        "is_alpha_testing": false,
+        "about_description": "",
+        "best_bid_price": "",
+        "best_ask_price": "",
+        "high_24h": "1.00003",
+        "low_24h": "0.991",
+        "hidden_from_discovery": false,
+        "high_52w": "",
+        "low_52w": ""
+      }
+    },
+    {
+      "target": "/api/v3/brokerage/accounts",
+      "channel": "api.coinbase.com/api/v3/brokerage/accounts",
+      "body": {
+        "accounts": [
+          {
+            "uuid": "00000000-0000-0000-0000-000000000001",
+            "name": "Cash (USD)",
+            "currency": "USD",
+            "available_balance": {
+              "value": "0.16029",
+              "currency": "USD"
+            },
+            "default": false,
+            "active": true,
+            "created_at": "2024-12-02T23:45:30.920Z",
+            "updated_at": "2026-10-06T05:43:56.428Z",
+            "type": "ACCOUNT_TYPE_FIAT",
+            "ready": true,
+            "hold": {
+              "value": "0",
+              "currency": "USD"
+            },
+            "retail_portfolio_id": "00000000-0000-0000-0000-000000000002",
+            "platform": "ACCOUNT_PLATFORM_CONSUMER"
+          }
+        ],
+        "has_next": false,
+        "cursor": "",
+        "size": 1
+      }
+    },
+    {
+      "target": "/api/v3/brokerage/orders/historical/batch",
+      "channel": "api.coinbase.com/api/v3/brokerage/orders/historical/batch",
+      "body": {
+        "orders": [
+          {
+            "order_id": "00000000-0000-0000-0000-000000000003",
+            "product_id": "USDT-USD",
+            "user_id": "00000000-0000-0000-0000-000000000002",
+            "order_configuration": {
+              "market_market_ioc": {
+                "quote_size": "90.02971",
+                "rfq_enabled": false,
+                "rfq_disabled": false,
+                "reduce_only": false,
+                "currency_size": null,
+                "oco_ref": ""
+              }
+            },
+            "side": "BUY",
+            "client_order_id": "00000000-0000-0000-0000-000000000004",
+            "status": "FILLED",
+            "time_in_force": "IMMEDIATE_OR_CANCEL",
+            "created_time": "2024-12-03T00:17:48.599705Z",
+            "completion_percentage": "100",
+            "filled_size": "90.0000097087960663",
+            "average_filled_price": "1.00032",
+            "fee": "",
+            "number_of_fills": "2",
+            "filled_value": "90.028809711902881",
+            "pending_cancel": false,
+            "size_in_quote": true,
+            "total_fees": "0.000900288097119",
+            "size_inclusive_of_fees": true,
+            "total_value_after_fees": "90.02971",
+            "trigger_status": "INVALID_ORDER_TYPE",
+            "order_type": "MARKET",
+            "reject_reason": "REJECT_REASON_UNSPECIFIED",
+            "settled": true,
+            "product_type": "SPOT",
+            "reject_message": "",
+            "cancel_message": "",
+            "order_placement_source": "RETAIL_ADVANCED",
+            "outstanding_hold_amount": "0",
+            "is_liquidation": false,
+            "last_fill_time": "2024-12-03T00:17:48.671850876Z",
+            "edit_history": [],
+            "leverage": "",
+            "margin_type": "UNKNOWN_MARGIN_TYPE",
+            "retail_portfolio_id": "00000000-0000-0000-0000-000000000002",
+            "originating_order_id": "",
+            "attached_order_id": "",
+            "attached_order_configuration": null,
+            "current_pending_replace": null,
+            "commission_detail_total": {
+              "total_commission": "0.000900288097119",
+              "gst_commission": "",
+              "withholding_commission": "",
+              "client_commission": "0.000900288097119",
+              "venue_commission": "",
+              "regulatory_commission": "",
+              "clearing_commission": ""
+            },
+            "workable_size": "",
+            "workable_size_completion_pct": "",
+            "product_details": null,
+            "cost_basis_method": "COST_BASIS_METHOD_UNSPECIFIED",
+            "displayed_order_config": "UNKNOWN_DISPLAYED_ORDER_CONFIG",
+            "equity_trading_session": "UNKNOWN_EQUITY_TRADING_SESSION",
+            "prediction_side": "PREDICTION_SIDE_UNKNOWN",
+            "last_update_time": "2024-12-03T00:17:48.671850876Z",
+            "order_data_source": "ORDER_DATA_SOURCE_TRADING_PROXY",
+            "option_legs": [],
+            "total_value_after_fees_native": null,
+            "outstanding_hold_amount_native": null,
+            "total_fees_native": null,
+            "funding_source": "FUNDING_SOURCE_UNSPECIFIED",
+            "holds": null,
+            "combo_legs": [],
+            "is_rebalance": false,
+            "outstanding_holds": null,
+            "subaccount_uuid": ""
+          }
+        ],
+        "sequence": "0",
+        "has_next": false,
+        "cursor": "",
+        "proof_token_required": false
+      }
+    },
+    {
+      "target": "/api/v3/brokerage/orders/historical/fills",
+      "channel": "api.coinbase.com/api/v3/brokerage/orders/historical/fills",
+      "body": {
+        "fills": [
+          {
+            "entry_id": "00000000-0000-0000-0000-000000000005",
+            "trade_id": "00000000-0000-0000-0000-000000000006",
+            "order_id": "00000000-0000-0000-0000-000000000003",
+            "trade_time": "2024-12-03T00:17:48.671850876Z",
+            "trade_type": "FILL",
+            "price": "1.00032",
+            "size": "0.010012911902881",
+            "commission": "0.000000100129119",
+            "product_id": "USDT-USD",
+            "sequence_timestamp": "2024-12-03T00:17:48.673002Z",
+            "liquidity_indicator": "UNKNOWN_LIQUIDITY_INDICATOR",
+            "size_in_quote": true,
+            "user_id": "00000000-0000-0000-0000-000000000002",
+            "side": "BUY",
+            "retail_portfolio_id": "00000000-0000-0000-0000-000000000002",
+            "fillSource": "FILL_SOURCE_CLOB",
+            "commission_detail_total": {
+              "total_commission": "0.000000100129119",
+              "gst_commission": "",
+              "withholding_commission": "",
+              "client_commission": "0.000000100129119",
+              "venue_commission": "",
+              "regulatory_commission": "",
+              "clearing_commission": ""
+            },
+            "option_legs": [],
+            "order_data_source": "ORDER_DATA_SOURCE_TRADING_PROXY",
+            "future_legs": [],
+            "realized_pl": "",
+            "product_type": "SPOT",
+            "is_rebalance": false,
+            "session_realized_pl": "",
+            "product_details": null
+          },
+          {
+            "entry_id": "00000000-0000-0000-0000-000000000007",
+            "trade_id": "00000000-0000-0000-0000-000000000008",
+            "order_id": "00000000-0000-0000-0000-000000000003",
+            "trade_time": "2024-12-03T00:17:48.646856Z",
+            "trade_type": "FILL",
+            "price": "1.00032",
+            "size": "90.0187968",
+            "commission": "0.000900187968",
+            "product_id": "USDT-USD",
+            "sequence_timestamp": "2024-12-03T00:17:48.649569Z",
+            "liquidity_indicator": "TAKER",
+            "size_in_quote": true,
+            "user_id": "00000000-0000-0000-0000-000000000002",
+            "side": "BUY",
+            "retail_portfolio_id": "00000000-0000-0000-0000-000000000002",
+            "fillSource": "FILL_SOURCE_CLOB",
+            "commission_detail_total": {
+              "total_commission": "0.000900187968",
+              "gst_commission": "",
+              "withholding_commission": "",
+              "client_commission": "0.000900187968",
+              "venue_commission": "",
+              "regulatory_commission": "",
+              "clearing_commission": ""
+            },
+            "option_legs": [],
+            "order_data_source": "ORDER_DATA_SOURCE_TRADING_PROXY",
+            "future_legs": [],
+            "realized_pl": "",
+            "product_type": "SPOT",
+            "is_rebalance": false,
+            "session_realized_pl": "",
+            "product_details": null
+          }
+        ],
+        "cursor": "",
+        "proof_token_required": false
+      }
+    },
+    {
+      "target": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions?limit=10",
+      "channel": "api.coinbase.com/v2/accounts/{account_id}/transactions",
+      "body": {
+        "data": [
+          {
+            "amount": {
+              "amount": "-1432",
+              "currency": "USD"
+            },
+            "created_at": "2025-11-20T20:39:45Z",
+            "id": "00000000-0000-0000-0000-000000000009",
+            "native_amount": {
+              "amount": "-1432.00",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-000000000009",
+            "status": "completed",
+            "type": "fiat_withdrawal"
+          },
+          {
+            "amount": {
+              "amount": "1432.16",
+              "currency": "USD"
+            },
+            "created_at": "2025-11-20T20:39:01Z",
+            "id": "00000000-0000-0000-0000-00000000000a",
+            "native_amount": {
+              "amount": "1432.16",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-00000000000a",
+            "status": "completed",
+            "type": "sell"
+          },
+          {
+            "amount": {
+              "amount": "-289.11",
+              "currency": "USD"
+            },
+            "created_at": "2025-11-17T17:58:16Z",
+            "id": "00000000-0000-0000-0000-00000000000b",
+            "native_amount": {
+              "amount": "-289.11",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-00000000000b",
+            "status": "completed",
+            "type": "fiat_withdrawal"
+          },
+          {
+            "amount": {
+              "amount": "289.11",
+              "currency": "USD"
+            },
+            "created_at": "2025-11-17T17:57:00Z",
+            "id": "00000000-0000-0000-0000-00000000000c",
+            "native_amount": {
+              "amount": "289.11",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-00000000000c",
+            "status": "completed",
+            "type": "sell"
+          },
+          {
+            "amount": {
+              "amount": "-3.81",
+              "currency": "USD"
+            },
+            "created_at": "2025-01-23T18:17:46Z",
+            "id": "00000000-0000-0000-0000-00000000000d",
+            "native_amount": {
+              "amount": "-3.81",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-00000000000d",
+            "status": "completed",
+            "type": "buy"
+          },
+          {
+            "amount": {
+              "amount": "-115.00",
+              "currency": "USD"
+            },
+            "created_at": "2025-01-23T04:55:30Z",
+            "id": "00000000-0000-0000-0000-00000000000e",
+            "native_amount": {
+              "amount": "-115.00",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-00000000000e",
+            "status": "completed",
+            "type": "buy"
+          },
+          {
+            "amount": {
+              "amount": "-1500",
+              "currency": "USD"
+            },
+            "created_at": "2025-01-22T22:05:06Z",
+            "id": "00000000-0000-0000-0000-00000000000f",
+            "native_amount": {
+              "amount": "-1500.00",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-00000000000f",
+            "status": "completed",
+            "type": "fiat_withdrawal"
+          },
+          {
+            "amount": {
+              "amount": "1226.56",
+              "currency": "USD"
+            },
+            "created_at": "2025-01-22T19:43:42Z",
+            "id": "00000000-0000-0000-0000-000000000010",
+            "native_amount": {
+              "amount": "1226.56",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-000000000010",
+            "status": "completed",
+            "type": "sell"
+          },
+          {
+            "amount": {
+              "amount": "196",
+              "currency": "USD"
+            },
+            "created_at": "2025-01-22T00:07:40Z",
+            "id": "00000000-0000-0000-0000-000000000011",
+            "native_amount": {
+              "amount": "196.00",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-000000000011",
+            "status": "completed",
+            "type": "fiat_deposit"
+          },
+          {
+            "amount": {
+              "amount": "196.25",
+              "currency": "USD"
+            },
+            "created_at": "2025-01-22T00:07:00Z",
+            "id": "00000000-0000-0000-0000-000000000012",
+            "native_amount": {
+              "amount": "196.25",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-000000000012",
+            "status": "completed",
+            "type": "sell"
+          }
+        ],
+        "pagination": {
+          "ending_before": null,
+          "limit": 10,
+          "next_starting_after": "00000000-0000-0000-0000-000000000012",
+          "next_uri": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions?limit=10&starting_after=00000000-0000-0000-0000-000000000012",
+          "order": "desc",
+          "previous_ending_before": null,
+          "previous_uri": null,
+          "starting_after": null
+        }
+      }
+    },
+    {
+      "target": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions?limit=10&starting_after=00000000-0000-0000-0000-000000000012",
+      "channel": "api.coinbase.com/v2/accounts/{account_id}/transactions",
+      "body": {
+        "data": [
+          {
+            "amount": {
+              "amount": "-100.00",
+              "currency": "USD"
+            },
+            "created_at": "2025-01-18T02:56:22Z",
+            "id": "00000000-0000-0000-0000-000000000013",
+            "native_amount": {
+              "amount": "-100.00",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-000000000013",
+            "status": "completed",
+            "type": "buy"
+          },
+          {
+            "amount": {
+              "amount": "100",
+              "currency": "USD"
+            },
+            "created_at": "2025-01-18T02:55:48Z",
+            "id": "00000000-0000-0000-0000-000000000014",
+            "native_amount": {
+              "amount": "100.00",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-000000000014",
+            "status": "completed",
+            "type": "fiat_deposit"
+          },
+          {
+            "amount": {
+              "amount": "-252.87",
+              "currency": "USD"
+            },
+            "created_at": "2025-01-02T03:50:38Z",
+            "id": "00000000-0000-0000-0000-000000000015",
+            "native_amount": {
+              "amount": "-252.87",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-000000000015",
+            "status": "completed",
+            "type": "fiat_withdrawal"
+          },
+          {
+            "amount": {
+              "amount": "252.87",
+              "currency": "USD"
+            },
+            "created_at": "2025-01-02T03:50:04Z",
+            "id": "00000000-0000-0000-0000-000000000016",
+            "native_amount": {
+              "amount": "252.87",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-000000000016",
+            "status": "completed",
+            "type": "sell"
+          },
+          {
+            "amount": {
+              "amount": "-686.87",
+              "currency": "USD"
+            },
+            "created_at": "2024-12-09T00:44:00Z",
+            "id": "00000000-0000-0000-0000-000000000017",
+            "native_amount": {
+              "amount": "-686.87",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-000000000017",
+            "status": "completed",
+            "type": "fiat_withdrawal"
+          },
+          {
+            "amount": {
+              "amount": "686.87",
+              "currency": "USD"
+            },
+            "created_at": "2024-12-09T00:14:25Z",
+            "id": "00000000-0000-0000-0000-000000000018",
+            "native_amount": {
+              "amount": "686.87",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-000000000018",
+            "status": "completed",
+            "type": "sell"
+          },
+          {
+            "amount": {
+              "amount": "-100.77",
+              "currency": "USD"
+            },
+            "created_at": "2024-12-08T23:11:14Z",
+            "id": "00000000-0000-0000-0000-000000000019",
+            "native_amount": {
+              "amount": "-100.77",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-000000000019",
+            "status": "completed",
+            "type": "buy"
+          },
+          {
+            "advanced_trade_fill": {
+              "commission": "0.000000100129119",
+              "fill_price": "1.00032",
+              "order_id": "00000000-0000-0000-0000-000000000003",
+              "order_side": "buy",
+              "product_id": "USDT-USD"
+            },
+            "amount": {
+              "amount": "-0.010012911902881",
+              "currency": "USD"
+            },
+            "created_at": "2024-12-03T00:17:48Z",
+            "id": "00000000-0000-0000-0000-00000000001a",
+            "native_amount": {
+              "amount": "-0.01",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-00000000001a",
+            "status": "completed",
+            "type": "advanced_trade_fill"
+          },
+          {
+            "advanced_trade_fill": {
+              "commission": "0.000900187968",
+              "fill_price": "1.00032",
+              "order_id": "00000000-0000-0000-0000-000000000003",
+              "order_side": "buy",
+              "product_id": "USDT-USD"
+            },
+            "amount": {
+              "amount": "-90.0187968",
+              "currency": "USD"
+            },
+            "created_at": "2024-12-03T00:17:48Z",
+            "id": "00000000-0000-0000-0000-00000000001b",
+            "native_amount": {
+              "amount": "-90.02",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-00000000001b",
+            "status": "completed",
+            "type": "advanced_trade_fill"
+          },
+          {
+            "amount": {
+              "amount": "90.80",
+              "currency": "USD"
+            },
+            "created_at": "2024-12-03T00:16:41Z",
+            "id": "00000000-0000-0000-0000-00000000001c",
+            "native_amount": {
+              "amount": "90.80",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-00000000001c",
+            "status": "completed",
+            "type": "sell"
+          }
+        ],
+        "pagination": {
+          "ending_before": null,
+          "limit": 10,
+          "next_starting_after": "00000000-0000-0000-0000-00000000001c",
+          "next_uri": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions?limit=10&starting_after=00000000-0000-0000-0000-00000000001c",
+          "order": "desc",
+          "previous_ending_before": "00000000-0000-0000-0000-000000000013",
+          "previous_uri": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions?ending_before=00000000-0000-0000-0000-000000000013&limit=10",
+          "starting_after": "00000000-0000-0000-0000-000000000012"
+        }
+      }
+    },
+    {
+      "target": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions?limit=10&starting_after=00000000-0000-0000-0000-00000000001c",
+      "channel": "api.coinbase.com/v2/accounts/{account_id}/transactions",
+      "body": {
+        "data": [
+          {
+            "amount": {
+              "amount": "100",
+              "currency": "USD"
+            },
+            "created_at": "2024-12-02T23:50:10Z",
+            "id": "00000000-0000-0000-0000-00000000001d",
+            "native_amount": {
+              "amount": "100.00",
+              "currency": "USD"
+            },
+            "resource": "transaction",
+            "resource_path": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions/00000000-0000-0000-0000-00000000001d",
+            "status": "completed",
+            "type": "fiat_deposit"
+          }
+        ],
+        "pagination": {
+          "ending_before": null,
+          "limit": 10,
+          "next_starting_after": null,
+          "next_uri": null,
+          "order": "desc",
+          "previous_ending_before": "00000000-0000-0000-0000-00000000001d",
+          "previous_uri": "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions?ending_before=00000000-0000-0000-0000-00000000001d&limit=10",
+          "starting_after": "00000000-0000-0000-0000-00000000001c"
+        }
+      }
+    }
+  ]
+}

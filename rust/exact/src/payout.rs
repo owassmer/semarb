@@ -2670,16 +2670,16 @@ fn ways_of(
 
 /// The intervals each underlying a world pays on is cut into by the thresholds its positions
 /// compare it with; none where the cells they make number more than the law reads.
-fn cuts_of(ways: &Ways) -> Option<Vec<Vec<Cut>>> {
+fn cuts_of(underlyings: usize, ways: &[Way]) -> Option<Vec<Vec<Cut>>> {
     let mut found: Vec<Vec<Q>> = Vec::new();
     let mut l: usize = 0;
-    while l < ways.underlyings.len() {
+    while l < underlyings {
         found.push(Vec::new());
         l += 1;
     }
     let mut q: usize = 0;
-    while q < ways.ways.len() {
-        match &ways.ways[q] {
+    while q < ways.len() {
+        match &ways[q] {
             Way::OnUnderlying { underlying, side } => thresholds(side, &mut found[*underlying]),
             Way::Determined { at: _ } => {}
             Way::Unresolved => {}
@@ -2721,7 +2721,7 @@ fn paid_by(way: &Way, held: Held, points: &[Q]) -> Paid {
 
 /// The cell numbered `n` of a world: each underlying's interval as the digits of `n` choose it,
 /// and what each position is paid there.
-fn cell_numbered(positions: &[Position], ways: &Ways, cut: &[Vec<Cut>], n: usize) -> Cell {
+fn cell_numbered(positions: &[Position], ways: &[Way], cut: &[Vec<Cut>], n: usize) -> Cell {
     let mut rest = n;
     let mut intervals: Vec<Interval> = Vec::new();
     let mut points: Vec<Q> = Vec::new();
@@ -2735,15 +2735,15 @@ fn cell_numbered(positions: &[Position], ways: &Ways, cut: &[Vec<Cut>], n: usize
     }
     let mut paid: Vec<Paid> = Vec::new();
     let mut r: usize = 0;
-    while r < ways.ways.len() {
-        paid.push(paid_by(&ways.ways[r], positions[r].held, &points));
+    while r < ways.len() {
+        paid.push(paid_by(&ways[r], positions[r].held, &points));
         r += 1;
     }
     Cell { intervals, paid }
 }
 
 /// Every cell of a world: one for each choice of one interval of each underlying it pays on.
-fn cells_of(positions: &[Position], ways: &Ways, cut: &[Vec<Cut>]) -> Vec<Cell> {
+fn cells_of(positions: &[Position], ways: &[Way], cut: &[Vec<Cut>]) -> Vec<Cell> {
     let mut count: usize = 1;
     let mut m: usize = 0;
     while m < cut.len() {
@@ -2768,10 +2768,10 @@ fn world_of(
 ) -> Option<World> {
     match ways_of(products, positions, named, &facts) {
         None => None,
-        Some(ways) => match cuts_of(&ways) {
+        Some(ways) => match cuts_of(ways.underlyings.len(), &ways.ways) {
             None => None,
             Some(cut) => {
-                let cells = cells_of(positions, &ways, &cut);
+                let cells = cells_of(positions, &ways.ways, &cut);
                 Some(World {
                     ever: facts.ever,
                     by: facts.by,
@@ -2784,6 +2784,34 @@ fn world_of(
                 })
             }
         },
+    }
+}
+
+/// What the positions pay under the condition that their forms apply to one common settled
+/// value. The cells range over every rational value. The caller still owes the establishment
+/// of that condition, and any restriction on the value, under the governing bases.
+pub fn on_shared_value(products: &[ProductWritten], positions: &[Position]) -> Option<Vec<Cell>> {
+    let mut ways: Vec<Way> = Vec::new();
+    let mut p: usize = 0;
+    while p < positions.len() {
+        let position = &positions[p];
+        if position.product >= products.len() {
+            return None;
+        }
+        let side = match read_side(&products[position.product], position) {
+            Some(side) => side,
+            None => return None,
+        };
+        ways.push(Way::OnUnderlying {
+            underlying: 0,
+            side,
+        });
+        p += 1;
+    }
+    let underlyings = if ways.is_empty() { 0 } else { 1 };
+    match cuts_of(underlyings, &ways) {
+        Some(cut) => Some(cells_of(positions, &ways, &cut)),
+        None => None,
     }
 }
 

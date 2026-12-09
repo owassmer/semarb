@@ -164,6 +164,7 @@ pub enum Request {
         symbol: Option<String>,
         sec_type: Option<String>,
         exchange: Option<String>,
+        last_n_days: Option<i32>,
     },
     /// Read Gateway configuration (`readOnlyApi`, `lockAndExit.autoLogoffTime`, etc., `v226+`).
     ReqConfig {
@@ -171,6 +172,10 @@ pub enum Request {
     },
     /// Read-back of currently working open orders (`canonicalMsgId = 5`).
     ReqOpenOrders,
+    ReqAllOpenOrders,
+    ReqCompletedOrders {
+        api_only: bool,
+    },
     /// Place an order or run a non-mutating `whatIf = true` margin/fee preview (`canonicalMsgId = 3`).
     PlaceOrder {
         order_id: i32,
@@ -376,7 +381,9 @@ impl Request {
             | Request::ReqAccountData { .. }
             | Request::ReqExecutions { .. }
             | Request::ReqConfig { .. }
-            | Request::ReqOpenOrders => NormalizedOperationKind::Read,
+            | Request::ReqOpenOrders
+            | Request::ReqAllOpenOrders
+            | Request::ReqCompletedOrders { .. } => NormalizedOperationKind::Read,
             Request::PlaceOrder { what_if: true, .. } => NormalizedOperationKind::PreviewMargin,
             Request::PlaceOrder { what_if: false, .. } => NormalizedOperationKind::CreateOrder,
             Request::CancelOrder { .. } => NormalizedOperationKind::CancelOrder,
@@ -524,6 +531,7 @@ impl Request {
                 symbol,
                 sec_type,
                 exchange,
+                last_n_days,
             } => {
                 pb_put_int32(&mut body, 1, *req_id);
                 let mut filt = Vec::new();
@@ -539,6 +547,15 @@ impl Request {
                 if let Some(ref e) = exchange {
                     pb_put_str(&mut filt, 6, e);
                 }
+                if let Some(days) = last_n_days {
+                    if !(1..=7).contains(days) {
+                        return Err(Refusal::RequestBound {
+                            parameter: "lastNDays",
+                            detail: "IBKR accepts at most seven previous days".to_owned(),
+                        });
+                    }
+                    pb_put_int32(&mut filt, 8, *days);
+                }
                 if !filt.is_empty() {
                     pb_put_bytes(&mut body, 2, &filt);
                 }
@@ -549,6 +566,11 @@ impl Request {
                 108
             }
             Request::ReqOpenOrders => 5,
+            Request::ReqAllOpenOrders => 16,
+            Request::ReqCompletedOrders { api_only } => {
+                pb_put_bool(&mut body, 1, *api_only);
+                99
+            }
             Request::PlaceOrder {
                 order_id,
                 contract,
@@ -864,6 +886,8 @@ pub enum InboundKind {
         con_id: Option<i32>,
     },
     PositionEnd,
+    OpenOrdersEnd,
+    CompletedOrdersEnd,
     AccountSummary {
         req_id: i32,
         account: Option<String>,
@@ -1415,6 +1439,14 @@ pub fn decode_v228(payload: &[u8]) -> Result<Projection, Refusal> {
                 exec_id,
             }
         }
+        53 => {
+            is_end_marker = true;
+            InboundKind::OpenOrdersEnd
+        }
+        102 => {
+            is_end_marker = true;
+            InboundKind::CompletedOrdersEnd
+        }
         55 => {
             let mut rid = None;
             while let Some((f, v)) = r.next_field()? {
@@ -1843,6 +1875,9 @@ enum TwsProtoFields<'a> {
     },
     OpenOrder {
         order_id: Option<i32>,
+        con_id: Option<i32>,
+        perm_id: Option<i64>,
+        completed_status: Option<&'a str>,
         order_account: Option<&'a str>,
         what_if_status: Option<&'a str>,
         init_margin_change: Option<f64>,
@@ -1883,6 +1918,14 @@ enum TwsProtoFields<'a> {
     MarketDataType {
         req_id: Option<i32>,
         market_data_type: Option<i32>,
+    },
+    Commission {
+        exec_id: Option<&'a str>,
+        commission_and_fees: Option<f64>,
+        currency: Option<&'a str>,
+        realized_pnl: Option<f64>,
+        bond_yield: Option<f64>,
+        yield_redemption_date: Option<i32>,
     },
     Position {
         account: Option<&'a str>,
@@ -1994,23 +2037,34 @@ fn parse_v228_proto_fields<'a>(
                 perm_id,
             })
         }
-        5 => {
+        5 | 101 => {
             let mut order_id = None;
             let mut order_account = None;
+            let mut con_id = None;
+            let mut perm_id = None;
+            let mut completed_status = None;
             let mut what_if_status = None;
             let mut init_margin_change = None;
             let mut maint_margin_change = None;
             let mut equity_with_loan_change = None;
             let mut commission_and_fees = None;
             while let Some((f, v)) = r.next_field()? {
-                match f {
+                let field = if canonical_id == 101 { f + 1 } else { f };
+                match field {
                     1 => order_id = Some(pb_as_i32(v, "OpenOrder.orderId")?),
+                    2 => {
+                        if let PbValue::Bytes(raw) = v {
+                            con_id = extract_contract_keys(raw)?.0;
+                        }
+                    }
                     3 => {
                         if let PbValue::Bytes(raw) = v {
                             let mut or = PbReader::new(raw);
                             while let Some((of, ov)) = or.next_field()? {
-                                if of == 12 {
-                                    order_account = Some(pb_as_str(ov, "Order.account")?);
+                                match of {
+                                    3 => perm_id = Some(pb_as_i64(ov, "Order.permId")?),
+                                    12 => order_account = Some(pb_as_str(ov, "Order.account")?),
+                                    _ => {}
                                 }
                             }
                         }
@@ -2037,6 +2091,10 @@ fn parse_v228_proto_fields<'a>(
                                         commission_and_fees =
                                             Some(pb_as_f64(sv, "OrderState.commissionAndFees")?)
                                     }
+                                    30 => {
+                                        completed_status =
+                                            Some(pb_as_str(sv, "OrderState.completedStatus")?)
+                                    }
                                     _ => {}
                                 }
                             }
@@ -2048,6 +2106,9 @@ fn parse_v228_proto_fields<'a>(
             Ok(TwsProtoFields::OpenOrder {
                 order_id,
                 order_account,
+                con_id,
+                perm_id,
+                completed_status,
                 what_if_status,
                 init_margin_change,
                 maint_margin_change,
@@ -2324,6 +2385,40 @@ fn parse_v228_proto_fields<'a>(
                 market_data_type,
             })
         }
+        59 => {
+            let mut exec_id = None;
+            let mut commission_and_fees = None;
+            let mut currency = None;
+            let mut realized_pnl = None;
+            let mut bond_yield = None;
+            let mut yield_redemption_date = None;
+            while let Some((f, v)) = r.next_field()? {
+                match f {
+                    1 => exec_id = Some(pb_as_str(v, "CommissionAndFeesReport.execId")?),
+                    2 => {
+                        commission_and_fees =
+                            Some(pb_as_f64(v, "CommissionAndFeesReport.commissionAndFees")?)
+                    }
+                    3 => currency = Some(pb_as_str(v, "CommissionAndFeesReport.currency")?),
+                    4 => realized_pnl = Some(pb_as_f64(v, "CommissionAndFeesReport.realizedPNL")?),
+                    5 => bond_yield = Some(pb_as_f64(v, "CommissionAndFeesReport.bondYield")?),
+                    6 => {
+                        yield_redemption_date =
+                            Some(pb_as_i32(v, "CommissionAndFeesReport.yieldRedemptionDate")?)
+                    }
+                    _ => {}
+                }
+            }
+            Ok(TwsProtoFields::Commission {
+                exec_id,
+                commission_and_fees,
+                currency,
+                realized_pnl,
+                bond_yield,
+                yield_redemption_date,
+            })
+        }
+
         61 => {
             let mut account = None;
             let mut con_id = None;
@@ -2580,6 +2675,26 @@ pub fn request_of(act: &Node) -> Result<Request, Refusal> {
         63 => Ok(Request::CancelAccountSummary {
             req_id: act_i32(act, "reqId")?,
         }),
+        7 => Ok(Request::ReqExecutions {
+            req_id: act_i32(act, "reqId")?,
+            acct_code: None,
+            symbol: None,
+            sec_type: None,
+            exchange: None,
+            last_n_days: match act_member(act, "lastNDays") {
+                Ok(_) => Some(act_i32(act, "lastNDays")?),
+                Err(Refusal::MissingField { .. }) => None,
+                Err(error) => return Err(error),
+            },
+        }),
+        16 => Ok(Request::ReqAllOpenOrders),
+        99 => match act_member(act, "apiOnly")? {
+            Node::Flag { value } => Ok(Request::ReqCompletedOrders { api_only: *value }),
+            _ => Err(Refusal::BadFieldType {
+                field: "apiOnly",
+                expected: "boolean",
+            }),
+        },
         61 => Ok(Request::ReqPositions),
         64 => Ok(Request::CancelPositions),
         other => Err(Refusal::UnknownVariant {
@@ -2614,7 +2729,7 @@ pub fn project_request_node(payload: &[u8]) -> Result<Node, Refusal> {
     let mut reader = PbReader::new(body);
     while let Some((field, value)) = reader.next_field()? {
         match (canonical_id, field) {
-            (62 | 63, 1) => push_num(&mut members, b"reqId", pb_as_i32(value, "reqId")?),
+            (7 | 62 | 63, 1) => push_num(&mut members, b"reqId", pb_as_i32(value, "reqId")?),
             (62, 2) => push_text(&mut members, b"group", pb_as_str(value, "group")?),
             // IBKR states the tags as "a comma separated list with the desired tags": the tree holds
             // that list, each tag a text, and the act's tags are joined back with the comma.
@@ -2625,7 +2740,28 @@ pub fn project_request_node(payload: &[u8]) -> Result<Node, Refusal> {
                     .collect();
                 members.push(member(b"tags", Node::Array { items }));
             }
-            (61..=64, other) => {
+            (7, 2) => {
+                let PbValue::Bytes(raw) = value else {
+                    return Err(Refusal::BadFieldType {
+                        field: "executionFilter",
+                        expected: "protobuf message",
+                    });
+                };
+                let mut filter = PbReader::new(raw);
+                while let Some((field, value)) = filter.next_field()? {
+                    if field != 8 {
+                        return Err(Refusal::BadFraming {
+                            part: "tws_execution_filter",
+                            detail: format!(
+                                "the execution read does not model filter field {field}"
+                            ),
+                        });
+                    }
+                    push_num(&mut members, b"lastNDays", pb_as_i32(value, "lastNDays")?);
+                }
+            }
+            (99, 1) => members.push(member(b"apiOnly", node_flag(pb_as_bool(value, "apiOnly")?))),
+            (7 | 16 | 61..=64 | 99, other) => {
                 return Err(Refusal::BadFraming {
                     part: "tws_request_field",
                     detail: format!("request {canonical_id} states no field {other}"),
@@ -2639,7 +2775,7 @@ pub fn project_request_node(payload: &[u8]) -> Result<Node, Refusal> {
             }
         }
     }
-    if !matches!(canonical_id, 61..=64) {
+    if !matches!(canonical_id, 7 | 16 | 61..=64 | 99) {
         return Err(Refusal::UnknownVariant {
             field: "canonicalMsgId",
             value: canonical_id.to_string(),
@@ -2741,6 +2877,9 @@ pub fn project_node(payload: &[u8]) -> Result<Node, Refusal> {
         TwsProtoFields::OpenOrder {
             order_id,
             order_account,
+            con_id,
+            perm_id,
+            completed_status,
             what_if_status,
             init_margin_change,
             maint_margin_change,
@@ -2749,6 +2888,15 @@ pub fn project_node(payload: &[u8]) -> Result<Node, Refusal> {
         } => {
             if let Some(v) = order_id {
                 push_num(&mut members, b"orderId", v);
+            }
+            if let Some(value) = con_id {
+                push_num(&mut members, b"conId", value);
+            }
+            if let Some(value) = perm_id {
+                push_num(&mut members, b"permId", value);
+            }
+            if let Some(value) = completed_status {
+                push_text(&mut members, b"completedStatus", value);
             }
             if let Some(acct) = order_account {
                 members.push(member(
@@ -3016,6 +3164,33 @@ pub fn project_node(payload: &[u8]) -> Result<Node, Refusal> {
             }
             if let Some(v) = market_data_type {
                 push_num(&mut members, b"marketDataType", v);
+            }
+        }
+        TwsProtoFields::Commission {
+            exec_id,
+            commission_and_fees,
+            currency,
+            realized_pnl,
+            bond_yield,
+            yield_redemption_date,
+        } => {
+            if let Some(value) = exec_id {
+                push_text(&mut members, b"execId", value);
+            }
+            if let Some(value) = currency {
+                push_text(&mut members, b"currency", value);
+            }
+            if let Some(value) = commission_and_fees.filter(|value| *value != f64::MAX) {
+                push_fixed64(&mut members, b"commissionAndFees", value)?;
+            }
+            if let Some(value) = realized_pnl.filter(|value| *value != f64::MAX) {
+                push_fixed64(&mut members, b"realizedPNL", value)?;
+            }
+            if let Some(value) = bond_yield.filter(|value| *value != f64::MAX) {
+                push_fixed64(&mut members, b"bondYield", value)?;
+            }
+            if let Some(value) = yield_redemption_date {
+                push_num(&mut members, b"yieldRedemptionDate", value);
             }
         }
         TwsProtoFields::Position {

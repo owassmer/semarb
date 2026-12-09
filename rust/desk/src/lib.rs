@@ -23,11 +23,12 @@ use std::path::Path;
 
 use exact::view::View;
 use intake::count::Count;
-use intake::door::{clock_of, stamp_of};
+use intake::door::{clock_of, stamp_of, Custody};
 use intake::fold::{Fold, NotTaken, Took};
+use intake::forecast::Forecast;
 use latent::{Arrival, Latent, LatentError, LatentState};
 use tape::directory::{self, Delivery, End, Reader};
-use tape::record::{Cut, Stamp};
+use tape::record::{Cut, Seq, Stamp};
 
 /// Why the desk stopped reading its tape.
 #[derive(Debug)]
@@ -71,6 +72,7 @@ pub struct Desk {
     state: LatentState,
     count: Count,
     cut: Cut,
+    forecasts: Vec<(Seq, Box<Forecast>)>,
     /// How many times the learned state was stepped: once for each frame the view applied.
     stepped: u64,
     /// It stopped, and reads no further.
@@ -87,6 +89,7 @@ impl Desk {
             state: LatentState::new(),
             count: Count::default(),
             cut: Cut::empty(),
+            forecasts: Vec::new(),
             stepped: 0,
             stopped: false,
         }
@@ -108,6 +111,7 @@ impl Desk {
         if self.stopped {
             return Err(Stopped::Before);
         }
+        self.forecasts.clear();
         let reached = self.read_on();
         self.stopped = reached.is_err();
         reached
@@ -138,6 +142,9 @@ impl Desk {
                         Took::NotAfter => {}
                     }
                     self.count.took(&took);
+                    if let Took::Custody { custody: Custody::Forecast(Ok(forecast)), .. } = took {
+                        self.forecasts.push((delivered.record.seq, forecast));
+                    }
                 }
                 Delivery::Marked { cut, written } => {
                     self.count.marked();
@@ -160,6 +167,11 @@ impl Desk {
             return None;
         }
         Some(self.cut)
+    }
+
+    /// Forecast statements included in the mark just delivered.
+    fn take_forecasts(&mut self) -> Vec<(Seq, Box<Forecast>)> {
+        std::mem::take(&mut self.forecasts)
     }
 
     /// The learned state, after every record taken.

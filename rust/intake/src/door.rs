@@ -46,7 +46,7 @@ use tape::receipt::{Held, HELD, STOPPING};
 use tape::record::{Opened, Run, RunId, StreamId, What, Why};
 use tape::source::{Source, SOURCE};
 
-use crate::statement;
+use crate::{forecast, statement};
 
 /// The channel the desk states its instructions on, each read by the kernel's own form.
 pub const INSTRUCTS_ON: &str = "desk/instructs";
@@ -133,6 +133,8 @@ pub enum Custody {
     /// A process's statement of its source, on the channel it was stated on: the writer's own
     /// ([`SOURCE`]) or a desk process's ([`DESK_SOURCE`]).
     Source { channel: String, source: Source },
+    /// A desk read submitted to the custodian and decoded in its own grammar.
+    Forecast(Result<Box<forecast::Forecast>, Fault>),
     /// A writer's statement of why it stops, stated as its stop began.
     Stopping { why: String },
 }
@@ -455,6 +457,11 @@ fn stated(channel: &str, bytes: &[u8], at: At) -> Result<Passed, Refused> {
         Ok(Passed::Arrived {
             arrived: at.arrived(flow, Opt::None, identity, Opt::None, frame),
             not_of_its_grammar,
+        })
+    } else if channel == forecast::CHANNEL {
+        Ok(Passed::Custody {
+            custody: Custody::Forecast(forecast::Forecast::of(bytes).map(Box::new)),
+            unframed: at.unframed(false, Ends::Nothing),
         })
     } else if channel == HELD {
         match Held::of(bytes) {

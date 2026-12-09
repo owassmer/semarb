@@ -3,12 +3,12 @@
 use std::fmt;
 
 use exact::num::Mag;
-use exact::schema::Passage;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
 use crate::corpus::{Closure, DocumentError};
 use crate::relation::{Alternatives, AnswerError, PairReading, Reading, Support};
+use crate::source_text::{self, PassageText, SourceText};
 
 pub const NAME: &str = "joint_support";
 
@@ -31,17 +31,17 @@ pub enum Order {
 #[derive(Clone)]
 pub struct Context {
     pub cut: Mag,
-    pub a: Passage,
-    pub b: Passage,
-    pub when: Vec<Passage>,
+    pub a: PassageText,
+    pub b: PassageText,
+    pub when: Vec<PassageText>,
     pub bindings: Vec<Binding>,
-    pub rules: Vec<Passage>,
+    pub rules: Vec<PassageText>,
 }
 
 #[derive(Clone)]
 pub struct Binding {
-    pub occurrence: Passage,
-    pub definition: Passage,
+    pub occurrence: PassageText,
+    pub definition: PassageText,
 }
 
 /// The unresolved dependency, asked in both symmetric orders.
@@ -56,50 +56,81 @@ pub struct PairQuestion {
 #[derive(Debug)]
 pub enum Unavailable {
     SourcesOwed,
+    SourcesDisputed,
     Unread,
     Passage(DocumentError),
     Text(std::str::Utf8Error),
+    Extracted(source_text::Fault),
 }
 
 impl fmt::Display for Unavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SourcesOwed => f.write_str("the dependency still owes governing sources"),
+            Self::SourcesDisputed => f.write_str("the governing versions disagree"),
             Self::Unread => f.write_str("the dependency still owes reference readings"),
             Self::Passage(reason) => reason.fmt(f),
             Self::Text(reason) => reason.fmt(f),
+            Self::Extracted(reason) => reason.fmt(f),
         }
     }
 }
 
 impl std::error::Error for Unavailable {}
 
-fn text<'a>(scope: &'a Closure<'_>, passage: &Passage) -> Result<&'a str, Unavailable> {
-    let bytes = scope.bytes_at(passage).map_err(Unavailable::Passage)?;
-    std::str::from_utf8(bytes).map_err(Unavailable::Text)
+struct Grounding<'a> {
+    scope: &'a Closure<'a>,
+    layers: Vec<SourceText<'a>>,
+}
+
+impl Grounding<'_> {
+    fn text(&mut self, passage: &PassageText) -> Result<&str, Unavailable> {
+        if let PassageText::Verbatim(passage) = passage {
+            let bytes = self.scope.bytes_at(passage).map_err(Unavailable::Passage)?;
+            return std::str::from_utf8(bytes).map_err(Unavailable::Text);
+        }
+        let version = &passage.original().version;
+        let at = match self
+            .layers
+            .iter()
+            .position(|layer| layer.original().version() == version)
+        {
+            Some(at) => at,
+            None => {
+                let document = self.scope.document(version).map_err(Unavailable::Passage)?;
+                let layer = SourceText::read(document).map_err(Unavailable::Extracted)?;
+                let at = self.layers.len();
+                self.layers.push(layer);
+                at
+            }
+        };
+        self.layers[at]
+            .text_at(passage)
+            .map_err(Unavailable::Extracted)
+    }
 }
 
 fn grounded_state(
-    scope: &Closure<'_>,
+    grounding: &mut Grounding<'_>,
     context: &Context,
     date: &str,
 ) -> Result<String, Unavailable> {
     let mut state = format!("{date}\n");
     for condition in &context.when {
         state.push_str("\nCondition\n");
-        state.push_str(text(scope, condition)?);
+        state.push_str(grounding.text(condition)?);
         state.push('\n');
     }
     for binding in &context.bindings {
         state.push_str("\nBinding\n");
-        state.push_str(text(scope, &binding.occurrence)?);
+        state.push_str(grounding.text(&binding.occurrence)?);
         state.push_str("\nDefinition\n");
-        state.push_str(text(scope, &binding.definition)?);
+        state.push_str(grounding.text(&binding.definition)?);
         state.push('\n');
     }
     for rule in &context.rules {
         state.push_str("\nGoverning passage\n");
-        state.push_str(text(scope, rule)?);
+        state.push_str(grounding.text(rule)?);
         state.push('\n');
     }
     Ok(state)
@@ -169,18 +200,25 @@ impl PairQuestion {
         context: Context,
         unresolved: Alternatives,
     ) -> Result<PairQuestion, Unavailable> {
+        if !scope.disputed.is_empty() {
+            return Err(Unavailable::SourcesDisputed);
+        }
         if !scope.owed.is_empty() {
             return Err(Unavailable::SourcesOwed);
         }
         if !scope.unread.is_empty() {
             return Err(Unavailable::Unread);
         }
-        let stated = grounded_state(scope, &context, date)?;
-        let a = text(scope, &context.a)?;
-        let b = text(scope, &context.b)?;
+        let mut grounding = Grounding {
+            scope,
+            layers: Vec::new(),
+        };
+        let stated = grounded_state(&mut grounding, &context, date)?;
+        let a = grounding.text(&context.a)?.to_owned();
+        let b = grounding.text(&context.b)?;
         let swapped = unresolved.swapped();
-        let forward = request(&deployment, &unresolved, &stated, a, b);
-        let reverse = request(&deployment, &swapped, &stated, b, a);
+        let forward = request(&deployment, &unresolved, &stated, &a, b);
+        let reverse = request(&deployment, &swapped, &stated, b, &a);
         Ok(PairQuestion {
             deployment,
             context,

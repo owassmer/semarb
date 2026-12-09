@@ -7,7 +7,7 @@ use exact::payout::{self, Cell, Position, ProductWritten, World, Worlds};
 use exact::schema::{Passage, SourceVersion};
 use exact::view::{View, Wanted};
 
-use crate::corpus::{Corpus, DocumentError, Rulebook};
+use crate::corpus::{Corpus, DocumentError, Rulebook, SourceEvidence};
 use crate::relation::{self, Projection, Support};
 
 pub struct ListingEvidence {
@@ -35,6 +35,8 @@ pub struct JointSettlement {
     pub listings: Vec<ListingEvidence>,
     pub interpretations: Vec<Interpretation>,
     pub sources_owed: Vec<Source>,
+    pub sources_disputed: Vec<Source>,
+    pub served: Vec<SourceEvidence>,
     pub unread: Vec<SourceVersion>,
 }
 
@@ -60,7 +62,7 @@ impl JointSettlement {
             .enumerate()
             .map(|(at, agreement)| Rulebook::listing(view, agreement).ok_or(Fault::Listing { at }))
             .collect::<Result<Vec<_>, Fault>>()?;
-        let sources = corpus.close_listings(&books).map_err(Fault::Scope)?;
+        let sources = corpus.close_listings(view, &books).map_err(Fault::Scope)?;
         let mut interpretations = Vec::new();
         for program in programs {
             let aligned = program.positions.len() == scope.len()
@@ -109,6 +111,8 @@ impl JointSettlement {
             return Err(Fault::NoInterpretation);
         }
         let sources_owed = sources.owed;
+        let sources_disputed = sources.disputed;
+        let served = sources.served;
         let unread = sources
             .unread
             .iter()
@@ -126,6 +130,8 @@ impl JointSettlement {
                 .collect(),
             interpretations,
             sources_owed,
+            sources_disputed,
+            served,
             unread,
         })
     }

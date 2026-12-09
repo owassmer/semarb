@@ -386,14 +386,14 @@ fn recorded_market_text_carries_the_conditional_question_and_its_versions() {
         &scope,
         Context {
             cut: Mag::from_u64(2),
-            a: primary_rule.clone(),
-            b: secondary_rule.clone(),
-            when: vec![primary_rule.clone()],
+            a: primary_rule.clone().into(),
+            b: secondary_rule.clone().into(),
+            when: vec![primary_rule.clone().into()],
             bindings: vec![Binding {
-                occurrence: primary_rule.clone(),
-                definition: secondary_rule.clone(),
+                occurrence: primary_rule.clone().into(),
+                definition: secondary_rule.clone().into(),
             }],
-            rules: vec![secondary_rule.clone()],
+            rules: vec![secondary_rule.clone().into()],
         },
         open,
     )
@@ -428,7 +428,8 @@ fn recorded_market_text_carries_the_conditional_question_and_its_versions() {
     assert_eq!(answer.relations.ab.of(Relation::AImpliesB), 0.25);
     assert_eq!(answer.relations.ba.of(Relation::AImpliesB), 0.5);
     assert_eq!(answer.supports.len(), 2);
-    assert!(answer.context.a == primary_rule && answer.context.b == secondary_rule);
+    assert!(answer.context.a.original() == &primary_rule);
+    assert!(answer.context.b.original() == &secondary_rule);
     assert!(matches!(
         asked.answer(&reverse, &forward),
         Err(Fault::Request(Order::AThenB))

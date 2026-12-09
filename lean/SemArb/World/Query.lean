@@ -135,6 +135,12 @@ theorem keeperCashOffsettingOmissions (opening : ℚ) (observed : List ℚ) (amo
     keeperCash opening (observed ++ [amount, -amount]) = keeperCash opening observed := by
   simp [keeperCash, List.sum_append]
 
+/-- A settlement reports the same fee on both legs. When their assets differ, applying it
+only to the quoted asset charges the fee once. -/
+theorem keeperQuoteFeeOnce (base quote : Name .asset) (different : base ≠ quote) (fee : ℚ) :
+    (if base = quote then -fee else 0) + (if quote = quote then -fee else 0) = -fee := by
+  simp [different]
+
 /-! ## 3. Economic prefix reachability and `Funded` -/
 
 /-- An economic transition system over states `S` (each carrying the current history/view, working

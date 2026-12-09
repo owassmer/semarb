@@ -230,6 +230,8 @@ pub struct OfCustody {
     pub held_ns: u64,
     /// Statements a process made of its source.
     pub sources: u64,
+    pub forecasts: u64,
+    pub malformed_forecasts: u64,
     /// Statements a writer made of why it stops.
     pub stopping: u64,
 }
@@ -406,6 +408,8 @@ impl Count {
             + ended
             + custody.held
             + custody.sources
+            + custody.forecasts
+            + custody.malformed_forecasts
             + custody.stopping;
         flows + self.not_after + parts + transport + malformed + custody
     }
@@ -486,6 +490,8 @@ impl Count {
                 self.custody.held_ns += held.waited_ns();
             }
             Custody::Source { .. } => self.custody.sources += 1,
+            Custody::Forecast(Ok(_)) => self.custody.forecasts += 1,
+            Custody::Forecast(Err(_)) => self.custody.malformed_forecasts += 1,
             Custody::Stopping { .. } => self.custody.stopping += 1,
         }
     }
