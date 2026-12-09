@@ -108,12 +108,24 @@ fn ask_change(sid: u64, seq: u64) -> Value {
     frame("kalshi/orderbook_delta_no", sid, seq, None)
 }
 
+/// A market of the captured frames' series other than theirs: the window a quarter of an hour
+/// later.
+const OTHER: &str = "KXBTC15M-26DEC071730-15";
+
+/// A frame of another market, the same in all else.
+fn of_market(mut payload: Value, ticker: &str) -> Value {
+    payload["msg"]["market_ticker"] = Value::from(ticker);
+    payload
+}
+
 /// A desk's view and the records it has taken, each record the next on the tape.
 struct Tape {
     view: Option<View>,
     grammar: String,
     next: u64,
     listing: Option<(Agreement, Protocol)>,
+    /// Every market and protocol a snapshot named, in the order first named.
+    listings: Vec<(Agreement, Protocol)>,
 }
 
 impl Tape {
@@ -124,6 +136,7 @@ impl Tape {
             grammar,
             next: 0,
             listing: None,
+            listings: Vec::new(),
         }
     }
 
@@ -160,6 +173,13 @@ impl Tape {
                         } = &one.stated().occurrence().written
                         {
                             self.listing = Some((listing.clone(), protocol.clone()));
+                            if !self
+                                .listings
+                                .iter()
+                                .any(|(named, under)| named == listing && under == protocol)
+                            {
+                                self.listings.push((listing.clone(), protocol.clone()));
+                            }
                         }
                     }
                 } else {
@@ -196,6 +216,14 @@ impl Tape {
             .listing
             .clone()
             .expect("a snapshot named the market and its protocol");
+        let view = self.view.as_ref().expect("the tape holds its view");
+        view.reply(&Read::Book { listing, protocol })
+    }
+
+    /// The reply to a read of the book of the market a snapshot named at this place among those
+    /// named, under the protocol it named.
+    fn book_of(&self, at: usize) -> Reply {
+        let (listing, protocol) = self.listings[at].clone();
         let view = self.view.as_ref().expect("the tape holds its view");
         view.reply(&Read::Book { listing, protocol })
     }
@@ -334,6 +362,41 @@ fn a_delivery_missed_leaves_the_book_unknown_until_the_next_snapshot() {
     let folded = control.book();
     let (bids, _) = sides(fixed(&folded));
     assert!(resting(bids, &ratio(29, 100)) == Some(ratio(268_820, 100)));
+}
+
+/// One subscription carries every market its command named, and Kalshi numbers its messages
+/// across them all: the orderbook page says `seq` "counts messages on one subscription only". So
+/// a delivery missed may be a change of any of its markets, and every market on the subscription
+/// is unknown from the gap until its own next snapshot: the market of the frame after the gap,
+/// and every other. A market's clock cannot narrow it, since clocks skip values and are not
+/// compared across markets. The single-market laws above cannot tell this from a gap that drops
+/// only the market of the frame after it; this one can.
+#[test]
+fn a_delivery_missed_leaves_every_market_of_its_subscription_unknown() {
+    let mut tape = Tape::new(true);
+    tape.received(3, &snapshot(1, 1));
+    tape.received(3, &of_market(snapshot(1, 2), OTHER));
+    tape.received(3, &bid_change(1, 3, None));
+    fixed(&tape.book_of(0));
+    fixed(&tape.book_of(1));
+    // The fourth message is missed, and the fifth is a change of the other market.
+    tape.received(3, &of_market(bid_change(1, 5, None), OTHER));
+    assert!(
+        wants_coverage(&tape.book_of(0)),
+        "a delivery missed on the subscription left another of its markets' books read"
+    );
+    assert!(
+        wants_coverage(&tape.book_of(1)),
+        "a book was read across a delivery missed"
+    );
+    tape.received(3, &snapshot(1, 6));
+    fixed(&tape.book_of(0));
+    assert!(
+        wants_coverage(&tape.book_of(1)),
+        "one market's snapshot re-anchored another market's book"
+    );
+    tape.received(3, &of_market(snapshot(1, 7), OTHER));
+    fixed(&tape.book_of(1));
 }
 
 /// A change Kalshi states before any snapshot of the market on the run folds into nothing, and

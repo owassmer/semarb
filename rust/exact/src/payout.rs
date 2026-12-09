@@ -716,10 +716,16 @@ impl Payouts {
             found = first_place(found, here, i);
             i += 1;
         }
-        match found {
-            Opt::Some { value } => Some(&self.products[value]),
-            Opt::None => None,
-        }
+        product_at(&self.products, found)
+    }
+}
+
+/// The product at a place among products, where a place was found. It stands outside
+/// `impl Payouts`, since inside it the model Aeneas writes reads `none` as `Payouts::none`.
+fn product_at(products: &[ProductWritten], found: Opt<usize>) -> Option<&ProductWritten> {
+    match found {
+        Opt::Some { value } => Some(&products[value]),
+        Opt::None => None,
     }
 }
 

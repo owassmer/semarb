@@ -715,8 +715,16 @@ fn is_fill_pay_of(term: &FillPayWritten, protocol: &Protocol, role: &Role) -> bo
 
 /// What a charge on fills charges a fill of this quantity at this price.
 fn fill_pay_amount(term: &FillPayWritten, qty: &Q, price: &Q) -> Q {
-    let values: Vec<Q> = alloc::vec![qty.clone(), price.clone()];
+    let values = and_value(and_value(Vec::new(), qty.clone()), price.clone());
     term.amount.eval(&Read { values })
+}
+
+/// Values with one more after them. Written out, since `vec!` with elements reaches Aeneas through
+/// `MaybeUninit`, a type the model has no definition of.
+fn and_value(so_far: Vec<Q>, value: Q) -> Vec<Q> {
+    let mut out = so_far;
+    out.push(value);
+    out
 }
 
 /// The charge on a fill of this term, where the term is of the fill's protocol and role, or the

@@ -548,7 +548,7 @@ fn decimal_of(magnitude: &Mag) -> Vec<u8> {
 fn sign_bytes(sign: Sign) -> Vec<u8> {
     match sign {
         Sign::Pos => Vec::new(),
-        Sign::Neg => alloc::vec![b'-'],
+        Sign::Neg => with_bytes(Vec::new(), b"-"),
     }
 }
 
@@ -557,7 +557,7 @@ fn sign_bytes(sign: Sign) -> Vec<u8> {
 /// a frame writes it.
 fn number_bytes(value: &Q) -> Vec<u8> {
     match value {
-        Q::Zero => alloc::vec![b'0'],
+        Q::Zero => with_bytes(Vec::new(), b"0"),
         Q::Of { sign, size } => {
             let signed = sign_bytes(*sign);
             let numerator = with_bytes(signed, &decimal_of(size.numer().as_mag()));
