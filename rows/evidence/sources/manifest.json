@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 154,
-  "total_bytes": 17701743,
+  "document_count": 156,
+  "total_bytes": 17712318,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -1852,6 +1852,30 @@
       "http_or_ftp_status": 200,
       "content_type": "text/html; charset=utf-8",
       "bytes": 80096
+    },
+    {
+      "doc_key": "pmus_mutually_exclusive_collateral_return",
+      "sha256": "3b81ae4809cac94bd8ddb5076b6c2d049a25c6e164214c922afe48e1dcc792b7",
+      "file": "3b81ae4809cac94bd8ddb5076b6c2d049a25c6e164214c922afe48e1dcc792b7.md",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US / QCX",
+      "url": "https://docs.polymarket.us/market-structure/mutually-exclusive-collateral-return.md",
+      "fetched_utc": "2026-12-09T07:08:02.498921+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 4021
+    },
+    {
+      "doc_key": "pmus_directional_collateral_return",
+      "sha256": "899520e8d8ce57ffbc4123f6bb1417390a075c1e9690ad3d01afa7b514e8ece3",
+      "file": "899520e8d8ce57ffbc4123f6bb1417390a075c1e9690ad3d01afa7b514e8ece3.md",
+      "origin": "polymarket-us",
+      "issuer": "Polymarket US / QCX",
+      "url": "https://docs.polymarket.us/market-structure/directional-collateral-return.md",
+      "fetched_utc": "2026-12-09T07:08:06.260365+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 6554
     }
   ]
 }
