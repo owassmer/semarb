@@ -194,8 +194,7 @@ fn a_gateway_s_socket_is_named_by_its_host_and_port() {
 /// for the origin, one for each transport where they differ: Kalshi's REST reads to its REST host
 /// and its socket to its socket host. A channel named for itself goes where it is named, over its
 /// origin's host: the socket to the other production server, so a second connection of the book
-/// takes another path. A host at which none of the origin's channels is served is refused, and so
-/// are two hosts that each pick out a server of one channel.
+/// takes another path. A host at which none of the origin's channels is served is refused.
 #[test]
 fn an_origin_s_host_takes_each_of_its_channels_served_there() {
     let channels = channels();
@@ -239,15 +238,55 @@ fn an_origin_s_host_takes_each_of_its_channels_served_there() {
         served(&channels, &BTreeMap::new(), &elsewhere),
         Err(NotServed::Origin { origin, host }) if origin == "kalshi" && host == "demo-api.kalshi.co"
     ));
-    let both = BTreeMap::from([(
+}
+
+/// The recording configuration names the REST endpoint and both socket endpoints at the origin.
+/// A new channel name retains both independent socket paths and the REST endpoint stays single.
+#[test]
+fn origin_endpoints_carry_both_socket_paths_across_catalog_renames() {
+    let mut channels = channels();
+    let hosts = BTreeMap::from([(
         "kalshi".to_owned(),
         vec![
-            "external-api-ws.kalshi.com".to_owned(),
-            "api.elections.kalshi.com".to_owned(),
+            "https://external-api.kalshi.com".to_owned(),
+            "wss://external-api-ws.kalshi.com".to_owned(),
+            "wss://api.elections.kalshi.com".to_owned(),
         ],
     )]);
+    let renamed = "a channel at both of Kalshi's published socket endpoints";
+    for channel in &mut channels {
+        if channel.channel == KALSHI_SOCKET {
+            channel.channel = renamed.to_owned();
+        }
+    }
+    let opened = served(&channels, &BTreeMap::new(), &hosts).unwrap();
+    assert_eq!(
+        to(&opened, "kalshi", renamed)
+            .into_iter()
+            .map(|(server, _, _)| server)
+            .collect::<Vec<_>>(),
+        [
+            "external-api-ws.kalshi.com:443",
+            "api.elections.kalshi.com:443"
+        ]
+    );
     assert!(matches!(
-        served(&channels, &BTreeMap::new(), &both),
-        Err(NotServed::Ambiguous { .. })
+        to(&opened, "kalshi", KALSHI_BALANCE).as_slice(),
+        [("external-api.kalshi.com:443", 0, Endpoint::Http { .. })]
+    ));
+}
+
+#[test]
+fn the_origin_selects_its_gateway_by_port() {
+    let channels = channels();
+    let at = |host: &str| BTreeMap::from([("ibkr".to_owned(), vec![host.to_owned()])]);
+    let opened = served(&channels, &BTreeMap::new(), &at("tcp://127.0.0.1:4001")).unwrap();
+    assert!(matches!(
+        to(&opened, "ibkr", "ibkr/tws-api").as_slice(),
+        [("127.0.0.1:4001", 0, Endpoint::Tws { .. })]
+    ));
+    assert!(matches!(
+        served(&channels, &BTreeMap::new(), &at("tcp://127.0.0.1")),
+        Err(NotServed::Channel { .. })
     ));
 }

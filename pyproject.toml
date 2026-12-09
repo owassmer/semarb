@@ -7,7 +7,7 @@ name = "semarb"
 version = "0.1.0"
 description = "Read-only audit tools for SemArb, and their tests"
 requires-python = ">=3.11"
-dependencies = ["numpy", "zstandard>=0.23"]
+dependencies = ["numpy", "zstandard>=0.23", "python-dotenv>=1.0"]
 
 [project.optional-dependencies]
 test = ["pytest", "ruff"]
