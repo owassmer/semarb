@@ -12,8 +12,8 @@ use exact::evidence::{
 };
 use exact::history::Side;
 use exact::instruct::{
-    custody_to, instruction_to, Attempt, Claim, Custody, Deadline, Holding, Instruction, Intent,
-    Returned, Tie, Why, Withhold,
+    custody_to, instruction_to, Attempt, Claim, Connection, Custody, Deadline, Holding,
+    Instruction, Intent, Returned, Tie, Why, Withhold,
 };
 use exact::num::{Mag, Q};
 use exact::opt::Opt;
@@ -208,12 +208,17 @@ fn digest(id: u8) -> Digest {
     Digest::from_bytes(&[id; 32]).expect("32 bytes are a digest")
 }
 
-/// An act on one of the desk's channels: the method alone, under no credential.
+/// An act on one of the desk's channels: the method alone, under no credential, on the run's first
+/// connection to the origin's server.
 fn act(channel: &str) -> Intent {
     Intent {
         origin: text(ORIGIN),
         channel: text(channel),
         credential: Opt::None,
+        connection: Connection {
+            server: text("an origin's server"),
+            ordinal: Mag::zero(),
+        },
         frame: Node::Object {
             members: vec![Member {
                 key: text("method"),

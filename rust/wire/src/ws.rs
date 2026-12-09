@@ -178,6 +178,9 @@ pub struct Connection {
     /// carries.
     origin: String,
     channel: String,
+    /// Which of the run's connections this is: the endpoint it reaches, and its ordinal there.
+    endpoint: String,
+    ordinal: u64,
     /// The key the upgrade went under, by its credential, or none: every act on the connection
     /// goes under it.
     credential: Option<String>,
@@ -449,6 +452,8 @@ impl Connection {
                             peer_verification: tls.peer_verification,
                             origin: opening.origin.to_owned(),
                             channel: opening.channel.to_owned(),
+                            endpoint: opening.endpoint.to_owned(),
+                            ordinal: opening.ordinal,
                             credential: signer.map(|held| held.fingerprint().to_owned()),
                         })
                     }
@@ -506,7 +511,13 @@ impl Connection {
         if self.closed_here || self.closed_there {
             return Err(gate::unready(right, "the WebSocket is closing"));
         }
-        if let Some(reason) = gate::not_of(&right, &self.origin, &self.channel) {
+        if let Some(reason) = gate::not_of(
+            &right,
+            &self.origin,
+            &self.channel,
+            &self.endpoint,
+            self.ordinal,
+        ) {
             return Err(gate::unready(right, reason));
         }
         if right.credential() != self.credential.as_deref() {

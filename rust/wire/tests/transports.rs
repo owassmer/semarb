@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use codec::encode::Bound;
+use codec::encode::{Bound, Connection};
 use codec::http1::{head_end, request_head, response_head};
 use codec::marker::Marker;
 use codec::transport::{
@@ -252,7 +252,8 @@ fn message(cmd: &str) -> Node {
 }
 
 /// A right that permits or withholds as the test states, giving back its reading, bound to an
-/// act: a frame in a sent grammar, to an origin on a channel, under a key or none.
+/// act: a frame in a sent grammar, to an origin on a channel, under a key or none, on one of the
+/// run's connections, by the endpoint it reaches and its ordinal there.
 struct Right {
     permits: bool,
     act: Node,
@@ -260,6 +261,7 @@ struct Right {
     origin: &'static str,
     channel: &'static str,
     credential: Option<String>,
+    connection: (&'static str, u64),
 }
 
 impl Bound for Right {
@@ -282,6 +284,13 @@ impl Bound for Right {
     fn credential(&self) -> Option<&str> {
         self.credential.as_deref()
     }
+
+    fn connection(&self) -> Connection<'_> {
+        Connection {
+            server: self.connection.0,
+            ordinal: self.connection.1,
+        }
+    }
 }
 
 impl Gate for Right {
@@ -301,7 +310,8 @@ impl Gate for Right {
     }
 }
 
-/// The right to an act on a channel of the test's origin, under no key, which permits.
+/// The right to an act on a channel of the test's origin, under no key, which permits, on the
+/// run's first connection to the reference peer.
 fn permitted(channel: &'static str, grammar: &'static str, act: Node) -> Right {
     Right {
         permits: true,
@@ -310,6 +320,7 @@ fn permitted(channel: &'static str, grammar: &'static str, act: Node) -> Right {
         origin: ORIGIN,
         channel,
         credential: None,
+        connection: ("loopback", 0),
     }
 }
 
@@ -406,6 +417,7 @@ fn opening(channel: &'static str) -> Opening<'static> {
         origin: ORIGIN,
         channel,
         endpoint: "loopback",
+        ordinal: 0,
     }
 }
 
@@ -594,6 +606,7 @@ fn an_http_exchange_is_on_the_tape_as_it_arrived() {
             origin: "polymarket-us",
             channel: "http/api",
             endpoint: "loopback",
+            ordinal: 0,
         },
         &peer,
         "localhost",
@@ -781,9 +794,14 @@ fn an_http_request_leaves_only_under_its_gate() {
     let first = connection.stream().unwrap();
 
     // Withheld before the right is asked, with no byte on the wire or the tape: an act on
-    // another channel than the connection's, an act under a key the ring does not hold, and an
-    // act that is no request.
+    // another channel than the connection's, an act on another of the run's connections to the
+    // peer, an act under a key the ring does not hold, and an act that is no request.
     unready(connection.send(permitted("http/elsewhere", REQUESTS, order("x")), &ring));
+    let another_connection = Right {
+        connection: ("loopback", 1),
+        ..permitted("http/orders", REQUESTS, order("x"))
+    };
+    unready(connection.send(another_connection, &ring));
     let unheld = Right {
         credential: Some("ab".repeat(32)),
         ..permitted("http/orders", REQUESTS, order("x"))

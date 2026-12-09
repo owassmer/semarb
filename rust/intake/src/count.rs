@@ -153,6 +153,10 @@ pub struct OfFlow {
     pub withheld: Uses,
     /// The custodian's statements of what its run carries.
     pub holdings: u64,
+    /// The custodian's statements of the connections its run opens.
+    pub openings: u64,
+    /// The custodian's statements of the word its run was started on to act.
+    pub words: u64,
 }
 
 impl OfFlow {
@@ -189,6 +193,8 @@ impl OfFlow {
             } => self.attempted.took(used),
             Gave::Withheld { withhold: _, used } => self.withheld.took(used),
             Gave::Holding { holding: _ } => self.holdings += 1,
+            Gave::Opening { opening: _ } => self.openings += 1,
+            Gave::Word { word: _ } => self.words += 1,
         }
     }
 }

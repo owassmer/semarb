@@ -16,7 +16,8 @@ use codec::encode::Bound;
 use codec::transport::http1::TRANSPORT;
 use common::{
     a_fetch, a_fetch_under, carrying, catalog, clock, clock_on, deliveries, desk_view, folded,
-    full, run, scratch, settings, stated_on, ANOTHER_KEY, BALANCES, KEY, PMUS,
+    full, opened as connection_opened, run, scratch, settings, stated_on, ANOTHER_KEY, BALANCES,
+    KEY, PMUS, SERVER,
 };
 use exact::instruct::{instruction_from, Standing};
 use exact::opt::Opt;
@@ -68,7 +69,7 @@ fn why(made: Result<Right, Unmade>) -> NoRight {
 }
 
 /// Whether a right is of an act, as its instruction states the act: its identity, its frame, its
-/// origin and channel, and its key.
+/// origin and channel, its key, and its connection.
 fn is_of(right: &Right, instruction: &Node) -> bool {
     let act = instruction_from(instruction)
         .expect("an instruction's tree")
@@ -82,6 +83,9 @@ fn is_of(right: &Right, instruction: &Node) -> bool {
         && right.origin().as_bytes() == act.origin.bytes()
         && right.channel().as_bytes() == act.channel.bytes()
         && right.credential().map(str::as_bytes) == credential
+        && right.connection().server.as_bytes() == act.connection.server.bytes()
+        && exact::num::Mag::from_u64(right.connection().ordinal) == act.connection.ordinal
+        && right.connection().server == SERVER
 }
 
 /// A right is made of the witness that a tie is with the drive on this very tape and the fold of
@@ -280,9 +284,13 @@ fn every_use_the_custodian_states_is_the_one_the_right_permits() {
     let clock = clock_on(ticks.clone());
     let (tape, mut own) = opened_on(&directory, run(), clock.clone());
     let receipt = own.receipt().clone();
-    // The run carries PMUS under the test's key. Four acts: three due long after, and one due by
-    // reading 6,000,000 of the run's clock; the third goes under a key the run does not hold.
+    // The run carries PMUS under the test's key, on its first connection there. Four acts: three
+    // due long after, and one due by reading 6,000,000 of the run's clock; the third goes under a
+    // key the run does not hold.
     receipt.state(SENDS_ON, carrying(KEY), clock()).unwrap();
+    receipt
+        .state(SENDS_ON, connection_opened(), clock())
+        .unwrap();
     let mut ids = Vec::new();
     for (last, key) in [
         (1_000_000_000_000, KEY),

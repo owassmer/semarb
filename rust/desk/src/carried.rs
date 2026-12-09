@@ -1,8 +1,15 @@
 //! What the custodian's live run carries of what the desk records the markets by, and what the run
 //! is owed: the desk keeps the run carrying its whole recording set ([`intake::recording`]), from
-//! the tape alone.
+//! the tape alone, on the connections the run states it opens.
 //!
-//! Each act of the set is carried, owed, or not to be asked again in the run. An act is carried
+//! The set names no connection; the run states each connection it opens, and the desk asks each
+//! act on the run's connections of its channel: a subscription on every one, so what the origin
+//! streams is carried on each of them at once, and an exchange on one, the connection the act has
+//! lapsed on least (the first the run stated, where none), so a read that cannot be carried on one
+//! connection is asked next on another. An act is asked only once the run has stated a connection
+//! of its channel.
+//!
+//! Each act on a connection is carried, owed, or not to be asked again in the run. It is carried
 //! from its instruction's admission: while it awaits its tie and its use; once its write went
 //! whole, an exchange for the rest of the run (it was asked and answered), and a subscription for
 //! as long as the stream it went on is open. It is owed where the run has admitted no instruction
@@ -17,13 +24,13 @@
 //! again would not change that.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::string::FromUtf8Error;
 use std::time::{Duration, Instant};
 
 use exact::instruct::{Intent, Returned};
 use exact::num::Mag;
 use exact::opt::Opt;
 use exact::schema::Digest;
+use exact::text::Text;
 use exact::view::{Gave, Judged, Verdict, View};
 use intake::fold::Took;
 use intake::recording::{Act, Opens};
@@ -36,38 +43,85 @@ const LIVED: Duration = Duration::from_secs(60);
 /// The longest an act owed again waits.
 const LONGEST: Duration = Duration::from_secs(600);
 
-/// An act, by what it is: the origin and channel it goes on, the key it goes under or none, and
-/// its frame's bytes.
+/// A connection of the live run's to a channel: the server it goes to, by the host and port it
+/// connects to, and its ordinal among the run's connections to that server on the channel.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Key {
+pub struct Connection {
+    pub server: String,
+    pub ordinal: u64,
+}
+
+/// An act of the set, by what it is apart from the connection it goes on: the origin and channel
+/// it goes on, the key it goes under or none, and its frame's bytes.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Asked {
     origin: String,
     channel: String,
     credential: Option<String>,
     frame: Vec<u8>,
 }
 
+impl Asked {
+    fn of(wanted: &Wanted) -> Asked {
+        Asked {
+            origin: wanted.origin.clone(),
+            channel: wanted.act.channel.clone(),
+            credential: wanted.credential.clone(),
+            frame: statement::bytes_of(&wanted.act.frame),
+        }
+    }
+}
+
+/// An act on a connection, by what it is.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Key {
+    asked: Asked,
+    connection: Connection,
+}
+
+/// Why an act the view keeps has no key here.
+enum Unkeyed {
+    /// A name of it is not text.
+    NotText,
+    /// Its connection's ordinal is wider than a word.
+    WideOrdinal,
+}
+
+/// A name the kernel holds as bytes, as the text it is.
+fn written(text: &Text) -> Result<String, Unkeyed> {
+    String::from_utf8(text.bytes().to_vec()).map_err(|_| Unkeyed::NotText)
+}
+
 impl Key {
-    /// The key of an act of the recording set, in a scope.
-    pub fn of(origin: &str, credential: Option<&str>, act: &Act) -> Key {
+    /// The key of an act of the recording set, in its scope, on a connection.
+    fn of(wanted: &Wanted, connection: &Connection) -> Key {
         Key {
-            origin: origin.to_owned(),
-            channel: act.channel.clone(),
-            credential: credential.map(str::to_owned),
-            frame: statement::bytes_of(&act.frame),
+            asked: Asked::of(wanted),
+            connection: connection.clone(),
         }
     }
 
-    /// The key of an act the view keeps, where each of its names is text.
-    fn of_intent(intent: &Intent) -> Result<Key, FromUtf8Error> {
-        let written = |bytes: &[u8]| String::from_utf8(bytes.to_vec());
+    /// The key of an act the view keeps, where each of its names is text and its connection's
+    /// ordinal fits a word.
+    fn of_intent(intent: &Intent) -> Result<Key, Unkeyed> {
+        let ordinal = match &intent.connection.ordinal {
+            Mag::Small { value } => *value,
+            Mag::Wide { .. } => return Err(Unkeyed::WideOrdinal),
+        };
         Ok(Key {
-            origin: written(intent.origin.bytes())?,
-            channel: written(intent.channel.bytes())?,
-            credential: match &intent.credential {
-                Opt::Some { value } => Some(written(value.bytes())?),
-                Opt::None => None,
+            asked: Asked {
+                origin: written(&intent.origin)?,
+                channel: written(&intent.channel)?,
+                credential: match &intent.credential {
+                    Opt::Some { value } => Some(written(value)?),
+                    Opt::None => None,
+                },
+                frame: statement::bytes_of(&intent.frame),
             },
-            frame: statement::bytes_of(&intent.frame),
+            connection: Connection {
+                server: written(&intent.connection.server)?,
+                ordinal,
+            },
         })
     }
 }
@@ -80,7 +134,14 @@ pub struct Wanted {
     pub act: Act,
 }
 
-/// Where an act stands in the live run.
+/// An act the run is owed, and the connection it is owed on.
+#[derive(Clone)]
+pub struct Owed {
+    pub wanted: Wanted,
+    pub connection: Connection,
+}
+
+/// Where an act on a connection stands in the live run.
 #[derive(Clone, PartialEq, Eq)]
 enum Carriage {
     /// Its instruction awaits its tie or its use.
@@ -99,15 +160,18 @@ enum Carriage {
 #[derive(Default)]
 pub struct Carried {
     /// The acts of the set, by what they are.
-    wanted: BTreeMap<Key, Wanted>,
+    wanted: BTreeMap<Asked, Wanted>,
     /// The act each instruction of the run is of, by the instruction's identity in hexadecimal.
     instructions: BTreeMap<Vec<u8>, Key>,
-    /// Where each act stands.
+    /// Where each act on each connection stands.
     standing: BTreeMap<Key, Carriage>,
-    /// The lapses in a row of each act.
+    /// The lapses in a row of each act on each connection.
     lapses: BTreeMap<Key, u32>,
     /// The subscriptions open on each stream, by the place of its opening.
     on_stream: BTreeMap<u64, BTreeSet<Key>>,
+    /// The connections the live run has stated it opens, by origin and channel, in the order it
+    /// stated them.
+    connections: BTreeMap<(String, String), Vec<Connection>>,
 }
 
 /// A stream's place, as a natural number the kernel holds; none past 64 bits.
@@ -122,32 +186,90 @@ impl Carried {
     /// Add acts to the recording set, as the run states the scopes they are asked under.
     pub fn want(&mut self, set: Vec<Wanted>) {
         for wanted in set {
-            let key = Key::of(&wanted.origin, wanted.credential.as_deref(), &wanted.act);
-            self.wanted.insert(key, wanted);
+            self.wanted.insert(Asked::of(&wanted), wanted);
         }
     }
 
-    /// The acts the run is owed now.
-    pub fn owed(&self, now: Instant) -> Vec<&Wanted> {
-        self.wanted
-            .iter()
-            .filter(|(key, _)| match self.standing.get(*key) {
-                None => true,
-                Some(Carriage::Lapsed { from }) => now >= *from + self.wait(key),
-                Some(
-                    Carriage::Awaiting { .. }
-                    | Carriage::Asked
-                    | Carriage::Open { .. }
-                    | Carriage::Refused,
-                ) => false,
-            })
-            .map(|(_, wanted)| wanted)
-            .collect()
+    /// Whether an act on a connection is owed now: no instruction of it is in the run, or it
+    /// lapsed and its wait has passed.
+    fn owes(&self, key: &Key, now: Instant) -> bool {
+        match self.standing.get(key) {
+            None => true,
+            Some(Carriage::Lapsed { from }) => now >= *from + self.wait(key),
+            Some(
+                Carriage::Awaiting { .. }
+                | Carriage::Asked
+                | Carriage::Open { .. }
+                | Carriage::Refused,
+            ) => false,
+        }
     }
 
-    /// The desk instructed an act: it awaits its instruction's admission, tie and use.
-    pub fn instructed(&mut self, instruction: Digest, wanted: &Wanted) {
-        let key = Key::of(&wanted.origin, wanted.credential.as_deref(), &wanted.act);
+    /// The lapses in a row of an act on a connection.
+    fn lapses_of(&self, key: &Key) -> u32 {
+        match self.lapses.get(key) {
+            Some(lapses) => *lapses,
+            None => 0,
+        }
+    }
+
+    /// The acts the run is owed now, each on its connection: a subscription on every connection
+    /// the run has stated of its channel, and an exchange on the one it has lapsed on least, where
+    /// it is carried on none.
+    pub fn owed(&self, now: Instant) -> Vec<Owed> {
+        let mut owed = Vec::new();
+        for wanted in self.wanted.values() {
+            let channel = (wanted.origin.clone(), wanted.act.channel.clone());
+            let Some(connections) = self.connections.get(&channel) else {
+                continue;
+            };
+            match wanted.act.opens {
+                Opens::Subscription => {
+                    for connection in connections {
+                        if self.owes(&Key::of(wanted, connection), now) {
+                            owed.push(Owed {
+                                wanted: wanted.clone(),
+                                connection: connection.clone(),
+                            });
+                        }
+                    }
+                }
+                Opens::Exchange => {
+                    let carried_somewhere = connections.iter().any(|connection| {
+                        matches!(
+                            self.standing.get(&Key::of(wanted, connection)),
+                            Some(
+                                Carriage::Awaiting { .. }
+                                    | Carriage::Asked
+                                    | Carriage::Open { .. }
+                                    | Carriage::Refused
+                            )
+                        )
+                    });
+                    if carried_somewhere {
+                        continue;
+                    }
+                    let least = connections
+                        .iter()
+                        .min_by_key(|connection| self.lapses_of(&Key::of(wanted, connection)));
+                    if let Some(connection) = least {
+                        if self.owes(&Key::of(wanted, connection), now) {
+                            owed.push(Owed {
+                                wanted: wanted.clone(),
+                                connection: connection.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        owed
+    }
+
+    /// The desk instructed an act on a connection: it awaits its instruction's admission, tie and
+    /// use.
+    pub fn instructed(&mut self, instruction: Digest, owed: &Owed) {
+        let key = Key::of(&owed.wanted, &owed.connection);
         self.instructions
             .insert(instruction.lower_hex(), key.clone());
         self.standing
@@ -167,11 +289,11 @@ impl Carried {
 
     /// How long an act owed again waits, after its lapses in a row.
     fn wait(&self, key: &Key) -> Duration {
-        match self.lapses.get(key).copied() {
-            None | Some(0) => Duration::ZERO,
+        match self.lapses_of(key) {
+            0 => Duration::ZERO,
             // A second after the first lapse, doubling with each, up to the longest: 2^10 seconds
             // is past it already.
-            Some(lapses) => Duration::from_secs(1u64 << (lapses - 1).min(10)).min(LONGEST),
+            lapses => Duration::from_secs(1u64 << (lapses - 1).min(10)).min(LONGEST),
         }
     }
 
@@ -271,7 +393,7 @@ impl Carried {
                     Returned::Whole { .. } => {
                         let subscribes = self
                             .wanted
-                            .get(&key)
+                            .get(&key.asked)
                             .is_some_and(|wanted| wanted.act.opens == Opens::Subscription);
                         match (subscribes, place(&attempt.stream)) {
                             (true, Some(stream)) => {
@@ -297,7 +419,25 @@ impl Carried {
                     self.lapsed(key, now);
                 }
             }
-            Gave::World { .. } | Gave::Holding { .. } | Gave::Owed { .. } => {}
+            Gave::Opening { opening } => {
+                let ordinal = match &opening.connection.ordinal {
+                    Mag::Small { value } => *value,
+                    Mag::Wide { .. } => return,
+                };
+                let (Ok(origin), Ok(channel), Ok(server)) = (
+                    written(&opening.origin),
+                    written(&opening.channel),
+                    written(&opening.connection.server),
+                ) else {
+                    return;
+                };
+                let stated = self.connections.entry((origin, channel)).or_default();
+                let connection = Connection { server, ordinal };
+                if !stated.contains(&connection) {
+                    stated.push(connection);
+                }
+            }
+            Gave::World { .. } | Gave::Holding { .. } | Gave::Word { .. } | Gave::Owed { .. } => {}
         }
     }
 }

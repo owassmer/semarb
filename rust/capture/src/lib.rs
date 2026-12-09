@@ -30,7 +30,7 @@
 //! # Its acts
 //!
 //! A run carries out its acts ([`Custodian::carry`], the loop in [`acts`]): it states every scope
-//! it carries, ties each act its fold admits, makes the right to send it of the tie's witness and
+//! it carries and every connection it opens, ties each act its fold admits, makes the right to send it of the tie's witness and
 //! its own fold, spends the right on the connection the act goes on, and states the use. Its stop
 //! is a crash with a grace period, and begins at its request, from whichever thread asks: its
 //! writes end and every connection's socket is shut there; then every connection's owner states
@@ -43,7 +43,8 @@
 pub mod acts;
 pub mod endpoints;
 
-pub use acts::{Carrying, ChannelEndpoints, Endpoint, Stop, TwsStart};
+pub use acts::{Carrying, Endpoint, Stop, TwsStart};
+pub use endpoints::Served;
 
 use std::collections::VecDeque;
 use std::fmt;

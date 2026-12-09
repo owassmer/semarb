@@ -70,7 +70,7 @@ use crate::text::Text;
 use crate::tree::Segment;
 
 /// A code in a registry, as a description writes one.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Code {
     pub registry: Text,
     pub code: Text,

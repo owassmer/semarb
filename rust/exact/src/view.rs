@@ -148,7 +148,7 @@ use crate::history::{
 use crate::instant::UtcInstant;
 use crate::instruct::{
     admits, custody_from, instruction_from, lasts, numeral, within, Attempt, Custody, Deadline,
-    Holding, Instructed, Instruction, Intent, Standing, Tie, TiedBy, Why, Withhold,
+    Holding, Instructed, Instruction, Intent, Opening, Standing, Tie, TiedBy, Why, Withhold, Word,
 };
 use crate::name::{Agreement, Party, Protocol, Scoped};
 use crate::num::{Cmp, Int, Mag, Sign, Q};
@@ -1354,6 +1354,8 @@ fn with_gave(sequences: Map<Sequence>, gave: &Gave, writer: &Mag) -> Map<Sequenc
         | Gave::Attempted { .. }
         | Gave::Withheld { .. }
         | Gave::Holding { .. }
+        | Gave::Opening { .. }
+        | Gave::Word { .. }
         | Gave::Owed { .. } => sequences,
     }
 }
@@ -1428,6 +1430,8 @@ fn with_gave_whole(
         | Gave::Attempted { .. }
         | Gave::Withheld { .. }
         | Gave::Holding { .. }
+        | Gave::Opening { .. }
+        | Gave::Word { .. }
         | Gave::Owed { .. } => stated,
     }
 }
@@ -2249,15 +2253,33 @@ struct Seen {
 /// What is the desk's own, as the view holds it: its two channels, each act its log keeps, the
 /// clocks its records were read on, the run that wrote the latest record, which is the one run
 /// that can still use a right, since a tape's runs are successive, and what that run has stated it
-/// carries. A use is written by the run its record makes current, so no earlier run's holdings are
-/// read again, and a run's holdings go with it.
+/// carries. A use is written by the run its record makes current, so no earlier run's statements
+/// are read again, and a run's statements go with it.
 struct Own {
     instructs_on: Text,
     sends_on: Text,
     acts: Map<Instructed>,
     clocks: Vec<Seen>,
     current: Opt<Mag>,
+    scope: Scope,
+}
+
+/// What a run has stated it carries: each origin, under a key or none; each connection it opens,
+/// of a flow of an origin's; and the word it was started on, where it was started to act. A run
+/// states its word once: a second statement of one changes nothing.
+struct Scope {
     holdings: Vec<Holding>,
+    openings: Vec<Opening>,
+    word: Opt<Word>,
+}
+
+/// The scope of a run that has stated nothing.
+fn stated_nothing() -> Scope {
+    Scope {
+        holdings: Vec::new(),
+        openings: Vec::new(),
+        word: Opt::None,
+    }
 }
 
 /// Where an act is filed: its identity's bytes.
@@ -2515,17 +2537,57 @@ fn is_holding(holding: &Holding, origin: &Text, credential: &Opt<Text>) -> bool 
     both(of_origin, under_it)
 }
 
-/// Whether a run that has stated these holdings carries an act: it has stated the act's origin,
-/// under the credential the act names, or under none where it names none.
-fn carries(holdings: &[Holding], act: &Intent) -> bool {
-    let mut found = false;
+/// Whether an opening is of the flow an act goes on, and is the connection the act names.
+fn is_opening(opening: &Opening, act: &Intent) -> bool {
+    let of_origin = opening.origin.is(act.origin.bytes());
+    let of_channel = opening.channel.is(act.channel.bytes());
+    let the_connection = opening.connection == act.connection;
+    both(both(of_origin, of_channel), the_connection)
+}
+
+/// Whether a word names a holding of an act's origin, under the credential the act names or under
+/// none where it names none, among those that may act.
+fn word_names(word: &Opt<Word>, act: &Intent) -> bool {
+    match word {
+        Opt::Some { value } => {
+            let mut named = false;
+            let mut i: usize = 0;
+            while i < value.acting.len() {
+                let this = is_holding(&value.acting[i], &act.origin, &act.credential);
+                named = either(named, this);
+                i += 1;
+            }
+            named
+        }
+        Opt::None => false,
+    }
+}
+
+/// Whether a run that has stated this scope carries an act: it has stated the act's origin, under
+/// the credential the act names, or under none where it names none; it has stated that it opens
+/// the connection the act names, of the act's flow; and, where the act's effect outlives its
+/// sending, the word it was started on names that holding among those that may act.
+fn carries(scope: &Scope, act: &Intent, lasting: bool) -> bool {
+    let mut held = false;
     let mut i: usize = 0;
-    while i < holdings.len() {
-        let this = is_holding(&holdings[i], &act.origin, &act.credential);
-        found = either(found, this);
+    while i < scope.holdings.len() {
+        let this = is_holding(&scope.holdings[i], &act.origin, &act.credential);
+        held = either(held, this);
         i += 1;
     }
-    found
+    let mut opened = false;
+    let mut j: usize = 0;
+    while j < scope.openings.len() {
+        let this = is_opening(&scope.openings[j], act);
+        opened = either(opened, this);
+        j += 1;
+    }
+    let under_word = if lasting {
+        word_names(&scope.word, act)
+    } else {
+        true
+    };
+    both(both(held, opened), under_word)
 }
 
 /// A run's holdings, as a list of their own.
@@ -2539,31 +2601,79 @@ fn copied(holdings: &[Holding]) -> Vec<Holding> {
     out
 }
 
-/// The current run's holdings after what a record gave: one more where the record is its statement
-/// that it carries an origin under a key or none.
-fn held_after(holdings: Vec<Holding>, gave: &Gave) -> Vec<Holding> {
+/// A run's openings, as a list of their own.
+fn copied_openings(openings: &[Opening]) -> Vec<Opening> {
+    let mut out: Vec<Opening> = Vec::new();
+    let mut i: usize = 0;
+    while i < openings.len() {
+        out.push(openings[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// The current run's scope after what a record gave: one more holding where the record is its
+/// statement that it carries an origin under a key or none, one more opening where it is its
+/// statement that it opens a connection, and its word where it is the run's first statement of
+/// the word it was started on.
+fn scope_after(scope: Scope, gave: &Gave) -> Scope {
+    let Scope {
+        holdings,
+        openings,
+        word,
+    } = scope;
     match gave {
         Gave::Holding { holding } => {
-            let mut out = holdings;
-            out.push(holding.clone());
-            out
+            let mut more = holdings;
+            more.push(holding.clone());
+            Scope {
+                holdings: more,
+                openings,
+                word,
+            }
         }
-        Gave::World { held: _ } => holdings,
-        Gave::Instructed {
+        Gave::Opening { opening } => {
+            let mut more = openings;
+            more.push(opening.clone());
+            Scope {
+                holdings,
+                openings: more,
+                word,
+            }
+        }
+        Gave::Word { word: stated } => {
+            let kept = match word {
+                Opt::Some { value } => Opt::Some { value },
+                Opt::None => Opt::Some {
+                    value: stated.clone(),
+                },
+            };
+            Scope {
+                holdings,
+                openings,
+                word: kept,
+            }
+        }
+        Gave::World { held: _ }
+        | Gave::Instructed {
             instruction: _,
             judged: _,
-        } => holdings,
-        Gave::Tied { tie: _, verdict: _ } => holdings,
-        Gave::Attempted {
+        }
+        | Gave::Tied { tie: _, verdict: _ }
+        | Gave::Attempted {
             attempt: _,
             used: _,
             asks: _,
-        } => holdings,
-        Gave::Withheld {
+        }
+        | Gave::Withheld {
             withhold: _,
             used: _,
-        } => holdings,
-        Gave::Owed { owed: _ } => holdings,
+        }
+        | Gave::Owed { owed: _ } => Scope {
+            holdings,
+            openings,
+            word,
+        },
     }
 }
 
@@ -3053,7 +3163,7 @@ fn attempted(
     clocks: Vec<Seen>,
     attempt: Attempt,
     writer: &Writer,
-    holdings: &[Holding],
+    scope: &Scope,
 ) -> Judging {
     let key = key_of(&attempt.instruction);
     let right = holds_right(&acts, &key, &writer.run);
@@ -3074,7 +3184,7 @@ fn attempted(
         Some(entry) => {
             let on_time = within(entry.deadline(), &writer.clock, &attempt.before);
             let after_its_tie = read_after_its_tie(entry.tied(), &attempt.before);
-            let in_its_scope = carries(holdings, entry.act());
+            let in_its_scope = carries(scope, entry.act(), entry.lasting());
             let permitted = both(both(on_time, after_its_tie), in_its_scope);
             let used = if permitted {
                 Used::Permitted
@@ -3119,7 +3229,8 @@ fn attempted(
 /// Whether a withhold is the use the right permits: one as late is, where its reading was past
 /// the deadline; one for the transport is, since the right was not judged at a reading; and one
 /// for the run's scope is, where the run has not stated that it carries the act's origin under
-/// the credential the act names.
+/// the credential the act names, or that it opens the connection the act names, or, for an act
+/// whose effect outlives its sending, that it was started on a word naming that holding.
 fn withhold_used(why: &Why, deadline: &Deadline, clock: &BootClock, carried: bool) -> Used {
     match why {
         Why::Late { before } => {
@@ -3149,7 +3260,7 @@ fn withheld(
     clocks: Vec<Seen>,
     withhold: Withhold,
     writer: &Writer,
-    holdings: &[Holding],
+    scope: &Scope,
 ) -> Judging {
     let key = key_of(&withhold.instruction);
     let right = holds_right(&acts, &key, &writer.run);
@@ -3166,7 +3277,7 @@ fn withheld(
     let Taken { rest, value } = take(acts, &key);
     match value {
         Some(entry) => {
-            let carried = carries(holdings, entry.act());
+            let carried = carries(scope, entry.act(), entry.lasting());
             let used = withhold_used(&withhold.why, entry.deadline(), &writer.clock, carried);
             let over = over_in(&clocks, entry.deadline());
             let kept = if over {
@@ -3217,7 +3328,7 @@ fn heard_custody(arrived: &Arrived) -> HeardCustody {
 fn custodied(
     acts: Map<Instructed>,
     clocks: Vec<Seen>,
-    holdings: &[Holding],
+    scope: &Scope,
     arrived: &Arrived,
 ) -> Judging {
     match heard_custody(arrived) {
@@ -3238,15 +3349,25 @@ fn custodied(
                 arrived.position(),
             ),
             Custody::Attempt { attempt } => {
-                attempted(acts, clocks, attempt, arrived.writer(), holdings)
+                attempted(acts, clocks, attempt, arrived.writer(), scope)
             }
             Custody::Withhold { withhold } => {
-                withheld(acts, clocks, withhold, arrived.writer(), holdings)
+                withheld(acts, clocks, withhold, arrived.writer(), scope)
             }
             Custody::Holding { holding } => Judging {
                 acts,
                 clocks,
                 gave: Gave::Holding { holding },
+            },
+            Custody::Opening { opening } => Judging {
+                acts,
+                clocks,
+                gave: Gave::Opening { opening },
+            },
+            Custody::Word { word } => Judging {
+                acts,
+                clocks,
+                gave: Gave::Word { word },
             },
         },
     }
@@ -3289,6 +3410,10 @@ pub enum Gave {
     Withheld { withhold: Withhold, used: Used },
     /// The custodian's statement that its run carries acts to an origin, under a key or none.
     Holding { holding: Holding },
+    /// The custodian's statement that its run opens a connection to a flow of an origin's.
+    Opening { opening: Opening },
+    /// The custodian's statement of the word its run was started on to act.
+    Word { word: Word },
     /// A frame not as described: the repair owed.
     Owed { owed: Owed },
 }
@@ -3473,11 +3598,11 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                 acts,
                 clocks,
                 current,
-                holdings,
+                scope,
             } = value;
             let writer_run = arrived.writer().run.clone();
             let moved_on = !is_current(&current, &writer_run);
-            let holdings = if moved_on { Vec::new() } else { holdings };
+            let scope = if moved_on { stated_nothing() } else { scope };
             let current = Opt::Some { value: writer_run };
             let clocks = advanced(
                 clocks,
@@ -3502,7 +3627,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                     gave,
                 }
             } else if on_custody {
-                let Judging { acts, clocks, gave } = custodied(acts, clocks, &holdings, &arrived);
+                let Judging { acts, clocks, gave } = custodied(acts, clocks, &scope, &arrived);
                 Stepped {
                     acts,
                     clocks,
@@ -3528,7 +3653,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
             } else {
                 acts
             };
-            let holdings = held_after(holdings, &gave);
+            let scope = scope_after(scope, &gave);
             let sequences = with_gave(sequences, &gave, &arrived.writer().run);
             let stated = with_gave_whole(stated, &gave, arrived.stream(), &arrived.writer().run);
             Extended {
@@ -3543,7 +3668,7 @@ fn extended(before: View, arrived: Arrived) -> Extended {
                             acts,
                             clocks,
                             current,
-                            holdings,
+                            scope,
                         },
                     },
                     next: after,
@@ -3642,7 +3767,7 @@ impl View {
                         acts: Map::Empty,
                         clocks: Vec::new(),
                         current: Opt::None,
-                        holdings: Vec::new(),
+                        scope: stated_nothing(),
                     },
                 },
                 next: Mag::zero(),
@@ -3657,8 +3782,27 @@ impl View {
     /// none. The desk names a credential only where it is found here.
     pub fn holdings(&self) -> Vec<Holding> {
         match &self.own {
-            Opt::Some { value } => copied(&value.holdings),
+            Opt::Some { value } => copied(&value.scope.holdings),
             Opt::None => Vec::new(),
+        }
+    }
+
+    /// What the run that wrote the latest record has stated it opens: each connection, of a flow
+    /// of an origin's. The desk names a connection only where it is found here.
+    pub fn openings(&self) -> Vec<Opening> {
+        match &self.own {
+            Opt::Some { value } => copied_openings(&value.scope.openings),
+            Opt::None => Vec::new(),
+        }
+    }
+
+    /// The word the run that wrote the latest record was started on to act, where it states one:
+    /// whose bound the funding law reads, and whose holdings are the only ones an act whose effect
+    /// outlives its sending goes under.
+    pub fn word(&self) -> Opt<Word> {
+        match &self.own {
+            Opt::Some { value } => value.scope.word.clone(),
+            Opt::None => Opt::None,
         }
     }
 
@@ -3774,11 +3918,11 @@ impl View {
                             acts,
                             clocks,
                             current,
-                            holdings,
+                            scope,
                         } = value;
                         let writer_run = unframed.writer().run.clone();
                         let moved_on = !is_current(&current, &writer_run);
-                        let holdings = if moved_on { Vec::new() } else { holdings };
+                        let scope = if moved_on { stated_nothing() } else { scope };
                         let current = Opt::Some { value: writer_run };
                         let clocks = advanced(
                             clocks,
@@ -3808,7 +3952,7 @@ impl View {
                                         acts,
                                         clocks,
                                         current,
-                                        holdings,
+                                        scope,
                                     },
                                 },
                                 next: after,
@@ -3887,11 +4031,11 @@ mod tests {
         BookExtent, EntryKey, Mechanism, Occurrence, Side, VenueEntry, Written as Entry,
     };
     use crate::instruct::{
-        custody_to, instruction_to, Attempt, Claim, Custody, Deadline, Holding, Instruction,
-        Intent, Returned, Standing, Tie, Why, Withhold,
+        custody_to, instruction_to, Attempt, Bound, Claim, Connection, Custody, Deadline, Holding,
+        Instruction, Intent, Opening, Returned, Standing, Tie, Why, Withhold, Word,
     };
     use crate::name::{Agreement, Protocol, Scoped};
-    use crate::num::{Mag, PosQ, Q};
+    use crate::num::{Mag, PosMag, PosQ, Q};
     use crate::opt::Opt;
     use crate::ordered::{height_of, Map};
     use crate::schema::{ByteSpan, Digest};
@@ -4425,6 +4569,8 @@ mod tests {
             | Gave::Attempted { .. }
             | Gave::Withheld { .. }
             | Gave::Holding { .. }
+            | Gave::Opening { .. }
+            | Gave::Word { .. }
             | Gave::Owed { .. } => panic!("the record is a frame of the world"),
         }
     }
@@ -4442,7 +4588,9 @@ mod tests {
             | Gave::Tied { .. }
             | Gave::Attempted { .. }
             | Gave::Withheld { .. }
-            | Gave::Holding { .. } => panic!("the record owes a repair"),
+            | Gave::Holding { .. }
+            | Gave::Opening { .. }
+            | Gave::Word { .. } => panic!("the record owes a repair"),
         }
     }
 
@@ -5118,13 +5266,22 @@ mod tests {
         }
     }
 
+    /// The run's first connection to the origin's server.
+    fn the_connection() -> Connection {
+        Connection {
+            server: held("an origin's server"),
+            ordinal: Mag::zero(),
+        }
+    }
+
     /// What the desk sends the venue on one of its channels, as the desk instructs it: the method
-    /// alone, under no credential.
+    /// alone, under no credential, on the run's first connection to the origin's server.
     fn sending(channel: &str) -> Intent {
         Intent {
             origin: held("an origin"),
             channel: held(channel),
             credential: Opt::None,
+            connection: the_connection(),
             frame: Node::Object {
                 members: vec![Member {
                     key: held("method"),
@@ -5254,6 +5411,8 @@ mod tests {
             | Gave::Attempted { .. }
             | Gave::Withheld { .. }
             | Gave::Holding { .. }
+            | Gave::Opening { .. }
+            | Gave::Word { .. }
             | Gave::Owed { .. } => panic!("the record is an instruction"),
         }
     }
@@ -5266,6 +5425,8 @@ mod tests {
             | Gave::Attempted { .. }
             | Gave::Withheld { .. }
             | Gave::Holding { .. }
+            | Gave::Opening { .. }
+            | Gave::Word { .. }
             | Gave::Owed { .. } => panic!("the record is a tie"),
         }
     }
@@ -5277,6 +5438,8 @@ mod tests {
             | Gave::Instructed { .. }
             | Gave::Tied { .. }
             | Gave::Holding { .. }
+            | Gave::Opening { .. }
+            | Gave::Word { .. }
             | Gave::Owed { .. } => panic!("the record is a use of the right"),
         }
     }
@@ -5308,17 +5471,30 @@ mod tests {
         }
     }
 
-    /// The act of digest 11 made eligible by a run that has stated it carries the act's origin:
-    /// the holding at the tape's first record, the instruction at reading 100, and the tie at
-    /// reading 500.
+    /// What the tape's first run states it opens: the act's connection, of the act's flow.
+    fn the_opening() -> Opening {
+        Opening {
+            origin: held("an origin"),
+            channel: held("the venue's balances"),
+            connection: the_connection(),
+        }
+    }
+
+    /// The act of digest 11 made eligible by a run that has stated it carries the act's origin and
+    /// opens its connection: the holding at the tape's first record, the opening at its second,
+    /// the instruction at reading 100, and the tie at reading 500.
     fn eligible_and_carried() -> View {
         let holding = Custody::Holding {
             holding: the_holding(),
         };
+        let opening = Custody::Opening {
+            opening: the_opening(),
+        };
         let seen = after(a_desk_s_view(), custody(0, 50, first_boot(), holding));
-        let (seen, gave) = applied(seen, instructed(1, 100, 11, &a_read(1_000)));
+        let seen = after(seen, custody(1, 60, first_boot(), opening));
+        let (seen, gave) = applied(seen, instructed(2, 100, 11, &a_read(1_000)));
         assert!(matches!(judged(&gave), Judged::Admitted));
-        let (seen, gave) = applied(seen, custody(2, 500, first_boot(), a_tie(11)));
+        let (seen, gave) = applied(seen, custody(3, 500, first_boot(), a_tie(11)));
         assert!(matches!(verdict(&gave), Verdict::Eligible { .. }));
         seen
     }
@@ -5556,20 +5732,20 @@ mod tests {
     /// goes once its deadline is over.
     #[test]
     fn an_eligible_act_is_kept_for_its_tying_run_and_settled_by_its_use() {
-        let (seen, _, expired) = stepped(eligible_and_carried(), world_at(3, 5_000, first_boot()));
+        let (seen, _, expired) = stepped(eligible_and_carried(), world_at(4, 5_000, first_boot()));
         assert!(expired.is_empty());
         assert!(standing(&seen, 11) == Some(Standing::Eligible));
-        let (seen, gave) = applied(seen, custody(4, 5_001, first_boot(), an_attempt(11, 900)));
+        let (seen, gave) = applied(seen, custody(5, 5_001, first_boot(), an_attempt(11, 900)));
         assert!(matches!(used(&gave), Used::Permitted));
         assert!(seen.act(&digest(11)).is_none());
         // Within its deadline, the use settles it, and it is kept until the deadline is over.
         let (seen, gave) = applied(
             eligible_and_carried(),
-            custody(3, 950, first_boot(), an_attempt(11, 900)),
+            custody(4, 950, first_boot(), an_attempt(11, 900)),
         );
         assert!(matches!(used(&gave), Used::Permitted));
         assert!(standing(&seen, 11) == Some(Standing::Settled));
-        let seen = after(seen, world_at(4, 1_001, first_boot()));
+        let seen = after(seen, world_at(5, 1_001, first_boot()));
         assert!(seen.act(&digest(11)).is_none());
     }
 
@@ -5588,11 +5764,11 @@ mod tests {
         let attempt = || an_attempt(11, 900);
         let out_of_scope = || a_withhold(11, Why::OutOfScope);
         let carried = eligible_and_carried;
-        assert!(use_of(carried(), 3, attempt()) == (true, Some(Standing::Settled)));
-        assert!(use_of(carried(), 3, out_of_scope()) == (false, Some(Standing::Withheld)));
+        assert!(use_of(carried(), 4, attempt()) == (true, Some(Standing::Settled)));
+        assert!(use_of(carried(), 4, out_of_scope()) == (false, Some(Standing::Withheld)));
         assert!(use_of(eligible(), 2, attempt()) == (false, Some(Standing::Settled)));
         assert!(use_of(eligible(), 2, out_of_scope()) == (true, Some(Standing::Withheld)));
-        // The origin under a key carries nothing of an act under none.
+        // The origin under a key carries nothing of an act under none, on its own connection too.
         let under_a_key = Custody::Holding {
             holding: Holding {
                 origin: held("an origin"),
@@ -5601,16 +5777,21 @@ mod tests {
                 },
             },
         };
+        let opening = Custody::Opening {
+            opening: the_opening(),
+        };
         let seen = after(a_desk_s_view(), custody(0, 50, first_boot(), under_a_key));
-        let seen = after(seen, instructed(1, 100, 11, &a_read(1_000)));
-        let seen = after(seen, custody(2, 500, first_boot(), a_tie(11)));
-        assert!(use_of(seen, 3, attempt()) == (false, Some(Standing::Settled)));
+        let seen = after(seen, custody(1, 60, first_boot(), opening));
+        let seen = after(seen, instructed(2, 100, 11, &a_read(1_000)));
+        let seen = after(seen, custody(3, 500, first_boot(), a_tie(11)));
+        assert!(use_of(seen, 4, attempt()) == (false, Some(Standing::Settled)));
         // What the current run carries, the act its tie names, and what the attempt asks.
         let seen = carried();
         assert!(seen.holdings() == vec![the_holding()]);
-        assert!(seen.tied_at(&Mag::from_u64(2)) == Some(digest(11)));
-        assert!(seen.tied_at(&Mag::from_u64(1)).is_none());
-        let (seen, gave) = applied(seen, custody(3, 950, first_boot(), attempt()));
+        assert!(seen.openings() == vec![the_opening()]);
+        assert!(seen.tied_at(&Mag::from_u64(3)) == Some(digest(11)));
+        assert!(seen.tied_at(&Mag::from_u64(2)).is_none());
+        let (seen, gave) = applied(seen, custody(4, 950, first_boot(), attempt()));
         assert!(matches!(
             &gave,
             Gave::Attempted {
@@ -5618,8 +5799,163 @@ mod tests {
                 ..
             }
         ));
-        let (seen, _) = advanced_by(seen, unframed(4, 960, run_on(4, first_boot()), true));
+        let (seen, _) = advanced_by(seen, unframed(5, 960, run_on(4, first_boot()), true));
         assert!(seen.holdings().is_empty());
+        assert!(seen.openings().is_empty());
+    }
+
+    /// `permitted_attempt_on_a_stated_connection`: a run carries an act only on a connection it has
+    /// stated it opens, of the act's flow. An attempt on a connection the tying run has not stated
+    /// is not the use the right permits, and a withhold for the run's scope is; another connection
+    /// of the same flow, the same server under another ordinal or another server, carries nothing
+    /// of it. A run states a connection when it opens it, so one stated after the tie and before
+    /// the use counts.
+    #[test]
+    fn a_use_is_judged_against_the_connections_the_run_opens() {
+        let use_of = |seen: View, position: u64, statement: Custody| {
+            let (seen, gave) = applied(seen, custody(position, 950, first_boot(), statement));
+            (matches!(used(&gave), Used::Permitted), standing(&seen, 11))
+        };
+        let opening_of = |connection: Connection| Custody::Opening {
+            opening: Opening {
+                origin: held("an origin"),
+                channel: held("the venue's balances"),
+                connection,
+            },
+        };
+        // The holding stated, then the connection named where one is, then the act instructed and
+        // tied; and the place of the next record.
+        let carrying = |opened: Option<Connection>| {
+            let holding = Custody::Holding {
+                holding: the_holding(),
+            };
+            let seen = after(a_desk_s_view(), custody(0, 50, first_boot(), holding));
+            let (seen, at) = match opened {
+                Some(connection) => (
+                    after(seen, custody(1, 60, first_boot(), opening_of(connection))),
+                    2,
+                ),
+                None => (seen, 1),
+            };
+            let seen = after(seen, instructed(at, 100, 11, &a_read(1_000)));
+            let seen = after(seen, custody(at + 1, 500, first_boot(), a_tie(11)));
+            (seen, at + 2)
+        };
+        let attempt = || an_attempt(11, 900);
+        let out_of_scope = || a_withhold(11, Why::OutOfScope);
+        let (seen, next) = carrying(None);
+        assert!(use_of(seen, next, attempt()) == (false, Some(Standing::Settled)));
+        let (seen, next) = carrying(None);
+        assert!(use_of(seen, next, out_of_scope()) == (true, Some(Standing::Withheld)));
+        let another_ordinal = Connection {
+            server: held("an origin's server"),
+            ordinal: Mag::from_u64(1),
+        };
+        let (seen, next) = carrying(Some(another_ordinal));
+        assert!(use_of(seen, next, attempt()) == (false, Some(Standing::Settled)));
+        let another_server = Connection {
+            server: held("another server"),
+            ordinal: Mag::zero(),
+        };
+        let (seen, next) = carrying(Some(another_server));
+        assert!(use_of(seen, next, attempt()) == (false, Some(Standing::Settled)));
+        let (seen, next) = carrying(Some(the_connection()));
+        assert!(use_of(seen, next, attempt()) == (true, Some(Standing::Settled)));
+        let (seen, next) = carrying(Some(the_connection()));
+        assert!(use_of(seen, next, out_of_scope()) == (false, Some(Standing::Withheld)));
+        // Opened after the tie, before the use.
+        let (seen, next) = carrying(None);
+        let seen = after(
+            seen,
+            custody(next, 700, first_boot(), opening_of(the_connection())),
+        );
+        assert!(use_of(seen, next + 1, attempt()) == (true, Some(Standing::Settled)));
+    }
+
+    fn a_word(said: &str, acting: Vec<Holding>) -> Word {
+        Word {
+            said: held(said),
+            at: held("2026-12-09T07:01Z"),
+            given_in: held("the conversation in which it was given"),
+            bound: Bound {
+                asset: code("asset", "USD"),
+                loss: PosQ::whole(PosMag::after(&Mag::from_u64(49))),
+            },
+            acting,
+        }
+    }
+
+    /// A run that may act states the word it was started on, once. The view keeps the first word
+    /// the current run states and gives it; a second changes nothing; and a new run holds none
+    /// until it states one.
+    #[test]
+    fn a_run_keeps_the_first_word_it_states() {
+        let first = a_word("go when ready", vec![the_holding()]);
+        let seen = eligible_and_carried();
+        assert!(seen.word() == Opt::None);
+        let stated = |word: Word| Custody::Word { word };
+        let seen = after(seen, custody(4, 600, first_boot(), stated(first.clone())));
+        assert!(
+            seen.word()
+                == Opt::Some {
+                    value: first.clone()
+                }
+        );
+        let seen = after(
+            seen,
+            custody(5, 610, first_boot(), stated(a_word("another", Vec::new()))),
+        );
+        assert!(seen.word() == Opt::Some { value: first });
+        let (seen, _) = advanced_by(seen, unframed(6, 960, run_on(5, first_boot()), true));
+        assert!(seen.word() == Opt::None);
+    }
+
+    /// An act whose effect outlives its sending is carried only under a holding the run's word
+    /// names, among those that may act: with no word, or under a word that names another holding or
+    /// none, it is not, though the run holds its origin and opens its connection. An act that only
+    /// informs is carried as before, word or none.
+    #[test]
+    fn a_lasting_act_is_carried_only_under_the_run_s_word() {
+        let act = Intent {
+            origin: held("an origin"),
+            channel: held("the venue's balances"),
+            credential: Opt::None,
+            connection: the_connection(),
+            frame: Node::Null,
+        };
+        let scope_with = |word: Opt<Word>| super::Scope {
+            holdings: vec![the_holding()],
+            openings: vec![the_opening()],
+            word,
+        };
+        let another = Holding {
+            origin: held("another origin"),
+            credential: Opt::None,
+        };
+        let naming = |acting: Vec<Holding>| Opt::Some {
+            value: a_word("go when ready", acting),
+        };
+        assert!(super::carries(&scope_with(Opt::None), &act, false));
+        assert!(!super::carries(&scope_with(Opt::None), &act, true));
+        assert!(!super::carries(
+            &scope_with(naming(vec![another])),
+            &act,
+            true
+        ));
+        assert!(!super::carries(&scope_with(naming(Vec::new())), &act, true));
+        assert!(super::carries(
+            &scope_with(naming(vec![the_holding()])),
+            &act,
+            true
+        ));
+        assert!(super::carries(&scope_with(naming(Vec::new())), &act, false));
+        // The word adds to what the run states; it carries nothing the run has not stated.
+        let unopened = super::Scope {
+            holdings: vec![the_holding()],
+            openings: Vec::new(),
+            word: naming(vec![the_holding()]),
+        };
+        assert!(!super::carries(&unopened, &act, true));
     }
 
     /// `permitted_attempt_read_after_its_tie`: the tie was durable before the right existed, and
@@ -5631,7 +5967,7 @@ mod tests {
         let use_at = |before: u64| {
             let (seen, gave) = applied(
                 eligible_and_carried(),
-                custody(3, 950, first_boot(), an_attempt(11, before)),
+                custody(4, 950, first_boot(), an_attempt(11, before)),
             );
             (matches!(used(&gave), Used::Permitted), standing(&seen, 11))
         };
@@ -5691,13 +6027,13 @@ mod tests {
     fn the_right_is_used_once_and_judged_at_its_reading() {
         let (seen, gave) = applied(
             eligible_and_carried(),
-            custody(3, 950, first_boot(), an_attempt(11, 900)),
+            custody(4, 950, first_boot(), an_attempt(11, 900)),
         );
         assert!(matches!(used(&gave), Used::Permitted));
         assert!(standing(&seen, 11) == Some(Standing::Settled));
         let (seen, gave) = applied(
             seen,
-            custody(4, 960, first_boot(), a_withhold(11, Why::OutOfScope)),
+            custody(5, 960, first_boot(), a_withhold(11, Why::OutOfScope)),
         );
         assert!(matches!(used(&gave), Used::NoRight));
         assert!(standing(&seen, 11) == Some(Standing::Settled));
@@ -5712,7 +6048,7 @@ mod tests {
         let use_of = |statement: Custody| {
             let (seen, gave) = applied(
                 eligible_and_carried(),
-                custody(3, 950, first_boot(), statement),
+                custody(4, 950, first_boot(), statement),
             );
             (matches!(used(&gave), Used::Permitted), standing(&seen, 11))
         };

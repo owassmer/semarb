@@ -27,10 +27,10 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use desk::carried::{Carried, Wanted};
+use desk::carried::{Carried, Owed, Wanted};
 use desk::Desk;
 use exact::evidence::{BootClock, Descriptions};
-use exact::instruct::{instruction_to, Claim, Deadline, Instruction, Intent};
+use exact::instruct::{instruction_to, Claim, Connection, Deadline, Instruction, Intent};
 use exact::num::Mag;
 use exact::opt::Opt;
 use exact::terms::Terms;
@@ -404,12 +404,7 @@ fn kept(tape: &Path) -> Result<u64, String> {
             .filter(|live| !live.scopes.is_empty())
         {
             keeping = Some(live.name);
-            let owed: Vec<Wanted> = live
-                .carried
-                .owed(Instant::now())
-                .into_iter()
-                .cloned()
-                .collect();
+            let owed: Vec<Owed> = live.carried.owed(Instant::now());
             if !owed.is_empty() && submitter.is_none() {
                 let mut desk = Submitter::connect(tape).map_err(|error| error.to_string())?;
                 let source = source_of("desk record")?;
@@ -423,10 +418,11 @@ fn kept(tape: &Path) -> Result<u64, String> {
                 submitter = Some(desk);
             }
             let deadline = deadline_of(&live.run);
-            for wanted in owed {
+            for owed in owed {
                 let Some(desk) = submitter.as_mut() else {
                     unreachable!("a submitter is connected above for every act owed");
                 };
+                let wanted = &owed.wanted;
                 let instruction = Instruction {
                     follows: Opt::None,
                     act: Intent {
@@ -436,6 +432,10 @@ fn kept(tape: &Path) -> Result<u64, String> {
                             Some(key) => Opt::Some { value: text(key) },
                             None => Opt::None,
                         },
+                        connection: Connection {
+                            server: text(&owed.connection.server),
+                            ordinal: Mag::from_u64(owed.connection.ordinal),
+                        },
                         frame: wanted.act.frame.clone(),
                     },
                     claim: Claim::Informs,
@@ -444,12 +444,15 @@ fn kept(tape: &Path) -> Result<u64, String> {
                 let bytes = statement::bytes_of(&instruction_to(&instruction));
                 desk.submit(INSTRUCTS_ON, &bytes)
                     .map_err(|error| format!("{error:?}"))?;
-                live.carried
-                    .instructed(statement::identity(&bytes), &wanted);
+                live.carried.instructed(statement::identity(&bytes), &owed);
                 instructed += 1;
                 println!(
-                    "instructed {} {} ({})",
-                    wanted.origin, wanted.act.channel, wanted.act.row
+                    "instructed {} {} ({}) on {} #{}",
+                    wanted.origin,
+                    wanted.act.channel,
+                    wanted.act.row,
+                    owed.connection.server,
+                    owed.connection.ordinal
                 );
             }
         }

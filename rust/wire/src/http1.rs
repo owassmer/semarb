@@ -133,6 +133,9 @@ pub struct Connection {
     /// carries.
     origin: String,
     channel: String,
+    /// Which of the run's connections this is: the endpoint it reaches, and its ordinal there.
+    endpoint: String,
+    ordinal: u64,
     /// The method of the request whose response is still to be read.
     asked: Option<String>,
     endpoints: Endpoints,
@@ -188,6 +191,8 @@ impl Connection {
             host: host.to_owned(),
             origin: opening.origin.to_owned(),
             channel: opening.channel.to_owned(),
+            endpoint: opening.endpoint.to_owned(),
+            ordinal: opening.ordinal,
             asked: None,
             endpoints: tls.endpoints,
             peer_verification: tls.peer_verification,
@@ -292,7 +297,13 @@ impl Connection {
                 "the response to the request before is still to be read",
             ));
         }
-        if let Some(reason) = gate::not_of(&right, &self.origin, &self.channel) {
+        if let Some(reason) = gate::not_of(
+            &right,
+            &self.origin,
+            &self.channel,
+            &self.endpoint,
+            self.ordinal,
+        ) {
             return Err(gate::unready(right, reason));
         }
         let signer = match right.credential() {

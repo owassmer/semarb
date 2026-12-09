@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use capture::Custodian;
 use exact::evidence::BootClock;
 use exact::instruct::{
-    instruction_from, instruction_to, Claim, Deadline, Instruction, Intent, Standing,
+    instruction_from, instruction_to, Claim, Connection, Deadline, Instruction, Intent, Standing,
 };
 use exact::num::Mag;
 use exact::opt::Opt;
@@ -137,6 +137,10 @@ fn a_fetch(last: u64) -> Vec<u8> {
             origin: text(PMUS),
             channel: text(BALANCES),
             credential: Opt::Some { value: text(KEY) },
+            connection: Connection {
+                server: text("api.polymarket.us:443"),
+                ordinal: Mag::zero(),
+            },
             frame,
         },
         claim: Claim::Informs,

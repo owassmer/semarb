@@ -7,11 +7,13 @@
 //!   hands over, and it alone makes rights, since a right is made of the fold ([`Right::of`]). It
 //!   never waits on a sync, a socket or the hold, and it states nothing itself until the run stops:
 //!   it waits in one place, its feed, for a record, a witness handed back, or the stop.
-//! - **The custody thread** states what the run carries, every scope before any tie. Then it ties
+//! - **The custody thread** states what the run carries, every scope, the word the run was started
+//!   on where it was started to act, and every connection it opens, before any tie. Then it ties
 //!   each act the fold admits, the ties handed in together sharing one trip to the drive, hands
-//!   each witness back to the fold, and wakes it. It also states what the fold gives it to state:
-//!   a right withheld because its act is outside the run's scope, or goes where the run opens no
-//!   connection.
+//!   each witness back to the fold, and wakes it. It also states what the fold gives it to state: a
+//!   right withheld because its act is outside the run's scope, under a key it does not carry, on
+//!   a connection it does not open, or, for an act whose effect outlives its sending, under a
+//!   holding the run's word does not name.
 //! - **One owner per connection.** It opens its transport when its first right comes, gives the
 //!   connection's socket to the stop, spends each right on it, and states the use the moment the
 //!   transport returns, before it awaits any reply; the use is whole by then (the permit and its
@@ -47,6 +49,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use codec::encode::Bound;
+use exact::instruct::Word;
 use exact::opt::Opt;
 use exact::schema::Digest;
 use exact::view::{Gave, Judged};
@@ -63,6 +66,7 @@ use wire::tls::{Peer, ShutdownHandle, TrustStore};
 use wire::ws::{self, Upgrade};
 use wire::{http1, ntp, tws, Opening};
 
+use crate::endpoints::Served;
 use crate::{Custodian, Stopped};
 
 /// Where a channel's connection goes, as its transport opens it.
@@ -89,8 +93,9 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
-    /// The address the transport connects to, which the stream's opening names.
-    fn connect(&self) -> &str {
+    /// The address the transport connects to, which the stream's opening names, and which names
+    /// the connection's server.
+    pub fn connect(&self) -> &str {
         match self {
             Endpoint::Http { connect, .. }
             | Endpoint::Ws { connect, .. }
@@ -142,20 +147,16 @@ impl TwsStart {
     }
 }
 
-/// Where each channel's connection goes, by the origin and the channel: none where the run opens no
-/// connection for it.
-pub type ChannelEndpoints = Box<dyn Fn(&str, &str) -> Option<Endpoint> + Send>;
-
-/// What a run carries: the origins it reads under no key, the keys it holds, and where each
-/// channel's connection goes.
+/// What a run carries: the origins it reads under no key, the keys it holds, and the connections
+/// it opens.
 pub struct Carrying {
     /// The origins the run reads under no key, each stated as a scope of the run's.
     pub public: Vec<String>,
     /// The keys the run holds, each stated as a scope of the run's under its origin.
     pub ring: Ring,
-    /// Where each channel's connection goes: every right to send on a channel the run opens no
-    /// connection for is withheld.
-    pub endpoint: ChannelEndpoints,
+    /// The connections the run opens, each stated before any tie: every right to send on a
+    /// connection the run does not open is withheld as outside its scope.
+    pub connections: Vec<Served>,
     /// The roots a peer's certificate is verified against.
     pub trust: TrustStore,
     /// How long a connection may take to be made.
@@ -164,6 +165,10 @@ pub struct Carrying {
     pub io_timeout: Duration,
     /// How the run opens a TWS API session, where it opens one.
     pub tws: Option<TwsStart>,
+    /// The word the run was started on to act, stated at its beginning beside its scopes: an act
+    /// whose effect outlives its sending goes only under a holding it names. A run started on no
+    /// word carries no such act.
+    pub word: Option<Word>,
 }
 
 /// The slot an owner holds its connection's socket in, for the stop to shut.
@@ -480,13 +485,15 @@ impl Owner {
 }
 
 /// Start the owner of one connection, to the origin on the channel under a key or none, at its
-/// endpoint, with a slot for its socket among those the stop shuts.
+/// endpoint, the run's connection of this ordinal there, with a slot for its socket among those the
+/// stop shuts.
 fn owner(
     owners: &Owners,
     origin: String,
     channel: String,
     credential: Option<String>,
     endpoint: Endpoint,
+    ordinal: u64,
 ) -> io::Result<Owner> {
     let (rights, given) = mpsc::channel();
     let (poll, wake) = match endpoint {
@@ -499,12 +506,16 @@ fn owner(
     let slot = owners.sockets.slot(&owners.stopping);
     let owners = owners.clone();
     let thread = thread::Builder::new()
-        .name(format!("custodian: {origin} {channel}"))
+        .name(format!(
+            "custodian: {origin} {channel} {} #{ordinal}",
+            endpoint.connect()
+        ))
         .spawn(move || {
             let opening = Opening {
                 origin: &origin,
                 channel: &channel,
                 endpoint: endpoint.connect(),
+                ordinal,
             };
             match (&endpoint, poll) {
                 (
@@ -892,15 +903,23 @@ fn exchanges(owners: &Owners, opening: &Opening<'_>, connect: &str, given: &Rece
     }
 }
 
+/// A connection of the run's: the origin, the channel, the server by the host and port it connects
+/// to, and its ordinal there.
+type Connected = (String, String, String, u64);
+
 /// The fold's side of the loop: what the run carries, its connections' owners, and the witnesses
 /// whose tie the fold has not yet taken.
 struct Carrier {
     /// Every scope the run stated it carries: an origin, and the key's identifier or none.
     held: BTreeSet<(String, Option<String>)>,
-    endpoint: ChannelEndpoints,
+    /// The scopes the run's word names among those that may act: the only ones an act whose
+    /// effect outlives its sending goes under. None where the run states no word.
+    acting: BTreeSet<(String, Option<String>)>,
+    /// Every connection the run stated it opens, and where its transport connects.
+    endpoints: BTreeMap<Connected, Endpoint>,
     owners: Owners,
-    /// The owner of each connection, by its origin, channel and key.
-    open: BTreeMap<(String, String, Option<String>), Owner>,
+    /// The owner of each connection, by the connection and the key it goes under.
+    open: BTreeMap<(Connected, Option<String>), Owner>,
     /// Witnesses handed back before the fold took their tie, by the tie's place.
     waiting: BTreeMap<u64, Synced>,
     to_custody: Sender<Custodial>,
@@ -932,30 +951,42 @@ impl Carrier {
     }
 
     /// A right, to the owner of its act's connection, which is started for its first right; or
-    /// withheld, where the act is outside what the run carries or goes where it opens no
-    /// connection.
+    /// withheld as outside the run's scope, where its act goes under a key the run does not carry,
+    /// on a connection the run does not open, or, where its effect outlives its sending, under a
+    /// holding the run's word does not name.
     fn route(&mut self, right: Right) {
         let scope = (
             right.origin().to_owned(),
             right.credential().map(str::to_owned),
         );
+        let named = right.connection();
+        let connected: Connected = (
+            scope.0.clone(),
+            right.channel().to_owned(),
+            named.server.to_owned(),
+            named.ordinal,
+        );
+        let Some(endpoint) = self.endpoints.get(&connected).cloned() else {
+            self.give(Custodial::State(right.out_of_scope()));
+            return;
+        };
         if !self.held.contains(&scope) {
             self.give(Custodial::State(right.out_of_scope()));
             return;
         }
-        let at = (scope.0, right.channel().to_owned(), scope.1);
+        if right.lasting() && !self.acting.contains(&scope) {
+            self.give(Custodial::State(right.out_of_scope()));
+            return;
+        }
+        let at = (connected, scope.1);
         if !self.open.contains_key(&at) {
-            let Some(endpoint) = (self.endpoint)(&at.0, &at.1) else {
-                let reason = format!("the run opens no connection for {}", at.1);
-                self.give(Custodial::State(right.withhold(reason).statement()));
-                return;
-            };
             match owner(
                 &self.owners,
-                at.0.clone(),
+                at.0 .0.clone(),
+                at.0 .1.clone(),
                 at.1.clone(),
-                at.2.clone(),
                 endpoint,
+                at.0 .3,
             ) {
                 Ok(started) => {
                     self.open.insert(at.clone(), started);
@@ -987,14 +1018,16 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
     let Carrying {
         public,
         ring,
-        endpoint,
+        connections,
         trust,
         connect_timeout,
         io_timeout,
         tws,
+        word,
     } = carrying;
     // Every scope the run carries, stated before any tie: each key it holds, under its origin, and
-    // each origin it reads under no key.
+    // each origin it reads under no key; then the word it was started on, where it was started to
+    // act; then each connection it opens.
     let mut held = BTreeSet::new();
     let mut scopes = Vec::new();
     for key in ring.holdings() {
@@ -1004,6 +1037,36 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
     for origin in public {
         scopes.push(sink::holding(&origin, None));
         held.insert((origin, None));
+    }
+    let mut acting = BTreeSet::new();
+    if let Some(word) = word {
+        for holding in &word.acting {
+            let origin = String::from_utf8_lossy(holding.origin.bytes()).into_owned();
+            let credential = match &holding.credential {
+                Opt::Some { value } => Some(String::from_utf8_lossy(value.bytes()).into_owned()),
+                Opt::None => None,
+            };
+            acting.insert((origin, credential));
+        }
+        scopes.push(sink::word(word));
+    }
+    // A connection to an origin the run carries under no key and none could carry no act.
+    let carried: BTreeSet<String> = held.iter().map(|(origin, _)| origin.clone()).collect();
+    let mut endpoints = BTreeMap::new();
+    for served in connections {
+        if !carried.contains(&served.origin) {
+            continue;
+        }
+        scopes.push(sink::opening(
+            &served.origin,
+            &served.channel,
+            &served.server,
+            served.ordinal,
+        ));
+        endpoints.insert(
+            (served.origin, served.channel, served.server, served.ordinal),
+            served.endpoint,
+        );
     }
     let waker = custodian.own.waker();
     let (to_custody, asks) = mpsc::channel();
@@ -1019,7 +1082,8 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
     };
     let mut carrier = Carrier {
         held,
-        endpoint,
+        acting,
+        endpoints,
         owners: Owners {
             receipt: receipt.clone(),
             ring: Arc::new(ring),
@@ -1085,7 +1149,7 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
     let open = std::mem::take(&mut carrier.open);
     let threads: Vec<(String, JoinHandle<()>)> = open
         .into_iter()
-        .map(|((origin, channel, _), owner)| {
+        .map(|(((origin, channel, server, ordinal), _), owner)| {
             let Owner {
                 rights,
                 wake,
@@ -1098,7 +1162,7 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
                     Ok(()) | Err(_) => {}
                 }
             }
-            (format!("{origin} {channel}"), thread)
+            (format!("{origin} {channel} at {server} #{ordinal}"), thread)
         })
         .collect();
     for (connection, thread) in threads {

@@ -52,6 +52,15 @@ pub enum Unit {
     Session(Vec<u8>),
 }
 
+/// A connection of a run's to a channel: the server it goes to, by the host and port it connects
+/// to (`host:port`), and its ordinal among the run's connections to that server on the channel,
+/// counted from 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Connection<'a> {
+    pub server: &'a str,
+    pub ordinal: u64,
+}
+
 /// An act bound to the one right that may send it: what a transport writes, and the only thing it
 /// writes, under that right. The transport encodes the act itself, for its own stream, with
 /// [`unit`]: so the unit that reaches the wire is the act the right is of, written for the
@@ -68,6 +77,8 @@ pub trait Bound {
     /// The credential the act goes under: the SHA-256 of its key's SubjectPublicKeyInfo in
     /// lowercase hex, or none for an act that goes under no key.
     fn credential(&self) -> Option<&str>;
+    /// The connection of the channel's the act goes on.
+    fn connection(&self) -> Connection<'_>;
 }
 
 /// The unit an act is, for a stream over `transport` whose channel's sent units are in

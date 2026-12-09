@@ -13,11 +13,15 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use capture::{Carrying, Custodian, Endpoint, Stopped};
+use capture::{Carrying, Custodian, Endpoint, Served, Stopped};
 use codec::transport::ntp::SERVER_DATAGRAM;
+use exact::description::Code;
 use exact::evidence::BootClock;
-use exact::instruct::{instruction_to, Claim, Deadline, Instruction, Intent, Standing};
-use exact::num::Mag;
+use exact::instruct::{
+    instruction_to, Bound, Claim, Connection, Deadline, Holding, Instruction, Intent, Standing,
+    Word,
+};
+use exact::num::{Mag, PosMag, PosQ};
 use exact::opt::Opt;
 use exact::text::Text;
 use exact::tree::Node;
@@ -107,8 +111,10 @@ fn catalog() -> Vec<u8> {
 const NTP: &str = "cloudflare_ntp";
 const NTP_CHANNEL: &str = "ntp/v4";
 
-/// The name of the thread that owns the time server's connection.
-const NTP_OWNER: &str = "custodian: cloudflare_ntp ntp/v4";
+/// The name of the thread that owns the run's first connection to a time server at this address.
+fn ntp_owner(peer: &str) -> String {
+    format!("custodian: {NTP} {NTP_CHANNEL} {peer} #0")
+}
 
 /// A deadline on this test's clock.
 fn deadline(last: u64) -> Deadline {
@@ -123,10 +129,10 @@ fn deadline(last: u64) -> Deadline {
     }
 }
 
-/// The desk's instruction of an act under no key, resting on the law that a step which only
-/// informs, and which the origin's terms charge nothing for, may be taken; to be committed by
-/// reading `last` of this test's clock.
-fn an_instruction(origin: &str, channel: &str, frame: Node, last: u64) -> Vec<u8> {
+/// The desk's instruction of an act under no key, on the run's first connection to the server at
+/// this address, resting on the law that a step which only informs, and which the origin's terms
+/// charge nothing for, may be taken; to be committed by reading `last` of this test's clock.
+fn an_instruction(origin: &str, channel: &str, server: &str, frame: Node, last: u64) -> Vec<u8> {
     let text = |written: &str| Text::from_bytes(written.as_bytes());
     let instruction = Instruction {
         follows: Opt::None,
@@ -134,6 +140,10 @@ fn an_instruction(origin: &str, channel: &str, frame: Node, last: u64) -> Vec<u8
             origin: text(origin),
             channel: text(channel),
             credential: Opt::None,
+            connection: Connection {
+                server: text(server),
+                ordinal: Mag::zero(),
+            },
             frame,
         },
         claim: Claim::Informs,
@@ -142,31 +152,36 @@ fn an_instruction(origin: &str, channel: &str, frame: Node, last: u64) -> Vec<u8
     statement::bytes_of(&instruction_to(&instruction))
 }
 
-/// The desk's instruction to ask the time server for the time (the client's datagram, RFC 5905, as
-/// codec reads it). Distinct deadlines make distinct instructions.
-fn an_ntp_read(last: u64) -> Vec<u8> {
+/// The desk's instruction to ask the time server at this address for the time (the client's
+/// datagram, RFC 5905, as codec reads it). Distinct deadlines make distinct instructions.
+fn an_ntp_read(peer: &str, last: u64) -> Vec<u8> {
     let mut datagram = [0u8; 48];
     datagram[0] = 0x23;
     let frame =
         codec::project_grammar_node(codec::primary_sources::GRAMMAR_NTP_V4, &datagram).unwrap();
-    an_instruction(NTP, NTP_CHANNEL, frame, last)
+    an_instruction(NTP, NTP_CHANNEL, peer, frame, last)
 }
 
-/// What a run carries in these tests: the time server's origin under no key, and its channel's
+/// What a run carries in these tests: the time server's origin under no key, and its first
 /// connection to the test's peer.
-fn carrying(peer: String, io_timeout: Duration) -> Carrying {
+fn carrying(peer: &str, io_timeout: Duration) -> Carrying {
     Carrying {
         public: vec![NTP.to_owned()],
         ring: Ring::new(),
-        endpoint: Box::new(move |origin, channel| {
-            (origin == NTP && channel == NTP_CHANNEL).then(|| Endpoint::Ntp {
-                connect: peer.clone(),
-            })
-        }),
+        connections: vec![Served {
+            origin: NTP.to_owned(),
+            channel: NTP_CHANNEL.to_owned(),
+            server: peer.to_owned(),
+            ordinal: 0,
+            endpoint: Endpoint::Ntp {
+                connect: peer.to_owned(),
+            },
+        }],
         trust: TrustStore::webpki_mozilla(),
         connect_timeout: Duration::from_secs(5),
         io_timeout,
         tws: None,
+        word: None,
     }
 }
 
@@ -175,6 +190,8 @@ fn carrying(peer: String, io_timeout: Duration) -> Carrying {
 enum Came {
     Admitted,
     Holding,
+    Opening,
+    Word,
     TiedEligible,
     Attempted { permitted: bool },
     Withheld { permitted: bool },
@@ -189,6 +206,8 @@ fn came(took: &Took) -> Came {
                 ..
             } => Came::Admitted,
             Gave::Holding { .. } => Came::Holding,
+            Gave::Opening { .. } => Came::Opening,
+            Gave::Word { .. } => Came::Word,
             Gave::Tied {
                 verdict: Verdict::Eligible { .. },
                 ..
@@ -271,7 +290,7 @@ fn stopped_after_every_use(records: &[(Record, Came)]) {
 }
 
 /// A read the catalog describes goes through its sent unit and its reply: the run states the
-/// scope it carries, ties the act the desk instructs, makes the right of the tie's witness and its
+/// scope it carries and the connection it opens, ties the act the desk instructs, makes the right of the tie's witness and its
 /// own fold, sends the client's datagram to an independent peer under it, and states the attempt,
 /// which the fold judges as the use the right permits, so the act is settled; the server's
 /// datagram arrives on the same stream. Each comes in that order, and all before the run's stop.
@@ -302,10 +321,10 @@ fn a_read_the_catalog_describes_goes_through_its_sent_unit_and_its_reply() {
     .unwrap();
     let stop = custodian.stop();
     let carried = {
-        let carrying = carrying(peer_addr, Duration::from_secs(5));
+        let carrying = carrying(&peer_addr, Duration::from_secs(5));
         thread::spawn(move || custodian.carry(carrying))
     };
-    let instruction = an_ntp_read(1_000_000_000_000);
+    let instruction = an_ntp_read(&peer_addr, 1_000_000_000_000);
     Submitter::connect(&directory)
         .unwrap()
         .submit(INSTRUCTS_ON, &instruction)
@@ -326,6 +345,7 @@ fn a_read_the_catalog_describes_goes_through_its_sent_unit_and_its_reply() {
 
     let (records, fold) = read_whole(&directory, &catalog);
     assert_eq!(count(&records, &Came::Holding), 1);
+    assert_eq!(count(&records, &Came::Opening), 1);
     assert_eq!(count(&records, &Came::TiedEligible), 1);
     assert_eq!(count(&records, &Came::Attempted { permitted: true }), 1);
     assert_eq!(count(&records, &Came::Withheld { permitted: true }), 0);
@@ -335,6 +355,7 @@ fn a_read_the_catalog_describes_goes_through_its_sent_unit_and_its_reply() {
         .expect("the view keeps the act");
     assert!(act.standing() == Standing::Settled);
     let holding = first(&records, |_, came| *came == Came::Holding);
+    let opening = first(&records, |_, came| *came == Came::Opening);
     let admitted = first(&records, |_, came| *came == Came::Admitted);
     let tied = first(&records, |_, came| *came == Came::TiedEligible);
     let sent = first(&records, |record, _| {
@@ -353,8 +374,84 @@ fn a_read_the_catalog_describes_goes_through_its_sent_unit_and_its_reply() {
     let stopped = first(&records, |record, _| {
         matches!(record.what, What::Stopped { .. })
     });
-    assert!(holding < tied && admitted < tied && tied < sent && sent < used);
+    assert!(holding < opening && opening < tied && admitted < tied && tied < sent && sent < used);
     assert!(sent < reply && used < stopped && reply < stopped);
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A run started on a word states it once, after its holdings and before any connection it opens
+/// and any tie, and the view gives it back; a read, which only informs, goes as it goes under no
+/// word.
+#[test]
+fn a_run_started_on_a_word_states_it_beside_its_holdings() {
+    let directory = scratch("word");
+    let catalog = catalog();
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer_addr = peer.local_addr().unwrap().to_string();
+    let server = thread::spawn(move || {
+        let mut request = [0u8; 64];
+        let (_, from) = peer.recv_from(&mut request).unwrap();
+        let mut reply = [0u8; 48];
+        reply[0] = 0x24;
+        reply[1] = 1;
+        peer.send_to(&reply, from).unwrap();
+    });
+    let text = |written: &str| Text::from_bytes(written.as_bytes());
+    let word = Word {
+        said: text("$50 cap, go when ready"),
+        at: text("2026-12-09T07:01Z"),
+        given_in: text("the conversation in which the principal gave it"),
+        bound: Bound {
+            asset: Code {
+                registry: text("asset"),
+                code: text("USD"),
+            },
+            loss: PosQ::whole(PosMag::after(&Mag::from_u64(49))),
+        },
+        acting: vec![Holding {
+            origin: text(NTP),
+            credential: Opt::None,
+        }],
+    };
+    let custodian = Custodian::open(
+        &directory,
+        &settings(64 << 20),
+        run(),
+        clock(),
+        &catalog,
+        &source(),
+    )
+    .unwrap();
+    let stop = custodian.stop();
+    let carried = {
+        let mut carrying = carrying(&peer_addr, Duration::from_secs(5));
+        carrying.word = Some(word.clone());
+        thread::spawn(move || custodian.carry(carrying))
+    };
+    let instruction = an_ntp_read(&peer_addr, 1_000_000_000_000);
+    Submitter::connect(&directory)
+        .unwrap()
+        .submit(INSTRUCTS_ON, &instruction)
+        .unwrap();
+    server.join().unwrap();
+    wait_for(
+        &directory,
+        &catalog,
+        &Came::Attempted { permitted: true },
+        1,
+    );
+    stop.request("the test asks it to stop");
+    carried.join().unwrap().unwrap();
+
+    let (records, fold) = read_whole(&directory, &catalog);
+    assert_eq!(count(&records, &Came::Word), 1);
+    assert_eq!(count(&records, &Came::Attempted { permitted: true }), 1);
+    let holding = first(&records, |_, came| *came == Came::Holding);
+    let stated = first(&records, |_, came| *came == Came::Word);
+    let opening = first(&records, |_, came| *came == Came::Opening);
+    let tied = first(&records, |_, came| *came == Came::TiedEligible);
+    assert!(holding < stated && stated < opening && opening < tied);
+    assert!(fold.view().word() == Opt::Some { value: word });
     fs::remove_dir_all(&directory).unwrap();
 }
 
@@ -414,19 +511,22 @@ fn a_stop_withholds_every_right_still_held_and_returns_with_its_fold_behind_by_t
     let stop = custodian.stop();
     // The owner waits on its first exchange far longer than the test takes to ask for the stop.
     let carried = {
-        let carrying = carrying(peer_addr, Duration::from_secs(60));
+        let carrying = carrying(&peer_addr, Duration::from_secs(60));
         thread::spawn(move || custodian.carry(carrying))
     };
     let mut desk = Submitter::connect(&directory).unwrap();
-    desk.submit(INSTRUCTS_ON, &an_ntp_read(1_000_000_000_000))
+    desk.submit(INSTRUCTS_ON, &an_ntp_read(&peer_addr, 1_000_000_000_000))
         .unwrap();
     first_datagram
         .recv_timeout(Duration::from_secs(10))
         .expect("no datagram came");
     let queued: usize = 6;
     for read in 1..=u64::try_from(queued).unwrap() {
-        desk.submit(INSTRUCTS_ON, &an_ntp_read(1_000_000_000_000 + read))
-            .unwrap();
+        desk.submit(
+            INSTRUCTS_ON,
+            &an_ntp_read(&peer_addr, 1_000_000_000_000 + read),
+        )
+        .unwrap();
     }
     wait_for(&directory, &catalog, &Came::TiedEligible, 1 + queued);
     stop.request("the test asks it to stop");
@@ -533,10 +633,10 @@ fn a_stop_begins_at_its_request_whatever_the_fold_s_thread_is_doing() {
 }
 
 /// A clock that fails, as a defect would, when read on the thread of this name, saying so first.
-fn failing_on(thread: &'static str, failed: Arc<AtomicBool>) -> Clock {
+fn failing_on(thread: String, failed: Arc<AtomicBool>) -> Clock {
     let ticks = Arc::new(AtomicU64::new(0));
     Arc::new(move || {
-        if thread::current().name() == Some(thread) {
+        if thread::current().name() == Some(thread.as_str()) {
             failed.store(true, Ordering::SeqCst);
             panic!("the clock fails on {thread}, as a defect would");
         }
@@ -559,19 +659,19 @@ fn a_run_whose_connection_s_owner_fails_does_not_say_it_stopped() {
         &directory,
         &settings(64 << 20),
         run(),
-        failing_on(NTP_OWNER, failed.clone()),
+        failing_on(ntp_owner(&peer_addr), failed.clone()),
         &catalog,
         &source(),
     )
     .unwrap();
     let stop = custodian.stop();
     let carried = {
-        let carrying = carrying(peer_addr, Duration::from_secs(5));
+        let carrying = carrying(&peer_addr, Duration::from_secs(5));
         thread::spawn(move || custodian.carry(carrying))
     };
     Submitter::connect(&directory)
         .unwrap()
-        .submit(INSTRUCTS_ON, &an_ntp_read(1_000_000_000_000))
+        .submit(INSTRUCTS_ON, &an_ntp_read(&peer_addr, 1_000_000_000_000))
         .unwrap();
     let began = Instant::now();
     while !failed.load(Ordering::SeqCst) {
@@ -695,14 +795,15 @@ fn a_tie_made_durable_while_the_run_stops_has_its_use_before_the_stop() {
     .unwrap();
     let stop = custodian.stop();
     let carried = {
-        let carrying = carrying(peer_addr, Duration::from_secs(5));
+        let carrying = carrying(&peer_addr, Duration::from_secs(5));
         thread::spawn(move || custodian.carry(carrying))
     };
-    wait_for(&directory, &catalog, &Came::Holding, 1);
+    // The run's last statement before any tie is its connection's.
+    wait_for(&directory, &catalog, &Came::Opening, 1);
     gate.arm();
     Submitter::connect(&directory)
         .unwrap()
-        .submit(INSTRUCTS_ON, &an_ntp_read(1_000_000_000_000))
+        .submit(INSTRUCTS_ON, &an_ntp_read(&peer_addr, 1_000_000_000_000))
         .unwrap();
     gate.until_writer_held();
     stop.request("the test asks it to stop");
@@ -828,17 +929,22 @@ fn a_stop_shuts_a_connection_whose_peer_keeps_sending() {
         let carrying = Carrying {
             public: vec!["kalshi".to_owned()],
             ring: Ring::new(),
-            endpoint: Box::new(move |origin, on| {
-                (origin == "kalshi" && on == channel).then(|| Endpoint::Http {
+            connections: vec![Served {
+                origin: "kalshi".to_owned(),
+                channel,
+                server: address.clone(),
+                ordinal: 0,
+                endpoint: Endpoint::Http {
                     connect: address.clone(),
                     server_name: "localhost".to_owned(),
                     host: "api.elections.kalshi.com".to_owned(),
-                })
-            }),
+                },
+            }],
             trust: certs.trust.clone(),
             connect_timeout: Duration::from_secs(5),
             io_timeout: Duration::from_millis(300),
             tws: None,
+            word: None,
         };
         thread::spawn(move || custodian.carry(carrying))
     };
@@ -849,6 +955,7 @@ fn a_stop_shuts_a_connection_whose_peer_keeps_sending() {
             &an_instruction(
                 "kalshi",
                 &read.channel,
+                &address,
                 read.frame.clone(),
                 1_000_000_000_000,
             ),

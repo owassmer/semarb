@@ -163,6 +163,9 @@ pub struct Session {
     /// The origin and the channel the session's stream was opened for: the only acts it carries.
     origin: String,
     channel: String,
+    /// Which of the run's connections this is: the endpoint it reaches, and its ordinal there.
+    endpoint: String,
+    ordinal: u64,
 }
 
 impl Session {
@@ -203,6 +206,8 @@ impl Session {
             data: None,
             origin: opening.origin.to_owned(),
             channel: opening.channel.to_owned(),
+            endpoint: opening.endpoint.to_owned(),
+            ordinal: opening.ordinal,
         };
         session.expect("the greeting", &[220])?;
         session.command(&format!("USER {}\r\n", login.user), None)?;
@@ -287,7 +292,13 @@ impl Session {
         if !self.recording.is_open() {
             return Err(gate::unready(right, "the session's stream has ended"));
         }
-        if let Some(reason) = gate::not_of(&right, &self.origin, &self.channel) {
+        if let Some(reason) = gate::not_of(
+            &right,
+            &self.origin,
+            &self.channel,
+            &self.endpoint,
+            self.ordinal,
+        ) {
             return Err(gate::unready(right, reason));
         }
         if right.credential().is_some() {

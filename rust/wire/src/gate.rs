@@ -43,7 +43,7 @@
 //! The same gate bound to an act is sent:
 //!
 //! ```no_run
-//! use codec::encode::Bound;
+//! use codec::encode::{Bound, Connection};
 //! use codec::tree::Node;
 //! use tape::gate::Gate;
 //! use tape::receipt::Reading;
@@ -74,6 +74,12 @@
 //!     }
 //!     fn credential(&self) -> Option<&str> {
 //!         None
+//!     }
+//!     fn connection(&self) -> Connection<'_> {
+//!         Connection {
+//!             server: "external-api-ws.kalshi.com:443",
+//!             ordinal: 0,
+//!         }
 //!     }
 //! }
 //!
@@ -135,16 +141,31 @@ pub(crate) fn unready<G: Gate>(gate: G, reason: impl Into<String>) -> NotEntered
     }
 }
 
-/// Why an act is not a connection's to carry, where it is not: it is to another origin, or goes on
-/// another channel, than the connection's stream was opened for.
-pub(crate) fn not_of<R: Bound>(right: &R, origin: &str, channel: &str) -> Option<String> {
-    if right.origin() == origin && right.channel() == channel {
+/// Why an act is not a connection's to carry, where it is not: it is to another origin, goes on
+/// another channel, or names another of the run's connections, than the connection's stream was
+/// opened for.
+pub(crate) fn not_of<R: Bound>(
+    right: &R,
+    origin: &str,
+    channel: &str,
+    endpoint: &str,
+    ordinal: u64,
+) -> Option<String> {
+    let named = right.connection();
+    if right.origin() == origin
+        && right.channel() == channel
+        && named.server == endpoint
+        && named.ordinal == ordinal
+    {
         return None;
     }
     Some(format!(
-        "the act is to {} on {}, and this connection is to {origin} on {channel}",
+        "the act is to {} on {} by connection {} to {}, and this connection is to {origin} on \
+         {channel}, connection {ordinal} to {endpoint}",
         right.origin(),
-        right.channel()
+        right.channel(),
+        named.ordinal,
+        named.server
     ))
 }
 

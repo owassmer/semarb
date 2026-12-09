@@ -16,8 +16,8 @@ use std::time::Duration;
 use codec::rows_description::LoadedCatalog;
 use exact::evidence::BootClock;
 use exact::instruct::{
-    custody_to, instruction_from, instruction_to, Claim, Custody, Deadline, Holding, Instruction,
-    Intent,
+    custody_to, instruction_from, instruction_to, Claim, Connection, Custody, Deadline, Holding,
+    Instruction, Intent, Opening,
 };
 use exact::num::Mag;
 use exact::opt::Opt;
@@ -105,6 +105,30 @@ pub const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef012345678
 /// The public identifier of a key no run of the test's states it holds.
 pub const ANOTHER_KEY: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
+/// The server PMUS's balances are read at, by the host and port a run connects to.
+pub const SERVER: &str = "api.polymarket.us:443";
+
+/// A run's first connection to PMUS's server.
+pub fn the_connection() -> Connection {
+    Connection {
+        server: Text::from_bytes(SERVER.as_bytes()),
+        ordinal: Mag::zero(),
+    }
+}
+
+/// The custodian's statement that its run opens its first connection to PMUS's server for the
+/// balances: the bytes it states on its channel.
+pub fn opened() -> Vec<u8> {
+    let opening = Custody::Opening {
+        opening: Opening {
+            origin: Text::from_bytes(PMUS.as_bytes()),
+            channel: Text::from_bytes(BALANCES.as_bytes()),
+            connection: the_connection(),
+        },
+    };
+    statement::bytes_of(&custody_to(&opening))
+}
+
 /// The custodian's statement that its run carries PMUS under a key: the bytes it states on its
 /// channel.
 pub fn carrying(key: &str) -> Vec<u8> {
@@ -157,7 +181,8 @@ pub fn stated_on(channel: &str) -> FlowName {
     }
 }
 
-/// The desk's instruction to read PMUS's balances under the test's key, resting on the law that a
+/// The desk's instruction to read PMUS's balances under the test's key, on the run's first
+/// connection to PMUS's server, resting on the law that a
 /// step which only informs, and which the origin's terms charge nothing for, may be taken; to be
 /// committed by reading `last` of the test's clock on a boot of its host. The desk states it as
 /// the kernel writes an instruction, and the kernel reads it back as it was.
@@ -198,6 +223,7 @@ pub fn a_fetch_under(boot: &str, last: u64, key: &str) -> Node {
             origin: text(PMUS),
             channel: text(BALANCES),
             credential: Opt::Some { value: text(key) },
+            connection: the_connection(),
             frame,
         },
         claim: Claim::Informs,

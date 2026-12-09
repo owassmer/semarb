@@ -95,6 +95,8 @@ pub enum What {
     Attempted,
     Withheld,
     Holding,
+    Opening,
+    Word,
     Owed,
 }
 
@@ -267,6 +269,10 @@ impl Latent {
                 let record = DeskRecord::Holding { holding };
                 self.desk_record(state, What::Holding, &record, &Opt::None, arrival)?
             }
+            // A connection the custodian's run opens moves nothing until the learned state's owner
+            // says what it moves.
+            Gave::Opening { .. } => nothing(What::Opening),
+            Gave::Word { .. } => nothing(What::Word),
             Gave::Owed { owed } => {
                 self.widen(state, owed.flow(), owed.reading(), owed.place().len())?
             }

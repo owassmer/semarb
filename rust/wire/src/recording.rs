@@ -6,12 +6,14 @@ use tape::record::{Frame, Seq, Stamp, StreamId, Why};
 use codec::transport::{PartialUnit, PART_BYTES};
 
 /// What a stream is opened under, as the tape states it: the origin it is to, the channel it
-/// carries, and the endpoint it reaches.
+/// carries, and the endpoint it reaches; and which of the run's connections to that endpoint on
+/// the channel it is, by its ordinal from 0, which every act it carries names.
 #[derive(Debug, Clone, Copy)]
 pub struct Opening<'a> {
     pub origin: &'a str,
     pub channel: &'a str,
     pub endpoint: &'a str,
+    pub ordinal: u64,
 }
 
 /// The tape's stream, held open by the transport that writes it, and the tape's own clock, which

@@ -13,6 +13,9 @@ exact = { path = "../exact" }
 intake = { path = "../intake" }
 # The free space of the tape's volume, for the run's floor (statvfs).
 rustix = { version = "1", features = ["fs"] }
+# The word a run is started on is read from the JSON file the operator writes it in, and a test
+# edits the compiled catalog as the JSON it is.
+serde_json = "1"
 tape = { path = "../tape" }
 wire = { path = "../wire" }
 
@@ -26,8 +29,6 @@ sha2 = "0.11"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1"
-# A test edits the compiled catalog as the JSON it is.
-serde_json = "1"
 
 [lints]
 workspace = true

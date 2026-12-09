@@ -16,7 +16,7 @@ use codec::transport::{http1, BodyEnd, Endpoints};
 use desk::Desk;
 use exact::evidence::{BootClock, Descriptions};
 use exact::instruct::{
-    instruction_from, instruction_to, Claim, Deadline, Instruction, Intent, Standing,
+    instruction_from, instruction_to, Claim, Connection, Deadline, Instruction, Intent, Standing,
 };
 use exact::num::Mag;
 use exact::opt::Opt;
@@ -144,6 +144,10 @@ fn a_fetch(boot: &str, last: u64) -> Node {
             origin: text(PMUS),
             channel: text(BALANCES),
             credential: Opt::Some { value: text(KEY) },
+            connection: Connection {
+                server: text("api.polymarket.us:443"),
+                ordinal: Mag::zero(),
+            },
             frame,
         },
         claim: Claim::Informs,

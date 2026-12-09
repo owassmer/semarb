@@ -1,7 +1,8 @@
 //! What the custodian's live run carries of the desk's recording set, read from the run's own
-//! records as the desk reads them: owed until an instruction of it is admitted; carried while it
-//! awaits its tie and its use; an exchange carried for the rest of the run once its write went
-//! whole; a subscription carried while the stream it went on is open, and owed again once that
+//! records as the desk reads them, on the connections the run states it opens: owed until an
+//! instruction of it is admitted; carried while it awaits its tie and its use; an exchange carried
+//! for the rest of the run once its write went whole on one connection; a subscription carried on
+//! each connection while the stream it went on there is open, and owed again there once that
 //! stream ends, after a wait that doubles with each lapse in a row.
 
 use std::fs;
@@ -11,11 +12,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use codec::transport::{http1, ws};
-use desk::carried::{Carried, Wanted};
+use desk::carried::{Carried, Connection, Owed, Wanted};
 use exact::evidence::{BootClock, Descriptions};
 use exact::instruct::{
-    custody_to, instruction_to, Attempt, Claim, Custody, Deadline, Instruction, Intent, Returned,
-    Why as Withheld, Withhold,
+    custody_to, instruction_to, Attempt, Claim, Connection as Via, Custody, Deadline, Instruction,
+    Intent, Returned, Why as Withheld, Withhold,
 };
 use exact::num::Mag;
 use exact::opt::Opt;
@@ -101,9 +102,26 @@ fn wanted(act: &Act) -> Wanted {
     }
 }
 
-/// The desk's instruction of an act of the set under the test's key, to be committed by reading
-/// `last` of the test's clock. Distinct deadlines make distinct instructions of one act.
-fn instruction(act: &Act, last: u64) -> Vec<u8> {
+/// The run's first connection to a server, by the host and port it connects to.
+fn first_to(server: &str) -> Connection {
+    Connection {
+        server: server.to_owned(),
+        ordinal: 0,
+    }
+}
+
+/// An act owed on a connection.
+fn owed_on(act: &Act, connection: &Connection) -> Owed {
+    Owed {
+        wanted: wanted(act),
+        connection: connection.clone(),
+    }
+}
+
+/// The desk's instruction of an act of the set under the test's key, on a connection, to be
+/// committed by reading `last` of the test's clock. Distinct deadlines make distinct instructions
+/// of one act.
+fn instruction(act: &Act, connection: &Connection, last: u64) -> Vec<u8> {
     let text = |written: &str| Text::from_bytes(written.as_bytes());
     let instruction = Instruction {
         follows: Opt::None,
@@ -111,6 +129,10 @@ fn instruction(act: &Act, last: u64) -> Vec<u8> {
             origin: text(KALSHI),
             channel: text(&act.channel),
             credential: Opt::Some { value: text(KEY) },
+            connection: Via {
+                server: text(&connection.server),
+                ordinal: Mag::from_u64(connection.ordinal),
+            },
             frame: act.frame.clone(),
         },
         claim: Claim::Informs,
@@ -172,6 +194,23 @@ fn withheld(receipt: &Receipt, clock: &Clock, instruction: &[u8]) {
         .unwrap();
 }
 
+/// The custodian's statements of what its run carries: Kalshi under the test's key, and each of
+/// these connections to these channels.
+fn carrying(receipt: &Receipt, clock: &Clock, connections: &[(&str, &Connection)]) {
+    receipt
+        .state(SENDS_ON, sink::holding(KALSHI, Some(KEY)), clock())
+        .unwrap();
+    for (channel, connection) in connections {
+        receipt
+            .state(
+                SENDS_ON,
+                sink::opening(KALSHI, channel, &connection.server, connection.ordinal),
+                clock(),
+            )
+            .unwrap();
+    }
+}
+
 /// The desk's reading of the tape: every record written since it last read, through its fold, into
 /// what the run carries, at the instant `now`.
 struct Reading {
@@ -203,20 +242,9 @@ impl Reading {
 }
 
 /// Of Kalshi's recording set under its key, a subscription (a channel of its socket) and an
-/// exchange (a read of its HTTP API) are each owed until the desk instructs them, and carried from
-/// then: while each awaits its tie and its use, then the exchange for good once its write went
-/// whole, and the subscription while its socket's stream is open. The stream ends, and the
-/// subscription is owed again, at once since it was open for no time worth counting as carried:
-/// after a second, its first lapse. Instructed again and withheld, it lapses again and waits two
-/// seconds. The exchange is never owed again.
-#[test]
-fn a_run_carries_an_exchange_once_asked_and_a_subscription_while_its_stream_is_open() {
-    let directory = scratch("carried");
-    let catalog = catalog();
-    let clock = clock();
-    let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
-    let receipt = tape.receipt();
-    let set = recording::of(&catalog, KALSHI, true).unwrap();
+/// exchange (a read of its HTTP API).
+fn a_subscription_and_an_exchange(catalog: &[u8]) -> (Act, Act) {
+    let set = recording::of(catalog, KALSHI, true).unwrap();
     let subscription = set
         .acts
         .iter()
@@ -225,7 +253,7 @@ fn a_run_carries_an_exchange_once_asked_and_a_subscription_while_its_stream_is_o
         .clone();
     // An exchange over HTTP: one on a channel the catalog serves by HTTP/1.1. (A command on the
     // socket that lists its subscriptions is an exchange too, on the socket's stream.)
-    let json: serde_json::Value = serde_json::from_slice(&catalog).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(catalog).unwrap();
     let over_http: Vec<String> = json["channels"]
         .as_array()
         .unwrap()
@@ -242,24 +270,86 @@ fn a_run_carries_an_exchange_once_asked_and_a_subscription_while_its_stream_is_o
         .find(|act| act.opens == Opens::Exchange && over_http.contains(&act.channel))
         .expect("Kalshi's set under its key holds an exchange over HTTP")
         .clone();
+    (subscription, exchange)
+}
+
+/// The acts owed, each by its row and the connection it is owed on.
+fn owed_now(carried: &Carried, now: Instant) -> Vec<(String, Connection)> {
+    carried
+        .owed(now)
+        .into_iter()
+        .map(|owed| (owed.wanted.act.row.clone(), owed.connection))
+        .collect()
+}
+
+/// Nothing is owed before the run states a connection of an act's channel. Then the subscription
+/// is owed on each of the two connections the run opens to its socket, and the exchange on one of
+/// the two it opens for its read, the first it stated. Each is carried from its instruction: while
+/// it awaits its tie and its use, then the exchange for good once its write went whole, and the
+/// subscription on each connection while that connection's stream is open. One socket's stream
+/// ends, and the subscription is owed again on that connection alone, after a second, its first
+/// lapse; instructed again there and withheld, it lapses again and waits two seconds. The exchange
+/// is never owed again, on either connection.
+#[test]
+fn a_run_carries_an_exchange_once_asked_and_a_subscription_on_each_connection_while_its_stream_is_open(
+) {
+    let directory = scratch("carried");
+    let catalog = catalog();
+    let clock = clock();
+    let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
+    let receipt = tape.receipt();
+    let (subscription, exchange) = a_subscription_and_an_exchange(&catalog);
     let mut carried = Carried::default();
     carried.want(vec![wanted(&subscription), wanted(&exchange)]);
     let start = Instant::now();
-    assert_eq!(
-        carried.owed(start).len(),
-        2,
-        "nothing instructed is carried"
+    assert!(
+        carried.owed(start).is_empty(),
+        "nothing is owed on a channel the run opens no connection to"
     );
 
     let mut reading = Reading::of(&directory, &catalog);
-    receipt
-        .state(SENDS_ON, sink::holding(KALSHI, Some(KEY)), clock())
-        .unwrap();
-    let subscribe = instruction(&subscription, LAST);
-    let read = instruction(&exchange, LAST);
-    for (bytes, act) in [(&subscribe, &subscription), (&read, &exchange)] {
+    let (socket_a, socket_b) = (
+        first_to("external-api-ws.kalshi.com:443"),
+        first_to("api.elections.kalshi.com:443"),
+    );
+    let (http_c, http_d) = (
+        first_to("external-api.kalshi.com:443"),
+        first_to("api.elections.kalshi.com:443"),
+    );
+    carrying(
+        &receipt,
+        &clock,
+        &[
+            (&subscription.channel, &socket_a),
+            (&subscription.channel, &socket_b),
+            (&exchange.channel, &http_c),
+            (&exchange.channel, &http_d),
+        ],
+    );
+    reading.read_on(&receipt, &mut carried, start);
+    let mut owed = owed_now(&carried, start);
+    owed.sort();
+    let mut expected = vec![
+        (exchange.row.clone(), http_c.clone()),
+        (subscription.row.clone(), socket_a.clone()),
+        (subscription.row.clone(), socket_b.clone()),
+    ];
+    expected.sort();
+    assert_eq!(
+        owed, expected,
+        "the subscription on each connection, the exchange on the first"
+    );
+
+    let subscribe_a = instruction(&subscription, &socket_a, LAST);
+    let subscribe_b = instruction(&subscription, &socket_b, LAST);
+    let read = instruction(&exchange, &http_c, LAST);
+    for (bytes, act, connection) in [
+        (&subscribe_a, &subscription, &socket_a),
+        (&subscribe_b, &subscription, &socket_b),
+        (&read, &exchange, &http_c),
+    ] {
         receipt.state(INSTRUCTS_ON, bytes.clone(), clock()).unwrap();
-        carried.instructed(statement::identity(bytes), &wanted(act));
+        carried.instructed(statement::identity(bytes), &owed_on(act, connection));
     }
     assert!(
         carried.owed(start).is_empty(),
@@ -268,7 +358,7 @@ fn a_run_carries_an_exchange_once_asked_and_a_subscription_while_its_stream_is_o
     reading.read_on(&receipt, &mut carried, start);
     assert!(carried.owed(start).is_empty(), "an act admitted is carried");
 
-    for bytes in [&subscribe, &read] {
+    for bytes in [&subscribe_a, &subscribe_b, &read] {
         receipt
             .state(
                 SENDS_ON,
@@ -277,47 +367,45 @@ fn a_run_carries_an_exchange_once_asked_and_a_subscription_while_its_stream_is_o
             )
             .unwrap();
     }
-    let socket = receipt
-        .open(
-            KALSHI,
-            &subscription.channel,
-            ws::TRANSPORT,
-            "a socket",
-            clock(),
-        )
+    let stream_a = receipt
+        .open(KALSHI, &subscription.channel, ws::TRANSPORT, "a", clock())
+        .unwrap();
+    let stream_b = receipt
+        .open(KALSHI, &subscription.channel, ws::TRANSPORT, "b", clock())
         .unwrap();
     let connection = receipt
-        .open(
-            KALSHI,
-            &exchange.channel,
-            http1::TRANSPORT,
-            "a connection",
-            clock(),
-        )
+        .open(KALSHI, &exchange.channel, http1::TRANSPORT, "c", clock())
         .unwrap();
-    attempted(&receipt, &clock, &subscribe, socket.name());
+    attempted(&receipt, &clock, &subscribe_a, stream_a.name());
+    attempted(&receipt, &clock, &subscribe_b, stream_b.name());
     attempted(&receipt, &clock, &read, connection.name());
     reading.read_on(&receipt, &mut carried, start);
-    assert!(carried.owed(start).is_empty(), "both writes went whole");
+    assert!(carried.owed(start).is_empty(), "every write went whole");
 
-    // The socket's stream ends: the subscription is owed again after its first lapse's wait.
-    socket.end(Why::Origin, clock()).unwrap();
+    // Socket A's stream ends: the subscription is owed again there alone, after its first lapse's
+    // wait.
+    stream_a.end(Why::Origin, clock()).unwrap();
     reading.read_on(&receipt, &mut carried, start);
     assert!(
         carried.owed(start).is_empty(),
         "a lapse waits before it is owed"
     );
-    let owed = carried.owed(start + Duration::from_secs(1));
-    assert_eq!(owed.len(), 1);
-    assert!(owed[0].act == subscription, "only the subscription is owed");
+    assert_eq!(
+        owed_now(&carried, start + Duration::from_secs(1)),
+        vec![(subscription.row.clone(), socket_a.clone())],
+        "only the subscription on the connection whose stream ended is owed"
+    );
 
-    // Instructed again and withheld, it lapses a second time in a row: twice the wait.
+    // Instructed again there and withheld, it lapses a second time in a row: twice the wait.
     let again = start + Duration::from_secs(1);
-    let resubscribe = instruction(&subscription, LAST + 1);
+    let resubscribe = instruction(&subscription, &socket_a, LAST + 1);
     receipt
         .state(INSTRUCTS_ON, resubscribe.clone(), clock())
         .unwrap();
-    carried.instructed(statement::identity(&resubscribe), &wanted(&subscription));
+    carried.instructed(
+        statement::identity(&resubscribe),
+        &owed_on(&subscription, &socket_a),
+    );
     receipt
         .state(
             SENDS_ON,
@@ -328,11 +416,88 @@ fn a_run_carries_an_exchange_once_asked_and_a_subscription_while_its_stream_is_o
     withheld(&receipt, &clock, &resubscribe);
     reading.read_on(&receipt, &mut carried, again);
     assert!(carried.owed(again + Duration::from_secs(1)).is_empty());
-    let owed = carried.owed(again + Duration::from_secs(2));
-    assert_eq!(owed.len(), 1);
-    assert!(owed[0].act == subscription);
+    assert_eq!(
+        owed_now(&carried, again + Duration::from_secs(2)),
+        vec![(subscription.row.clone(), socket_a.clone())]
+    );
 
+    stream_b.end(Why::Desk, clock()).unwrap();
     connection.end(Why::Desk, clock()).unwrap();
+    tape.close().unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// An exchange is asked on one connection: the first the run stated, while it has lapsed on none.
+/// Withheld there, it is owed next on the other connection, the one it has lapsed on least, so a
+/// read the run cannot carry on one connection is asked on another; and once its write went whole
+/// there, it is owed on neither.
+#[test]
+fn an_exchange_that_lapses_on_one_connection_is_asked_on_another() {
+    let directory = scratch("exchange");
+    let catalog = catalog();
+    let clock = clock();
+    let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
+    let receipt = tape.receipt();
+    let (_, exchange) = a_subscription_and_an_exchange(&catalog);
+    let mut carried = Carried::default();
+    carried.want(vec![wanted(&exchange)]);
+    let mut reading = Reading::of(&directory, &catalog);
+    let (http_c, http_d) = (
+        first_to("external-api.kalshi.com:443"),
+        first_to("api.elections.kalshi.com:443"),
+    );
+    carrying(
+        &receipt,
+        &clock,
+        &[(&exchange.channel, &http_c), (&exchange.channel, &http_d)],
+    );
+    let start = Instant::now();
+    reading.read_on(&receipt, &mut carried, start);
+    assert_eq!(
+        owed_now(&carried, start),
+        vec![(exchange.row.clone(), http_c.clone())]
+    );
+
+    let on_c = instruction(&exchange, &http_c, LAST);
+    receipt.state(INSTRUCTS_ON, on_c.clone(), clock()).unwrap();
+    carried.instructed(statement::identity(&on_c), &owed_on(&exchange, &http_c));
+    receipt
+        .state(
+            SENDS_ON,
+            sink::tie(statement::identity(&on_c), Opt::None),
+            clock(),
+        )
+        .unwrap();
+    withheld(&receipt, &clock, &on_c);
+    reading.read_on(&receipt, &mut carried, start);
+    assert_eq!(
+        owed_now(&carried, start + Duration::from_secs(1)),
+        vec![(exchange.row.clone(), http_d.clone())],
+        "a read withheld on one connection is asked on the other"
+    );
+
+    let on_d = instruction(&exchange, &http_d, LAST + 1);
+    receipt.state(INSTRUCTS_ON, on_d.clone(), clock()).unwrap();
+    carried.instructed(statement::identity(&on_d), &owed_on(&exchange, &http_d));
+    receipt
+        .state(
+            SENDS_ON,
+            sink::tie(statement::identity(&on_d), Opt::None),
+            clock(),
+        )
+        .unwrap();
+    let stream = receipt
+        .open(KALSHI, &exchange.channel, http1::TRANSPORT, "d", clock())
+        .unwrap();
+    attempted(&receipt, &clock, &on_d, stream.name());
+    let later = start + Duration::from_secs(1);
+    reading.read_on(&receipt, &mut carried, later);
+    assert!(
+        carried.owed(later + Duration::from_secs(600)).is_empty(),
+        "an exchange answered on one connection is owed on neither"
+    );
+
+    stream.end(Why::Desk, clock()).unwrap();
     tape.close().unwrap();
     fs::remove_dir_all(&directory).unwrap();
 }

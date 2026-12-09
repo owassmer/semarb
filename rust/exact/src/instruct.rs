@@ -4,7 +4,11 @@
 //! ## An act
 //!
 //! An act is a frame the desk sends on a flow of an origin, under the credential the origin
-//! authenticates it by, where it authenticates one (`Intent`). What the act is, the step of the
+//! authenticates it by, where it authenticates one, on one connection of the flow's (`Intent`). A
+//! flow may be open more than once, to each server its origin serves it at and to one server more
+//! than once, so that what the origin streams is carried on several connections at once; the act
+//! names its connection by the server and by its ordinal among the run's connections to that
+//! server on that flow, since a right is spent on one write. What the act is, the step of the
 //! origin's protocol it asks for, is read from the frame by the row that describes what the desk
 //! sends on that flow, the same way a frame the origin sends is read (`evidence::asks`). The desk
 //! asserts nothing of what its act means, what it costs, or when it is over: its row says what it
@@ -77,6 +81,22 @@
 //!   deadline (which leaves whether the commitment was on time unsettled, unless something else
 //!   evidences it); the transport could not enter the write; or the run carries no such act.
 //!
+//! The custodian also states each connection its run opens, before any act on it (`Opening`), as
+//! it states each origin and key its run carries (`Holding`). A run opens connections as the world
+//! needs them, not only at its beginning, so an act's connection counts where its tying run has
+//! stated it before the act is used, and a right whose act names a connection its run has not
+//! stated is used without a write.
+//!
+//! A run that may act states, once, at its beginning beside its holdings, the word it was started
+//! on (`Word`): the principal's words as he said them, when and where he said them as the record of
+//! that conversation states it, the most the acts under the word may lose (`Bound`), and the
+//! holdings that may act under it. No principal signs anything, so this is the custodian's
+//! statement of the word it was started on, kept on the tape. An act whose effect outlives its
+//! sending is carried only under a holding its run's word names; a run that states no word carries
+//! none, and a right to such an act is used without a write. The bound is the word's, not a run's:
+//! every run under one word writes one tape, so the funding law reads the loss since the word, and
+//! the worst case of everything the word's acts left open, from that tape.
+//!
 //! The right is the tying run's alone: it is made from the tie's durable witness, which is
 //! linear and dies with that run. So the fold takes a use only from the run that wrote the tie. A
 //! use stated by any other run is no evidence of what became of the tying run's write, and
@@ -92,6 +112,9 @@
 //!
 //! - `Query.lean`'s `Intent` holds what the act asks (`DeskEntry.requested`); here it holds the
 //!   frame, and what it asks is read from the frame by its row where it is judged.
+//! - `Query.lean`'s `Intent` names no connection. Here the act names the one it goes on, since a
+//!   flow the custodian opens more than once is still one flow, and the right is spent on one
+//!   write.
 //! - `Act.lean`'s attempt carries `before` alone, which is all the lifecycle reads. The
 //!   statement here also carries the stream and what became of the write, from which the act's
 //!   outcome and the enclosure of its entry are read.
@@ -111,25 +134,36 @@
 use alloc::vec::Vec;
 
 use crate::decimal::digit;
+use crate::description::Code;
 use crate::evidence::BootClock;
 use crate::history::DeskEntry;
 use crate::name::Scoped;
-use crate::num::{Cmp, DivRem, Mag, PosMag};
+use crate::num::{Cmp, DivRem, Mag, PosMag, PosQ};
 use crate::opt::Opt;
 use crate::schema::Digest;
 use crate::terms::{StepEffect, Terms};
 use crate::text::Text;
 use crate::tree::Node;
 
+/// One connection of a run's to a flow: the server it goes to, by its host as the channel's
+/// servers state it, and its ordinal among the run's connections to that server on that flow,
+/// counted from 0.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Connection {
+    pub server: Text,
+    pub ordinal: Mag,
+}
+
 /// One act of the desk: a frame it sends on a flow of an origin, `origin` and `channel` as the
 /// tape's `opened` states them, under the credential the origin authenticates it by (its public
-/// identifier), where it authenticates one. The frame leaves out every place that carries one of
-/// the act's coordinates.
+/// identifier), where it authenticates one, on one connection of the flow's. The frame leaves out
+/// every place that carries one of the act's coordinates.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Intent {
     pub origin: Text,
     pub channel: Text,
     pub credential: Opt<Text>,
+    pub connection: Connection,
     pub frame: Node,
 }
 
@@ -455,6 +489,39 @@ pub struct Holding {
     pub credential: Opt<Text>,
 }
 
+/// The custodian's statement that the run that writes it opens a connection to a flow of an
+/// origin's: the origin and the channel, as the tape's `opened` states them, and the connection.
+/// A run states each connection when it opens it, before any act on it, and carries no act on a
+/// connection it has not stated.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Opening {
+    pub origin: Text,
+    pub channel: Text,
+    pub connection: Connection,
+}
+
+/// The most the acts under a word may lose, in one asset: the asset by its code, in the registry
+/// the terms name assets in, and the amount, which is never zero, since a word that bounds the loss
+/// at nothing admits nothing.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Bound {
+    pub asset: Code,
+    pub loss: PosQ,
+}
+
+/// The word a run that may act was started on: the principal's words as he said them (`said`);
+/// when he said them (`at`) and where (`given_in`), each as the record of that conversation states
+/// it; the most the acts under the word may lose (`bound`); and the holdings that may act under it
+/// (`acting`), each as the run states it among its holdings.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Word {
+    pub said: Text,
+    pub at: Text,
+    pub given_in: Text,
+    pub bound: Bound,
+    pub acting: Vec<Holding>,
+}
+
 /// What the custodian states of an act on its channel, or of what its run carries.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Custody {
@@ -462,6 +529,8 @@ pub enum Custody {
     Attempt { attempt: Attempt },
     Withhold { withhold: Withhold },
     Holding { holding: Holding },
+    Opening { opening: Opening },
+    Word { word: Word },
 }
 
 // The form of a statement: reading a tree.
@@ -678,9 +747,26 @@ fn credential_from(node: &Node) -> Option<Opt<Text>> {
     }
 }
 
-/// An act: its origin, its channel, the credential it goes under, and its frame, the tree it is.
+/// A connection: its server's host, and its ordinal.
+fn connection_from(node: &Node) -> Option<Connection> {
+    let items = match exactly(node, 2) {
+        Some(items) => items,
+        None => return None,
+    };
+    let server = match held_text(&items[0]) {
+        Some(server) => server,
+        None => return None,
+    };
+    match natural_from(&items[1]) {
+        Some(ordinal) => Some(Connection { server, ordinal }),
+        None => None,
+    }
+}
+
+/// An act: its origin, its channel, the credential it goes under, its connection, and its frame,
+/// the tree it is.
 fn intent_from(node: &Node) -> Option<Intent> {
-    let items = match exactly(node, 4) {
+    let items = match exactly(node, 5) {
         Some(items) => items,
         None => return None,
     };
@@ -692,12 +778,17 @@ fn intent_from(node: &Node) -> Option<Intent> {
         Some(channel) => channel,
         None => return None,
     };
-    match credential_from(&items[2]) {
-        Some(credential) => Some(Intent {
+    let credential = match credential_from(&items[2]) {
+        Some(credential) => credential,
+        None => return None,
+    };
+    match connection_from(&items[3]) {
+        Some(connection) => Some(Intent {
             origin,
             channel,
             credential,
-            frame: items[3].clone(),
+            connection,
+            frame: items[4].clone(),
         }),
         None => None,
     }
@@ -964,6 +1055,160 @@ fn holding_from(items: &[Node]) -> Option<Custody> {
     }
 }
 
+fn opening_from(items: &[Node]) -> Option<Custody> {
+    if items.len() != 4 {
+        return None;
+    }
+    let origin = match held_text(&items[1]) {
+        Some(origin) => origin,
+        None => return None,
+    };
+    let channel = match held_text(&items[2]) {
+        Some(channel) => channel,
+        None => return None,
+    };
+    match connection_from(&items[3]) {
+        Some(connection) => Some(Custody::Opening {
+            opening: Opening {
+                origin,
+                channel,
+                connection,
+            },
+        }),
+        None => None,
+    }
+}
+
+/// A code in a registry: its registry and its code, two texts.
+fn code_from(node: &Node) -> Option<Code> {
+    let items = match exactly(node, 2) {
+        Some(items) => items,
+        None => return None,
+    };
+    let registry = match held_text(&items[0]) {
+        Some(registry) => registry,
+        None => return None,
+    };
+    match held_text(&items[1]) {
+        Some(code) => Some(Code { registry, code }),
+        None => None,
+    }
+}
+
+/// A positive natural number's tree, where it is one.
+fn positive_from(node: &Node) -> Option<PosMag> {
+    match natural_from(node) {
+        Some(n) => PosMag::from_mag(n),
+        None => None,
+    }
+}
+
+/// A positive rational: its numerator and its denominator, each positive and with no common
+/// factor, so that each amount has one form.
+fn amount_from(node: &Node) -> Option<PosQ> {
+    let items = match exactly(node, 2) {
+        Some(items) => items,
+        None => return None,
+    };
+    let numer = match positive_from(&items[0]) {
+        Some(numer) => numer,
+        None => return None,
+    };
+    let denom = match positive_from(&items[1]) {
+        Some(denom) => denom,
+        None => return None,
+    };
+    let value = PosQ::of(numer.clone(), denom.clone());
+    let lowest = both(*value.numer() == numer, *value.denom() == denom);
+    if lowest {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+fn bound_from(node: &Node) -> Option<Bound> {
+    let items = match exactly(node, 2) {
+        Some(items) => items,
+        None => return None,
+    };
+    let asset = match code_from(&items[0]) {
+        Some(asset) => asset,
+        None => return None,
+    };
+    match amount_from(&items[1]) {
+        Some(loss) => Some(Bound { asset, loss }),
+        None => None,
+    }
+}
+
+/// A holding inside a word: its origin, and the credential it is under or none.
+fn acting_from(node: &Node) -> Option<Holding> {
+    let items = match exactly(node, 2) {
+        Some(items) => items,
+        None => return None,
+    };
+    let origin = match held_text(&items[0]) {
+        Some(origin) => origin,
+        None => return None,
+    };
+    match credential_from(&items[1]) {
+        Some(credential) => Some(Holding { origin, credential }),
+        None => None,
+    }
+}
+
+fn actings_from(node: &Node) -> Option<Vec<Holding>> {
+    let items = match items_of(node) {
+        Some(items) => items,
+        None => return None,
+    };
+    let mut acting: Vec<Holding> = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        match acting_from(&items[i]) {
+            Some(holding) => acting.push(holding),
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(acting)
+}
+
+fn word_from(items: &[Node]) -> Option<Custody> {
+    if items.len() != 6 {
+        return None;
+    }
+    let said = match held_text(&items[1]) {
+        Some(said) => said,
+        None => return None,
+    };
+    let at = match held_text(&items[2]) {
+        Some(at) => at,
+        None => return None,
+    };
+    let given_in = match held_text(&items[3]) {
+        Some(given_in) => given_in,
+        None => return None,
+    };
+    let bound = match bound_from(&items[4]) {
+        Some(bound) => bound,
+        None => return None,
+    };
+    match actings_from(&items[5]) {
+        Some(acting) => Some(Custody::Word {
+            word: Word {
+                said,
+                at,
+                given_in,
+                bound,
+                acting,
+            },
+        }),
+        None => None,
+    }
+}
+
 /// The custodian's statement a tree is, where it is one.
 pub fn custody_from(node: &Node) -> Option<Custody> {
     match kinded(node) {
@@ -973,6 +1218,8 @@ pub fn custody_from(node: &Node) -> Option<Custody> {
             1 => attempt_from(form.items),
             2 => withhold_from(form.items),
             3 => holding_from(form.items),
+            4 => opening_from(form.items),
+            5 => word_from(form.items),
             _ => None,
         },
     }
@@ -1052,10 +1299,18 @@ fn credential_to(credential: &Opt<Text>) -> Node {
     }
 }
 
+fn connection_to(connection: &Connection) -> Node {
+    pair(
+        text_to(connection.server.bytes()),
+        natural_to(&connection.ordinal),
+    )
+}
+
 fn intent_to(act: &Intent) -> Node {
     let items = with_item(Vec::new(), text_to(act.origin.bytes()));
     let items = with_item(items, text_to(act.channel.bytes()));
     let items = with_item(items, credential_to(&act.credential));
+    let items = with_item(items, connection_to(&act.connection));
     array(with_item(items, act.frame.clone()))
 }
 
@@ -1106,6 +1361,39 @@ fn why_to(why: &Why) -> Node {
     }
 }
 
+fn code_to(code: &Code) -> Node {
+    pair(text_to(code.registry.bytes()), text_to(code.code.bytes()))
+}
+
+fn amount_to(amount: &PosQ) -> Node {
+    pair(
+        natural_to(amount.numer().as_mag()),
+        natural_to(amount.denom().as_mag()),
+    )
+}
+
+fn word_to(word: &Word) -> Node {
+    let items = with_item(Vec::new(), tag_to(5));
+    let items = with_item(items, text_to(word.said.bytes()));
+    let items = with_item(items, text_to(word.at.bytes()));
+    let items = with_item(items, text_to(word.given_in.bytes()));
+    let items = with_item(
+        items,
+        pair(code_to(&word.bound.asset), amount_to(&word.bound.loss)),
+    );
+    let mut acting: Vec<Node> = Vec::new();
+    let mut i: usize = 0;
+    while i < word.acting.len() {
+        let holding = &word.acting[i];
+        acting.push(pair(
+            text_to(holding.origin.bytes()),
+            credential_to(&holding.credential),
+        ));
+        i += 1;
+    }
+    array(with_item(items, array(acting)))
+}
+
 /// The tree of a statement of the custodian's.
 pub fn custody_to(custody: &Custody) -> Node {
     match custody {
@@ -1131,6 +1419,13 @@ pub fn custody_to(custody: &Custody) -> Node {
             let items = with_item(items, text_to(holding.origin.bytes()));
             array(with_item(items, credential_to(&holding.credential)))
         }
+        Custody::Opening { opening } => {
+            let items = with_item(Vec::new(), tag_to(4));
+            let items = with_item(items, text_to(opening.origin.bytes()));
+            let items = with_item(items, text_to(opening.channel.bytes()));
+            array(with_item(items, connection_to(&opening.connection)))
+        }
+        Custody::Word { word } => word_to(word),
     }
 }
 
@@ -1141,7 +1436,8 @@ mod tests {
 
     use super::{
         admits, custody_from, custody_to, instruction_from, instruction_to, lasts, within, Attempt,
-        Claim, Custody, Deadline, Holding, Instruction, Intent, Returned, Tie, Why, Withhold,
+        Bound, Claim, Connection, Custody, Deadline, Holding, Instruction, Intent, Opening,
+        Returned, Tie, Why, Withhold, Word,
     };
     use crate::amount::Rounding;
     use crate::amount::ScalarExpr;
@@ -2129,12 +2425,22 @@ mod tests {
         Digest::from_bytes(&[id; 32]).expect("32 bytes are a digest")
     }
 
-    /// A read of a venue's balances: its request's tree, under a credential or none.
+    /// The first connection of a run's to a venue's server.
+    fn the_connection() -> Connection {
+        Connection {
+            server: held("api.a-venue.com"),
+            ordinal: Mag::from_u64(0),
+        }
+    }
+
+    /// A read of a venue's balances: its request's tree, under a credential or none, on the run's
+    /// first connection to the venue's server.
     fn a_read(credential: Opt<Text>) -> Intent {
         Intent {
             origin: held("a venue"),
             channel: held("a venue's balances"),
             credential,
+            connection: the_connection(),
             frame: Node::Object {
                 members: vec![
                     Member {
@@ -2239,8 +2545,8 @@ mod tests {
     }
 
     /// A tree that is not the form of an instruction is none: an origin or a channel that is no
-    /// text, a credential's form there is not, a part missing or one too many, a head, a claim or
-    /// a deadline there is not.
+    /// text, a credential's form there is not, a connection that is no server and natural ordinal,
+    /// a part missing or one too many, a head, a claim or a deadline there is not.
     #[test]
     fn a_tree_that_is_not_an_instruction_s_form_is_none() {
         // The control: a part replaced by an equal one is the instruction.
@@ -2261,6 +2567,14 @@ mod tests {
             2,
             Node::Array {
                 items: vec![number("0"), text("a key")]
+            }
+        ))
+        .is_none());
+        assert!(instruction_from(&with_part(3, Node::Null)).is_none());
+        assert!(instruction_from(&with_part(
+            3,
+            Node::Array {
+                items: vec![text("api.a-venue.com"), number("-1")]
             }
         ))
         .is_none());
@@ -2384,12 +2698,48 @@ mod tests {
                     credential: Opt::None,
                 },
             },
+            Custody::Opening {
+                opening: Opening {
+                    origin: held("kalshi"),
+                    channel: held("kalshi/trade-api/ws/v2"),
+                    connection: Connection {
+                        server: held("api.elections.kalshi.com"),
+                        ordinal: Mag::from_u64(1),
+                    },
+                },
+            },
+            Custody::Word {
+                word: Word {
+                    said: held("$50 cap, go when ready"),
+                    at: held("2026-12-09T07:01Z"),
+                    given_in: held("the conversation in which the principal gave it"),
+                    bound: Bound {
+                        asset: code("asset", "USD"),
+                        loss: PosQ::whole(PosMag::after(&Mag::from_u64(49))),
+                    },
+                    acting: vec![
+                        Holding {
+                            origin: held("kalshi"),
+                            credential: Opt::Some {
+                                value: held(
+                                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                                ),
+                            },
+                        },
+                        Holding {
+                            origin: held("api.weather.gov"),
+                            credential: Opt::None,
+                        },
+                    ],
+                },
+            },
         ]
     }
 
     /// Every statement of the custodian's is read back from its own tree as itself: a tie with
     /// a key and without one, an attempt whose write returned whole and one that failed, a
-    /// withhold for each of its three reasons, and a holding under a key and under none.
+    /// withhold for each of its three reasons, a holding under a key and under none, a
+    /// connection opened, and the word a run was started on.
     #[test]
     fn a_custodian_s_statement_is_read_back_from_its_tree() {
         for statement in every_statement() {
@@ -2398,8 +2748,9 @@ mod tests {
     }
 
     /// A tree that is not the form of a custodian's statement is none: a kind there is not, a
-    /// part missing or one too many, an identity that is no digest, a reading with a sign, and
-    /// a why or a write's end there is not.
+    /// part missing or one too many, an identity that is no digest, a reading with a sign, a
+    /// why or a write's end there is not, and a word whose bound is no positive amount in lowest
+    /// terms or whose acting holding names no origin.
     #[test]
     fn a_tree_that_is_not_a_custodian_s_statement_is_none() {
         let tree_of = |at: usize| items(custody_to(&every_statement()[at]));
@@ -2409,8 +2760,53 @@ mod tests {
         same[2] = number("42");
         assert!(read(same) == Some(every_statement()[2].clone()));
         let mut another_kind = tree_of(0);
-        another_kind[0] = number("4");
+        another_kind[0] = number("6");
         assert!(read(another_kind).is_none());
+        // A word's bound: an amount not in lowest terms, a zero amount, and a word acting under a
+        // holding that names no origin.
+        let usd = || Node::Array {
+            items: vec![text("asset"), text("USD")],
+        };
+        let bound_of = |numer: &str, denom: &str| Node::Array {
+            items: vec![
+                usd(),
+                Node::Array {
+                    items: vec![number(numer), number(denom)],
+                },
+            ],
+        };
+        let mut in_lowest_terms = tree_of(10);
+        in_lowest_terms[4] = bound_of("50", "1");
+        assert!(read(in_lowest_terms) == Some(every_statement()[10].clone()));
+        let mut not_lowest = tree_of(10);
+        not_lowest[4] = bound_of("100", "2");
+        assert!(read(not_lowest).is_none());
+        let mut zero_bound = tree_of(10);
+        zero_bound[4] = bound_of("0", "1");
+        assert!(read(zero_bound).is_none());
+        let mut no_origin = tree_of(10);
+        no_origin[5] = Node::Array {
+            items: vec![Node::Array {
+                items: vec![
+                    number("1"),
+                    Node::Array {
+                        items: vec![number("0")],
+                    },
+                ],
+            }],
+        };
+        assert!(read(no_origin).is_none());
+        // A connection whose ordinal has a sign, or that names no server.
+        let mut signed_ordinal = tree_of(9);
+        signed_ordinal[3] = Node::Array {
+            items: vec![text("api.elections.kalshi.com"), number("-1")],
+        };
+        assert!(read(signed_ordinal).is_none());
+        let mut no_server = tree_of(9);
+        no_server[3] = Node::Array {
+            items: vec![number("1"), number("1")],
+        };
+        assert!(read(no_server).is_none());
         let mut too_many = tree_of(0);
         too_many.push(Node::Null);
         assert!(read(too_many).is_none());

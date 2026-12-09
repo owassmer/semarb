@@ -6,7 +6,8 @@
 //! its record; and the custodian's own fold of its tape, which has taken that record and keeps the
 //! act tied at its place, eligible. The right is that act as the view keeps it, and nothing a
 //! caller names beside it: its frame, the origin and channel it goes to, the key it goes under,
-//! and its deadline, judged on the clock of the run that wrote the tie. That run is the receipt's
+//! the connection of the channel's it goes on, and its deadline, judged on the clock of the run
+//! that wrote the tie. That run is the receipt's
 //! own, since a witness is of a record the receipt's writer handed over, and the kernel counts a
 //! use only from the run that tied the act. A tape read again holds no witness, so replay never
 //! makes a right.
@@ -25,10 +26,11 @@
 
 use std::fmt;
 
-use codec::encode::Bound;
+use codec::encode::{Bound, Connection as Via};
 use exact::evidence::BootClock;
 use exact::instruct::{
-    custody_to, within, Attempt, Custody, Deadline, Holding, Returned, Standing, Tie, Why, Withhold,
+    custody_to, within, Attempt, Connection, Custody, Deadline, Holding, Opening, Returned,
+    Standing, Tie, Why, Withhold, Word,
 };
 use exact::name::Scoped;
 use exact::num::{Cmp, Mag};
@@ -66,6 +68,30 @@ pub fn holding(origin: &str, credential: Option<&str>) -> Vec<u8> {
             },
         },
     })
+}
+
+/// The custodian's statement that its run opens a connection to a flow of an origin's: the origin
+/// and the channel, the server it goes to, by the host and port it connects to, and its ordinal
+/// among the run's connections to that server on the channel. What a run states of each connection
+/// it opens, before any act on it.
+pub fn opening(origin: &str, channel: &str, server: &str, ordinal: u64) -> Vec<u8> {
+    let text = |written: &str| Text::from_bytes(written.as_bytes());
+    stated(Custody::Opening {
+        opening: Opening {
+            origin: text(origin),
+            channel: text(channel),
+            connection: Connection {
+                server: text(server),
+                ordinal: Mag::from_u64(ordinal),
+            },
+        },
+    })
+}
+
+/// The custodian's statement of the word its run was started on to act: what a run that may act
+/// states once, at its beginning, beside its holdings and before it ties any act.
+pub fn word(word: Word) -> Vec<u8> {
+    stated(Custody::Word { word })
 }
 
 /// The custodian's statement, as bytes.
@@ -110,9 +136,17 @@ pub struct Right {
     origin: String,
     channel: String,
     credential: Option<String>,
+    /// The connection the act goes on: the server, by the host and port it connects to, and the
+    /// connection's ordinal there.
+    server: String,
+    ordinal: u64,
+    /// Whether the act's effect outlives its sending, as the terms said at its record: such an act
+    /// goes only under a holding the run's word names.
+    lasting: bool,
 }
 
 /// Why a witness gives no right.
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoRight {
     /// The witness is of another tape than the receipt's.
@@ -129,6 +163,8 @@ pub enum NoRight {
     /// The fold's catalog describes nothing the desk sends on the act's channel: its door and its
     /// view were not made of one catalog.
     NotDescribed,
+    /// The act names a connection no run opens: its ordinal is wider than a word.
+    NoSuchConnection,
 }
 
 impl fmt::Display for NoRight {
@@ -147,6 +183,10 @@ impl fmt::Display for NoRight {
             NoRight::NotDescribed => write!(
                 f,
                 "the fold's catalog describes nothing the desk sends on the act's channel"
+            ),
+            NoRight::NoSuchConnection => write!(
+                f,
+                "the act names a connection whose ordinal is wider than a word"
             ),
         }
     }
@@ -241,9 +281,14 @@ impl Right {
                 Opt::Some { value } => Some(utf8(value)?),
                 Opt::None => None,
             };
-            Ok((origin, channel, credential))
+            let server = utf8(&act.connection.server)?;
+            let ordinal = match act.connection.ordinal {
+                Mag::Small { value } => value,
+                Mag::Wide { limbs: _ } => return Err(NoRight::NoSuchConnection),
+            };
+            Ok((origin, channel, credential, server, ordinal))
         });
-        let (origin, channel, credential) = match named {
+        let (origin, channel, credential, server, ordinal) = match named {
             Ok(named) => named,
             Err(why) => return unmade(why, tie),
         };
@@ -260,12 +305,21 @@ impl Right {
             origin,
             channel,
             credential,
+            server,
+            ordinal,
+            lasting: entry.lasting(),
         })
     }
 
     /// The act's identity: the SHA-256 of the bytes of the instruction that asked for it.
     pub fn instruction(&self) -> &Digest {
         &self.instruction
+    }
+
+    /// Whether the act's effect outlives its sending, as the terms said at its record: such an act
+    /// goes only under a holding the word its run was started on names.
+    pub fn lasting(&self) -> bool {
+        self.lasting
     }
 
     /// Spend the right without asking any transport, where the act is outside what this run
@@ -402,6 +456,13 @@ impl Bound for Right {
 
     fn credential(&self) -> Option<&str> {
         self.credential.as_deref()
+    }
+
+    fn connection(&self) -> Via<'_> {
+        Via {
+            server: &self.server,
+            ordinal: self.ordinal,
+        }
     }
 }
 
