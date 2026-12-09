@@ -556,6 +556,70 @@ fn pmus_s_account_capture_is_as_its_documents_describe_it() {
     );
 }
 
+/// Every request the desk may send states whether its frames must be authenticated, by the
+/// operation's own terms: Kalshi's balance read must be (its document requires its three headers),
+/// its markets read and PMUS's gateway markets read need not, and NWS's reads need not, since the
+/// scheme NWS names besides an optional key is a User-Agent its document says identifies the
+/// application. The writers name PMUS's channels as the keeper of the accounts their keys act for.
+/// (The reader takes both members with the effect contract's next form; until then they are held
+/// here, in the compiled JSON.)
+#[test]
+fn every_request_states_whether_it_is_authenticated() {
+    let json: serde_json::Value = serde_json::from_slice(
+        &fs::read(root().join("rows/compiled/full.json")).expect("full.json"),
+    )
+    .expect("the catalog is JSON");
+    let mut stated: BTreeMap<String, bool> = BTreeMap::new();
+    for row in json["rows"].as_array().expect("rows") {
+        if row["request"].is_null() {
+            continue;
+        }
+        let code = row["rowId"]["code"]
+            .as_str()
+            .expect("a row's code")
+            .to_owned();
+        let Some(authenticated) = row["request"]["authenticated"].as_bool() else {
+            panic!("{code} states no authentication");
+        };
+        stated.insert(code, authenticated);
+    }
+    assert_eq!(stated.len(), 100, "requests");
+    assert_eq!(
+        stated
+            .values()
+            .filter(|authenticated| **authenticated)
+            .count(),
+        47,
+        "authenticated requests"
+    );
+    for (row, expected) in [
+        ("kalshi_rest_get_balance.GetBalance.request", true),
+        ("kalshi_rest_get_markets.GetMarkets.request", false),
+        (
+            "pmus_portfolio_openapi.AccountService_GetAccountBalances.request",
+            true,
+        ),
+        (
+            "pmus_markets_openapi.MarketService_GetMarkets.request",
+            false,
+        ),
+        ("nws_api_openapi.point.request", false),
+    ] {
+        assert_eq!(stated.get(row), Some(&expected), "{row}");
+    }
+    let writers = json["writers"].as_array().expect("writers");
+    let pmus = writers
+        .iter()
+        .find(|writer| writer["registry"] == "polymarket-us credential")
+        .expect("PMUS's keeper");
+    assert_eq!(pmus["kind"], "keeper");
+    assert_eq!(pmus["party"]["code"], "polymarket-us");
+    assert!(
+        !pmus["by"].as_array().expect("by").is_empty(),
+        "the keeper's passages"
+    );
+}
+
 /// One PMUS reply of the 5 December capture: its file, the channel and target of the read that
 /// fetched it as the capture's manifest records the read, and its body.
 struct Captured {

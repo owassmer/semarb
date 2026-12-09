@@ -44004,6 +44004,7 @@
           "code": "GET /api/xbrl/companyconcept/{cik}/{taxonomy}/{tag}"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -44368,22 +44369,7 @@
         },
         "instants": []
       },
-      "outputs": [],
-      "request": {
-        "protocol": {
-          "registry": "protocol",
-          "code": "bls request"
-        },
-        "step": {
-          "registry": "bls request",
-          "code": "GET /publicAPI/v2/timeseries/data/{series_id}"
-        },
-        "account": null,
-        "listing": null,
-        "interest": null,
-        "side": null,
-        "fields": []
-      }
+      "outputs": []
     },
     {
       "rowId": {
@@ -44630,22 +44616,7 @@
         },
         "instants": []
       },
-      "outputs": [],
-      "request": {
-        "protocol": {
-          "registry": "protocol",
-          "code": "pyth request"
-        },
-        "step": {
-          "registry": "pyth request",
-          "code": "GET /v2/price_feeds"
-        },
-        "account": null,
-        "listing": null,
-        "interest": null,
-        "side": null,
-        "fields": []
-      }
+      "outputs": []
     },
     {
       "rowId": {
@@ -44832,22 +44803,7 @@
         },
         "instants": []
       },
-      "outputs": [],
-      "request": {
-        "protocol": {
-          "registry": "protocol",
-          "code": "chainlink request"
-        },
-        "step": {
-          "registry": "chainlink request",
-          "code": "GET /api/v1/reports"
-        },
-        "account": null,
-        "listing": null,
-        "interest": null,
-        "side": null,
-        "fields": []
-      }
+      "outputs": []
     },
     {
       "rowId": {
@@ -45118,22 +45074,7 @@
         },
         "instants": []
       },
-      "outputs": [],
-      "request": {
-        "protocol": {
-          "registry": "protocol",
-          "code": "aws request"
-        },
-        "step": {
-          "registry": "aws request",
-          "code": "GET /"
-        },
-        "account": null,
-        "listing": null,
-        "interest": null,
-        "side": null,
-        "fields": []
-      }
+      "outputs": []
     },
     {
       "rowId": {
@@ -45478,6 +45419,7 @@
           "code": "update_subscription"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -45922,6 +45864,7 @@
           "code": "subscribe"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -46037,6 +45980,7 @@
           "code": "unsubscribe"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -46118,6 +46062,7 @@
           "code": "list_subscriptions"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -46220,6 +46165,7 @@
           "code": "subscribe"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -46322,6 +46268,7 @@
           "code": "unsubscribe"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -46424,6 +46371,7 @@
           "code": "subscribe"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -46526,6 +46474,7 @@
           "code": "unsubscribe"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -46671,6 +46620,7 @@
           "code": "subscribe"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -46822,6 +46772,7 @@
           "kind": "credential",
           "registry": "polymarket-us credential"
         },
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -47072,6 +47023,7 @@
           "code": "client"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -47667,6 +47619,7 @@
           "code": "GetMarkets"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -51591,6 +51544,7 @@
           "code": "GetEvents"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -55222,6 +55176,7 @@
           "code": "GetSeriesList"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -57055,6 +57010,7 @@
           "code": "GetBalance"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -58430,6 +58386,7 @@
           "code": "GetOrders"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -61167,6 +61124,7 @@
           "code": "GetFills"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -63555,6 +63513,7 @@
           "code": "GetPositions"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -65946,6 +65905,7 @@
           "code": "GetSettlements"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -78395,6 +78355,7 @@
           "code": "MarketService_GetMarketsByID"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -82250,6 +82211,7 @@
           "code": "MarketService_GetMarketBySlug"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -86639,6 +86601,7 @@
           "code": "MarketService_GetMarkets"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -91371,6 +91334,7 @@
           "code": "MarketService_GetMarketBBO"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -92805,6 +92769,7 @@
           "code": "MarketService_GetMarketBook"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -94781,6 +94746,7 @@
           "code": "MarketService_GetMarketSettlement"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -95668,6 +95634,7 @@
           "kind": "credential",
           "registry": "polymarket-us credential"
         },
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -97189,6 +97156,7 @@
           "kind": "credential",
           "registry": "polymarket-us credential"
         },
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -100106,6 +100074,7 @@
           "kind": "credential",
           "registry": "polymarket-us credential"
         },
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -106069,6 +106038,7 @@
           "kind": "credential",
           "registry": "polymarket-us credential"
         },
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -116113,6 +116083,7 @@
           "kind": "credential",
           "registry": "polymarket-us credential"
         },
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -128849,6 +128820,7 @@
           "kind": "credential",
           "registry": "polymarket-us credential"
         },
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -135857,6 +135829,7 @@
           "kind": "credential",
           "registry": "polymarket-us credential"
         },
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -137520,6 +137493,7 @@
           "kind": "credential",
           "registry": "polymarket-us credential"
         },
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -138759,6 +138733,7 @@
           "kind": "credential",
           "registry": "polymarket-us credential"
         },
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -140241,6 +140216,7 @@
           "kind": "credential",
           "registry": "polymarket-us credential"
         },
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -140836,6 +140812,7 @@
           "kind": "credential",
           "registry": "polymarket-us credential"
         },
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -143397,6 +143374,7 @@
           "code": "RetailBrokerageApi_GetPublicProducts"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -147273,6 +147251,7 @@
           "code": "RetailBrokerageApi_GetPublicProduct"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -150595,6 +150574,7 @@
           "code": "RetailBrokerageApi_GetAccounts"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -151791,6 +151771,7 @@
           "code": "RetailBrokerageApi_GetTransactionSummary"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -154385,6 +154366,7 @@
           "code": "RetailBrokerageApi_GetFCMBalanceSummary"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -155983,6 +155965,7 @@
           "code": "RetailBrokerageApi_GetFCMPositions"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -157016,6 +156999,7 @@
           "code": "RetailBrokerageApi_GetFills"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -158524,6 +158508,7 @@
           "code": "RetailBrokerageApi_GetCurrentMarginWindow"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -183753,6 +183738,7 @@
           "code": "alerts_query"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -186083,6 +186069,7 @@
           "code": "alerts_active"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -188031,6 +188018,7 @@
           "code": "alerts_active_zone"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -189406,6 +189394,7 @@
           "code": "alerts_active_area"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -190829,6 +190818,7 @@
           "code": "alerts_active_region"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -192214,6 +192204,7 @@
           "code": "alerts_single"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -193671,6 +193662,7 @@
           "code": "cwas"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -194730,6 +194722,7 @@
           "code": "cwa"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -195667,6 +195660,7 @@
           "code": "sigmetQuery"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -196311,6 +196305,7 @@
           "code": "sigmetsByATSU"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -196886,6 +196881,7 @@
           "code": "sigmetsByATSUByDate"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -197473,6 +197469,7 @@
           "code": "sigmet"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -198912,6 +198909,7 @@
           "code": "gridpoint"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -202295,6 +202293,7 @@
           "code": "gridpoint_forecast"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -205430,6 +205429,7 @@
           "code": "gridpoint_forecast_hourly"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -208853,6 +208853,7 @@
           "code": "gridpoint_stations"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -210962,6 +210963,7 @@
           "code": "station_observation_list"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -214816,6 +214818,7 @@
           "code": "station_observation_latest"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -218766,6 +218769,7 @@
           "code": "station_observation_time"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -222704,6 +222708,7 @@
           "code": "obs_stations"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -223805,6 +223810,7 @@
           "code": "obs_station"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -224841,6 +224847,7 @@
           "code": "office_briefing_download_latest"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -225190,6 +225197,7 @@
           "code": "point"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -227925,6 +227933,7 @@
           "code": "point_stations"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -228298,6 +228307,7 @@
           "code": "radar_stations"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -228716,6 +228726,7 @@
           "code": "radar_station"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -229219,6 +229230,7 @@
           "code": "zone_list"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -231212,6 +231224,7 @@
           "code": "zone_list_type"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -233143,6 +233156,7 @@
           "code": "zone"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -234866,6 +234880,7 @@
           "code": "zone_forecast"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -235460,6 +235475,7 @@
           "code": "zone_obs"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -239317,6 +239333,7 @@
           "code": "zone_stations"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -240571,6 +240588,7 @@
           "code": "get_price_feed_deprecated"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -241355,6 +241373,7 @@
           "code": "get_vaa_deprecated"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -241815,6 +241834,7 @@
           "code": "get_vaa_ccip_deprecated"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -242363,6 +242383,7 @@
           "code": "latest_price_feeds_deprecated"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -243215,6 +243236,7 @@
           "code": "latest_vaas_deprecated"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -243656,6 +243678,7 @@
           "code": "price_feed_ids_deprecated"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -244010,6 +244033,7 @@
           "code": "hermes_ready_check"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -244445,6 +244469,7 @@
           "code": "guardian_set_upgrade_vaa"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -244952,6 +244977,7 @@
           "code": "price_feeds_metadata"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -245748,6 +245774,7 @@
           "code": "price_feed_metadata_by_id"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -246636,6 +246663,7 @@
           "code": "latest_price_updates"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -247719,6 +247747,7 @@
           "code": "timestamp_price_updates"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -248789,6 +248818,7 @@
           "code": "interval_price_updates"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -249821,6 +249851,7 @@
           "code": "latest_publisher_stake_caps"
         },
         "account": null,
+        "authenticated": false,
         "listing": null,
         "interest": null,
         "side": null,
@@ -250514,6 +250545,7 @@
           "code": "websocket_endpoint"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -251418,6 +251450,7 @@
           "code": "AccountsAPI_ListAccounts"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -251811,6 +251844,7 @@
           "code": "UsersAPI_ListUsers"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -252221,6 +252255,7 @@
           "code": "AccountsAPI_GetWhoAmI"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -252695,6 +252730,7 @@
           "code": "SettlementService_GetInstrumentSettlement"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -253281,6 +253317,7 @@
           "code": "RFQAPI_GetRFQs"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -254517,6 +254554,7 @@
           "code": "RFQAPI_GetQuotes"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -256018,6 +256056,7 @@
           "code": "RFQAPI_GetRFQTrades"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -256610,6 +256649,7 @@
           "code": "RFQAPI_GetRFQUserID"
         },
         "account": null,
+        "authenticated": true,
         "listing": null,
         "interest": null,
         "side": null,
@@ -258500,6 +258540,51 @@
       "outputs": []
     }
   ],
+  "writers": [
+    {
+      "kind": "keeper",
+      "registry": "polymarket-us credential",
+      "party": {
+        "registry": "party",
+        "code": "polymarket-us"
+      },
+      "by": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_portfolio_openapi"
+          },
+          "version": "b4589054a412dfd634a31b3ba2a6f347c5eef8b18ec28787735f795e1de50baa",
+          "span": {
+            "start": 5984,
+            "stop": 6082
+          }
+        },
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_portfolio_openapi"
+          },
+          "version": "b4589054a412dfd634a31b3ba2a6f347c5eef8b18ec28787735f795e1de50baa",
+          "span": {
+            "start": 2615,
+            "stop": 2708
+          }
+        },
+        {
+          "source": {
+            "registry": "source",
+            "code": "pmus_participant_agreement_2026_08_06_pdf"
+          },
+          "version": "06944488d6334af3539f0b99718984feebac6835363dac1c8e8989b4c9cc4993",
+          "span": {
+            "start": 0,
+            "stop": 250065
+          }
+        }
+      ]
+    }
+  ],
   "terms": {
     "protocols": [
       {
@@ -258535,6 +258620,17 @@
                   "start": 0,
                   "stop": 68746
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "sec_edgar_api_doc"
+                },
+                "version": "edd60f17de1bfc3f6303006a052634336efe2995ba7a491eb347b86a822f28c6",
+                "span": {
+                  "start": 50279,
+                  "stop": 50346
+                }
               }
             ]
           }
@@ -258550,580 +258646,16 @@
               "start": 0,
               "stop": 68746
             }
-          }
-        ]
-      },
-      {
-        "protocol": {
-          "registry": "protocol",
-          "code": "bls request"
-        },
-        "states": [
-          {
-            "code": "answered",
-            "terminal": true
-          }
-        ],
-        "steps": [
-          {
-            "step": {
-              "registry": "bls request",
-              "code": "GET /publicAPI/v2/timeseries/data/{series_id}"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "bls_public_api_doc"
-                },
-                "version": "7b4fd2f53ce1ca27b4a658d6df49f05c4685e4f46d6eaac81a2ff4eb02a554e3",
-                "span": {
-                  "start": 0,
-                  "stop": 73621
-                }
-              }
-            ]
-          }
-        ],
-        "passages": [
-          {
-            "source": {
-              "registry": "source",
-              "code": "bls_public_api_doc"
-            },
-            "version": "7b4fd2f53ce1ca27b4a658d6df49f05c4685e4f46d6eaac81a2ff4eb02a554e3",
-            "span": {
-              "start": 0,
-              "stop": 73621
-            }
-          }
-        ]
-      },
-      {
-        "protocol": {
-          "registry": "protocol",
-          "code": "pyth request"
-        },
-        "states": [
-          {
-            "code": "answered",
-            "terminal": true
-          }
-        ],
-        "steps": [
-          {
-            "step": {
-              "registry": "pyth request",
-              "code": "GET /v2/price_feeds"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "pyth_hermes_doc"
-                },
-                "version": "ffde80a3c724e875a442100399cc52e141b9598ba4b7ad0da83945b973df9c57",
-                "span": {
-                  "start": 0,
-                  "stop": 286683
-                }
-              }
-            ]
-          },
-          {
-            "step": {
-              "registry": "pyth request",
-              "code": "get_price_feed_deprecated"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "pyth_hermes_openapi"
-                },
-                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
-                "span": {
-                  "start": 0,
-                  "stop": 45005
-                }
-              }
-            ]
-          },
-          {
-            "step": {
-              "registry": "pyth request",
-              "code": "get_vaa_deprecated"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "pyth_hermes_openapi"
-                },
-                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
-                "span": {
-                  "start": 0,
-                  "stop": 45005
-                }
-              }
-            ]
-          },
-          {
-            "step": {
-              "registry": "pyth request",
-              "code": "get_vaa_ccip_deprecated"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "pyth_hermes_openapi"
-                },
-                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
-                "span": {
-                  "start": 0,
-                  "stop": 45005
-                }
-              }
-            ]
-          },
-          {
-            "step": {
-              "registry": "pyth request",
-              "code": "latest_price_feeds_deprecated"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "pyth_hermes_openapi"
-                },
-                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
-                "span": {
-                  "start": 0,
-                  "stop": 45005
-                }
-              }
-            ]
-          },
-          {
-            "step": {
-              "registry": "pyth request",
-              "code": "latest_vaas_deprecated"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "pyth_hermes_openapi"
-                },
-                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
-                "span": {
-                  "start": 0,
-                  "stop": 45005
-                }
-              }
-            ]
-          },
-          {
-            "step": {
-              "registry": "pyth request",
-              "code": "price_feed_ids_deprecated"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "pyth_hermes_openapi"
-                },
-                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
-                "span": {
-                  "start": 0,
-                  "stop": 45005
-                }
-              }
-            ]
-          },
-          {
-            "step": {
-              "registry": "pyth request",
-              "code": "hermes_ready_check"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "pyth_hermes_openapi"
-                },
-                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
-                "span": {
-                  "start": 0,
-                  "stop": 45005
-                }
-              }
-            ]
-          },
-          {
-            "step": {
-              "registry": "pyth request",
-              "code": "guardian_set_upgrade_vaa"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "pyth_hermes_openapi"
-                },
-                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
-                "span": {
-                  "start": 0,
-                  "stop": 45005
-                }
-              }
-            ]
-          },
-          {
-            "step": {
-              "registry": "pyth request",
-              "code": "price_feeds_metadata"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "pyth_hermes_openapi"
-                },
-                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
-                "span": {
-                  "start": 0,
-                  "stop": 45005
-                }
-              }
-            ]
-          },
-          {
-            "step": {
-              "registry": "pyth request",
-              "code": "price_feed_metadata_by_id"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "pyth_hermes_openapi"
-                },
-                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
-                "span": {
-                  "start": 0,
-                  "stop": 45005
-                }
-              }
-            ]
-          },
-          {
-            "step": {
-              "registry": "pyth request",
-              "code": "latest_price_updates"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "pyth_hermes_openapi"
-                },
-                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
-                "span": {
-                  "start": 0,
-                  "stop": 45005
-                }
-              }
-            ]
-          },
-          {
-            "step": {
-              "registry": "pyth request",
-              "code": "timestamp_price_updates"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "pyth_hermes_openapi"
-                },
-                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
-                "span": {
-                  "start": 0,
-                  "stop": 45005
-                }
-              }
-            ]
-          },
-          {
-            "step": {
-              "registry": "pyth request",
-              "code": "interval_price_updates"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "pyth_hermes_openapi"
-                },
-                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
-                "span": {
-                  "start": 0,
-                  "stop": 45005
-                }
-              }
-            ]
-          },
-          {
-            "step": {
-              "registry": "pyth request",
-              "code": "latest_publisher_stake_caps"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "pyth_hermes_openapi"
-                },
-                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
-                "span": {
-                  "start": 0,
-                  "stop": 45005
-                }
-              }
-            ]
-          },
-          {
-            "step": {
-              "registry": "pyth request",
-              "code": "websocket_endpoint"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "pyth_hermes_openapi"
-                },
-                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
-                "span": {
-                  "start": 0,
-                  "stop": 45005
-                }
-              }
-            ]
-          }
-        ],
-        "passages": [
-          {
-            "source": {
-              "registry": "source",
-              "code": "pyth_hermes_doc"
-            },
-            "version": "ffde80a3c724e875a442100399cc52e141b9598ba4b7ad0da83945b973df9c57",
-            "span": {
-              "start": 0,
-              "stop": 286683
-            }
           },
           {
             "source": {
               "registry": "source",
-              "code": "pyth_hermes_openapi"
+              "code": "sec_edgar_api_doc"
             },
-            "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+            "version": "edd60f17de1bfc3f6303006a052634336efe2995ba7a491eb347b86a822f28c6",
             "span": {
-              "start": 0,
-              "stop": 45005
-            }
-          }
-        ]
-      },
-      {
-        "protocol": {
-          "registry": "protocol",
-          "code": "chainlink request"
-        },
-        "states": [
-          {
-            "code": "answered",
-            "terminal": true
-          }
-        ],
-        "steps": [
-          {
-            "step": {
-              "registry": "chainlink request",
-              "code": "GET /api/v1/reports"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "chainlink_streams_doc"
-                },
-                "version": "df4a7a2a6e9bccbcfcccf911adcc7271c97aa9cfc858429defcd680a73b5c20f",
-                "span": {
-                  "start": 0,
-                  "stop": 357675
-                }
-              }
-            ]
-          }
-        ],
-        "passages": [
-          {
-            "source": {
-              "registry": "source",
-              "code": "chainlink_streams_doc"
-            },
-            "version": "df4a7a2a6e9bccbcfcccf911adcc7271c97aa9cfc858429defcd680a73b5c20f",
-            "span": {
-              "start": 0,
-              "stop": 357675
-            }
-          }
-        ]
-      },
-      {
-        "protocol": {
-          "registry": "protocol",
-          "code": "aws request"
-        },
-        "states": [
-          {
-            "code": "answered",
-            "terminal": true
-          }
-        ],
-        "steps": [
-          {
-            "step": {
-              "registry": "aws request",
-              "code": "GET /"
-            },
-            "from": null,
-            "to": "answered",
-            "effect": {
-              "kind": "informs"
-            },
-            "passages": [
-              {
-                "source": {
-                  "registry": "source",
-                  "code": "aws_s3_api_list_objects_v2"
-                },
-                "version": "6c7b83eccf46bdafaa5d03d6d0e0bd43f34a2fcd8849a2bfe4f27250d66167a6",
-                "span": {
-                  "start": 0,
-                  "stop": 30582
-                }
-              }
-            ]
-          }
-        ],
-        "passages": [
-          {
-            "source": {
-              "registry": "source",
-              "code": "aws_s3_api_list_objects_v2"
-            },
-            "version": "6c7b83eccf46bdafaa5d03d6d0e0bd43f34a2fcd8849a2bfe4f27250d66167a6",
-            "span": {
-              "start": 0,
-              "stop": 30582
+              "start": 50279,
+              "stop": 50346
             }
           }
         ]
@@ -259165,6 +258697,17 @@
                   "start": 1696,
                   "stop": 99942
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "kalshi_ws_connection"
+                },
+                "version": "0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad",
+                "span": {
+                  "start": 298,
+                  "stop": 511
+                }
               }
             ]
           },
@@ -259188,6 +258731,17 @@
                 "span": {
                   "start": 1696,
                   "stop": 99942
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "kalshi_ws_connection"
+                },
+                "version": "0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad",
+                "span": {
+                  "start": 298,
+                  "stop": 511
                 }
               }
             ]
@@ -259213,6 +258767,17 @@
                   "start": 1696,
                   "stop": 99942
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "kalshi_ws_connection"
+                },
+                "version": "0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad",
+                "span": {
+                  "start": 298,
+                  "stop": 511
+                }
               }
             ]
           }
@@ -259227,6 +258792,17 @@
             "span": {
               "start": 1696,
               "stop": 99942
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_ws_connection"
+            },
+            "version": "0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad",
+            "span": {
+              "start": 298,
+              "stop": 511
             }
           }
         ]
@@ -259263,6 +258839,17 @@
                 "span": {
                   "start": 1696,
                   "stop": 99942
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "kalshi_ws_connection"
+                },
+                "version": "0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad",
+                "span": {
+                  "start": 298,
+                  "stop": 511
                 }
               }
             ]
@@ -259475,6 +259062,17 @@
           {
             "source": {
               "registry": "source",
+              "code": "kalshi_ws_connection"
+            },
+            "version": "0355604c937cd0b8ee721fa7dbb32786a1e57e0d04559e2f9f4e77664f17a5ad",
+            "span": {
+              "start": 298,
+              "stop": 511
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
               "code": "kalshi_rest_get_markets"
             },
             "version": "64c9f1b97bf8783b93dd4d18c9709236c6ab4c8ea2c505a65c15115bf54bb6f9",
@@ -259603,12 +259201,89 @@
               {
                 "source": {
                   "registry": "source",
+                  "code": "coinbase_ws_heartbeats"
+                },
+                "version": "fd31083d9d6fcd37f87e646ab02817fd2b25d6fe05ecf29059ae0c412deee808",
+                "span": {
+                  "start": 348,
+                  "stop": 387
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_status"
+                },
+                "version": "4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103",
+                "span": {
+                  "start": 2885,
+                  "stop": 2948
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_ticker"
+                },
+                "version": "380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64",
+                "span": {
+                  "start": 2895,
+                  "stop": 2958
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_ticker_batch"
+                },
+                "version": "84ad1262fbe00baac74bead159d9d3233a000223d7b34e412020db78fbe1445c",
+                "span": {
+                  "start": 3169,
+                  "stop": 3232
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_level2"
+                },
+                "version": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213",
+                "span": {
+                  "start": 3263,
+                  "stop": 3326
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_market_trades"
+                },
+                "version": "c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771",
+                "span": {
+                  "start": 3063,
+                  "stop": 3126
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
                   "code": "coinbase_ws_user"
                 },
                 "version": "c3b147524c524353c7550fcfaefe4e3008835ed4ae86262a479164bf72be8864",
                 "span": {
                   "start": 760,
                   "stop": 40887
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_user"
+                },
+                "version": "c3b147524c524353c7550fcfaefe4e3008835ed4ae86262a479164bf72be8864",
+                "span": {
+                  "start": 1646,
+                  "stop": 1664
                 }
               }
             ]
@@ -259638,12 +259313,89 @@
               {
                 "source": {
                   "registry": "source",
+                  "code": "coinbase_ws_heartbeats"
+                },
+                "version": "fd31083d9d6fcd37f87e646ab02817fd2b25d6fe05ecf29059ae0c412deee808",
+                "span": {
+                  "start": 348,
+                  "stop": 387
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_status"
+                },
+                "version": "4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103",
+                "span": {
+                  "start": 2885,
+                  "stop": 2948
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_ticker"
+                },
+                "version": "380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64",
+                "span": {
+                  "start": 2895,
+                  "stop": 2958
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_ticker_batch"
+                },
+                "version": "84ad1262fbe00baac74bead159d9d3233a000223d7b34e412020db78fbe1445c",
+                "span": {
+                  "start": 3169,
+                  "stop": 3232
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_level2"
+                },
+                "version": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213",
+                "span": {
+                  "start": 3263,
+                  "stop": 3326
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_market_trades"
+                },
+                "version": "c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771",
+                "span": {
+                  "start": 3063,
+                  "stop": 3126
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
                   "code": "coinbase_ws_user"
                 },
                 "version": "c3b147524c524353c7550fcfaefe4e3008835ed4ae86262a479164bf72be8864",
                 "span": {
                   "start": 760,
                   "stop": 40887
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_user"
+                },
+                "version": "c3b147524c524353c7550fcfaefe4e3008835ed4ae86262a479164bf72be8864",
+                "span": {
+                  "start": 1646,
+                  "stop": 1664
                 }
               }
             ]
@@ -259664,12 +259416,89 @@
           {
             "source": {
               "registry": "source",
+              "code": "coinbase_ws_heartbeats"
+            },
+            "version": "fd31083d9d6fcd37f87e646ab02817fd2b25d6fe05ecf29059ae0c412deee808",
+            "span": {
+              "start": 348,
+              "stop": 387
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_status"
+            },
+            "version": "4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103",
+            "span": {
+              "start": 2885,
+              "stop": 2948
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_ticker"
+            },
+            "version": "380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64",
+            "span": {
+              "start": 2895,
+              "stop": 2958
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_ticker_batch"
+            },
+            "version": "84ad1262fbe00baac74bead159d9d3233a000223d7b34e412020db78fbe1445c",
+            "span": {
+              "start": 3169,
+              "stop": 3232
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_level2"
+            },
+            "version": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213",
+            "span": {
+              "start": 3263,
+              "stop": 3326
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_market_trades"
+            },
+            "version": "c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771",
+            "span": {
+              "start": 3063,
+              "stop": 3126
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
               "code": "coinbase_ws_user"
             },
             "version": "c3b147524c524353c7550fcfaefe4e3008835ed4ae86262a479164bf72be8864",
             "span": {
               "start": 760,
               "stop": 40887
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_user"
+            },
+            "version": "c3b147524c524353c7550fcfaefe4e3008835ed4ae86262a479164bf72be8864",
+            "span": {
+              "start": 1646,
+              "stop": 1664
             }
           }
         ]
@@ -259711,12 +259540,34 @@
               {
                 "source": {
                   "registry": "source",
+                  "code": "pmus_ws_markets"
+                },
+                "version": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0",
+                "span": {
+                  "start": 454,
+                  "stop": 538
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
                   "code": "pmus_ws_private"
                 },
                 "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
                 "span": {
                   "start": 0,
                   "stop": 9909
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_ws_private"
+                },
+                "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+                "span": {
+                  "start": 557,
+                  "stop": 641
                 }
               }
             ]
@@ -259737,12 +259588,34 @@
           {
             "source": {
               "registry": "source",
+              "code": "pmus_ws_markets"
+            },
+            "version": "e320f5338459a8508ed33c90c035d65eb8c9c22b258e9a96090b9473dbc231a0",
+            "span": {
+              "start": 454,
+              "stop": 538
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
               "code": "pmus_ws_private"
             },
             "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
             "span": {
               "start": 0,
               "stop": 9909
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_ws_private"
+            },
+            "version": "4ddf75e58005c6ea1def7319122f75cf411fb55a76ac204d670d4b3ea6ea6f46",
+            "span": {
+              "start": 557,
+              "stop": 641
             }
           }
         ]
@@ -259780,6 +259653,17 @@
                   "start": 0,
                   "stop": 241096
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ietf_rfc5905_ntpv4"
+                },
+                "version": "8b7abd903c60202e2953ee012fefa6916666c3b0c71825c748cdd262024fb268",
+                "span": {
+                  "start": 47406,
+                  "stop": 47451
+                }
               }
             ]
           }
@@ -259794,6 +259678,17 @@
             "span": {
               "start": 0,
               "stop": 241096
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "ietf_rfc5905_ntpv4"
+            },
+            "version": "8b7abd903c60202e2953ee012fefa6916666c3b0c71825c748cdd262024fb268",
+            "span": {
+              "start": 47406,
+              "stop": 47451
             }
           }
         ]
@@ -260606,6 +260501,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           },
@@ -260629,6 +260535,17 @@
                 "span": {
                   "start": 0,
                   "stop": 122897
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
                 }
               }
             ]
@@ -260654,6 +260571,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           },
@@ -260677,6 +260605,17 @@
                 "span": {
                   "start": 0,
                   "stop": 122897
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
                 }
               }
             ]
@@ -260702,6 +260641,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           },
@@ -260725,6 +260675,17 @@
                 "span": {
                   "start": 0,
                   "stop": 122897
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
                 }
               }
             ]
@@ -260750,6 +260711,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           },
@@ -260773,6 +260745,17 @@
                 "span": {
                   "start": 0,
                   "stop": 122897
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
                 }
               }
             ]
@@ -260798,6 +260781,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           },
@@ -260821,6 +260815,17 @@
                 "span": {
                   "start": 0,
                   "stop": 122897
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
                 }
               }
             ]
@@ -260846,6 +260851,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           },
@@ -260869,6 +260885,17 @@
                 "span": {
                   "start": 0,
                   "stop": 122897
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
                 }
               }
             ]
@@ -260894,6 +260921,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           },
@@ -260917,6 +260955,17 @@
                 "span": {
                   "start": 0,
                   "stop": 122897
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
                 }
               }
             ]
@@ -260942,6 +260991,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           },
@@ -260965,6 +261025,17 @@
                 "span": {
                   "start": 0,
                   "stop": 122897
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
                 }
               }
             ]
@@ -260990,6 +261061,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           },
@@ -261013,6 +261095,17 @@
                 "span": {
                   "start": 0,
                   "stop": 122897
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
                 }
               }
             ]
@@ -261038,6 +261131,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           },
@@ -261061,6 +261165,17 @@
                 "span": {
                   "start": 0,
                   "stop": 122897
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
                 }
               }
             ]
@@ -261086,6 +261201,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           },
@@ -261109,6 +261235,17 @@
                 "span": {
                   "start": 0,
                   "stop": 122897
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
                 }
               }
             ]
@@ -261134,6 +261271,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           },
@@ -261157,6 +261305,17 @@
                 "span": {
                   "start": 0,
                   "stop": 122897
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
                 }
               }
             ]
@@ -261182,6 +261341,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           },
@@ -261205,6 +261375,17 @@
                 "span": {
                   "start": 0,
                   "stop": 122897
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
                 }
               }
             ]
@@ -261230,6 +261411,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           },
@@ -261253,6 +261445,17 @@
                 "span": {
                   "start": 0,
                   "stop": 122897
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
                 }
               }
             ]
@@ -261278,6 +261481,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           },
@@ -261301,6 +261515,17 @@
                 "span": {
                   "start": 0,
                   "stop": 122897
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
                 }
               }
             ]
@@ -261326,6 +261551,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           },
@@ -261350,6 +261586,17 @@
                   "start": 0,
                   "stop": 122897
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "nws_api_openapi"
+                },
+                "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+                "span": {
+                  "start": 121796,
+                  "stop": 122084
+                }
               }
             ]
           }
@@ -261364,6 +261611,404 @@
             "span": {
               "start": 0,
               "stop": 122897
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "nws_api_openapi"
+            },
+            "version": "ae478b69cdac6449e3b834dca636300f830dde552ac6abc180b1d5e82e2f1d35",
+            "span": {
+              "start": 121796,
+              "stop": 122084
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "pyth request"
+        },
+        "states": [
+          {
+            "code": "answered",
+            "terminal": true
+          }
+        ],
+        "steps": [
+          {
+            "step": {
+              "registry": "pyth request",
+              "code": "get_price_feed_deprecated"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pyth_hermes_openapi"
+                },
+                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+                "span": {
+                  "start": 0,
+                  "stop": 45005
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "pyth request",
+              "code": "get_vaa_deprecated"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pyth_hermes_openapi"
+                },
+                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+                "span": {
+                  "start": 0,
+                  "stop": 45005
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "pyth request",
+              "code": "get_vaa_ccip_deprecated"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pyth_hermes_openapi"
+                },
+                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+                "span": {
+                  "start": 0,
+                  "stop": 45005
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "pyth request",
+              "code": "latest_price_feeds_deprecated"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pyth_hermes_openapi"
+                },
+                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+                "span": {
+                  "start": 0,
+                  "stop": 45005
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "pyth request",
+              "code": "latest_vaas_deprecated"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pyth_hermes_openapi"
+                },
+                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+                "span": {
+                  "start": 0,
+                  "stop": 45005
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "pyth request",
+              "code": "price_feed_ids_deprecated"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pyth_hermes_openapi"
+                },
+                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+                "span": {
+                  "start": 0,
+                  "stop": 45005
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "pyth request",
+              "code": "hermes_ready_check"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pyth_hermes_openapi"
+                },
+                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+                "span": {
+                  "start": 0,
+                  "stop": 45005
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "pyth request",
+              "code": "guardian_set_upgrade_vaa"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pyth_hermes_openapi"
+                },
+                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+                "span": {
+                  "start": 0,
+                  "stop": 45005
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "pyth request",
+              "code": "price_feeds_metadata"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pyth_hermes_openapi"
+                },
+                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+                "span": {
+                  "start": 0,
+                  "stop": 45005
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "pyth request",
+              "code": "price_feed_metadata_by_id"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pyth_hermes_openapi"
+                },
+                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+                "span": {
+                  "start": 0,
+                  "stop": 45005
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "pyth request",
+              "code": "latest_price_updates"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pyth_hermes_openapi"
+                },
+                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+                "span": {
+                  "start": 0,
+                  "stop": 45005
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "pyth request",
+              "code": "timestamp_price_updates"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pyth_hermes_openapi"
+                },
+                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+                "span": {
+                  "start": 0,
+                  "stop": 45005
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "pyth request",
+              "code": "interval_price_updates"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pyth_hermes_openapi"
+                },
+                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+                "span": {
+                  "start": 0,
+                  "stop": 45005
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "pyth request",
+              "code": "latest_publisher_stake_caps"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pyth_hermes_openapi"
+                },
+                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+                "span": {
+                  "start": 0,
+                  "stop": 45005
+                }
+              }
+            ]
+          },
+          {
+            "step": {
+              "registry": "pyth request",
+              "code": "websocket_endpoint"
+            },
+            "from": null,
+            "to": "answered",
+            "effect": {
+              "kind": "informs"
+            },
+            "passages": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pyth_hermes_openapi"
+                },
+                "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+                "span": {
+                  "start": 0,
+                  "stop": 45005
+                }
+              }
+            ]
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pyth_hermes_openapi"
+            },
+            "version": "22eefe4b4122da07c92c2f3140f2bb71472adf52ef1d57c9b477f462a7fdc481",
+            "span": {
+              "start": 0,
+              "stop": 45005
             }
           }
         ]

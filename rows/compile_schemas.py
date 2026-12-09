@@ -1746,6 +1746,7 @@ def generated_sent(sources_cfg: dict[str, Any], store: SchemaStore) -> tuple[lis
                         "steps": entry.get("steps", {}),
                         "states": entry.get("states", []),
                         "account": entry.get("account"),
+                        "authenticated": entry.get("authenticated"),
                     },
                 }
             )
@@ -1942,6 +1943,7 @@ def generated_apis(
                         "additional": {"kind": "absent"},
                         "fixtures": [],
                         "apiAccount": api.get("account"),
+                        "apiUncredentialed": api.get("uncredentialed", {}),
                     }
                 rows[request_row]["channels"].append(name)
                 sent_kinds.append({"token": {"kind": "text", "value": method.upper()}, "telling": {"kind": "row", "row": request_row}})
@@ -2014,12 +2016,21 @@ def code_of(registry: str, code: str) -> dict[str, str]:
     return {"registry": registry, "code": code}
 
 
-def requires_key(doc: Any, op: dict[str, Any]) -> bool:
+def security_alternatives(doc: Any, op: dict[str, Any]) -> list[dict[str, Any]]:
+    """An operation's security requirement (OpenAPI 3, section 4.8.10): the operation's, or else the
+    document's, as its alternatives."""
+    return op["security"] if "security" in op else doc.get("security") or []
+
+
+def requires_key(doc: Any, op: dict[str, Any], uncredentialed: dict[str, Any]) -> bool:
     """Whether an operation is made only under a key: every alternative of its security requirement
-    (OpenAPI 3, section 4.8.10: the operation's, or else the document's) names a scheme. An empty
-    alternative makes the key optional, and no requirement makes it none."""
-    alternatives = op["security"] if "security" in op else doc.get("security") or []
-    return bool(alternatives) and all(len(alternative) > 0 for alternative in alternatives)
+    names a scheme that takes a credential. An empty alternative makes the key optional, and no
+    requirement makes it none; so does an alternative each of whose schemes the origin's own text
+    says no credential it issues satisfies (`uncredentialed`, each with the passage that says so)."""
+    alternatives = security_alternatives(doc, op)
+    return bool(alternatives) and all(
+        any(name not in uncredentialed for name in alternative) for alternative in alternatives
+    )
 
 
 def path_template(segments: list[dict[str, Any]]) -> str:
@@ -2074,6 +2085,9 @@ def requests_and_terms(
             continue
         sch = rspec["schema"]
         account = None
+        # Whether the frames must be authenticated, as the operation's own terms state it, with the
+        # passages that state it where they are not the step's own document.
+        stated_by: list[dict[str, Any]] = []
         if "sent" in rspec:
             sent = rspec["sent"]
             spec = sent["steps"].get(sent["kind"])
@@ -2084,6 +2098,11 @@ def requests_and_terms(
             states = ANSWERED if kind == "request" else sent["states"]
             step, before, after = spec.get("step", sent["kind"]), spec["from"], spec["to"]
             account = sent["account"]
+            if sent["authenticated"] is None:
+                notes.append(f"not actable: {rid}: its pages state nothing of whether its frames are authenticated")
+                continue
+            authenticated = sent["authenticated"]["value"]
+            stated_by = sent["authenticated"]["by"]
         elif sch["source"] == "openapi_request":
             doc, _ = store.load_doc(sch["doc_key"])
             op = doc["paths"][sch["openapi_path"]][sch["method"].lower()]
@@ -2091,7 +2110,11 @@ def requests_and_terms(
                 notes.append(f"not actable: {rid}: {sch['method'].upper()} acts, and no protocol of its interest is stated")
                 continue
             kind, states, step, before, after = "request", ANSWERED, op["operationId"], None, "answered"
-            if rspec.get("apiAccount") is not None and requires_key(doc, op):
+            uncredentialed = rspec.get("apiUncredentialed", {})
+            authenticated = requires_key(doc, op, uncredentialed)
+            named = {name for alternative in security_alternatives(doc, op) for name in alternative}
+            stated_by = [uncredentialed[name] for name in sorted(named) if name in uncredentialed]
+            if rspec.get("apiAccount") is not None and authenticated:
                 account = rspec["apiAccount"]
         elif sch["source"] == "wire_request":
             req = store.wire_schemas[sch["wire_key"]]["request"]
@@ -2101,10 +2124,19 @@ def requests_and_terms(
                 continue
             kind, states, step = "request", ANSWERED, f"{method} {path_template(req['segments'])}"
             before, after = None, "answered"
+            if req.get("authenticated") is None:
+                notes.append(f"not actable: {rid}: its page states nothing of whether its requests are authenticated")
+                continue
+            authenticated = req["authenticated"]["value"]
+            stated_by = req["authenticated"]["by"]
         else:
             raise ValueError(f"{rid}: a sent row of source {sch['source']!r}")
         name, found = protocol(rspec["origin"], kind, states)
-        passages = passages_by_row[rid]
+        passages = list(passages_by_row[rid])
+        for spec in stated_by:
+            cited = resolve_citation_spec(manifest, spec)
+            if cited not in passages:
+                passages.append(cited)
         held = found["steps"].get(step)
         if held is None:
             found["steps"][step] = {
@@ -2122,6 +2154,7 @@ def requests_and_terms(
             "protocol": code_of("protocol", name),
             "step": code_of(name, step),
             "account": copy.deepcopy(account),
+            "authenticated": authenticated,
             "listing": None,
             "interest": None,
             "side": None,
@@ -2355,6 +2388,15 @@ def compile_catalog(
         ],
         "channels": channels_out,
         "rows": rows_out,
+        "writers": [
+            {
+                "kind": writer["kind"],
+                "registry": writer["registry"],
+                "party": copy.deepcopy(writer["party"]),
+                "by": [resolve_citation_spec(manifest, spec) for spec in writer["by"]],
+            }
+            for writer in sources_cfg.get("writers", [])
+        ],
         "terms": terms,
     }
 

@@ -4734,7 +4734,10 @@
       ],
       "documents": [
         "nws_api_openapi"
-      ]
+      ],
+      "uncredentialed": {
+        "userAgent": {"doc_key": "nws_api_openapi", "from": "We require that all consumers of the API include a User-Agent header in requests.", "through": "We recommend setting the value to something that identifies your application and includes a contact email."}
+      }
     },
     {
       "origin": "pyth",
@@ -4791,6 +4794,7 @@
   "sent": [
     {
       "rowPrefix": "kalshi.ws_v2.command",
+      "authenticated": {"value": true, "by": [{"doc_key": "kalshi_ws_connection", "from": "Authentication is required to establish the connection; include API key headers during the WebSocket handshake.", "through": "the connection itself still requires authentication."}]},
       "origin": "kalshi",
       "channels": [
         "kalshi/trade-api/ws/v2",
@@ -4842,6 +4846,14 @@
     },
     {
       "rowPrefix": "coinbase.ws.command",
+      "authenticated": {"value": false, "by": [
+        {"doc_key": "coinbase_ws_heartbeats", "start": 348, "stop": 387},
+        {"doc_key": "coinbase_ws_status", "from": "CDP JWT. Optional here; recommended for connection reliability.", "through": "CDP JWT. Optional here; recommended for connection reliability."},
+        {"doc_key": "coinbase_ws_ticker", "from": "CDP JWT. Optional here; recommended for connection reliability.", "through": "CDP JWT. Optional here; recommended for connection reliability."},
+        {"doc_key": "coinbase_ws_ticker_batch", "from": "CDP JWT. Optional here; recommended for connection reliability.", "through": "CDP JWT. Optional here; recommended for connection reliability."},
+        {"doc_key": "coinbase_ws_level2", "from": "CDP JWT. Optional here; recommended for connection reliability.", "through": "CDP JWT. Optional here; recommended for connection reliability."},
+        {"doc_key": "coinbase_ws_market_trades", "from": "CDP JWT. Optional here; recommended for connection reliability.", "through": "CDP JWT. Optional here; recommended for connection reliability."}
+      ]},
       "origin": "coinbase",
       "channels": [
         "coinbase/advanced-trade/ws/public"
@@ -4885,6 +4897,7 @@
     },
     {
       "rowPrefix": "coinbase.ws_user.command",
+      "authenticated": {"value": true, "by": [{"doc_key": "coinbase_ws_user", "from": "A JWT is required.", "through": "A JWT is required."}]},
       "origin": "coinbase",
       "channels": [
         "coinbase/advanced-trade/ws/user"
@@ -4924,6 +4937,7 @@
     },
     {
       "rowPrefix": "pmus.ws_markets.request",
+      "authenticated": {"value": true, "by": [{"doc_key": "pmus_ws_markets", "from": "This WebSocket endpoint requires API key authentication in the connection handshake.", "through": "This WebSocket endpoint requires API key authentication in the connection handshake."}]},
       "origin": "polymarket-us",
       "channels": [
         "polymarket-us/v1/ws/markets"
@@ -4952,6 +4966,7 @@
     },
     {
       "rowPrefix": "pmus.ws_private.request",
+      "authenticated": {"value": true, "by": [{"doc_key": "pmus_ws_private", "from": "This WebSocket endpoint requires API key authentication in the connection handshake.", "through": "This WebSocket endpoint requires API key authentication in the connection handshake."}]},
       "origin": "polymarket-us",
       "channels": [
         "polymarket-us/v1/ws/private"
@@ -4984,6 +4999,7 @@
     },
     {
       "rowPrefix": "ntp.v4.client",
+      "authenticated": {"value": false, "by": [{"doc_key": "ietf_rfc5905_ntpv4", "from": "an optional message authentication code (MAC)", "through": "an optional message authentication code (MAC)"}]},
       "origin": "cloudflare_ntp",
       "channels": [
         "ntp/v4"
@@ -5094,6 +5110,19 @@
           "from": "Cloudflare offers its version of NTP for free",
           "through": "Cloudflare offers its version of NTP for free"
         }
+      ]
+    }
+  ],
+  "writers": [
+    {
+      "kind": "keeper",
+      "registry": "polymarket-us credential",
+      "party": {"registry": "party", "code": "polymarket-us"},
+      "why": "PMUS's portfolio API states the user's own account balances and activities, and the Participant Agreement makes the account and its collateral held with Polymarket Clearing: so what PMUS's channels state of an account its key acts for is the keeper's own record of it.",
+      "by": [
+        {"doc_key": "pmus_portfolio_openapi", "from": "Get user's current account balances including buying power, asset values, and pending transactions", "through": "Get user's current account balances including buying power, asset values, and pending transactions"},
+        {"doc_key": "pmus_portfolio_openapi", "from": "Get activities for a user including trades, position resolutions, and account balance changes", "through": "Get activities for a user including trades, position resolutions, and account balance changes"},
+        {"doc_key": "pmus_participant_agreement_2026_08_06_pdf"}
       ]
     }
   ]

@@ -1538,6 +1538,7 @@
       ]
     },
     "request": {
+      "authenticated": {"value": false, "by": [{"doc_key": "sec_edgar_api_doc", "from": "These APIs do not require any authentication or API keys to access.", "through": "These APIs do not require any authentication or API keys to access."}]},
       "method": "GET",
       "segments": [
         {
