@@ -7,19 +7,27 @@
 //!   is taken up again by the next one (the custodian's next run), and a writer that has taken a
 //!   tape may not yet have written its beginning, so nothing the tape holds says it is finished,
 //!   and following never ends on its own.
-//! - `desk record <tape>` instructs the reads and subscriptions the desk records the markets by,
-//!   within every scope the custodian's live run states it carries, each to be committed within
-//!   two minutes on that run's own clock. It waits for a live run that has stated its scopes.
+//! - `desk record <tape>` keeps the custodian's live run carrying what the desk records the
+//!   markets by, within every scope the run states it carries ([`desk::carried`]): it instructs each
+//!   act the run does not carry, each to be committed within two minutes on the run's own clock,
+//!   and asks again for any whose instruction lapsed or whose subscription's stream ended, until
+//!   that run stops. It waits for a live run that has stated its scopes.
+//! - `desk streams <tape> [origin]...` tallies every stream of the tape without the fold: for each
+//!   origin and channel, its streams, the frames received and sent and their bytes, and how its
+//!   streams ended; the statements on each channel; and every frame of the streams of each origin
+//!   named, as bytes.
 //!
 //! The catalog it reads by is the one the desk reads, `rows/compiled/full.json`, as it stood when
 //! the program was built: a count is made under the catalog of the commit that built it. The
 //! learned state is stepped as the desk steps it, from its untrained seed.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use desk::carried::{Carried, Wanted};
 use desk::Desk;
 use exact::evidence::{BootClock, Descriptions};
 use exact::instruct::{instruction_to, Claim, Deadline, Instruction, Intent};
@@ -31,11 +39,11 @@ use exact::view::{Desk as Channels, Gave, View, Writers};
 use intake::count::{Count, Uses};
 use intake::door::{INSTRUCTS_ON, SENDS_ON};
 use intake::fold::{Fold, Took};
-use intake::recording::{self, Act};
+use intake::recording;
 use intake::statement;
 use latent::Latent;
-use tape::directory::{Delivery, End, Reader};
-use tape::record::{Run, What};
+use tape::directory::{Delivery, End, Next, Reader};
+use tape::record::{Run, StreamId, What, Why};
 use tape::submission::Submitter;
 use tape::this_run;
 
@@ -223,12 +231,14 @@ fn written(name: &Text) -> Result<String, String> {
 /// How long after the desk instructs an act the custodian may commit it, on its run's clock.
 const COMMIT_WITHIN_NS: u64 = 120_000_000_000;
 
-/// The custodian's live run: its name (the place of its beginning), the run it is, and every scope
-/// it has stated it carries, an origin and the public identifier of a key or none.
+/// The custodian's live run: its name (the place of its beginning), the run it is, every scope it
+/// has stated it carries (an origin and the public identifier of a key or none), and what it
+/// carries of what the desk records by.
 struct Live {
     name: u64,
     run: Run,
     scopes: Vec<(String, Option<String>)>,
+    carried: Carried,
 }
 
 /// A reading of the tape that follows it as it is written, for the custodian's live run: one reader
@@ -248,8 +258,10 @@ impl Following {
         })
     }
 
-    /// Read on to where the tape stands now: whether a run is live there and has stated a scope.
-    fn read_on(&mut self) -> Result<bool, String> {
+    /// Read on to where the tape stands now, keeping what the live run carries: each scope it
+    /// states brings what the desk records by in that scope, and each of its records moves what it
+    /// carries.
+    fn read_on(&mut self) -> Result<(), String> {
         loop {
             let delivered = match self
                 .reader
@@ -258,7 +270,7 @@ impl Following {
             {
                 Delivery::Record(delivered) => delivered,
                 Delivery::Marked { .. } => continue,
-                Delivery::End(_) => break,
+                Delivery::End(_) => return Ok(()),
             };
             match &delivered.record.what {
                 What::Began(run) => {
@@ -266,6 +278,7 @@ impl Following {
                         name: delivered.record.seq.0,
                         run: run.clone(),
                         scopes: Vec::new(),
+                        carried: Carried::default(),
                     });
                 }
                 // A stop ends the live run only where it is that run's: a run's beginning states
@@ -285,92 +298,313 @@ impl Following {
                 .fold
                 .take(&delivered)
                 .map_err(|error| error.to_string())?;
-            if let (
-                Some(Live { scopes, .. }),
-                Took::Gave {
-                    gave: Gave::Holding { holding },
-                    ..
-                },
-            ) = (&mut self.live, &took)
+            let Some(live) = &mut self.live else {
+                continue;
+            };
+            if let Took::Gave {
+                gave: Gave::Holding { holding },
+                ..
+            } = &took
             {
+                let origin = written(&holding.origin)?;
                 let credential = match &holding.credential {
                     Opt::Some { value } => Some(written(value)?),
                     Opt::None => None,
                 };
-                scopes.push((written(&holding.origin)?, credential));
+                let derived = recording::of(CATALOG, &origin, credential.is_some())
+                    .map_err(|error| error.to_string())?;
+                let under = match &credential {
+                    Some(key) => format!("key {key}"),
+                    None => "no key".to_owned(),
+                };
+                println!(
+                    "{origin} under {under}: {} acts, {} reads left out",
+                    derived.acts.len(),
+                    derived.left_out.len()
+                );
+                for (row, why) in &derived.left_out {
+                    println!("  left out {row}: {why}");
+                }
+                live.carried.want(
+                    derived
+                        .acts
+                        .into_iter()
+                        .map(|act| Wanted {
+                            origin: origin.clone(),
+                            credential: credential.clone(),
+                            act,
+                        })
+                        .collect(),
+                );
+                live.scopes.push((origin, credential));
             }
+            live.carried.took(
+                &delivered.record.what,
+                &took,
+                self.fold.view(),
+                Instant::now(),
+            );
         }
-        Ok(self
-            .live
-            .as_ref()
-            .is_some_and(|live| !live.scopes.is_empty()))
     }
 }
 
-/// Instruct the acts the desk records the markets by, within the live run's scopes: how many.
-fn instructed(tape: &Path) -> Result<usize, String> {
-    let mut following = Following::of(tape)?;
-    let Live { run, scopes, .. } = loop {
-        if following.read_on()? {
-            break following
-                .live
-                .take()
-                .expect("a live run with scopes was found");
-        }
-        thread::sleep(WAIT);
-    };
-    let last = this_run::now().monotonic_ns + COMMIT_WITHIN_NS;
-    let deadline = Deadline {
+/// The deadline of an act instructed now: two minutes on the live run's own clock.
+fn deadline_of(run: &Run) -> Deadline {
+    Deadline {
         clock: BootClock {
             host: text(&run.host),
             boot: text(&run.boot),
             clock: text(&run.monotonic_clock),
         },
-        last: Mag::from_u64(last),
-    };
-    let mut desk = Submitter::connect(tape).map_err(|error| error.to_string())?;
-    let mut count = 0;
-    for (origin, credential) in scopes {
-        let derived = recording::of(CATALOG, &origin, credential.is_some())
-            .map_err(|error| error.to_string())?;
-        println!(
-            "{origin}: {} acts, {} reads left out",
-            derived.acts.len(),
-            derived.left_out.len()
-        );
-        for Act { channel, frame } in derived.acts {
-            let instruction = Instruction {
-                follows: Opt::None,
-                act: Intent {
-                    origin: text(&origin),
-                    channel: text(&channel),
-                    credential: match &credential {
-                        Some(key) => Opt::Some { value: text(key) },
-                        None => Opt::None,
-                    },
-                    frame,
-                },
-                claim: Claim::Informs,
-                deadline: deadline.clone(),
-            };
-            let bytes = statement::bytes_of(&instruction_to(&instruction));
-            desk.submit(INSTRUCTS_ON, &bytes)
-                .map_err(|error| format!("{error:?}"))?;
-            println!("instructed {origin} {channel}");
-            count += 1;
-        }
+        last: Mag::from_u64(this_run::now().monotonic_ns + COMMIT_WITHIN_NS),
     }
-    Ok(count)
+}
+
+/// Keep the custodian's live run carrying what the desk records by, until that run stops: how many
+/// instructions it gave.
+fn kept(tape: &Path) -> Result<u64, String> {
+    let mut following = Following::of(tape)?;
+    let mut submitter: Option<Submitter> = None;
+    let mut keeping: Option<u64> = None;
+    let mut instructed = 0;
+    loop {
+        following.read_on()?;
+        let ended = match (&following.live, keeping) {
+            (None, Some(_)) => true,
+            (Some(live), Some(kept)) => live.name != kept,
+            (Some(_) | None, None) => false,
+        };
+        if ended {
+            return Ok(instructed);
+        }
+        if let Some(live) = following
+            .live
+            .as_mut()
+            .filter(|live| !live.scopes.is_empty())
+        {
+            keeping = Some(live.name);
+            let owed: Vec<Wanted> = live
+                .carried
+                .owed(Instant::now())
+                .into_iter()
+                .cloned()
+                .collect();
+            if !owed.is_empty() && submitter.is_none() {
+                submitter = Some(Submitter::connect(tape).map_err(|error| error.to_string())?);
+            }
+            let deadline = deadline_of(&live.run);
+            for wanted in owed {
+                let Some(desk) = submitter.as_mut() else {
+                    unreachable!("a submitter is connected above for every act owed");
+                };
+                let instruction = Instruction {
+                    follows: Opt::None,
+                    act: Intent {
+                        origin: text(&wanted.origin),
+                        channel: text(&wanted.act.channel),
+                        credential: match &wanted.credential {
+                            Some(key) => Opt::Some { value: text(key) },
+                            None => Opt::None,
+                        },
+                        frame: wanted.act.frame.clone(),
+                    },
+                    claim: Claim::Informs,
+                    deadline: deadline.clone(),
+                };
+                let bytes = statement::bytes_of(&instruction_to(&instruction));
+                desk.submit(INSTRUCTS_ON, &bytes)
+                    .map_err(|error| format!("{error:?}"))?;
+                live.carried
+                    .instructed(statement::identity(&bytes), &wanted);
+                instructed += 1;
+                println!(
+                    "instructed {} {} ({})",
+                    wanted.origin, wanted.act.channel, wanted.act.row
+                );
+            }
+        }
+        thread::sleep(WAIT);
+    }
 }
 
 fn record(tape: &Path) -> ExitCode {
-    match instructed(tape) {
+    match kept(tape) {
         Ok(count) => {
-            println!("{count} acts instructed");
+            println!("the run stopped; {count} instructions given");
             ExitCode::SUCCESS
         }
         Err(why) => {
             eprintln!("desk record: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// What a channel's streams carried.
+#[derive(Default)]
+struct Carriage {
+    streams: u64,
+    received: u64,
+    received_bytes: u64,
+    sent: u64,
+    sent_bytes: u64,
+    /// How its streams ended, by why.
+    ended: BTreeMap<String, u64>,
+}
+
+/// How many frames of each stream of a named origin are printed, and how many bytes of each.
+const FRAMES: usize = 60;
+const FRAME_BYTES: usize = 400;
+
+/// Bytes as text, every byte that is not printable ASCII written as `\xNN`.
+fn escaped(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::new();
+    for byte in bytes.iter().take(FRAME_BYTES) {
+        match byte {
+            0x20..=0x7e => out.push(char::from(*byte)),
+            other => {
+                out.push_str("\\x");
+                out.push(char::from(HEX[usize::from(other >> 4)]));
+                out.push(char::from(HEX[usize::from(other & 0x0f)]));
+            }
+        }
+    }
+    if bytes.len() > FRAME_BYTES {
+        out.push_str(" ... (");
+        out.push_str(&bytes.len().to_string());
+        out.push_str(" bytes)");
+    }
+    out
+}
+
+fn why_of(why: &Why) -> String {
+    match why {
+        Why::Desk => "by the desk".to_owned(),
+        Why::Origin => "by the origin".to_owned(),
+        Why::Failed(words) => format!("failed: {words}"),
+    }
+}
+
+/// Tally every stream of the tape without the fold.
+fn tallied(tape: &Path, origins: &[String]) -> Result<(), String> {
+    let mut reader = Reader::open(tape);
+    let mut records: u64 = 0;
+    let mut by_channel: BTreeMap<(String, String), Carriage> = BTreeMap::new();
+    let mut statements: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut opened: BTreeMap<StreamId, (String, String)> = BTreeMap::new();
+    let mut shown: BTreeMap<StreamId, Vec<String>> = BTreeMap::new();
+    let mut runs: Vec<String> = Vec::new();
+    let end = loop {
+        let record = match reader.next_item().map_err(|error| error.to_string())? {
+            Next::Record(record) => record,
+            Next::Marked { .. } => continue,
+            Next::End(end) => break end,
+        };
+        records += 1;
+        match &record.what {
+            What::Began(run) => runs.push(format!(
+                "run {} began: process {} on {} (boot {})",
+                record.seq.0, run.process, run.host, run.boot
+            )),
+            What::Stopped { run, by } => runs.push(format!(
+                "run {} stopped, said by run {}, at record {}",
+                run.0 .0, by.0 .0, record.seq.0
+            )),
+            What::Opened(stream) => {
+                let key = (stream.origin.clone(), stream.channel.clone());
+                by_channel.entry(key.clone()).or_default().streams += 1;
+                opened.insert(StreamId(record.seq), key);
+                if origins.contains(&stream.origin) {
+                    shown.insert(
+                        StreamId(record.seq),
+                        vec![format!(
+                            "stream {} of run {}: {} {} over {} to {}",
+                            record.seq.0,
+                            stream.run.0 .0,
+                            stream.origin,
+                            stream.channel,
+                            stream.transport,
+                            stream.endpoint
+                        )],
+                    );
+                }
+            }
+            What::Received { stream, frame } | What::Sent { stream, frame } => {
+                let received = matches!(record.what, What::Received { .. });
+                if let Some(of) = opened.get(stream).and_then(|key| by_channel.get_mut(key)) {
+                    let bytes = u64::try_from(frame.bytes.len()).expect("a length fits 64 bits");
+                    if received {
+                        of.received += 1;
+                        of.received_bytes += bytes;
+                    } else {
+                        of.sent += 1;
+                        of.sent_bytes += bytes;
+                    }
+                }
+                if let Some(lines) = shown.get_mut(stream) {
+                    if lines.len() <= FRAMES {
+                        let going = if received { "received" } else { "sent" };
+                        lines.push(format!(
+                            "  {going} kind {}: {}",
+                            frame.kind,
+                            escaped(&frame.bytes)
+                        ));
+                    }
+                }
+            }
+            What::Ended { stream, why } => {
+                if let Some(of) = opened.get(stream).and_then(|key| by_channel.get_mut(key)) {
+                    *of.ended.entry(why_of(why)).or_insert(0) += 1;
+                }
+                if let Some(lines) = shown.get_mut(stream) {
+                    lines.push(format!("  ended {}", why_of(why)));
+                }
+            }
+            What::Stated { channel, bytes, .. } => {
+                let of = statements.entry(channel.clone()).or_insert((0, 0));
+                of.0 += 1;
+                of.1 += u64::try_from(bytes.len()).expect("a length fits 64 bits");
+            }
+        }
+    };
+    println!("tape: {} ({end:?}), {records} records", tape.display());
+    for run in &runs {
+        println!("{run}");
+    }
+    let total: u64 = by_channel.values().map(|of| of.received_bytes).sum();
+    let mut channels: Vec<(&(String, String), &Carriage)> = by_channel.iter().collect();
+    channels.sort_by_key(|(_, of)| std::cmp::Reverse(of.received_bytes));
+    println!("channels, most bytes received first ({total} bytes received in all):");
+    for ((origin, channel), of) in channels {
+        println!(
+            "  {origin} {channel}: {} streams, {} received ({} bytes, {}), {} sent ({} bytes), ended {:?}",
+            of.streams,
+            of.received,
+            of.received_bytes,
+            percent(of.received_bytes, total),
+            of.sent,
+            of.sent_bytes,
+            of.ended
+        );
+    }
+    println!("statements, by channel:");
+    for (channel, (count, bytes)) in &statements {
+        println!("  {channel}: {count} ({bytes} bytes)");
+    }
+    for lines in shown.values() {
+        for line in lines {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+fn streams(tape: &Path, origins: &[String]) -> ExitCode {
+    match tallied(tape, origins) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("desk streams: {why}");
             ExitCode::FAILURE
         }
     }
@@ -407,8 +641,15 @@ fn run() -> ExitCode {
         [word, tape] if word == "count" => count(Path::new(tape)),
         [word, tape] if word == "follow" => follow(Path::new(tape)),
         [word, tape] if word == "record" => record(Path::new(tape)),
+        [word, rest @ ..] if word == "streams" && !rest.is_empty() => {
+            // The desk's command puts the tape last, after the origins named.
+            let (tape, origins) = rest.split_last().expect("the tape is named");
+            streams(Path::new(tape), origins)
+        }
         _ => {
-            eprintln!("usage: desk count <tape> | desk follow <tape> | desk record <tape>");
+            eprintln!(
+                "usage: desk count <tape> | desk follow <tape> | desk record <tape> | desk streams [origin]... <tape>"
+            );
             ExitCode::from(2)
         }
     }
