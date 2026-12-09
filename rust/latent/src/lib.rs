@@ -45,6 +45,7 @@
 //! [`Latent::payout`].
 
 mod encode;
+mod fit;
 mod model;
 mod number;
 mod read;
@@ -52,8 +53,9 @@ mod state;
 mod step;
 mod subject;
 
+pub use fit::{Fit, PayoutLesson};
 pub use model::{Latent, LatentError};
-pub use read::{Branch, Evidence, Paid, Payout, PayoutLaw, Reading, Refused};
+pub use read::{Branch, Evidence, IssuedPayout, Paid, Payout, PayoutLaw, Reading, Refused};
 pub use state::{LatentState, SubjectState};
 pub use step::{Arrival, Record, Stepped, What};
 pub use subject::Subject;

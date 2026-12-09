@@ -10,6 +10,17 @@ use std::time::{Duration, Instant};
 
 use codec::marker::Marker;
 use codec::transport::{http1, BodyEnd};
+use desk::settlement::{IssueFault, Prospective, Target};
+use desk::{Desk, Reached};
+use exact::{
+    description::Code,
+    num::{PosQ, Q},
+    terms::FixedUnder,
+    text::Text,
+    view::View,
+};
+use intake::fold::Fold;
+use latent::{Latent, Refused};
 use serde_json::Value;
 use tape::receipt::{self, Clock, Receipt, Settings};
 use tape::record::{Digest, Frame, Run, Stamp, Why};
@@ -150,6 +161,119 @@ fn entries(archive: &Path) -> Vec<Value> {
 }
 
 #[test]
+fn the_later_mark_supplies_the_retained_exact_settlement_to_the_issued_read() {
+    // The issuance and listing declaration are controlled. The later settlement page is the
+    // retained venue reply, carried through the production window and its authority joins.
+    let scratch = std::env::temp_dir().join(format!("semarb-issued-{}", std::process::id()));
+    fs::create_dir(&scratch).unwrap();
+    let directory = scratch.join("tape");
+    let (tape, clock) = new_tape(&directory);
+    let receipt = tape.receipt();
+    let market: Value = serde_json::from_str(include_str!(
+        "../../../rows/evidence/fixtures/kalshi/catalog/rest_market_binary_strike.json"
+    ))
+    .unwrap();
+    let ticker = "KXETH15M-26DEC031515-15";
+    let mut declared = market["payload"].clone();
+    declared["markets"][0]["ticker"] = serde_json::json!(ticker);
+    let body = serde_json::to_vec(&declared).unwrap();
+    fs::write(scratch.join("market.json"), &body).unwrap();
+    let reply = serde_json::json!({"path": "/trade-api/v2/markets", "file": "market.json",
+        "http_status": 200, "method": "GET", "bytes": body.len(), "params": {"status": "open"}});
+    replay_reply(
+        &receipt,
+        &clock,
+        &scratch,
+        &reply,
+        "kalshi",
+        "external-api.kalshi.com",
+        false,
+    );
+    let issuance_mark = receipt.sync().unwrap();
+
+    let catalog = include_bytes!("../../../rows/compiled/full.json");
+    let fold = Fold::of_catalog(catalog, View::under).unwrap();
+    let mut study = Prospective::new(Desk::new(&directory, fold, Latent::new(7)));
+    let Reached::Mark { cut, .. } = study.next_mark().unwrap().reached else {
+        panic!("the declaration is marked");
+    };
+    assert_eq!(cut.next, issuance_mark);
+    let listing = study
+        .desk()
+        .view()
+        .listings()
+        .into_iter()
+        .next()
+        .expect("a listing")
+        .agreement;
+    assert_eq!(listing.id().code(), ticker.as_bytes());
+    let text = |s: &str| Text::from_bytes(s.as_bytes());
+    let target = || Target {
+        listing: listing.clone(),
+        under: FixedUnder {
+            source: text("kalshi market"),
+            locator: text("settlement"),
+        },
+        asset: Code {
+            registry: text("asset"),
+            code: text("USD"),
+        },
+    };
+    study.payout(target(), PosQ::one()).unwrap();
+    assert!(study.fit(0.001).unwrap().is_none());
+
+    let archive = retained().join("20261205T0700Z");
+    let settlement = entries(&archive)
+        .into_iter()
+        .find(|entry| entry["path"] == "/trade-api/v2/portfolio/settlements")
+        .unwrap();
+    replay_reply(
+        &receipt,
+        &clock,
+        &archive,
+        &settlement,
+        "kalshi",
+        "external-api.kalshi.com",
+        true,
+    );
+    let outcome_mark = receipt.sync().unwrap();
+    let revised = study.next_mark().unwrap();
+    assert_eq!(revised.changed, vec![0]);
+    let resolved = study.issued()[0]
+        .resolution
+        .as_ref()
+        .expect("the final recorded amount");
+    assert!(resolved.amount == Q::one());
+    let observed = resolved.observed;
+    assert_eq!(observed.next, outcome_mark);
+    assert!(matches!(
+        study.payout(target(), PosQ::one()),
+        Err(IssueFault::Fixed)
+    ));
+    let fit = study
+        .fit(0.001)
+        .unwrap()
+        .expect("the issued read learns from the amount");
+    assert_eq!(fit.through, observed);
+    assert_eq!(fit.fit.lessons, 1);
+    assert!(fit.fit.mean_log_loss.is_finite());
+    assert_ne!(fit.fit.model.digest(), study.desk().latent().digest());
+    let fold = Fold::of_catalog(catalog, View::under).unwrap();
+    let mut earlier = Desk::new(&directory, fold, fit.fit.model);
+    earlier.next_mark().unwrap();
+    assert!(matches!(
+        earlier.latent().payout(
+            earlier.state(),
+            earlier.view(),
+            &study.issued()[0].forecast.reading.question
+        ),
+        Err(Refused::WeightsAhead { .. })
+    ));
+    tape.close().unwrap();
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
 fn the_normal_desk_reads_keeper_assertions_from_retained_order_histories() {
     let directory = std::env::temp_dir().join(format!("semarb-retained-{}", std::process::id()));
     let (tape, clock) = new_tape(&directory);
@@ -220,7 +344,7 @@ fn the_normal_desk_reads_keeper_assertions_from_retained_order_histories() {
         (
             "polymarket-us",
             "api.polymarket.us/v1/portfolio/activities:",
-            "2676",
+            "3934", // 2,676 cash postings and 1,258 fill charges.
         ),
     ] {
         assert!(

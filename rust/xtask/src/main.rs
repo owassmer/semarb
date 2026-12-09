@@ -197,6 +197,7 @@ const ALLOWED_WORKSPACE_EDGES: &[(&str, &str)] = &[
     ("desk", "intake"),
     ("desk", "latent"),
     ("desk", "proposer"),
+    ("desk", "reading"),
     ("desk", "tape"),
     ("intake", "codec"),
     ("intake", "exact"),

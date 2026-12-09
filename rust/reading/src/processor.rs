@@ -142,7 +142,7 @@ impl Processor {
             self.add(&mut ids, value)?;
         }
 
-        let text = if original.ends_with(['.', '!', '?']) {
+        let text = if matches!(original.chars().next_back(), Some('.' | '!' | '?')) {
             Cow::Borrowed(original)
         } else {
             Cow::Owned(format!("{original}."))
@@ -200,7 +200,12 @@ fn word(c: char) -> bool {
 }
 
 fn through(text: &str, predicate: impl Fn(char) -> bool) -> usize {
-    text.find(|c| !predicate(c)).unwrap_or(text.len())
+    for (at, c) in text.char_indices() {
+        if !predicate(c) {
+            return at;
+        }
+    }
+    text.len()
 }
 
 fn strip_url_prefix(text: &str, prefix: &str) -> Option<usize> {
@@ -219,16 +224,19 @@ fn strip_url_prefix(text: &str, prefix: &str) -> Option<usize> {
 
 fn email(text: &str) -> Option<usize> {
     let local = through(text, |c| {
-        latin(c) || c.is_ascii_digit() || "._%+-".contains(c)
+        latin(c) || c.is_ascii_digit() || matches!(c, '.' | '_' | '%' | '+' | '-')
     });
-    let after = text.get(local..)?.strip_prefix('@')?;
-    if local == 0 {
+    if local == 0 || text.as_bytes().get(local) != Some(&b'@') {
         return None;
     }
+    let after = &text[local + 1..];
     let domain = through(after, |c| {
         latin(c) || c.is_ascii_digit() || c == '.' || c == '-'
     });
-    for (dot, _) in after[..domain].rmatch_indices('.') {
+    for (dot, character) in after[..domain].char_indices().rev() {
+        if character != '.' {
+            continue;
+        }
         let suffix = &after[dot + 1..domain];
         let end = through(suffix, latin);
         if dot > 0 && suffix[..end].chars().nth(1).is_some() {
@@ -254,7 +262,7 @@ fn word_end(text: &str, first: char) -> usize {
         return first.len_utf8();
     }
     let mut end = through(text, word);
-    while text[end..].starts_with('-') {
+    while text.as_bytes().get(end) == Some(&b'-') {
         let continuation = through(&text[end + 1..], word);
         if continuation == 0 {
             break;

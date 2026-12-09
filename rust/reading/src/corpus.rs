@@ -11,9 +11,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
-use exact::name::Source;
+use exact::description::Citation;
+use exact::name::{Agreement, Source};
 use exact::num::{Cmp, Mag};
 use exact::schema::{ByteSpan, Digest, ParamValue, Passage, SourceVersion};
+use exact::view::{Listing, View};
 use sha2::{Digest as _, Sha256};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -104,6 +106,7 @@ pub enum DocumentError {
     Digest,
     Version,
     Span,
+    CompetingVersion,
 }
 
 impl fmt::Display for DocumentError {
@@ -112,6 +115,7 @@ impl fmt::Display for DocumentError {
             DocumentError::Digest => "the bytes differ from the source version's digest",
             DocumentError::Version => "the passage names a different source version",
             DocumentError::Span => "the passage extends outside the source",
+            DocumentError::CompetingVersion => "the scope holds competing versions of a source",
         })
     }
 }
@@ -153,6 +157,8 @@ pub struct Closure<'a> {
     pub documents: Vec<&'a Document>,
     pub references: Vec<&'a Reference>,
     pub owed: Vec<Source>,
+    /// The view supplies these bytes and no compiled references of this version are held yet.
+    pub unread: Vec<&'a Document>,
 }
 
 impl Closure<'_> {
@@ -163,6 +169,89 @@ impl Closure<'_> {
             .find(|document| document.version() == &passage.version)
             .ok_or(DocumentError::Version)?;
         document.bytes_at(passage)
+    }
+
+    pub(crate) fn passage_of(&self, citation: &Citation) -> Result<Passage, DocumentError> {
+        let document = self
+            .documents
+            .iter()
+            .find(|document| {
+                let version = document.version();
+                let name = version.source.id();
+                citation.source.registry.is(name.registry())
+                    && citation.source.code.is(name.code())
+                    && citation.version == version.digest
+            })
+            .ok_or(DocumentError::Version)?;
+        let passage = Passage {
+            version: document.version().clone(),
+            span: citation.span.clone(),
+        };
+        document.bytes_at(&passage)?;
+        Ok(passage)
+    }
+}
+
+/// The reader's input for an established listing at one cut. The kernel supplies the listing,
+/// its agreement ancestry, the records that gave its terms, and the terms it still owes.
+pub struct Rulebook {
+    pub listing: Listing,
+    pub cut: Mag,
+    roots: Vec<Source>,
+    inline: BTreeMap<Name, Document>,
+}
+
+impl Rulebook {
+    pub fn listing(view: &View, agreement: &Agreement) -> Option<Rulebook> {
+        view.listing(agreement)
+            .map(|listing| Self::of(listing, view.next().clone()))
+    }
+
+    pub fn listings(view: &View) -> impl Iterator<Item = Rulebook> {
+        let cut = view.next().clone();
+        view.listings()
+            .into_iter()
+            .map(move |listing| Self::of(listing, cut.clone()))
+    }
+
+    fn of(listing: Listing, cut: Mag) -> Rulebook {
+        let mut roots = Vec::new();
+        let mut inline = BTreeMap::new();
+        for term in &listing.terms {
+            match &term.value {
+                ParamValue::Source { source } => roots.push(source.clone()),
+                ParamValue::Inline { source, .. } => {
+                    let document =
+                        Document::inline(&term.value).expect("the term carries a document");
+                    roots.push(source.clone());
+                    inline.insert(Name(source.clone()), document);
+                }
+                ParamValue::Scalar { .. }
+                | ParamValue::Instant { .. }
+                | ParamValue::Asset { .. }
+                | ParamValue::Quantity { .. }
+                | ParamValue::Flag { .. }
+                | ParamValue::Legs { .. }
+                | ParamValue::Agreement { .. } => {}
+            }
+        }
+        Rulebook {
+            listing,
+            cut,
+            roots,
+            inline,
+        }
+    }
+
+    pub fn close<'a>(&'a self, corpus: &'a Corpus) -> Closure<'a> {
+        corpus.close_with(&self.roots, &self.inline_views())
+    }
+
+    fn inline_views(&self) -> BTreeMap<Name, &Document> {
+        self.inline
+            .iter()
+            .map(|(name, document)| (name.clone(), document))
+            .collect()
     }
 }
 
@@ -256,11 +345,10 @@ impl Corpus {
             return Ok(Vec::new());
         }
         let new_edges = edges(&references);
-        let old_edges = self
-            .files
-            .get(&source)
-            .map(|file| edges(&file.references))
-            .unwrap_or_default();
+        let old_edges = match self.files.get(&source) {
+            Some(file) => edges(&file.references),
+            None => BTreeSet::new(),
+        };
         let mut affected = reached([source.clone()], &self.readers);
         for (from, to) in old_edges.difference(&new_edges) {
             remove(&mut self.reads, from, to);
@@ -299,21 +387,103 @@ impl Corpus {
     }
 
     pub fn close<'a>(&'a self, roots: &[Source]) -> Closure<'a> {
-        let reads = reached(roots.iter().cloned().map(Name), &self.reads);
+        self.close_with(roots, &BTreeMap::new())
+    }
+
+    pub(crate) fn close_listings<'a>(
+        &'a self,
+        books: &'a [Rulebook],
+    ) -> Result<Closure<'a>, DocumentError> {
+        let mut roots = Vec::new();
+        let mut inline = BTreeMap::new();
+        for book in books {
+            roots.extend_from_slice(&book.roots);
+            for (name, document) in &book.inline {
+                if let Some(earlier) = inline.insert(name.clone(), document) {
+                    if earlier.version() != document.version() {
+                        return Err(DocumentError::CompetingVersion);
+                    }
+                }
+            }
+        }
+        Ok(self.close_with(&roots, &inline))
+    }
+
+    fn at<'a>(
+        &'a self,
+        name: &Name,
+        inline: &BTreeMap<Name, &'a Document>,
+    ) -> Option<&'a Document> {
+        inline
+            .get(name)
+            .copied()
+            .or_else(|| self.files.get(name).map(|file| &file.document))
+    }
+
+    fn filed<'a>(&'a self, document: &Document) -> Option<&'a Filed> {
+        self.files
+            .get(&Name(document.version.source.clone()))
+            .filter(|file| file.document.version == document.version)
+    }
+
+    fn supports(
+        &self,
+        source: &Name,
+        target: &Name,
+        kind: ReferenceKind,
+        inline: &BTreeMap<Name, &Document>,
+    ) -> bool {
+        self.at(source, inline)
+            .and_then(|document| self.filed(document))
+            .is_some_and(|file| {
+                file.references
+                    .iter()
+                    .any(|reference| reference.kind == kind && reference.target == target.0)
+            })
+    }
+
+    fn close_with<'a>(
+        &'a self,
+        roots: &[Source],
+        inline: &BTreeMap<Name, &'a Document>,
+    ) -> Closure<'a> {
+        let mut reads = BTreeSet::new();
+        let mut todo: Vec<Name> = roots.iter().cloned().map(Name).collect();
+        while let Some(name) = todo.pop() {
+            if !reads.insert(name.clone()) {
+                continue;
+            }
+            if let Some(neighbors) = self.reads.get(&name) {
+                for target in neighbors.keys() {
+                    if inline.is_empty()
+                        || self.supports(&name, target, ReferenceKind::Reads, inline)
+                        || self.supports(target, &name, ReferenceKind::Governs, inline)
+                    {
+                        todo.push(target.clone());
+                    }
+                }
+            }
+        }
         let mut scope = Closure {
             documents: Vec::new(),
             references: Vec::new(),
             owed: Vec::new(),
+            unread: Vec::new(),
         };
         for name in &reads {
-            match self.files.get(name) {
-                Some(file) => {
-                    scope.documents.push(&file.document);
-                    scope.references.extend(
-                        file.references
-                            .iter()
-                            .filter(|r| reads.contains(&Name(r.target.clone()))),
-                    );
+            match self.at(name, inline) {
+                Some(document) => {
+                    scope.documents.push(document);
+                    match self.filed(document) {
+                        Some(file) => {
+                            scope
+                                .references
+                                .extend(file.references.iter().filter(|reference| {
+                                    reads.contains(&Name(reference.target.clone()))
+                                }))
+                        }
+                        None => scope.unread.push(document),
+                    }
                 }
                 None => scope.owed.push(name.0.clone()),
             }

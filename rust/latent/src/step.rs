@@ -21,9 +21,8 @@
 //!   same instruction again, a tie of an act that awaited none, a withhold by a run that holds no
 //!   right to send.
 //!
-//! A statement of an agreement's terms, or a publisher's report, also says what a read takes
-//! exactly: the parameters of the terms, who reports each quantity, and each report as the record
-//! that carried it. Those are kept as the kernel stated them, in record order.
+//! A read takes a listing's terms through the kernel's view at its cut. For a conditional read
+//! that moves a publisher's report, the step keeps the last report as the record that carried it.
 //!
 //! A step reads no clock: time is each record's stamp, so a replay gives what the live loop gave.
 //! The state's now is the stamp of the last statement of the world it took.
@@ -34,7 +33,7 @@ use burn::prelude::*;
 use burn::tensor::{Int, TensorData};
 
 use exact::evidence::{BootClock, Flow, Reading, Stamp};
-use exact::history::{DeskEntry, ExerciseEntry, Occurrence, PartiesEntry, VenueEntry, Written};
+use exact::history::{DeskEntry, Occurrence, Written};
 use exact::instant::UtcInstant;
 use exact::instruct::Instructed as Kept;
 use exact::name::Party;
@@ -139,66 +138,15 @@ pub(crate) struct Computed {
     pub(crate) contributions: Vec<i64>,
 }
 
-/// What a record says that a read takes exactly, kept under the key of the subject it moves: the
-/// parameters an agreement's terms state, its whole specification where it begins, or a
-/// publisher's report of a quantity.
+/// A publisher's report retained for a hypothetical branch of a read.
 fn note(state: &mut LatentState, record: &Record, key: &[u8]) {
-    match &record.occurrence.written {
-        Written::Publisher {
-            party: _,
-            quantity,
-            entry: _,
-        } => state.note_report(quantity, key, record),
-        Written::Venue { listing: _, entry } => match entry {
-            VenueEntry::ListingTerms {
-                params,
-                legs: _,
-                trading_state: _,
-            }
-            | VenueEntry::AgreementTerms { params } => state.state_params(key, params),
-            VenueEntry::BookSnapshot { .. }
-            | VenueEntry::BookHidden { .. }
-            | VenueEntry::LevelNow { .. }
-            | VenueEntry::LevelChange { .. }
-            | VenueEntry::RowInserted { .. }
-            | VenueEntry::RowUpdated { .. }
-            | VenueEntry::RowDeleted { .. }
-            | VenueEntry::RowsReset { .. }
-            | VenueEntry::Trade { .. }
-            | VenueEntry::Fill { .. }
-            | VenueEntry::InterestStep { .. }
-            | VenueEntry::InterestState { .. }
-            | VenueEntry::Alias { .. }
-            | VenueEntry::Refusal { .. }
-            | VenueEntry::Attestation { .. } => {}
-        },
-        Written::Power {
-            agreement: _,
-            provision: _,
-            entry,
-        } => match entry {
-            ExerciseEntry::Amend {
-                updated_params,
-                updated_legs: _,
-            } => state.state_params(key, updated_params),
-            ExerciseEntry::Fix { .. }
-            | ExerciseEntry::Convert { .. }
-            | ExerciseEntry::Halt { .. }
-            | ExerciseEntry::Bust { .. }
-            | ExerciseEntry::Liquidate { .. }
-            | ExerciseEntry::Terminate { .. } => {}
-        },
-        Written::Parties {
-            agreement: _,
-            entry,
-        } => match entry {
-            PartiesEntry::Begun {
-                spec,
-                effective_at: _,
-            } => state.specify(key, &spec.params),
-            PartiesEntry::RoleAssigned { .. } | PartiesEntry::Ended { .. } => {}
-        },
-        Written::Rail { .. } | Written::Keeper { .. } | Written::Issuer { .. } => {}
+    if let Written::Publisher {
+        party: _,
+        quantity,
+        entry: _,
+    } = &record.occurrence.written
+    {
+        state.note_report(quantity, key, record);
     }
 }
 

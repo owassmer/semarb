@@ -19,8 +19,8 @@ use exact::num::{Mag, PosMag, PosQ, Q};
 use exact::opt::Opt;
 use exact::schema::{ByteSpan, Digest};
 use exact::terms::{
-    in_force as terms_in_force, PayWritten, ProtocolWritten, ScheduleWritten, StateWritten,
-    StepEffect, StepWritten, Terms,
+    in_force as terms_in_force, ChargeScope, PayWritten, ProtocolWritten, ScheduleWritten,
+    StateWritten, StepEffect, StepWritten, Terms,
 };
 use exact::tree::{Member, Node};
 use exact::view::{writers, Applied, Desk, View};
@@ -208,6 +208,7 @@ fn the_terms() -> Terms {
             },
         ],
         vec![ScheduleWritten {
+            access: ChargeScope::All,
             protocols: vec![
                 code("protocol", "a venue request"),
                 code("protocol", "a venue order"),

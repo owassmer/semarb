@@ -107,8 +107,6 @@ impl Report {
 pub struct LatentState {
     pub(crate) subjects: BTreeMap<Vec<u8>, SubjectState>,
     pub(crate) flows: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>,
-    /// For each agreement, the parameters its terms state, by the quantity each parameter is.
-    pub(crate) terms: BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, Param>>,
     /// For each quantity, the subjects that are it as a publisher reports it.
     pub(crate) reporters: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>,
     /// For each subject that is a quantity as a publisher reports it, its last report, where that
@@ -132,7 +130,6 @@ impl LatentState {
         LatentState {
             subjects: BTreeMap::new(),
             flows: BTreeMap::new(),
-            terms: BTreeMap::new(),
             reporters: BTreeMap::new(),
             reports: BTreeMap::new(),
             universe: vec![0; U],
@@ -150,39 +147,6 @@ impl LatentState {
         self.cut = Some(view.next().clone());
     }
 
-    /// The parameters a statement of an agreement's terms says, each now as it says. A parameter
-    /// the statement does not say is as it was.
-    pub(crate) fn state_params(&mut self, agreement: &[u8], params: &[Param]) {
-        let empty = {
-            let stated = self.terms.entry(agreement.to_vec()).or_default();
-            for param in params {
-                let value = match &param.value {
-                    ParamValue::Inline { source, text: _ } => ParamValue::Source {
-                        source: source.clone(),
-                    },
-                    value => value.clone(),
-                };
-                stated.insert(
-                    quantity_key(&param.quantity),
-                    Param {
-                        quantity: param.quantity.clone(),
-                        value,
-                    },
-                );
-            }
-            stated.is_empty()
-        };
-        if empty {
-            self.terms.remove(agreement);
-        }
-    }
-
-    /// An agreement's whole specification: its parameters are these and no others.
-    pub(crate) fn specify(&mut self, agreement: &[u8], params: &[Param]) {
-        self.terms.remove(agreement);
-        self.state_params(agreement, params);
-    }
-
     /// A publisher's report of a quantity: the subject is that quantity as the publisher
     /// reports it, and this record is its last report, kept where it is of a number.
     pub(crate) fn note_report(&mut self, quantity: &Quantity, subject: &[u8], record: &Record) {
@@ -197,26 +161,15 @@ impl LatentState {
         }
     }
 
-    /// The parameters an agreement's terms state, in the order of the bytes their quantities are
-    /// kept under, which carries nothing.
-    pub(crate) fn terms_of(&self, agreement: &[u8]) -> Vec<&Param> {
-        match self.terms.get(agreement) {
-            Some(stated) => stated.values().collect(),
-            None => Vec::new(),
-        }
-    }
-
     /// The subjects a read of an agreement fuses: each publisher's report of each quantity a
     /// parameter of its terms holds, each once, in the order of their keys, which carries
     /// nothing.
-    pub(crate) fn related(&self, agreement: &[u8]) -> Vec<Vec<u8>> {
+    pub(crate) fn related(&self, terms: &[Param]) -> Vec<Vec<u8>> {
         let mut out: BTreeSet<Vec<u8>> = BTreeSet::new();
-        if let Some(stated) = self.terms.get(agreement) {
-            for param in stated.values() {
-                if let ParamValue::Quantity { quantity } = &param.value {
-                    if let Some(subjects) = self.reporters.get(&quantity_key(quantity)) {
-                        out.extend(subjects.iter().cloned());
-                    }
+        for param in terms {
+            if let ParamValue::Quantity { quantity } = &param.value {
+                if let Some(subjects) = self.reporters.get(&quantity_key(quantity)) {
+                    out.extend(subjects.iter().cloned());
                 }
             }
         }
@@ -257,8 +210,7 @@ impl LatentState {
     }
 
     /// The bytes the state's contents hold on the heap: each subject's key, names, state and
-    /// contribution; each flow's key and members; each agreement's terms, each parameter with its
-    /// names and numbers; who reports each quantity; each last report, with the names, texts and
+    /// contribution; each flow's key and members; who reports each quantity; each last report, with the names, texts and
     /// number of its record; and the header of each. What a map's nodes leave unused is not
     /// counted, and neither is what a report's unit and key hold beyond their place in it.
     pub fn heap_bytes(&self) -> usize {
@@ -280,19 +232,6 @@ impl LatentState {
             .iter()
             .map(|(key, members)| key.capacity() + key_set_bytes(members))
             .sum();
-        let terms: usize = self
-            .terms
-            .iter()
-            .map(|(key, stated)| {
-                key.capacity()
-                    + stated
-                        .iter()
-                        .map(|(q, p)| {
-                            q.capacity() + std::mem::size_of::<Vec<u8>>() + param_bytes(p)
-                        })
-                        .sum::<usize>()
-            })
-            .sum();
         let reporters: usize = self
             .reporters
             .iter()
@@ -307,7 +246,6 @@ impl LatentState {
             .sum();
         subjects
             + flows
-            + terms
             + reporters
             + reports
             + self.universe.capacity() * std::mem::size_of::<i64>()
@@ -393,25 +331,6 @@ fn q_bytes(q: &Q) -> usize {
 
 fn scoped_bytes(scoped: &Scoped) -> usize {
     scoped.registry().len() + scoped.code().len()
-}
-
-/// A parameter, with the bytes of its names and numbers.
-fn param_bytes(param: &Param) -> usize {
-    let held = match &param.value {
-        ParamValue::Scalar { value } => q_bytes(value),
-        ParamValue::Instant { value } => scoped_bytes(value.clock().id()),
-        ParamValue::Asset { asset } => scoped_bytes(asset.id()),
-        ParamValue::Quantity { quantity } => scoped_bytes(quantity.id()),
-        ParamValue::Flag { value: _ } => 0,
-        ParamValue::Agreement { agreement } => scoped_bytes(agreement.id()),
-        ParamValue::Source { source } => scoped_bytes(source.id()),
-        ParamValue::Inline { source, text } => scoped_bytes(source.id()) + text.bytes().len(),
-        ParamValue::Legs { items } => items
-            .iter()
-            .map(|leg| std::mem::size_of_val(leg) + scoped_bytes(leg.instrument.id()))
-            .sum(),
-    };
-    std::mem::size_of::<Param>() + scoped_bytes(param.quantity.id()) + held
 }
 
 /// A last report, with the bytes of its names, its texts and its number.

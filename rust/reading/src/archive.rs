@@ -99,7 +99,7 @@ impl Archive {
             let key: [u8; 32] = digest.bytes().try_into().expect("SHA-256 has 32 bytes");
             match names.insert(key, file.to_owned()) {
                 Some(prior) if prior != file => return Err(Error::Duplicate { position }),
-                _ => {}
+                Some(_) | None => {}
             }
         }
         Ok(Archive {

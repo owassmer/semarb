@@ -35,7 +35,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use desk::carried::{Carried, Owed, Wanted};
-use desk::Desk;
+use desk::{Desk, Reached};
 use exact::evidence::{BootClock, Descriptions};
 use exact::history::{BookExtent, Occurrence, VenueEntry, Written};
 use exact::instruct::{instruction_to, Claim, Connection, Deadline, Instruction, Intent};
@@ -53,6 +53,7 @@ use intake::fold::{Fold, Took};
 use intake::recording;
 use intake::statement;
 use latent::Latent;
+use reading::corpus::{Corpus, Rulebook};
 use tape::directory::{Delivery, End, Next, Reader};
 use tape::record::{Digest, Run, StreamId, What, Why};
 use tape::source::{digest_of_hex, Input, Read, Source};
@@ -257,6 +258,12 @@ fn book_read(reply: &Reply) -> String {
         Reply::NotFixed {
             wants: Lacks::Coverage { .. },
         } => "wanting coverage".to_owned(),
+        Reply::NotFixed {
+            wants: Lacks::Terms { .. },
+        } => "wanting the governing terms".to_owned(),
+        Reply::NotFixed {
+            wants: Lacks::TermPrecedence { .. },
+        } => "wanting the precedence of the governing terms".to_owned(),
         Reply::Fixed { .. } => "fixed as a log's entries, which a read of a book is not".to_owned(),
     }
 }
@@ -916,6 +923,60 @@ fn streams(tape: &Path, origins: &[String]) -> ExitCode {
     }
 }
 
+/// Measure the sources and the reads owed by each venue-declared listing at a marked cut.
+fn rulebooks(tape: &Path, after: &str) -> Result<(), String> {
+    #[derive(Default)]
+    struct Coverage {
+        listed: usize,
+        with_text: usize,
+        documents: usize,
+        named_sources_owed: usize,
+        terms_owed: usize,
+    }
+    let after: u64 = after
+        .parse()
+        .map_err(|_| "expected a tape record count".to_owned())?;
+    let mut desk = desk_at(tape)?;
+    let cut = loop {
+        match desk.next_mark().map_err(|why| why.to_string())? {
+            Reached::Mark { cut, .. } if cut.next.0 >= after => break cut,
+            Reached::Mark { .. } => {}
+            Reached::End(end) => {
+                return Err(format!("the tape reached {end:?} before record {after}"))
+            }
+        }
+    };
+    let corpus = Corpus::default();
+    let mut venues: BTreeMap<Vec<u8>, Coverage> = BTreeMap::new();
+    for book in Rulebook::listings(desk.view()) {
+        let coverage = venues
+            .entry(book.listing.agreement.id().registry().to_vec())
+            .or_default();
+        let scope = book.close(&corpus);
+        coverage.listed += 1;
+        coverage.with_text += usize::from(!scope.documents.is_empty());
+        coverage.documents += scope.documents.len();
+        coverage.named_sources_owed += usize::from(!scope.owed.is_empty());
+        coverage.terms_owed += usize::from(!book.listing.wants.is_empty());
+    }
+    println!("{} records at {}", cut.next.0, cut.digest);
+    for (
+        venue,
+        Coverage {
+            listed,
+            with_text,
+            documents,
+            named_sources_owed,
+            terms_owed,
+        },
+    ) in venues
+    {
+        let venue = String::from_utf8_lossy(&venue);
+        println!("{venue}: {listed} listings, {with_text} with {documents} inline documents, {named_sources_owed} owe named source versions, {terms_owed} owe term reads");
+    }
+    Ok(())
+}
+
 /// The stack of the thread that folds the tape, whose fold walks each tree it reads by calls as
 /// deep as the tree is wide in places: a venue's page of thousands of listings overflows the main
 /// thread's eight megabytes. Reserved, not used, until a tree needs it.
@@ -951,6 +1012,13 @@ fn run() -> ExitCode {
             record(Path::new(tape), Some(Path::new(ready)))
         }
         [word, tape] if word == "books" => books(Path::new(tape)),
+        [word, tape, after] if word == "rulebooks" => match rulebooks(Path::new(tape), after) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("desk rulebooks: {error}");
+                ExitCode::FAILURE
+            }
+        },
         [word, rest @ ..] if word == "streams" && !rest.is_empty() => {
             // The desk's command puts the tape last, after the origins named.
             let (tape, origins) = rest.split_last().expect("the tape is named");
@@ -958,7 +1026,7 @@ fn run() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: desk count <tape> | desk follow <tape> | desk record <tape> [--ready <file>] | desk books <tape> | desk streams [origin or channel]... <tape>"
+                "usage: desk count <tape> | desk follow <tape> | desk record <tape> [--ready <file>] | desk books <tape> | desk rulebooks <tape> <records> | desk streams [origin or channel]... <tape>"
             );
             ExitCode::from(2)
         }

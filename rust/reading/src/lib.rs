@@ -19,6 +19,8 @@
 //!   pool, and the probability each joint outcome is empty.
 
 pub mod archive;
+#[cfg(feature = "encoder")]
+pub mod boundary;
 pub mod corpus;
 #[cfg(feature = "encoder")]
 pub mod encoder;
@@ -27,3 +29,4 @@ pub mod prefill;
 pub mod processor;
 pub mod relation;
 pub mod safetensors;
+pub mod settlement;

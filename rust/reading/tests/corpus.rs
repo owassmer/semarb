@@ -2,23 +2,33 @@ use std::sync::Arc;
 
 use codec::rows_description::LoadedCatalog;
 use codec::{project_grammar_node, tree::http_exchange_node};
+use exact::amount::ScalarExpr;
+use exact::description::{Citation, Code};
 use exact::evidence::{Arrived, Assertion, BootClock, Establishes, Flow, Projected, Stamp, Writer};
-use exact::history::{VenueEntry, Written};
+use exact::history::{FixBasis, VenueEntry, Written};
 use exact::name::Source;
-use exact::num::Mag;
+use exact::num::{Mag, Q};
 use exact::opt::Opt;
+use exact::payout::{
+    BasisWritten, Fixes, FormWritten, Held, Owed, Paid, PayInput, Position, ProductWritten,
+    QuantityRef, Release, Said, When,
+};
 use exact::schema::{ByteSpan, Digest, ParamValue, Passage, SourceVersion};
 use exact::text::Text;
-use reading::corpus::{Corpus, Document, DocumentError, Reference, ReferenceKind};
+use exact::view::{Applied, View};
+use reading::corpus::{Corpus, Document, DocumentError, Reference, ReferenceKind, Rulebook};
 use reading::prefill::{Binding, Context, Deployment, Fault, Order, PairQuestion, Reply, NAME};
 use reading::relation::{project, Projection, Relation, Support};
+use reading::settlement::{Fault as SettlementFault, JointSettlement, Program};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
-fn read_capture(fixture: &Value) -> Vec<Assertion> {
-    let catalog =
-        LoadedCatalog::from_json_bytes(include_bytes!("../../../rows/compiled/full.json"))
-            .expect("the desk catalog");
+fn catalog() -> LoadedCatalog {
+    LoadedCatalog::from_json_bytes(include_bytes!("../../../rows/compiled/full.json"))
+        .expect("the desk catalog")
+}
+
+fn arrive(catalog: &LoadedCatalog, fixture: &Value, position: Mag) -> Arrived {
     let origin = fixture["origin"].as_str().expect("capture origin");
     let channel = fixture["channel"].as_str().expect("capture channel");
     let exchange = &fixture["http_exchange"];
@@ -44,8 +54,8 @@ fn read_capture(fixture: &Value) -> Vec<Assertion> {
             clock: Text::from_bytes(b"clock"),
         },
     };
-    let arrived = Arrived::from_delivered(
-        Mag::one(),
+    Arrived::from_delivered(
+        position,
         Flow::Received {
             origin: Text::from_bytes(origin.as_bytes()),
             channel: Text::from_bytes(channel.as_bytes()),
@@ -56,11 +66,217 @@ fn read_capture(fixture: &Value) -> Vec<Assertion> {
         Opt::None,
         Opt::None,
         Projected::Tree { root },
-    );
+    )
+}
+
+fn read_capture(fixture: &Value) -> Vec<Assertion> {
+    let catalog = catalog();
+    let arrived = arrive(&catalog, fixture, Mag::one());
     let Establishes::What { assertions } = catalog.establishes(&arrived) else {
         panic!("the reply is as described");
     };
     assertions
+}
+
+#[test]
+fn a_declared_market_has_a_rulebook_at_the_shared_view_cut_before_any_book() {
+    let catalog = catalog();
+    let market: Value = serde_json::from_slice(include_bytes!(
+        "../../../rows/evidence/fixtures/kalshi/catalog/rest_market_binary_strike.json"
+    ))
+    .expect("the retained Market reply");
+    let series: Value = serde_json::from_slice(include_bytes!(
+        "../../../rows/evidence/fixtures/kalshi/catalog/rest_series_list.json"
+    ))
+    .expect("the retained Series reply");
+    let arrived = arrive(&catalog, &market, Mag::zero());
+    let next = arrive(&catalog, &series, Mag::one());
+    let (descriptions, writers, terms) = catalog.into_view_parts();
+    let view = View::under(descriptions, writers, terms);
+    let Applied::After { now: view, .. } = view.apply(arrived) else {
+        panic!("the market arrives at the view's cut");
+    };
+    let Applied::After { now: view, .. } = view.apply(next) else {
+        panic!("the series arrive at the next cut");
+    };
+    let books: Vec<_> = Rulebook::listings(&view).collect();
+    assert_eq!(books.len(), 1, "series are agreements above the listing");
+    let book = &books[0];
+    assert_eq!(
+        book.listing.agreement.id().code(),
+        b"KXBTC15M-26DEC071730-30"
+    );
+    assert!(book.cut == *view.next() && book.cut == Mag::from_u64(2));
+    assert!(book.listing.records.iter().any(Mag::is_zero));
+    assert!(
+        !book.listing.wants.is_empty(),
+        "the listing's parent terms are still owed"
+    );
+    let corpus = Corpus::default();
+    let scope = book.close(&corpus);
+    assert_eq!(
+        scope.unread.len(),
+        2,
+        "both inline descriptions are available to compile"
+    );
+    assert!(scope.documents.iter().any(|document| {
+        document.bytes()
+            == market["payload"]["markets"][0]["rules_primary"]
+                .as_str()
+                .unwrap()
+                .as_bytes()
+    }));
+}
+
+#[test]
+fn a_shared_term_and_governing_passage_reach_the_exact_joint_cash_law() {
+    let catalog = catalog();
+    let fixture: Value = serde_json::from_slice(include_bytes!(
+        "../../../rows/evidence/fixtures/kalshi/catalog/rest_market_binary_strike.json"
+    ))
+    .unwrap();
+    let recorded = arrive(&catalog, &fixture, Mag::zero());
+    let (descriptions, writers, terms) = catalog.into_view_parts();
+    let Applied::After { now: view, .. } =
+        View::under(descriptions, writers, terms).apply(recorded)
+    else {
+        panic!("the retained listing was read at the current cut");
+    };
+    let book = Rulebook::listings(&view).next().expect("the listing");
+    let corpus = Corpus::default();
+    let closure = book.close(&corpus);
+    let code = |registry: &[u8], code: &[u8]| Code {
+        registry: Text::from_bytes(registry),
+        code: Text::from_bytes(code),
+    };
+    let citations: Vec<_> = closure
+        .documents
+        .iter()
+        .map(|document| {
+            let passage = document.passage(0..document.bytes().len()).unwrap();
+            let source = passage.version.source.id();
+            Citation {
+                source: code(source.registry(), source.code()),
+                version: passage.version.digest,
+                span: passage.span,
+            }
+        })
+        .collect();
+    let term = |name: &[u8]| {
+        book.listing
+            .terms
+            .iter()
+            .find_map(|parameter| {
+                if parameter.quantity.id().code() == name {
+                    if let ParamValue::Scalar { value } = &parameter.value {
+                        return Some(value.clone());
+                    }
+                }
+                None
+            })
+            .expect("the retained listing gives the parameter")
+    };
+    let pay = |when_le: Q, otherwise: Q| ScalarExpr::IfLe {
+        a: Box::new(ScalarExpr::Input {
+            name: PayInput::Param { at: 0 },
+        }),
+        b: Box::new(ScalarExpr::Input {
+            name: PayInput::Settled,
+        }),
+        when_le: Box::new(ScalarExpr::Const { value: when_le }),
+        otherwise: Box::new(ScalarExpr::Const { value: otherwise }),
+    };
+    // This program exercises the recorded market's nominal condition. The outstanding parent
+    // terms and reference readings remain open, including any provisions outside that condition.
+    let whole = term(b"notional value");
+    let mut products = [ProductWritten {
+        product: code(b"kalshi product", b"KXBTC15M"),
+        params: vec![
+            Text::from_bytes(b"floor strike"),
+            Text::from_bytes(b"window"),
+        ],
+        constants: Vec::new(),
+        asset: code(b"asset", b"USD"),
+        bases: vec![BasisWritten {
+            basis: FixBasis::Nominal,
+            when: When::Released {
+                of: QuantityRef {
+                    party: code(b"party", b"CF Benchmarks"),
+                    quantity: code(b"quantity", b"BRTI 60-second simple average rounded to 2dp"),
+                    period: 1,
+                },
+                deadline: Opt::None,
+            },
+            fixes: Fixes::Released {
+                release: Release::First,
+            },
+            owed: Owed::Unbounded,
+            passages: citations.clone(),
+        }],
+        forms: vec![FormWritten {
+            name: Text::from_bytes(b"at least"),
+            yes: pay(whole.clone(), Q::zero()),
+            no: pay(Q::zero(), whole.clone()),
+        }],
+        passages: citations,
+    }];
+    let identity = &book.listing.agreement;
+    let positions = [Held::Yes, Held::No].map(|held| Position {
+        listing: code(identity.id().registry(), identity.id().code()),
+        product: 0,
+        form: 0,
+        held,
+        said: vec![
+            Said::Number {
+                value: term(b"floor strike"),
+            },
+            Said::Text {
+                value: Text::from_bytes(b"60 seconds before 2026-12-07 17:30 EST"),
+            },
+        ],
+    });
+    let scope = [identity.clone(), identity.clone()];
+    let read = |products: &[ProductWritten]| {
+        JointSettlement::read(
+            &view,
+            &scope,
+            &corpus,
+            [Program {
+                products,
+                positions: &positions,
+            }],
+        )
+    };
+    let Ok(joint) = read(&products) else {
+        panic!("the current listing and exact citations support the nominal program");
+    };
+    assert!(joint.cut == *view.next());
+    assert_eq!(joint.listings.len(), 2);
+    assert_eq!(joint.unread.len(), 2);
+    assert!(joint
+        .listings
+        .iter()
+        .all(|listing| !listing.owed.is_empty()));
+    let paid_whole = |paid: &Paid| match paid {
+        Paid::Exact { value } => Some(value == &whole),
+        Paid::Determined { .. } | Paid::Unresolved => None,
+    };
+    assert_eq!(
+        joint.project(
+            |_, cell| Some(
+                cell.paid
+                    .iter()
+                    .all(|paid| matches!(paid, Paid::Exact { .. }))
+            ),
+            |_, cell| Some((paid_whole(&cell.paid[0])?, paid_whole(&cell.paid[1])?)),
+        ),
+        Some(Projection::Determined(Support::from(Relation::Negation)))
+    );
+    products[0].passages[0].version = products[0].passages[1].version.clone();
+    assert!(matches!(
+        read(&products),
+        Err(SettlementFault::Passage(DocumentError::Version))
+    ));
 }
 
 fn source_names() -> [Source; 4] {
@@ -94,10 +310,10 @@ fn source_names() -> [Source; 4] {
             | Written::Parties { .. } => Vec::new(),
         })
         .collect();
+    let Ok(names) = names.try_into() else {
+        panic!("four source names in the reply");
+    };
     names
-        .try_into()
-        .ok()
-        .expect("four source names in the reply")
 }
 
 #[test]

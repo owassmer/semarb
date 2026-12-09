@@ -56,6 +56,7 @@ pub struct PairQuestion {
 #[derive(Debug)]
 pub enum Unavailable {
     SourcesOwed,
+    Unread,
     Passage(DocumentError),
     Text(std::str::Utf8Error),
 }
@@ -64,6 +65,7 @@ impl fmt::Display for Unavailable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SourcesOwed => f.write_str("the dependency still owes governing sources"),
+            Self::Unread => f.write_str("the dependency still owes reference readings"),
             Self::Passage(reason) => reason.fmt(f),
             Self::Text(reason) => reason.fmt(f),
         }
@@ -169,6 +171,9 @@ impl PairQuestion {
     ) -> Result<PairQuestion, Unavailable> {
         if !scope.owed.is_empty() {
             return Err(Unavailable::SourcesOwed);
+        }
+        if !scope.unread.is_empty() {
+            return Err(Unavailable::Unread);
         }
         let stated = grounded_state(scope, &context, date)?;
         let a = text(scope, &context.a)?;

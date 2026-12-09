@@ -250,8 +250,8 @@ impl Support {
             .map(Cell::label)
             .collect();
         format!(
-            "Exactly these joint outcomes can occur: {}.",
-            cells.join("; ")
+            "Exactly these joint outcomes can occur.\n{}",
+            cells.join("\n")
         )
     }
 }

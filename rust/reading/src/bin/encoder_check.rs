@@ -1,7 +1,7 @@
 //! The processor and encoder checked against the published reference implementation on the same
 //! inputs (`docs/SYSTEM_ONE.md` section 7).
 //!
-//! Usage: `encoder_check CHECKPOINT_DIR REFERENCE_FILE SOURCES_DIR [--tokens-only]`
+//! Usage: `encoder_check CHECKPOINT_DIR REFERENCE_FILE SOURCES_DIR [--tokens-only | --spans FILE]`
 //!
 //! REFERENCE_FILE is what `reference/encoder.py` writes: for each chunk k drawn from the archive,
 //! the reference processor's input ids (`ids.k`) and the reference encoder's last hidden state
@@ -19,8 +19,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use burn::prelude::*;
+use reading::boundary::Head;
 use reading::encoder::{bucket, Encoder, HIDDEN, MAX_LEN};
-use reading::processor::{Processor, SpanKind};
+use reading::processor::{Prepared, Processor, SpanKind};
 use reading::safetensors::{hex, Tensors};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -29,6 +30,12 @@ use sha2::{Digest as _, Sha256};
 const MAX_ABSOLUTE: f64 = 1e-3;
 /// The least cosine allowed between a token's state and the reference's.
 const MIN_COSINE: f64 = 0.999_99;
+
+enum Check<'a> {
+    Encoder,
+    Tokens,
+    Spans(&'a Path),
+}
 
 struct Chunk {
     tokens: usize,
@@ -78,10 +85,10 @@ fn drawn_text(sources: &Path, draw: &Value) -> Result<String, String> {
     }
     let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
     let word = |i| {
-        draw["words"][i]
+        let at = draw["words"][i]
             .as_u64()
-            .and_then(|value| usize::try_from(value).ok())
-            .ok_or("the draw has no word offset")
+            .ok_or("the draw has no word offset")?;
+        usize::try_from(at).map_err(|_| "the word offset exceeds usize")
     };
     let words: Vec<&str> = text.split_whitespace().collect();
     Ok(words
@@ -90,11 +97,72 @@ fn drawn_text(sources: &Path, draw: &Value) -> Result<String, String> {
         .join(" "))
 }
 
+fn compare_spans(
+    checkpoint: &Path,
+    encoded: &Tensors,
+    reference: &Path,
+    manifest: &Value,
+    inputs: &[Prepared],
+) -> Result<bool, String> {
+    let spans = Tensors::open(reference).map_err(|e| e.to_string())?;
+    if spans.metadata().get("weights").map(String::as_str) != manifest["weights_sha256"].as_str() {
+        return Err("the span reference used different weights".to_owned());
+    }
+    let head = Head::load(checkpoint, Device::flex()).map_err(|e| e.to_string())?;
+    let mut worst = 0.0f32;
+    let mut total = 0;
+    for (k, input) in inputs.iter().enumerate() {
+        let (hidden, hidden_shape) = encoded
+            .f32_any(&format!("hidden.{k}"))
+            .map_err(|e| e.to_string())?;
+        let (keys, shape) = spans
+            .i64(&format!("spans.{k}"))
+            .map_err(|e| e.to_string())?;
+        let (expected, logits_shape) = spans
+            .f32_any(&format!("logits.{k}"))
+            .map_err(|e| e.to_string())?;
+        let count = keys.len() / 2;
+        if shape != [count, 2]
+            || logits_shape != [count, input.labels.len()]
+            || hidden_shape != [input.ids.len(), HIDDEN]
+        {
+            return Err(format!("chunk {k} gives inconsistent reference shapes"));
+        }
+        let positions = keys
+            .chunks_exact(2)
+            .map(|range| {
+                let start = usize::try_from(range[0]).map_err(|e| e.to_string())?;
+                let end = usize::try_from(range[1]).map_err(|e| e.to_string())?;
+                Ok(start..end)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let actual = head
+            .read_encoded(hidden, input, &positions)
+            .map_err(|e| e.to_string())?;
+        if expected.len() != actual.len() {
+            return Err(format!("chunk {k} gives a different number of logits"));
+        }
+        for (ours, theirs) in actual.into_iter().zip(expected) {
+            let error = (ours - theirs).abs();
+            if !error.is_finite() {
+                return Err(format!("chunk {k} has a non-finite difference"));
+            }
+            worst = worst.max(error);
+            total += 1;
+        }
+    }
+    println!(
+        "{} archived chunks, {total} span logits, largest absolute difference {worst:.3e}",
+        inputs.len()
+    );
+    Ok(total != 0 && f64::from(worst) <= MAX_ABSOLUTE)
+}
+
 fn run(
     checkpoint: &Path,
     reference: &Path,
     sources: &Path,
-    tokens_only: bool,
+    check: Check<'_>,
 ) -> Result<bool, String> {
     let processor = Processor::load(checkpoint).map_err(|e| e.to_string())?;
     println!("tokenizer sha256 {}", hex(processor.digest()));
@@ -126,15 +194,17 @@ fn run(
                 input.ids.len()
             ));
         }
-        sequences.push(input.ids);
+        sequences.push(input);
     }
-    let tokens: usize = sequences.iter().map(Vec::len).sum();
+    let tokens: usize = sequences.iter().map(|input| input.ids.len()).sum();
     println!(
         "{} archived chunks give {tokens} identical token ids",
         draws.len()
     );
-    if tokens_only {
-        return Ok(!sequences.is_empty());
+    match check {
+        Check::Tokens => return Ok(!sequences.is_empty()),
+        Check::Spans(path) => return compare_spans(checkpoint, &file, path, &manifest, &sequences),
+        Check::Encoder => {}
     }
     let encoder = Encoder::load(checkpoint, Device::flex()).map_err(|e| e.to_string())?;
     println!("weights sha256 {}", hex(encoder.digest()));
@@ -166,7 +236,8 @@ fn run(
 
     let mut worst_absolute = 0.0f64;
     let mut worst_cosine = 1.0f64;
-    for (k, ids) in sequences.iter().enumerate() {
+    for (k, input) in sequences.iter().enumerate() {
+        let ids = &input.ids;
         let (theirs, shape) = file
             .f32_any(&format!("hidden.{k}"))
             .map_err(|e| e.to_string())?;
@@ -201,28 +272,35 @@ fn run(
 }
 
 fn main() -> ExitCode {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let tokens_only = args.last().is_some_and(|value| value == "--tokens-only");
-    if tokens_only {
-        args.pop();
-    }
-    let [checkpoint, reference, sources] = args.as_slice() else {
-        eprintln!("usage: encoder_check CHECKPOINT_DIR REFERENCE_FILE SOURCES_DIR [--tokens-only]");
-        return ExitCode::FAILURE;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (checkpoint, reference, sources, check) = match args.as_slice() {
+        [checkpoint, reference, sources] => (checkpoint, reference, sources, Check::Encoder),
+        [checkpoint, reference, sources, flag] if flag == "--tokens-only" => {
+            (checkpoint, reference, sources, Check::Tokens)
+        }
+        [checkpoint, reference, sources, flag, span_file] if flag == "--spans" => (
+            checkpoint,
+            reference,
+            sources,
+            Check::Spans(Path::new(span_file)),
+        ),
+        _ => {
+            eprintln!("usage: encoder_check CHECKPOINT_DIR REFERENCE_FILE SOURCES_DIR [--tokens-only | --spans FILE]");
+            return ExitCode::FAILURE;
+        }
     };
     match run(
         Path::new(checkpoint),
         Path::new(reference),
         Path::new(sources),
-        tokens_only,
+        check,
     ) {
-        Ok(true) if tokens_only => ExitCode::SUCCESS,
         Ok(true) => {
-            println!("the processor and encoder agree with the reference");
+            println!("the selected native computations agree with the reference");
             ExitCode::SUCCESS
         }
         Ok(false) => {
-            println!("the encoder does not agree with the reference");
+            println!("the native computations differ from the reference");
             ExitCode::FAILURE
         }
         Err(why) => {

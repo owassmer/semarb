@@ -16,6 +16,7 @@
 //! Its acts, the instructions it states to the custodian, come with the kernel's form of an act.
 
 pub mod carried;
+pub mod settlement;
 
 use std::fmt;
 use std::path::Path;
@@ -69,6 +70,7 @@ pub struct Desk {
     latent: Latent,
     state: LatentState,
     count: Count,
+    cut: Cut,
     /// How many times the learned state was stepped: once for each frame the view applied.
     stepped: u64,
     /// It stopped, and reads no further.
@@ -84,6 +86,7 @@ impl Desk {
             latent,
             state: LatentState::new(),
             count: Count::default(),
+            cut: Cut::empty(),
             stepped: 0,
             stopped: false,
         }
@@ -138,6 +141,7 @@ impl Desk {
                 }
                 Delivery::Marked { cut, written } => {
                     self.count.marked();
+                    self.cut = cut;
                     return Ok(Reached::Mark { cut, written });
                 }
                 Delivery::End(end) => return Ok(Reached::End(end)),
@@ -148,6 +152,14 @@ impl Desk {
     /// The desk's view of the world, after every record taken.
     pub fn view(&self) -> &View {
         self.fold.view()
+    }
+
+    /// The authenticated tape prefix reached by the desk and its learned state.
+    pub fn cut(&self) -> Option<Cut> {
+        if self.stopped || *self.view().next() != exact::num::Mag::from_u64(self.cut.next.0) {
+            return None;
+        }
+        Some(self.cut)
     }
 
     /// The learned state, after every record taken.
