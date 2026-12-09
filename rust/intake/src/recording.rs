@@ -744,11 +744,12 @@ pub enum Writes {
     IdentityLowerHex,
 }
 
-/// A place of the root of an act's unit that the custodian writes, by its key, and what it writes
-/// there.
+/// A place in an act's unit that the custodian writes, by the keys from the unit's root through each
+/// object it is nested in, and what it writes there: Kalshi's socket command its `id` at the root,
+/// and a create its client order id at `body.client_order_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Carried {
-    pub key: String,
+    pub path: Vec<String>,
     pub writes: Writes,
 }
 
@@ -780,50 +781,92 @@ impl fmt::Display for Untold {
 }
 
 /// One row a sent channel's telling leads to: its code, every way the telling leads to it, and the
-/// places of its root that the custodian writes.
+/// places of its unit that the custodian writes.
 struct Told {
     row: String,
     ways: Vec<Vec<Mark>>,
     carried: Vec<Carried>,
 }
 
-/// The places of a row's root that carry one of the act's coordinates the custodian writes: a
-/// count, a departure or an identity. The tape writes the record, and the signer the credential's
-/// token, so neither is the custodian's. None where the row's statement of a coordinate is not one
-/// of the forms these are.
+/// Whose a carried coordinate's value is.
+enum Writer {
+    /// The custodian's, which writes this at the place.
+    Custodian(Writes),
+    /// Another's: the tape writes the record, and the signer the credential's token.
+    Other,
+}
+
+/// Who writes a carried coordinate, and what. None where the coordinate is the custodian's to write
+/// and stated in a form it does not write.
+fn writer_of(coordinate: &Node) -> Option<Writer> {
+    let form = || member(coordinate, "form").and_then(|form| text(form, "kind"));
+    match text(coordinate, "kind")? {
+        "record" | "credential" => Some(Writer::Other),
+        "sequence" => Some(Writer::Custodian(Writes::Count)),
+        "departure" => match form()? {
+            "ntp64" => Some(Writer::Custodian(Writes::DepartureNtp64)),
+            _ => None,
+        },
+        "identity" => match form()? {
+            "lowerHex" => Some(Writer::Custodian(Writes::IdentityLowerHex)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The places of a row's unit that carry one of the act's coordinates the custodian writes (a
+/// count, a departure or an identity), at its root or within the objects it nests. None where the
+/// row states such a coordinate in a form the custodian does not write, or within a list or a tuple,
+/// where its place is one of many and the custodian writes none.
 fn carried_by(row: &Node) -> Option<Vec<Carried>> {
     let shape = member(row, "group").and_then(|group| member(group, "shape"))?;
     let mut carried = Vec::new();
-    for stated in items(shape, "members") {
-        if text(stated, "kind") != Some("carries") {
-            continue;
-        }
-        let key = text(stated, "key")?;
-        let coordinate = member(stated, "coordinate")?;
-        let form = || member(coordinate, "form").and_then(|form| text(form, "kind"));
-        let writes = match text(coordinate, "kind")? {
-            "record" | "credential" => continue,
-            "sequence" => Writes::Count,
-            "departure" => match form()? {
-                "ntp64" => Writes::DepartureNtp64,
-                _ => return None,
-            },
-            "identity" => match form()? {
-                "lowerHex" => Writes::IdentityLowerHex,
-                _ => return None,
-            },
-            _ => return None,
-        };
-        carried.push(Carried {
-            key: key.to_owned(),
-            writes,
-        });
-    }
+    carried_in(shape, Some(&[]), &mut carried)?;
     Some(carried)
 }
 
+/// The places a shape carries, added to `carried`: each `carries` member of its object, and those of
+/// each object an `of` member of it holds, under that member's key. `path` is the keys from the
+/// unit's root to the shape, none within a list or a tuple. None where the custodian is to write a
+/// coordinate in a form it does not write, or within a list or a tuple.
+fn carried_in(shape: &Node, path: Option<&[String]>, carried: &mut Vec<Carried>) -> Option<()> {
+    let under = |stated: &Node| -> Option<Option<Vec<String>>> {
+        let key = text(stated, "key")?;
+        Some(path.map(|path| {
+            let mut at = path.to_vec();
+            at.push(key.to_owned());
+            at
+        }))
+    };
+    for stated in items(shape, "members") {
+        match text(stated, "kind") {
+            Some("carries") => match writer_of(member(stated, "coordinate")?)? {
+                Writer::Other => {}
+                Writer::Custodian(writes) => carried.push(Carried {
+                    path: under(stated)??,
+                    writes,
+                }),
+            },
+            Some("of") => {
+                if let Some(inner) = member(stated, "shape") {
+                    carried_in(inner, under(stated)?.as_deref(), carried)?;
+                }
+            }
+            Some(_) | None => {}
+        }
+    }
+    if let Some(element) = member(shape, "element") {
+        carried_in(element, None, carried)?;
+    }
+    for part in items(shape, "parts") {
+        carried_in(part, None, carried)?;
+    }
+    Some(())
+}
+
 /// What the custodian writes into the acts of each channel the desk sends on: for every row each
-/// channel's telling leads to, the places of its root the custodian writes, as the catalog states
+/// channel's telling leads to, the places of its unit the custodian writes, as the catalog states
 /// them.
 pub struct Carrying {
     channels: BTreeMap<(String, String), Vec<Told>>,
@@ -831,7 +874,8 @@ pub struct Carrying {
 
 impl Carrying {
     /// What the custodian writes into the acts of every sent channel a compiled catalog describes.
-    /// Refused where a row states a coordinate in a form the custodian does not write.
+    /// Refused where a row states a coordinate the custodian is to write in a form it does not
+    /// write, or within a list or a tuple: a row never stands in the catalog ahead of its writer.
     pub fn of(catalog: &[u8]) -> Result<Carrying, NotACatalog> {
         let root = parse_json_node(catalog).map_err(|refusal| NotACatalog {
             detail: format!("{refusal:?}"),
@@ -866,7 +910,8 @@ impl Carrying {
                 };
                 let carried = carried_by(row).ok_or_else(|| NotACatalog {
                     detail: format!(
-                        "the row {code} states a coordinate in a form the custodian does not write"
+                        "the row {code} states a coordinate the custodian is to write in a form, or \
+                         within a list, it does not write"
                     ),
                 })?;
                 told.push(Told {
@@ -899,5 +944,74 @@ impl Carrying {
                 Err(Untold::Rows(rows))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use codec::tree::parse_json_node;
+
+    use super::{carried_by, Carried, Writes};
+
+    /// A row whose shape is the object these members make.
+    fn row(members: &str) -> exact::tree::Node {
+        let json =
+            format!(r#"{{"group": {{"shape": {{"kind": "object", "members": [{members}]}}}}}}"#);
+        parse_json_node(json.as_bytes()).expect("the row is JSON")
+    }
+
+    const IDENTITY: &str = r#"{"kind": "identity", "form": {"kind": "lowerHex"}}"#;
+
+    /// A place the custodian writes is told by its whole path from the unit's root, however deep in
+    /// objects it sits: a create's client order id within its body, beside a command's id at the
+    /// root and the record the tape writes, which is no place of the custodian's.
+    #[test]
+    fn a_place_within_an_object_is_told_by_its_whole_path() {
+        let create = row(&format!(
+            r#"{{"kind": "carries", "key": "record", "coordinate": {{"kind": "record"}}}},
+               {{"kind": "carries", "key": "id", "coordinate": {{"kind": "sequence"}}}},
+               {{"kind": "of", "key": "body", "presence": "always", "shape": {{"kind": "object",
+                 "members": [{{"kind": "of", "key": "ticker", "presence": "always",
+                                "shape": {{"kind": "token"}}}},
+                             {{"kind": "carries", "key": "client_order_id",
+                                "coordinate": {IDENTITY}}}]}}}}"#
+        ));
+        assert_eq!(
+            carried_by(&create),
+            Some(vec![
+                Carried {
+                    path: vec!["id".to_owned()],
+                    writes: Writes::Count,
+                },
+                Carried {
+                    path: vec!["body".to_owned(), "client_order_id".to_owned()],
+                    writes: Writes::IdentityLowerHex,
+                },
+            ])
+        );
+    }
+
+    /// A place the custodian would write within a list is one place of many, and the custodian
+    /// writes none, so the row is refused, as a coordinate in a form it does not write is; the record
+    /// within a list is the tape's and refuses nothing.
+    #[test]
+    fn a_place_the_custodian_writes_within_a_list_refuses_its_row() {
+        let batch = row(&format!(
+            r#"{{"kind": "of", "key": "orders", "presence": "always", "shape": {{"kind": "list",
+                 "element": {{"kind": "object", "members": [{{"kind": "carries",
+                   "key": "client_order_id", "coordinate": {IDENTITY}}}]}}}}}}"#
+        ));
+        assert_eq!(carried_by(&batch), None);
+        let recorded = row(
+            r#"{"kind": "of", "key": "orders", "presence": "always", "shape": {"kind": "list",
+                 "element": {"kind": "object", "members": [{"kind": "carries",
+                   "key": "record", "coordinate": {"kind": "record"}}]}}}"#,
+        );
+        assert_eq!(carried_by(&recorded), Some(Vec::new()));
+        let unknown = row(
+            r#"{"kind": "carries", "key": "id", "coordinate": {"kind": "identity",
+                 "form": {"kind": "base64"}}}"#,
+        );
+        assert_eq!(carried_by(&unknown), None);
     }
 }

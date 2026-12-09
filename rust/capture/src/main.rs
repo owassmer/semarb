@@ -34,8 +34,9 @@
 //!   for, refuses the run. A run started on no word carries no act whose effect outlives its
 //!   sending. The file is among the inputs the run states it reads by.
 //!
-//! The run also stops once its fold has let a record wait five seconds (the watch). A stop that has
-//! not finished thirty seconds after it was asked for ends the process, as a crash ends it.
+//! A fold that falls behind stops nothing: it takes every record in turn, and each act is judged
+//! against its own deadline. A stop that has not finished thirty seconds after it was asked for
+//! ends the process, as a crash ends it.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -426,15 +427,6 @@ fn carry() -> Result<Cut, String> {
         if source.clean { "" } else { " with changes" }
     );
     let stop = custodian.stop();
-    let watch = {
-        let stop = stop.clone();
-        custodian.watch(Duration::from_secs(5), move || {
-            stopping(
-                &stop,
-                "the watch: a record handed over waited five seconds without the fold taking it",
-            );
-        })
-    };
     {
         // The floor: the free space of the tape's volume, looked at every five seconds.
         let stop = stop.clone();
@@ -478,9 +470,7 @@ fn carry() -> Result<Cut, String> {
         word: word.map(|(_, _, word)| word),
         places,
     };
-    let carried = custodian.carry(carrying).map_err(|error| error.to_string());
-    drop(watch);
-    carried
+    custodian.carry(carrying).map_err(|error| error.to_string())
 }
 
 /// The stack of the thread that runs the run, whose fold walks each tree it reads by calls as deep

@@ -257,7 +257,7 @@ impl Sockets {
     }
 }
 
-/// A way for another thread (a signal's handler, the watch, the floor, a test) to stop a run. The
+/// A way for another thread (a signal's handler, the floor, the stop file, a test) to stop a run. The
 /// stop begins at the request, whatever the run's own thread is doing: no write is entered on the
 /// run's streams once the request returns, the stop's cause is on the tape, every connection's
 /// socket is shut, and the fold's thread is woken to carry the stop through.
@@ -534,21 +534,37 @@ impl Gate for Written {
     }
 }
 
-/// An object's members with one more at its end, where it holds none of that key.
-fn with_member(act: Node, key: &str, value: Node) -> Result<Node, Node> {
-    let Node::Object { mut members } = act else {
-        return Err(act);
+/// An object with a value put at a place within it: `within` the keys of the objects it is nested
+/// in, from the outermost, and `key` its own, which the innermost gains at its end. Why not, where
+/// no object stands at a key of `within`, or the innermost holds `key` already.
+fn with_place(node: Node, within: &[String], key: &str, value: Node) -> Result<Node, String> {
+    let Node::Object { mut members } = node else {
+        return Err("no object stands there".to_owned());
     };
-    if members
-        .iter()
-        .any(|member| member.key.bytes() == key.as_bytes())
-    {
-        return Err(Node::Object { members });
+    match within.split_first() {
+        None => {
+            if members
+                .iter()
+                .any(|member| member.key.bytes() == key.as_bytes())
+            {
+                return Err("the frame holds it already".to_owned());
+            }
+            members.push(Member {
+                key: Text::from_bytes(key.as_bytes()),
+                value,
+            });
+        }
+        Some((next, rest)) => {
+            let Some(inner) = members
+                .iter_mut()
+                .find(|member| member.key.bytes() == next.as_bytes())
+            else {
+                return Err(format!("the frame holds no {next}"));
+            };
+            let held = std::mem::replace(&mut inner.value, Node::Null);
+            inner.value = with_place(held, rest, key, value)?;
+        }
     }
-    members.push(Member {
-        key: Text::from_bytes(key.as_bytes()),
-        value,
-    });
     Ok(Node::Object { members })
 }
 
@@ -585,16 +601,13 @@ fn write_places(
                 bytes: Text::of(identity.lower_hex()),
             },
         };
-        act = match with_member(act, &place.key, value) {
-            Ok(act) => act,
-            Err(_) => {
-                return Err(format!(
-                    "the act's frame is no object without {}, the place its row says the \
-                     custodian writes",
-                    place.key
-                ))
-            }
+        let shown = place.path.join(".");
+        let Some((key, within)) = place.path.split_last() else {
+            return Err("a place its row says the custodian writes names no key".to_owned());
         };
+        act = with_place(act, within, key, value).map_err(|why| {
+            format!("the act's frame takes no {shown}, the place its row says the custodian writes: {why}")
+        })?;
     }
     Ok(act)
 }
@@ -1554,13 +1567,15 @@ mod tests {
 
     /// Each place a row says the custodian writes is written into the act's unit: a count, one
     /// more than the last written on its stream, at every act in turn; the departure as the clock
-    /// reads it; the instruction's identity as 64 lowercase hexadecimal digits. A frame that holds
-    /// such a place already is not written, and neither is one when the clock reads before 1970.
+    /// reads it; the instruction's identity as 64 lowercase hexadecimal digits. Each goes at its
+    /// place however deep in objects it is (a create's client order id within its body), and
+    /// nowhere else. A frame that holds such a place already, or lacks an object the place is
+    /// within, is not written, and neither is one when the clock reads before 1970.
     #[test]
     fn the_custodian_writes_each_place_its_row_carries() {
         let identity = Digest::from_bytes(&[0xab; 32]).expect("32 bytes are a digest");
         let counted = [Carried {
-            key: "id".to_owned(),
+            path: vec!["id".to_owned()],
             writes: Writes::Count,
         }];
         let mut count = 0;
@@ -1577,7 +1592,7 @@ mod tests {
             assert_eq!(at(&written, "cmd").as_deref(), Some("cmd"));
         }
         let departing = [Carried {
-            key: "transmitTs".to_owned(),
+            path: vec!["transmitTs".to_owned()],
             writes: Writes::DepartureNtp64,
         }];
         let written = write_places(
@@ -1591,12 +1606,56 @@ mod tests {
         assert_eq!(at(&written, "transmitTs").as_deref(), Some("42"));
         assert_eq!(count, 3, "a departure takes no count");
         let named = [Carried {
-            key: "client_id".to_owned(),
+            path: vec!["client_id".to_owned()],
             writes: Writes::IdentityLowerHex,
         }];
         let written = write_places(&frame(&[]), &named, &mut count, || None, &identity)
             .expect("the identity is written");
         assert_eq!(at(&written, "client_id"), Some("ab".repeat(32)));
+        // A place within an object: a create's client order id, within its body.
+        let within = [Carried {
+            path: vec!["body".to_owned(), "client_order_id".to_owned()],
+            writes: Writes::IdentityLowerHex,
+        }];
+        let create = exact::tree::Node::Object {
+            members: vec![
+                Member {
+                    key: text("method"),
+                    value: exact::tree::Node::Text {
+                        bytes: text("POST"),
+                    },
+                },
+                Member {
+                    key: text("body"),
+                    value: frame(&["ticker"]),
+                },
+            ],
+        };
+        let written = write_places(&create, &within, &mut count, || None, &identity)
+            .expect("a place within the body is written");
+        let exact::tree::Node::Object { members } = &written else {
+            panic!("the act is no object");
+        };
+        let body = &members
+            .iter()
+            .find(|member| member.key.bytes() == b"body")
+            .expect("the body stays")
+            .value;
+        assert_eq!(at(body, "client_order_id"), Some("ab".repeat(32)));
+        assert_eq!(at(body, "ticker").as_deref(), Some("ticker"));
+        assert_eq!(
+            at(&written, "client_order_id"),
+            None,
+            "the name went to the root, not where its row carries it"
+        );
+        assert!(
+            write_places(&frame(&["method"]), &within, &mut count, || None, &identity).is_err(),
+            "a place within a body was written into a frame that has none"
+        );
+        assert!(
+            write_places(&written, &within, &mut count, || None, &identity).is_err(),
+            "a body that holds the name already was written over"
+        );
         assert!(
             write_places(&frame(&["id"]), &counted, &mut count, || None, &identity).is_err(),
             "a frame that holds the place already was written over"

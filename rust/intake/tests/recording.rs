@@ -493,7 +493,7 @@ fn the_custodian_writes_into_each_act_the_places_its_row_carries() {
     let carrying = recording::Carrying::of(&catalog).unwrap();
     let place = |key: &str, writes: recording::Writes| {
         vec![recording::Carried {
-            key: key.to_owned(),
+            path: vec![key.to_owned()],
             writes,
         }]
     };
