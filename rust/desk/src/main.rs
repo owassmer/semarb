@@ -27,11 +27,11 @@ use exact::num::Mag;
 use exact::opt::Opt;
 use exact::terms::Terms;
 use exact::text::Text;
-use exact::tree::{Member, Node};
 use exact::view::{Desk as Channels, Gave, View, Writers};
 use intake::count::{Count, Uses};
 use intake::door::{INSTRUCTS_ON, SENDS_ON};
 use intake::fold::{Fold, Took};
+use intake::recording::{self, Act};
 use intake::statement;
 use latent::Latent;
 use tape::directory::{Delivery, End, Reader};
@@ -220,85 +220,6 @@ fn written(name: &Text) -> Result<String, String> {
     String::from_utf8(name.bytes().to_vec()).map_err(|_| "a name that is not text".to_owned())
 }
 
-fn object(members: Vec<(&str, Node)>) -> Node {
-    Node::Object {
-        members: members
-            .into_iter()
-            .map(|(key, value)| Member {
-                key: text(key),
-                value,
-            })
-            .collect(),
-    }
-}
-
-fn token(written: &str) -> Node {
-    Node::Text {
-        bytes: text(written),
-    }
-}
-
-/// An HTTP request that reads, as the desk sends it: its method, the segments of its path, and its
-/// query.
-fn get(path: &[&str]) -> Node {
-    object(vec![
-        ("method", token("GET")),
-        (
-            "path",
-            Node::Array {
-                items: path.iter().map(|segment| token(segment)).collect(),
-            },
-        ),
-        ("query", object(Vec::new())),
-    ])
-}
-
-/// Kalshi's command to subscribe its socket to one channel of messages, for every market, under
-/// the command's identifier.
-fn kalshi_subscribe(id: u32, channel: &str) -> Node {
-    object(vec![
-        (
-            "id",
-            Node::Number {
-                bytes: text(&id.to_string()),
-            },
-        ),
-        ("cmd", token("subscribe")),
-        (
-            "params",
-            object(vec![(
-                "channels",
-                Node::Array {
-                    items: vec![token(channel)],
-                },
-            )]),
-        ),
-    ])
-}
-
-/// The acts the desk records an origin by, under a key of its or none: each act's channel and
-/// frame. The settlement complex first: Kalshi's prints, tickers and determinations for every
-/// market and its relay of CF Benchmarks' real-time indices, and PMUS's account.
-fn recorded_by(origin: &str, keyed: bool) -> Vec<(&'static str, Node)> {
-    match (origin, keyed) {
-        ("polymarket-us", true) => vec![(
-            "api.polymarket.us/v1/account/balances",
-            get(&["v1", "account", "balances"]),
-        )],
-        ("kalshi", true) => [
-            "trade",
-            "ticker",
-            "market_lifecycle_v2",
-            "cfbenchmarks_value_5hz",
-        ]
-        .into_iter()
-        .zip(1..)
-        .map(|(channel, id)| ("kalshi/trade-api/ws/v2", kalshi_subscribe(id, channel)))
-        .collect(),
-        _ => Vec::new(),
-    }
-}
-
 /// How long after the desk instructs an act the custodian may commit it, on its run's clock.
 const COMMIT_WITHIN_NS: u64 = 120_000_000_000;
 
@@ -374,12 +295,19 @@ fn instructed(tape: &Path) -> Result<usize, String> {
     let mut desk = Submitter::connect(tape).map_err(|error| error.to_string())?;
     let mut count = 0;
     for (origin, credential) in scopes {
-        for (channel, frame) in recorded_by(&origin, credential.is_some()) {
+        let derived = recording::of(CATALOG, &origin, credential.is_some())
+            .map_err(|error| error.to_string())?;
+        println!(
+            "{origin}: {} acts, {} reads left out",
+            derived.acts.len(),
+            derived.left_out.len()
+        );
+        for Act { channel, frame } in derived.acts {
             let instruction = Instruction {
                 follows: Opt::None,
                 act: Intent {
                     origin: text(&origin),
-                    channel: text(channel),
+                    channel: text(&channel),
                     credential: match &credential {
                         Some(key) => Opt::Some { value: text(key) },
                         None => Opt::None,

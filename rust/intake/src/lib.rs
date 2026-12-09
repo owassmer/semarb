@@ -21,5 +21,6 @@
 pub mod count;
 pub mod door;
 pub mod fold;
+pub mod recording;
 pub mod sink;
 pub mod statement;
