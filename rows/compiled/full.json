@@ -713227,6 +713227,7 @@
           }
         ],
         "perPrice": [],
+        "cap": null,
         "charge": {
           "kind": "add",
           "a": {
@@ -713736,85 +713737,36 @@
           "registry": "asset",
           "code": "USD"
         },
-        "state": [
-          {
-            "registry": "term",
-            "code": "cumulative exact fee"
-          },
-          {
-            "registry": "term",
-            "code": "charged"
-          }
-        ],
+        "state": [],
         "perPrice": [
           {
             "registry": "term",
             "code": "exact fee at the price"
           }
         ],
-        "charge": {
-          "kind": "least",
+        "cap": {
+          "kind": "round",
+          "mode": "halfEven",
+          "quantum": {
+            "num": "1",
+            "den": "100"
+          },
           "a": {
-            "kind": "ifLe",
-            "a": {
-              "kind": "input",
-              "input": 1
-            },
-            "b": {
-              "kind": "const",
-              "value": "0"
-            },
-            "whenLe": {
-              "kind": "add",
-              "a": {
-                "kind": "round",
-                "mode": "halfEven",
-                "quantum": {
-                  "num": "1",
-                  "den": "100"
-                },
-                "a": {
-                  "kind": "add",
-                  "a": {
-                    "kind": "input",
-                    "input": 5
-                  },
-                  "b": {
-                    "kind": "input",
-                    "input": 0
-                  }
-                }
-              },
-              "b": {
-                "kind": "neg",
-                "a": {
-                  "kind": "round",
-                  "mode": "halfEven",
-                  "quantum": {
-                    "num": "1",
-                    "den": "100"
-                  },
-                  "a": {
-                    "kind": "input",
-                    "input": 5
-                  }
-                }
-              }
-            },
-            "otherwise": {
-              "kind": "round",
-              "mode": "halfEven",
-              "quantum": {
-                "num": "1",
-                "den": "100"
-              },
-              "a": {
-                "kind": "input",
-                "input": 0
-              }
-            }
+            "kind": "input",
+            "input": 0
+          }
+        },
+        "charge": {
+          "kind": "ifLe",
+          "a": {
+            "kind": "input",
+            "input": 1
           },
           "b": {
+            "kind": "const",
+            "value": "0"
+          },
+          "whenLe": {
             "kind": "add",
             "a": {
               "kind": "round",
@@ -713838,130 +713790,39 @@
             "b": {
               "kind": "neg",
               "a": {
-                "kind": "input",
-                "input": 4
+                "kind": "round",
+                "mode": "halfEven",
+                "quantum": {
+                  "num": "1",
+                  "den": "100"
+                },
+                "a": {
+                  "kind": "input",
+                  "input": 3
+                }
               }
             }
-          }
-        },
-        "next": [
-          {
-            "kind": "add",
-            "a": {
-              "kind": "input",
-              "input": 3
+          },
+          "otherwise": {
+            "kind": "round",
+            "mode": "halfEven",
+            "quantum": {
+              "num": "1",
+              "den": "100"
             },
-            "b": {
+            "a": {
               "kind": "input",
               "input": 0
             }
-          },
-          {
-            "kind": "add",
-            "a": {
-              "kind": "input",
-              "input": 4
-            },
-            "b": {
-              "kind": "least",
-              "a": {
-                "kind": "ifLe",
-                "a": {
-                  "kind": "input",
-                  "input": 1
-                },
-                "b": {
-                  "kind": "const",
-                  "value": "0"
-                },
-                "whenLe": {
-                  "kind": "add",
-                  "a": {
-                    "kind": "round",
-                    "mode": "halfEven",
-                    "quantum": {
-                      "num": "1",
-                      "den": "100"
-                    },
-                    "a": {
-                      "kind": "add",
-                      "a": {
-                        "kind": "input",
-                        "input": 5
-                      },
-                      "b": {
-                        "kind": "input",
-                        "input": 0
-                      }
-                    }
-                  },
-                  "b": {
-                    "kind": "neg",
-                    "a": {
-                      "kind": "round",
-                      "mode": "halfEven",
-                      "quantum": {
-                        "num": "1",
-                        "den": "100"
-                      },
-                      "a": {
-                        "kind": "input",
-                        "input": 5
-                      }
-                    }
-                  }
-                },
-                "otherwise": {
-                  "kind": "round",
-                  "mode": "halfEven",
-                  "quantum": {
-                    "num": "1",
-                    "den": "100"
-                  },
-                  "a": {
-                    "kind": "input",
-                    "input": 0
-                  }
-                }
-              },
-              "b": {
-                "kind": "add",
-                "a": {
-                  "kind": "round",
-                  "mode": "halfEven",
-                  "quantum": {
-                    "num": "1",
-                    "den": "100"
-                  },
-                  "a": {
-                    "kind": "add",
-                    "a": {
-                      "kind": "input",
-                      "input": 3
-                    },
-                    "b": {
-                      "kind": "input",
-                      "input": 0
-                    }
-                  }
-                },
-                "b": {
-                  "kind": "neg",
-                  "a": {
-                    "kind": "input",
-                    "input": 4
-                  }
-                }
-              }
-            }
           }
-        ],
+        },
+        "next": [],
         "nextPerPrice": [
           {
             "kind": "add",
             "a": {
               "kind": "input",
-              "input": 5
+              "input": 3
             },
             "b": {
               "kind": "input",

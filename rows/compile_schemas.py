@@ -2967,9 +2967,12 @@ def requests_and_terms(
     # the interest's amounts carried into it (inputs 3, 4, ...) and then those its price carries
     # (`perPrice`, each price the interest fills at carrying its own, with `nextPerPrice`), cited.
     folds: list[dict[str, Any]] = []
+    # A fold states its cap, or null where its venue states none: an expression over the interest's
+    # cumulative trade charge (input 0) the terms hold its charges to, its charge then the uncapped
+    # rule.
     fold_members = {
-        "origin", "kind", "asset", "state", "perPrice", "charge", "next", "nextPerPrice", "why",
-        "by",
+        "origin", "kind", "asset", "state", "perPrice", "cap", "charge", "next", "nextPerPrice",
+        "why", "by",
     }
     for fold in sources_cfg.get("folds", []):
         unread = sorted(set(fold) - fold_members)
@@ -2982,6 +2985,8 @@ def requests_and_terms(
             raise ValueError(f"{name}: a fold's next values are not one for each amount it carries")
         if "perPrice" not in fold or "nextPerPrice" not in fold:
             raise ValueError(f"{name}: a fold states no perPrice and nextPerPrice")
+        if "cap" not in fold:
+            raise ValueError(f"{name}: a fold states no cap, or null where its venue states none")
         if len(fold["nextPerPrice"]) != len(fold["perPrice"]):
             raise ValueError(
                 f"{name}: a fold's next values at a price are not one for each amount a price carries"
@@ -2994,6 +2999,7 @@ def requests_and_terms(
                 "asset": code_of("asset", fold["asset"]),
                 "state": [code_of("term", amount) for amount in fold["state"]],
                 "perPrice": [code_of("term", amount) for amount in fold["perPrice"]],
+                "cap": copy.deepcopy(fold["cap"]),
                 "charge": copy.deepcopy(fold["charge"]),
                 "next": copy.deepcopy(fold["next"]),
                 "nextPerPrice": copy.deepcopy(fold["nextPerPrice"]),

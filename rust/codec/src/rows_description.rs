@@ -4188,6 +4188,20 @@ fn parse_fold(node: &Node, path: &str) -> Result<FoldWritten, DescriptionError> 
     for (i, amount) in per_price_arr.iter().enumerate() {
         per_price.push(parse_code(amount, &format!("{path}.perPrice[{i}]"))?);
     }
+    let cap = match req_member(m, "cap", path)? {
+        Node::Null => Opt::None,
+        node @ (Node::Object { .. }
+        | Node::Array { .. }
+        | Node::Text { .. }
+        | Node::Number { .. }
+        | Node::Flag { .. }) => Opt::Some {
+            value: parse_scalar_expr(
+                node,
+                &mut |at_m: &[Member], at: &str| req_usize(at_m, "input", at),
+                &format!("{path}.cap"),
+            )?,
+        },
+    };
     let charge = parse_scalar_expr(
         req_member(m, "charge", path)?,
         &mut |at_m: &[Member], at: &str| req_usize(at_m, "input", at),
@@ -4217,6 +4231,7 @@ fn parse_fold(node: &Node, path: &str) -> Result<FoldWritten, DescriptionError> 
         asset,
         state,
         per_price,
+        cap,
         charge,
         next,
         next_per_price,

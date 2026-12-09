@@ -242,14 +242,20 @@ pub struct Ordered {
 /// the charge on fills in force for it gives), its revenue (input 1, what the fill moves the
 /// account's balance by before any charge, negative for a buyer), the grid the account's balance is
 /// held to (input 2), the interest's amounts carried into it (inputs 3, 4, …, in order), and then
-/// its price's; and the passages that state it. A venue that rounds an order's charges together
-/// charges a fill by what came before it in its order, and one that keeps an order's quantity
-/// filled at each price by what came before it at its price.
+/// its price's; the cap the venue holds an interest's charges to, where it states one, an
+/// expression over the interest's cumulative trade charge (input 0); and the passages that state
+/// it. A venue that rounds an order's charges together charges a fill by what came before it in its
+/// order, and one that keeps an order's quantity filled at each price by what came before it at its
+/// price. Where a cap is stated, the fold's charge is the uncapped rule: each fill is charged the
+/// lesser of it and what is left under the cap of the interest's cumulative trade charge with the
+/// fill's, less what the interest has been charged, which two amounts the terms carry themselves
+/// before the fold's own.
 pub struct FoldWritten {
     pub protocol: Code,
     pub asset: Code,
     pub state: Vec<Code>,
     pub per_price: Vec<Code>,
+    pub cap: Opt<ScalarExpr<usize>>,
     pub charge: ScalarExpr<usize>,
     pub next: Vec<ScalarExpr<usize>>,
     pub next_per_price: Vec<ScalarExpr<usize>>,
@@ -1519,7 +1525,14 @@ fn fold_fault(protocols: &[ProtocolWritten], folds: &[FoldWritten], at: usize) -
     let charge_within = reads_within(&term.charge, width);
     let next_within = all_within(&term.next, width);
     let next_per_price_within = all_within(&term.next_per_price, width);
-    let within = both(charge_within, both(next_within, next_per_price_within));
+    let cap_within = match &term.cap {
+        Opt::Some { value } => reads_within(value, 1),
+        Opt::None => true,
+    };
+    let within = both(
+        both(charge_within, cap_within),
+        both(next_within, next_per_price_within),
+    );
     let cited = !term.passages.is_empty();
     match fold_rule(stated, twice, per_amount, within, cited) {
         Some(rule) => Some(Fault::Fold { at, rule }),
@@ -2234,8 +2247,73 @@ fn next_values(next: &[ScalarExpr<usize>], read: &Read) -> Vec<Q> {
     out
 }
 
-/// A fill through a fold, where the amounts carried into it, the interest's and its price's, are
-/// the fold's.
+/// How many amounts the terms carry for an interest beside its fold's own: its cumulative trade
+/// charge and what it has been charged, where the fold states a cap, and none where it does not.
+fn capped_amounts(fold: &FoldWritten) -> usize {
+    match &fold.cap {
+        Opt::Some { .. } => 2,
+        Opt::None => 0,
+    }
+}
+
+/// These amounts from the one at `from` on.
+fn amounts_from(state: &[Q], from: usize) -> Vec<Q> {
+    let mut out: Vec<Q> = Vec::new();
+    let mut i: usize = from;
+    while i < state.len() {
+        out = and_value(out, state[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// A cap at a cumulative trade charge.
+fn cap_value(cap: &ScalarExpr<usize>, cumulative: &Q) -> Q {
+    cap.eval(&Read {
+        values: and_value(Vec::new(), cumulative.clone()),
+    })
+}
+
+/// A fill's charge and the amounts it carries on, its fold's cap applied where the fold states
+/// one: the lesser of the fold's own charge and what is left under the cap of the interest's
+/// cumulative trade charge with this fill's, less what the interest has been charged; and the two
+/// amounts carried on before the fold's own.
+fn capped_fold(
+    fold: &FoldWritten,
+    uncapped: Q,
+    pay: &Q,
+    state: &[Q],
+    next_own: Vec<Q>,
+    per_price: Vec<Q>,
+) -> Folded {
+    match &fold.cap {
+        Opt::Some { value } => {
+            let cumulative = state[0].add(pay);
+            let room = cap_value(value, &cumulative).sub(&state[1]);
+            let charge = uncapped.min(&room);
+            let charged = state[1].add(&charge);
+            let mut carried = and_value(and_value(Vec::new(), cumulative), charged);
+            let mut i: usize = 0;
+            while i < next_own.len() {
+                carried = and_value(carried, next_own[i].clone());
+                i += 1;
+            }
+            Folded {
+                charge,
+                state: carried,
+                per_price,
+            }
+        }
+        Opt::None => Folded {
+            charge: uncapped,
+            state: next_own,
+            per_price,
+        },
+    }
+}
+
+/// A fill through a fold, where the amounts carried into it, the interest's (those the terms carry
+/// for its cap first, then the fold's own) and its price's, are the fold's.
 fn fold_through(
     fold: &FoldWritten,
     pay: &Q,
@@ -2244,23 +2322,39 @@ fn fold_through(
     state: &[Q],
     at_price: &[Q],
 ) -> Opt<Folded> {
+    let kept = capped_amounts(fold);
     let its_amounts = both(
-        state.len() == fold.state.len(),
+        state.len() == kept + fold.state.len(),
         at_price.len() == fold.per_price.len(),
     );
     if its_amounts {
+        let own = amounts_from(state, kept);
         let read = Read {
-            values: fold_values(pay, revenue, grid, state, at_price),
+            values: fold_values(pay, revenue, grid, &own, at_price),
         };
+        let uncapped = fold.charge.eval(&read);
+        let next_own = next_values(&fold.next, &read);
+        let per_price = next_values(&fold.next_per_price, &read);
         Opt::Some {
-            value: Folded {
-                charge: fold.charge.eval(&read),
-                state: next_values(&fold.next, &read),
-                per_price: next_values(&fold.next_per_price, &read),
-            },
+            value: capped_fold(fold, uncapped, pay, state, next_own, per_price),
         }
     } else {
         Opt::None
+    }
+}
+
+/// The cap a protocol's fold among these holds an interest's charges to, at a cumulative trade
+/// charge, where a fold of the protocol states one. Outside `impl Terms`, as
+/// `terms_with_draws_unless` is.
+fn fold_cap_in(folds: &[FoldWritten], protocol: &Protocol, cumulative: &Q) -> Opt<Q> {
+    match fold_place(folds, protocol) {
+        Opt::Some { value } => match &folds[value].cap {
+            Opt::Some { value: cap } => Opt::Some {
+                value: cap_value(cap, cumulative),
+            },
+            Opt::None => Opt::None,
+        },
+        Opt::None => Opt::None,
     }
 }
 
@@ -2826,7 +2920,7 @@ fn stands_over_in(
 /// Terms`, as `terms_with_draws_unless` is.
 fn fold_start_in(folds: &[FoldWritten], protocol: &Protocol) -> Vec<Q> {
     match fold_place(folds, protocol) {
-        Opt::Some { value } => zeros(folds[value].state.len()),
+        Opt::Some { value } => zeros(capped_amounts(&folds[value]) + folds[value].state.len()),
         Opt::None => Vec::new(),
     }
 }
@@ -3049,6 +3143,13 @@ impl Terms {
     /// protocol's fold carries per price, and none where no fold of the protocol is stated.
     pub fn fold_start_at_price(&self, protocol: &Protocol) -> Vec<Q> {
         fold_start_at_price_in(&self.folds, protocol)
+    }
+
+    /// The cap a protocol's fold holds an interest's charges to, at a cumulative trade charge (the
+    /// interest's trade charges summed, before any rounding), where the terms state a fold of the
+    /// protocol with a cap: every interest's charges together are at most it.
+    pub fn fold_cap(&self, protocol: &Protocol, cumulative: &Q) -> Opt<Q> {
+        fold_cap_in(&self.folds, protocol, cumulative)
     }
 
     /// A fill of an interest of a protocol through the protocol's fold, from its trade charge (what

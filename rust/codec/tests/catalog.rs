@@ -1970,7 +1970,11 @@ fn pmus_s_fills_are_charged_through_the_order_s_fold() {
         let charged = order_fills
             .iter()
             .fold(Q::zero(), |sum, fill| sum.add(&fill.charged));
-        match Rounding::HalfEven.apply(&quantum, &exact).sub(&charged) {
+        let cap = match terms.fold_cap(&protocol, &exact) {
+            Opt::Some { value } => value,
+            Opt::None => panic!("PMUS's order fold states its cap"),
+        };
+        match cap.sub(&charged) {
             Q::Zero => at_cap += 1,
             Q::Of {
                 sign: Sign::Pos, ..

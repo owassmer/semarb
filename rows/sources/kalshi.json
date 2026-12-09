@@ -1354,6 +1354,7 @@
       ],
       "perPrice": [],
       "nextPerPrice": [],
+      "cap": null,
       "charge": {
         "kind": "add",
         "a": {

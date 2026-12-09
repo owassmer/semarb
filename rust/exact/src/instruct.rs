@@ -2227,6 +2227,7 @@ mod tests {
             asset: code("iso4217", "USD"),
             state: vec![code("term", "rounding carried")],
             per_price: Vec::new(),
+            cap: Opt::None,
             charge: less(fee, rebate.clone()),
             next: vec![less(carried, rebate)],
             next_per_price: Vec::new(),
@@ -2334,6 +2335,70 @@ mod tests {
             ),
             Opt::None
         ));
+    }
+
+    /// A capped fold: each fill its own charge rounded to the cent, half to even, held by the terms
+    /// to what is left under the banker's rounding of the interest's cumulative trade charge. PMUS's
+    /// E3JGRF8G35PB of 3 December 2026: 42 contracts at 0.49 (0.7294581 exact) are charged 0.73,
+    /// then 13 at 0.48 (0.2255136 exact, 0.23 rounded alone) only the 0.22 left under 0.95.
+    #[test]
+    fn a_fold_s_cap_holds_an_interest_s_charges_together() {
+        let order = Protocol::of(Scoped::of(b"protocol", b"a venue order"));
+        let cent = PosQ::unit_fraction(PosMag::from_u64(100).expect("a hundred is more than zero"));
+        let rounded = |a: ScalarExpr<usize>| ScalarExpr::Round {
+            mode: Rounding::HalfEven,
+            quantum: cent.clone(),
+            a: Box::new(a),
+        };
+        let capped = FoldWritten {
+            protocol: code("protocol", "a venue order"),
+            asset: code("iso4217", "USD"),
+            state: Vec::new(),
+            per_price: Vec::new(),
+            cap: Opt::Some {
+                value: rounded(ScalarExpr::Input { name: 0 }),
+            },
+            charge: rounded(ScalarExpr::Input { name: 0 }),
+            next: Vec::new(),
+            next_per_price: Vec::new(),
+            passages: vec![passage()],
+        };
+        let terms = in_force(protocols(), Vec::new(), Vec::new(), Vec::new())
+            .and_then(|terms| terms.with_folds(vec![capped]))
+            .expect("the terms are a set");
+        let start = terms.fold_start(&order);
+        assert!(start == vec![Q::zero(), Q::zero()]);
+        let grid = ratio(Sign::Pos, 1, 100);
+        let fill = |pay: Q, state: &[Q]| match terms.fold_fill(
+            &order,
+            &pay,
+            &micros(Sign::Neg, 1),
+            &grid,
+            state,
+            &[],
+        ) {
+            Opt::Some { value } => (value.charge, value.state),
+            Opt::None => panic!("the amounts carried in are the fold's"),
+        };
+        let (first, after_first) = fill(ratio(Sign::Pos, 7_294_581, 10_000_000), &start);
+        assert!(first == ratio(Sign::Pos, 73, 100));
+        let (second, _) = fill(ratio(Sign::Pos, 2_255_136, 10_000_000), &after_first);
+        assert!(second == ratio(Sign::Pos, 22, 100));
+        assert!(matches!(
+            terms.fold_cap(&order, &ratio(Sign::Pos, 9_549_717, 10_000_000)),
+            Opt::Some { value } if value == ratio(Sign::Pos, 95, 100)
+        ));
+        let mut wide = kalshi_fold();
+        wide.cap = Opt::Some {
+            value: ScalarExpr::Input { name: 1 },
+        };
+        assert!(
+            first_fold_fault(&protocols(), &[wide])
+                == Some(Fault::Fold {
+                    at: 0,
+                    rule: Rule::PastItsInputs
+                })
+        );
     }
 
     /// Folds are a set: of a protocol the terms state, one per protocol, a next value for each
