@@ -1,0 +1,116 @@
+{
+  "fields": {
+    "sid": {
+      "kind": "token",
+      "read": {"label": "sid", "kind": "count", "written": "number", "exponents": {"kind": "none"}}
+    },
+    "seq": {
+      "kind": "token",
+      "read": {"label": "seq", "kind": "count", "written": "number", "exponents": {"kind": "none"}}
+    },
+    "msg.trade_id": {
+      "kind": "token",
+      "read": {"label": "trade_id", "kind": "key", "registry": "kalshi trade", "written": "text"}
+    },
+    "msg.market_ticker": {
+      "kind": "token",
+      "read": {"label": "market_ticker", "kind": "key", "registry": "kalshi market", "written": "text"}
+    },
+    "msg.yes_price_dollars": {
+      "kind": "token",
+      "read": {
+        "label": "yes_price_dollars",
+        "kind": "number",
+        "written": "text",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "subjectPrice"}
+      }
+    },
+    "msg.no_price_dollars": {
+      "kind": "notHeld",
+      "form": {"kind": "text"},
+      "why": "the price of the no side of the same contract, one dollar less the yes price the trade is read at"
+    },
+    "msg.count_fp": {
+      "kind": "token",
+      "read": {
+        "label": "count_fp",
+        "kind": "number",
+        "written": "text",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "subjectQuantity"}
+      }
+    },
+    "msg.taker_book_side": {
+      "kind": "token",
+      "read": {
+        "label": "taker_book_side",
+        "kind": "sideOf",
+        "table": [
+          {"token": {"kind": "text", "value": "bid"}, "symbol": "buy"},
+          {"token": {"kind": "text", "value": "ask"}, "symbol": "sell"}
+        ]
+      }
+    },
+    "msg.is_block_trade": {
+      "kind": "token",
+      "read": {"label": "is_block_trade", "kind": "flag"}
+    },
+    "msg.ts": {
+      "kind": "notHeld",
+      "form": {"kind": "numeral", "written": "number", "exponents": {"kind": "none"}},
+      "why": "deprecated by its publisher: ts_ms states the same instant to the millisecond"
+    },
+    "msg.ts_ms": {
+      "kind": "token",
+      "read": {
+        "label": "ts_ms",
+        "kind": "number",
+        "written": "number",
+        "exponents": {"kind": "none"},
+        "scale": {"num": 1, "den": 1},
+        "measure": {"kind": "stated", "numerator": {"kind": "count"}, "denominator": null}
+      }
+    }
+  },
+  "instants": {
+    "": [
+      {
+        "label": "traded_at",
+        "clock": {"registry": "clock", "code": "kalshi"},
+        "precision": {"stepNs": 1000000},
+        "made": {"kind": "count", "count": "ts_ms", "step": {"stepNs": 1000000}}
+      }
+    ]
+  },
+  "outputs": [
+    {
+      "by": [
+        {
+          "doc_key": "kalshi_ws_trades",
+          "from": "- name: trade_id",
+          "through": "description: Unix timestamp in milliseconds"
+        }
+      ],
+      "scope": [],
+      "condition": {"kind": "isFlag", "flag": "is_block_trade", "is": false},
+      "key": {"registry": "kalshi trade", "first": "trade_id", "more": [], "at": "traded_at", "seq": null},
+      "valid": "traded_at",
+      "written": {
+        "kind": "venue",
+        "listing": {"kind": "at", "key": "market_ticker"},
+        "entry": {
+          "kind": "trade",
+          "protocol": {"kind": "stated", "code": {"registry": "protocol", "code": "kalshi order"}},
+          "tradeId": {"kind": "at", "key": "trade_id"},
+          "aggressorSide": {"kind": "at", "side": "taker_book_side"},
+          "price": {"kind": "input", "binding": "yes_price_dollars"},
+          "qty": {"kind": "input", "binding": "count_fp"},
+          "legs": null
+        }
+      }
+    }
+  ]
+}
