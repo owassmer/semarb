@@ -22,18 +22,28 @@
 //! minutes, so an act the run cannot carry costs a few instructions an hour and no more. An act the
 //! fold refuses is not asked again in the run, since its claim's law does not hold of it and asking
 //! again would not change that.
+//!
+//! A list the desk reads whole (`READ_WHOLE`) is asked page after page, as its row states its
+//! paging ([`intake::recording::Paged`]): once the view files a page of it, the act that asks the
+//! list's next page (the act of the list's own selection, with the cursor the latest page of its
+//! chain returned put at the cursor's place) joins the set, in the scope the list's first page was
+//! asked in, and is owed like any other exchange, until a page at which the list ends. Where a
+//! list's chain stands, and that it was read whole, is the view's to say ([`View::going_on`],
+//! [`View::coverage`]), not the desk's. Every other list the set asks is read to its first page.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use exact::evidence::selection_of;
 use exact::instruct::{Intent, Returned};
 use exact::num::Mag;
 use exact::opt::Opt;
 use exact::schema::Digest;
 use exact::text::Text;
+use exact::tree::{Member, Node};
 use exact::view::{Gave, Judged, Verdict, View};
 use intake::fold::Took;
-use intake::recording::{Act, Opens};
+use intake::recording::{Act, Opens, Paged};
 use intake::statement;
 use tape::record::What;
 
@@ -172,6 +182,8 @@ pub struct Carried {
     /// The connections the live run has stated it opens, by origin and channel, in the order it
     /// stated them.
     connections: BTreeMap<(String, String), Vec<Connection>>,
+    /// How many of the pages the view holds have been taken for the next page they ask.
+    pages_seen: usize,
 }
 
 /// A stream's place, as a natural number the kernel holds; none past 64 bits.
@@ -180,6 +192,131 @@ fn place(stream: &Mag) -> Option<u64> {
         Mag::Small { value } => Some(*value),
         Mag::Wide { .. } => None,
     }
+}
+
+/// The lists the desk reads whole, each by the request row that asks it and the one value its
+/// selection holds at each member named (any value at the members not named): those the funded
+/// decision reads, every open event Kalshi lists with the markets listed in it, and every open
+/// market of Kalshi's that is no combination of others. The loop to the first trade closes first
+/// (delta's ordering of 9 December), so every other list the recording set asks (unopened, paused,
+/// closed and settled listings, and Kalshi's combinations) is read to its first page alone, until a
+/// law that reads it whole is stated here.
+const READ_WHOLE: &[(&str, &[(&str, &str)])] = &[
+    (
+        "kalshi_rest_get_events.GetEvents.request",
+        &[("status", "open"), ("with_nested_markets", "true")],
+    ),
+    (
+        "kalshi_rest_get_markets.GetMarkets.request",
+        &[("status", "open"), ("mve_filter", "exclude")],
+    ),
+];
+
+/// Whether the list a request row asks with this selection is one the desk reads whole.
+fn read_whole(row: &str, selection: &Node) -> bool {
+    READ_WHOLE.iter().any(|(request, holds)| {
+        *request == row
+            && holds
+                .iter()
+                .all(|(key, value)| holds_one(selection, key, value))
+    })
+}
+
+/// Whether a selection holds one value at a member: the member is there and holds that value
+/// alone, as a request's query holds a value, a list of one text.
+fn holds_one(selection: &Node, key: &str, value: &str) -> bool {
+    match member_of(selection, key) {
+        Some(Node::Array { items }) => {
+            if let [Node::Text { bytes }] = items.as_slice() {
+                bytes.bytes() == value.as_bytes()
+            } else {
+                false
+            }
+        }
+        Some(
+            Node::Object { .. }
+            | Node::Text { .. }
+            | Node::Number { .. }
+            | Node::Flag { .. }
+            | Node::Null,
+        )
+        | None => false,
+    }
+}
+
+/// What an object holds under a key: none where it is no object or holds no member of the key.
+fn member_of<'a>(node: &'a Node, key: &str) -> Option<&'a Node> {
+    match node {
+        Node::Object { members } => members
+            .iter()
+            .find(|member| member.key.bytes() == key.as_bytes())
+            .map(|member| &member.value),
+        Node::Array { .. }
+        | Node::Text { .. }
+        | Node::Number { .. }
+        | Node::Flag { .. }
+        | Node::Null => None,
+    }
+}
+
+/// What a frame holds at a path of keys.
+fn at<'a>(node: &'a Node, path: &[String]) -> Option<&'a Node> {
+    path.iter().try_fold(node, |node, key| member_of(node, key))
+}
+
+/// The selection an act of a paged list asks, as a page of the list files it: none where its
+/// frame holds no object at the place its cursor is asked under.
+fn selection(act: &Act, paged: &Paged) -> Option<Node> {
+    let (cursor, holder) = paged.cursor.split_last()?;
+    match at(&act.frame, holder)? {
+        Node::Object { members } => {
+            Some(selection_of(members, &Text::from_bytes(cursor.as_bytes())))
+        }
+        Node::Array { .. }
+        | Node::Text { .. }
+        | Node::Number { .. }
+        | Node::Flag { .. }
+        | Node::Null => None,
+    }
+}
+
+/// A frame with a value at a path of keys: the member there replaced, or put after its object's
+/// other members where it holds none; none where the path passes through what is no object, or
+/// through a member that is not there.
+fn with_at(node: &Node, path: &[String], value: Node) -> Option<Node> {
+    let Some((key, rest)) = path.split_first() else {
+        return Some(value);
+    };
+    let Node::Object { members } = node else {
+        return None;
+    };
+    let mut out: Vec<Member> = Vec::with_capacity(members.len() + 1);
+    let mut placing = Some(value);
+    for member in members {
+        if member.key.bytes() == key.as_bytes() {
+            if let Some(value) = placing.take() {
+                out.push(Member {
+                    key: member.key.clone(),
+                    value: with_at(&member.value, rest, value)?,
+                });
+                continue;
+            }
+        }
+        out.push(Member {
+            key: member.key.clone(),
+            value: member.value.clone(),
+        });
+    }
+    if let Some(value) = placing {
+        if !rest.is_empty() {
+            return None;
+        }
+        out.push(Member {
+            key: Text::from_bytes(key.as_bytes()),
+            value,
+        });
+    }
+    Some(Node::Object { members: out })
 }
 
 impl Carried {
@@ -340,6 +477,50 @@ impl Carried {
                 self.lapsed(key, now);
             }
         }
+        self.paged(view);
+    }
+
+    /// The next page of each list a page the view filed since the last record goes on, where the
+    /// desk reads the list whole: the act that asks it joins the set, in the scope the list's
+    /// first page was asked in. It is the act of the list's own selection, with the cursor the
+    /// latest page of the list's chain returned put at the place its request asks the cursor at.
+    fn paged(&mut self, view: &View) {
+        let pages = view.pages();
+        let mut next: Vec<Wanted> = Vec::new();
+        while self.pages_seen < pages.len() {
+            let page = &pages[self.pages_seen];
+            self.pages_seen += 1;
+            let Opt::Some { value: cursor } = view.going_on(page.row, &page.selection) else {
+                continue;
+            };
+            let asking = self.wanted.values().find_map(|wanted| {
+                let paged = wanted.act.paged.as_ref()?;
+                let its = paged.reply == page.row
+                    && selection(&wanted.act, paged).as_ref() == Some(&page.selection);
+                its.then_some((wanted, paged))
+            });
+            let Some((wanted, paged)) = asking else {
+                continue;
+            };
+            if !read_whole(&wanted.act.row, &page.selection) {
+                continue;
+            }
+            let asked = Node::Array {
+                items: vec![Node::Text { bytes: cursor }],
+            };
+            let Some(frame) = with_at(&wanted.act.frame, &paged.cursor, asked) else {
+                continue;
+            };
+            next.push(Wanted {
+                origin: wanted.origin.clone(),
+                credential: wanted.credential.clone(),
+                act: Act {
+                    frame,
+                    ..wanted.act.clone()
+                },
+            });
+        }
+        self.want(next);
     }
 
     /// What a frame of the desk's own channels gave the view.

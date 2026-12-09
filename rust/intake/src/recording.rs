@@ -55,14 +55,25 @@ pub enum Opens {
     Subscription,
 }
 
-/// One act the desk records by: the row that describes it, the channel it goes on, its frame, and
-/// what it opens at its origin.
+/// How the list an act asks is paged, as its row states it (`takes`): the path of keys, in the
+/// act's frame, to the place its request asks the cursor at, and the reply row its pages are filed
+/// under, by its place among the catalog's rows, which is its place among the descriptions the
+/// view reads by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paged {
+    pub cursor: Vec<String>,
+    pub reply: usize,
+}
+
+/// One act the desk records by: the row that describes it, the channel it goes on, its frame, what
+/// it opens at its origin, and how the list it asks is paged, where its row states that.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Act {
     pub row: String,
     pub channel: String,
     pub frame: Node,
     pub opens: Opens,
+    pub paged: Option<Paged>,
 }
 
 /// A row left out on a channel, and why.
@@ -488,6 +499,24 @@ fn values(
     }
 }
 
+/// How the list a row's request asks is paged, where its row states a cursor (`takes`): the path
+/// of keys to the place its request asks the cursor at, and the place among the catalog's rows of
+/// the reply row its pages are filed under. None where its row states no cursor, or names a reply
+/// row the catalog does not hold.
+fn paged_of(row: &Node, places: &BTreeMap<&str, usize>) -> Option<Paged> {
+    items(row, "takes").iter().find_map(|takes| {
+        if text(takes, "kind") != Some("cursor") {
+            return None;
+        }
+        let cursor = items(takes, "path")
+            .iter()
+            .map(|step| text(step, "key").map(str::to_owned))
+            .collect::<Option<Vec<String>>>()?;
+        let reply = *places.get(text(member(takes, "from")?, "row")?)?;
+        Some(Paged { cursor, reply })
+    })
+}
+
 /// What a request's step opens, where it begins an exchange and only informs: its protocol's
 /// statement names it among those steps.
 fn begins(request: &Node, beginning: &BTreeMap<(&str, &str), Opens>) -> Option<Opens> {
@@ -560,6 +589,13 @@ pub fn of(catalog: &[u8], origin: &str, keyed: bool) -> Result<Recording, NotACa
         .iter()
         .filter_map(|row| Some((text(member(row, "rowId")?, "code")?, row)))
         .collect();
+    // Each row's place among the catalog's rows, which is its place among the descriptions the
+    // view reads by: the place the pages of a list are filed under.
+    let places: BTreeMap<&str, usize> = items(&root, "rows")
+        .iter()
+        .enumerate()
+        .filter_map(|(place, row)| Some((text(member(row, "rowId")?, "code")?, place)))
+        .collect();
     let mut recording = Recording::default();
     for channel in items(&root, "channels") {
         let Some(flow) = member(channel, "flow") else {
@@ -630,11 +666,13 @@ pub fn of(catalog: &[u8], origin: &str, keyed: bool) -> Result<Recording, NotACa
                                 .to_owned(),
                         );
                     }
+                    let paged = paged_of(row, &places);
                     recording.acts.extend(own.into_iter().map(|frame| Act {
                         row: code.to_owned(),
                         channel: name.to_owned(),
                         frame,
                         opens,
+                        paged: paged.clone(),
                     }));
                 }
                 Err(unstated) => recording.leave(code, name, unstated.to_string()),

@@ -1196,9 +1196,7 @@ fn page_at(row: usize, pages: &Pages, root: &Node, at: &Mag) -> Option<Page> {
                         let ended = list_ended(&pages.ends, &returned, root);
                         Some(Page {
                             row,
-                            selection: Node::Object {
-                                members: sorted_without(members, last),
-                            },
+                            selection: selection_of(members, last),
                             asked,
                             returned,
                             ended,
@@ -1376,6 +1374,15 @@ fn sorted_without(members: &[Member], left_out: &Text) -> Vec<Member> {
         }
     }
     sorted
+}
+
+/// The selection a request of a paged list asks, as a page of the list files it: the members of
+/// the object that holds its cursor, the cursor left out, in order of their keys and each key's
+/// values kept in their order, so one selection asked in two orders is one.
+pub fn selection_of(holder: &[Member], cursor: &Text) -> Node {
+    Node::Object {
+        members: sorted_without(holder, cursor),
+    }
 }
 
 // An act's frame leaves out every place that carries one of the act's coordinates. These call one

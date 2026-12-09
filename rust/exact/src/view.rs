@@ -3532,21 +3532,28 @@ fn filed(pages: Vec<Page>, page: Option<Page>) -> Vec<Page> {
     out
 }
 
-/// The latest list read whole among these pages for a row and a selection, from `from` on: the
-/// chain in hand (its first page's record and the cursor its last page returned, where a first
-/// page has been seen), and the latest chain found whole.
-fn covered(
+/// Where the pages of a list stand for a row and a selection: the chain in hand, as its first
+/// page's record and the cursor its latest page returned, where a first page has been seen since
+/// the latest chain found whole; and the latest chain found whole.
+struct Chained {
+    chain: Option<(Mag, Opt<Text>)>,
+    found: Option<Coverage>,
+}
+
+/// Where the pages of a list stand among these pages for a row and a selection, from `from` on,
+/// given the chain in hand and the latest chain found whole before it.
+fn chained(
     pages: &[Page],
     row: usize,
     selection: &Node,
     from: usize,
     chain: Option<(Mag, Opt<Text>)>,
     found: Option<Coverage>,
-) -> Option<Coverage> {
+) -> Chained {
     if from < pages.len() {
         let page = &pages[from];
         if page.row != row || page.selection != *selection {
-            return covered(pages, row, selection, from + 1, chain, found);
+            return chained(pages, row, selection, from + 1, chain, found);
         }
         let continued = match (&page.asked, &chain) {
             (Opt::None, _) => Some(page.at.clone()),
@@ -3568,16 +3575,16 @@ fn covered(
                         as_of: first,
                         at: page.at.clone(),
                     };
-                    covered(pages, row, selection, from + 1, None, Some(whole))
+                    chained(pages, row, selection, from + 1, None, Some(whole))
                 } else {
                     let next = Some((first, page.returned.clone()));
-                    covered(pages, row, selection, from + 1, next, found)
+                    chained(pages, row, selection, from + 1, next, found)
                 }
             }
-            None => covered(pages, row, selection, from + 1, chain, found),
+            None => chained(pages, row, selection, from + 1, chain, found),
         }
     } else {
-        found
+        Chained { chain, found }
     }
 }
 
@@ -3948,9 +3955,20 @@ impl View {
     /// The latest list read whole for reply row `row` (by its place among the descriptions) and
     /// `selection` (its members ordered by key, as a page files it), where its pages chain whole.
     pub fn coverage(&self, row: usize, selection: &Node) -> Opt<Coverage> {
-        match covered(&self.pages, row, selection, 0, None, None) {
+        match chained(&self.pages, row, selection, 0, None, None).found {
             Some(value) => Opt::Some { value },
             None => Opt::None,
+        }
+    }
+
+    /// The cursor the next page of a list asks, for reply row `row` and `selection` as
+    /// [`View::coverage`] takes them: the cursor the latest page of its chain in hand returned.
+    /// None where no chain is in hand (no first page seen, or the latest chain ended) or its latest
+    /// page returned no cursor.
+    pub fn going_on(&self, row: usize, selection: &Node) -> Opt<Text> {
+        match chained(&self.pages, row, selection, 0, None, None).chain {
+            Some((_, Opt::Some { value })) => Opt::Some { value },
+            Some((_, Opt::None)) | None => Opt::None,
         }
     }
 
@@ -4484,7 +4502,8 @@ mod tests {
     /// A list is read whole where its pages chain: a first page asking no cursor, each later one
     /// asking the cursor the one before returned, to a page at which the list ended. A page asking
     /// a cursor no page of the chain returned is no link of it, and the pages of another selection
-    /// or another row are another list's. The list is as of its first page and whole at its last.
+    /// or another row are another list's. The list is as of its first page and whole at its last,
+    /// and a list that has not ended goes on from the cursor its latest page returned.
     #[test]
     fn a_list_is_whole_where_its_pages_chain_to_its_end() {
         use crate::evidence::Page;
@@ -4516,16 +4535,23 @@ mod tests {
             page("open", cursor("a"), "b", false, 13),
             page("open", cursor("b"), "", true, 14),
         ];
-        let whole = super::covered(&pages, 7, &selection("open"), 0, None, None)
-            .expect("the open list is whole");
+        let open = super::chained(&pages, 7, &selection("open"), 0, None, None);
+        let whole = open.found.expect("the open list is whole");
         assert!(whole.as_of == Mag::from_u64(10), "as of its first page");
         assert!(whole.at == Mag::from_u64(14), "whole at its last");
         assert!(
-            super::covered(&pages, 7, &selection("settled"), 0, None, None).is_none(),
-            "the settled list has not ended"
+            open.chain.is_none(),
+            "a list that ended has no chain in hand"
         );
+        let settled = super::chained(&pages, 7, &selection("settled"), 0, None, None);
+        assert!(settled.found.is_none(), "the settled list has not ended");
         assert!(
-            super::covered(&pages, 8, &selection("open"), 0, None, None).is_none(),
+            settled.chain == Some((Mag::from_u64(11), cursor("x"))),
+            "the settled list goes on from the cursor its first page returned"
+        );
+        let other = super::chained(&pages, 8, &selection("open"), 0, None, None);
+        assert!(
+            other.found.is_none() && other.chain.is_none(),
             "another row's list"
         );
     }

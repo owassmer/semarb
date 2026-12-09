@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use codec::transport::{http1, ws};
+use codec::transport::{http1, ws, BodyEnd, Endpoints};
 use desk::carried::{Carried, Connection, Owed, Wanted};
 use exact::evidence::{BootClock, Descriptions};
 use exact::instruct::{
@@ -22,6 +22,7 @@ use exact::num::Mag;
 use exact::opt::Opt;
 use exact::terms::Terms;
 use exact::text::Text;
+use exact::tree::Node;
 use exact::view::{Desk as Channels, View, Writers};
 use intake::door::{INSTRUCTS_ON, SENDS_ON};
 use intake::fold::Fold;
@@ -29,7 +30,7 @@ use intake::recording::{self, Act, Opens};
 use intake::{sink, statement};
 use tape::directory::{Delivery, Reader};
 use tape::receipt::{self, Clock, Receipt, Settings};
-use tape::record::{Digest, Run, Stamp, StreamId, Why};
+use tape::record::{Digest, Frame, Run, Stamp, StreamId, Why};
 
 /// A directory of this test's own, empty.
 fn scratch(name: &str) -> PathBuf {
@@ -498,6 +499,231 @@ fn an_exchange_that_lapses_on_one_connection_is_asked_on_another() {
     );
 
     stream.end(Why::Desk, clock()).unwrap();
+    tape.close().unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+/// The request row that asks Kalshi's markets, and the channel they are read on.
+const MARKETS: &str = "kalshi_rest_get_markets.GetMarkets.request";
+const MARKETS_CHANNEL: &str = "external-api.kalshi.com/trade-api/v2/markets";
+
+fn frame(kind: u8, bytes: &[u8]) -> Frame {
+    Frame {
+        kind,
+        bytes: bytes.to_vec(),
+    }
+}
+
+/// One page of Kalshi's markets, on a stream of its own: the request of this target, answered
+/// with no markets and this cursor.
+fn a_page(receipt: &Receipt, clock: &Clock, target: &str, cursor: &str) {
+    let stream = receipt
+        .open(
+            KALSHI,
+            MARKETS_CHANNEL,
+            http1::TRANSPORT,
+            "https://external-api.kalshi.com",
+            clock(),
+        )
+        .unwrap();
+    let addresses = Endpoints {
+        local: "10.0.0.2:50000".to_owned(),
+        peer: "104.18.0.1:443".to_owned(),
+    };
+    stream
+        .received(frame(http1::ADDRESSES, &addresses.encode()), clock())
+        .unwrap();
+    let request = format!("GET {target} HTTP/1.1\r\nHost: external-api.kalshi.com\r\n\r\n");
+    stream
+        .sent(frame(http1::REQUEST_PART, request.as_bytes()), clock())
+        .unwrap();
+    stream
+        .sent(frame(http1::REQUEST_END, b""), clock())
+        .unwrap();
+    let body = format!("{{\"markets\":[],\"cursor\":\"{cursor}\"}}");
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+    stream
+        .received(frame(http1::RESPONSE_HEAD_PART, head.as_bytes()), clock())
+        .unwrap();
+    stream
+        .received(frame(http1::RESPONSE_HEAD_END, b""), clock())
+        .unwrap();
+    stream
+        .received(frame(http1::BODY_PART, body.as_bytes()), clock())
+        .unwrap();
+    let end = BodyEnd::StatedLength(u64::try_from(body.len()).unwrap()).encode();
+    stream
+        .received(frame(http1::BODY_END, &end), clock())
+        .unwrap();
+    stream.end(Why::Origin, clock()).unwrap();
+}
+
+/// The query an act asks, member by member in the order its frame holds them, each with the one
+/// text it holds.
+fn query_of(act: &Act) -> Vec<(String, String)> {
+    let Node::Object { members } = &act.frame else {
+        panic!("a request's frame is an object");
+    };
+    let query = members
+        .iter()
+        .find(|member| member.key.bytes() == b"query")
+        .expect("a request of Kalshi's API asks a query");
+    let Node::Object { members } = &query.value else {
+        panic!("a query is an object");
+    };
+    members
+        .iter()
+        .map(|member| {
+            let Node::Array { items } = &member.value else {
+                panic!("a member of a query holds a list");
+            };
+            let [Node::Text { bytes }] = items.as_slice() else {
+                panic!("of one text");
+            };
+            (
+                String::from_utf8(member.key.bytes().to_vec()).unwrap(),
+                String::from_utf8(bytes.bytes().to_vec()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// The act of a recording set that asks Kalshi's markets of a status that are no combination.
+fn markets_of(set: &recording::Recording, status: &str) -> Act {
+    let holds = |act: &&Act| {
+        let query = query_of(act);
+        query.contains(&("status".to_owned(), status.to_owned()))
+            && query.contains(&("mve_filter".to_owned(), "exclude".to_owned()))
+    };
+    set.acts
+        .iter()
+        .filter(|act| act.row == MARKETS)
+        .find(holds)
+        .expect("Kalshi's public set asks its markets of each status that are no combination")
+        .clone()
+}
+
+/// The target of an act of Kalshi's markets: its query in the order its frame holds it, with a
+/// cursor after it where one is given.
+fn target_of(act: &Act, cursor: Option<&str>) -> String {
+    let mut query: Vec<String> = query_of(act)
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    if let Some(cursor) = cursor {
+        query.push(format!("cursor={cursor}"));
+    }
+    format!("/trade-api/v2/markets?{}", query.join("&"))
+}
+
+/// The queries of the acts owed now.
+fn asking(carried: &Carried, now: Instant) -> Vec<Vec<(String, String)>> {
+    carried
+        .owed(now)
+        .iter()
+        .map(|owed| query_of(&owed.wanted.act))
+        .collect()
+}
+
+/// A list the desk reads whole is asked page after page: Kalshi's open markets that are no
+/// combination, whose first page returns a cursor, make the next request of the same selection
+/// with that cursor, owed on the connection the run states for the list's channel. The next page,
+/// returning an empty cursor, ends the list: the view holds it whole, and no page past it is
+/// asked. A list the desk does not read whole, the settled markets, is read to its first page
+/// alone.
+#[test]
+fn a_list_the_desk_reads_whole_is_asked_page_after_page_to_its_end() {
+    let directory = scratch("paged");
+    let catalog = catalog();
+    let clock = clock();
+    let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
+    let receipt = tape.receipt();
+    let set = recording::of(&catalog, KALSHI, false).unwrap();
+    let open = markets_of(&set, "open");
+    let settled = markets_of(&set, "settled");
+    let paged = open
+        .paged
+        .clone()
+        .expect("Kalshi's markets are paged by a cursor");
+    let public = |act: &Act| Wanted {
+        origin: KALSHI.to_owned(),
+        credential: None,
+        act: act.clone(),
+    };
+    let mut carried = Carried::default();
+    carried.want(vec![public(&open), public(&settled)]);
+    let mut reading = Reading::of(&directory, &catalog);
+    let http = first_to("external-api.kalshi.com:443");
+    receipt
+        .state(SENDS_ON, sink::holding(KALSHI, None), clock())
+        .unwrap();
+    receipt
+        .state(
+            SENDS_ON,
+            sink::opening(KALSHI, MARKETS_CHANNEL, &http.server, http.ordinal),
+            clock(),
+        )
+        .unwrap();
+    let start = Instant::now();
+    reading.read_on(&receipt, &mut carried, start);
+
+    // Each list's first page, each returning a cursor.
+    a_page(&receipt, &clock, &target_of(&open, None), "c1");
+    a_page(&receipt, &clock, &target_of(&settled, None), "s1");
+    reading.read_on(&receipt, &mut carried, start);
+    let mut next = query_of(&open);
+    next.push(("cursor".to_owned(), "c1".to_owned()));
+    let owed_next: Vec<Owed> = carried
+        .owed(start)
+        .into_iter()
+        .filter(|owed| query_of(&owed.wanted.act) == next)
+        .collect();
+    assert_eq!(
+        owed_next.len(),
+        1,
+        "the open markets' next page is owed, asking the cursor their first page returned"
+    );
+    assert_eq!(
+        owed_next[0].connection, http,
+        "on the connection the run states for the list's channel"
+    );
+    assert!(
+        asking(&carried, start)
+            .iter()
+            .all(|query| !query.contains(&("cursor".to_owned(), "s1".to_owned()))),
+        "the settled markets are read to their first page alone"
+    );
+
+    // The next page, returning an empty cursor, ends the list.
+    a_page(&receipt, &clock, &target_of(&open, Some("c1")), "");
+    reading.read_on(&receipt, &mut carried, start);
+    let view = reading.fold.view();
+    let page = view
+        .pages()
+        .last()
+        .expect("the view holds the list's pages");
+    assert!(
+        page.ended,
+        "the list ends where the returned cursor is empty"
+    );
+    assert!(
+        matches!(
+            view.coverage(paged.reply, &page.selection),
+            Opt::Some { .. }
+        ),
+        "the view holds the list whole"
+    );
+    assert!(
+        matches!(view.going_on(paged.reply, &page.selection), Opt::None),
+        "the list goes on from no cursor"
+    );
+    assert!(
+        asking(&carried, start).iter().all(|query| query
+            .iter()
+            .all(|(key, value)| key != "cursor" || value == "c1")),
+        "no page past the end is asked"
+    );
+
     tape.close().unwrap();
     fs::remove_dir_all(&directory).unwrap();
 }
