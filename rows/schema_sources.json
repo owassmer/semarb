@@ -5176,6 +5176,12 @@
     ],
     "bls|api.bls.gov/publicAPI/v2/timeseries/data/{series_id}": [
       {"url": "https://api.bls.gov", "by": [{"doc_key": "bls_public_api_doc"}]}
+    ],
+    "ibkr|ibkr/tws-api": [
+      {"transport": "TWS API socket", "host": "127.0.0.1", "port": 7496, "by": [{"doc_key": "ibkr_tws_connect_defaults", "from": "Determine the connecting host IP for the API to connect to.", "through": "IBG Paper: `4002`}"}]},
+      {"transport": "TWS API socket", "host": "127.0.0.1", "port": 7497, "by": [{"doc_key": "ibkr_tws_connect_defaults", "from": "Determine the connecting host IP for the API to connect to.", "through": "IBG Paper: `4002`}"}]},
+      {"transport": "TWS API socket", "host": "127.0.0.1", "port": 4001, "by": [{"doc_key": "ibkr_tws_connect_defaults", "from": "Determine the connecting host IP for the API to connect to.", "through": "IBG Paper: `4002`}"}]},
+      {"transport": "TWS API socket", "host": "127.0.0.1", "port": 4002, "by": [{"doc_key": "ibkr_tws_connect_defaults", "from": "Determine the connecting host IP for the API to connect to.", "through": "IBG Paper: `4002`}"}]}
     ]
   }
 }

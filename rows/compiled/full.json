@@ -74,7 +74,148 @@
           }
         ]
       },
-      "servers": []
+      "servers": [
+        {
+          "transport": "TWS API socket",
+          "scheme": "tcp",
+          "host": "127.0.0.1",
+          "port": {
+            "number": 7496,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_connect_defaults"
+                },
+                "version": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+                "span": {
+                  "start": 575,
+                  "stop": 939
+                }
+              }
+            ]
+          },
+          "basePath": "",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "ibkr_tws_connect_defaults"
+              },
+              "version": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+              "span": {
+                "start": 575,
+                "stop": 939
+              }
+            }
+          ]
+        },
+        {
+          "transport": "TWS API socket",
+          "scheme": "tcp",
+          "host": "127.0.0.1",
+          "port": {
+            "number": 7497,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_connect_defaults"
+                },
+                "version": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+                "span": {
+                  "start": 575,
+                  "stop": 939
+                }
+              }
+            ]
+          },
+          "basePath": "",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "ibkr_tws_connect_defaults"
+              },
+              "version": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+              "span": {
+                "start": 575,
+                "stop": 939
+              }
+            }
+          ]
+        },
+        {
+          "transport": "TWS API socket",
+          "scheme": "tcp",
+          "host": "127.0.0.1",
+          "port": {
+            "number": 4001,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_connect_defaults"
+                },
+                "version": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+                "span": {
+                  "start": 575,
+                  "stop": 939
+                }
+              }
+            ]
+          },
+          "basePath": "",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "ibkr_tws_connect_defaults"
+              },
+              "version": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+              "span": {
+                "start": 575,
+                "stop": 939
+              }
+            }
+          ]
+        },
+        {
+          "transport": "TWS API socket",
+          "scheme": "tcp",
+          "host": "127.0.0.1",
+          "port": {
+            "number": 4002,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_connect_defaults"
+                },
+                "version": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+                "span": {
+                  "start": 575,
+                  "stop": 939
+                }
+              }
+            ]
+          },
+          "basePath": "",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "ibkr_tws_connect_defaults"
+              },
+              "version": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+              "span": {
+                "start": 575,
+                "stop": 939
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "flow": {
@@ -1854,7 +1995,148 @@
           }
         ]
       },
-      "servers": []
+      "servers": [
+        {
+          "transport": "TWS API socket",
+          "scheme": "tcp",
+          "host": "127.0.0.1",
+          "port": {
+            "number": 7496,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_connect_defaults"
+                },
+                "version": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+                "span": {
+                  "start": 575,
+                  "stop": 939
+                }
+              }
+            ]
+          },
+          "basePath": "",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "ibkr_tws_connect_defaults"
+              },
+              "version": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+              "span": {
+                "start": 575,
+                "stop": 939
+              }
+            }
+          ]
+        },
+        {
+          "transport": "TWS API socket",
+          "scheme": "tcp",
+          "host": "127.0.0.1",
+          "port": {
+            "number": 7497,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_connect_defaults"
+                },
+                "version": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+                "span": {
+                  "start": 575,
+                  "stop": 939
+                }
+              }
+            ]
+          },
+          "basePath": "",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "ibkr_tws_connect_defaults"
+              },
+              "version": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+              "span": {
+                "start": 575,
+                "stop": 939
+              }
+            }
+          ]
+        },
+        {
+          "transport": "TWS API socket",
+          "scheme": "tcp",
+          "host": "127.0.0.1",
+          "port": {
+            "number": 4001,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_connect_defaults"
+                },
+                "version": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+                "span": {
+                  "start": 575,
+                  "stop": 939
+                }
+              }
+            ]
+          },
+          "basePath": "",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "ibkr_tws_connect_defaults"
+              },
+              "version": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+              "span": {
+                "start": 575,
+                "stop": 939
+              }
+            }
+          ]
+        },
+        {
+          "transport": "TWS API socket",
+          "scheme": "tcp",
+          "host": "127.0.0.1",
+          "port": {
+            "number": 4002,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ibkr_tws_connect_defaults"
+                },
+                "version": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+                "span": {
+                  "start": 575,
+                  "stop": 939
+                }
+              }
+            ]
+          },
+          "basePath": "",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "ibkr_tws_connect_defaults"
+              },
+              "version": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+              "span": {
+                "start": 575,
+                "stop": 939
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "flow": {

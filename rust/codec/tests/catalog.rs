@@ -242,7 +242,6 @@ fn every_channel_is_served_where_its_publisher_places_it() {
             "forecastex/public-s3/pairs",
             "forecastex/public-s3/prices",
             "hermes.pyth.network/v2/price_feeds",
-            "ibkr/tws-api",
             "kalshi.predictions.sbe.v1",
             "kalshi.predictions.sbe.v1;use_yes_price=true",
             "ntp/v4",

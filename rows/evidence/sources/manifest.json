@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 132,
-  "total_bytes": 15356613,
+  "document_count": 133,
+  "total_bytes": 15358795,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -1588,6 +1588,18 @@
       "http_or_ftp_status": 200,
       "content_type": "application/pdf",
       "bytes": 126570
+    },
+    {
+      "doc_key": "ibkr_tws_connect_defaults",
+      "sha256": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df",
+      "file": "5c9f78bc82b1584692c3411c47a7b06bc2a576531d9705a1a8096391e8e4c2df.md",
+      "origin": "ibkr",
+      "issuer": "Interactive Brokers LLC",
+      "url": "https://www.interactivebrokers.com/docs/tws-api/sync-doc/connect-start-connection.md",
+      "fetched_utc": "2026-12-09T02:41:01.650619+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/markdown; charset=utf-8",
+      "bytes": 2182
     }
   ]
 }

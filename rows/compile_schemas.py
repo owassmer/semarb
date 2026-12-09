@@ -1824,6 +1824,28 @@ def server_urls(doc: Any, doc_key: str, manifest: dict[str, dict[str, Any]]) -> 
     return out
 
 
+# The transports whose places a publisher states as a host and a port, with no URL: an API socket.
+SOCKET_TRANSPORTS = {"TWS API socket"}
+
+
+def socket_server(manifest: dict[str, dict[str, Any]], spec: dict[str, Any]) -> dict[str, Any]:
+    """A server its publisher states as a host and a port, with no URL (IBKR's gateway socket): a
+    plain TCP socket, its host and port both resting on `by`."""
+    if spec.get("transport") not in SOCKET_TRANSPORTS:
+        raise ValueError(f"{spec}: a server with no URL is a socket of {sorted(SOCKET_TRANSPORTS)}")
+    if not spec.get("by"):
+        raise ValueError(f"{spec}: a server that rests on no passage")
+    cited = [resolve_citation_spec(manifest, each) for each in spec["by"]]
+    return {
+        "transport": spec["transport"],
+        "scheme": "tcp",
+        "host": spec["host"],
+        "port": {"number": spec["port"], "by": copy.deepcopy(cited)},
+        "basePath": "",
+        "by": cited,
+    }
+
+
 def server_of(manifest: dict[str, dict[str, Any]], url: str, by: list[dict[str, Any]]) -> dict[str, Any]:
     """A server as its publisher writes its URL: the transport its scheme's units travel by, the
     scheme, the host, the port, the base path and the query the connection's target carries, each
@@ -2434,6 +2456,8 @@ def compile_catalog(
         party = copy.deepcopy(ch["party"])
         specs = servers_by_channel.get((flow["origin"], flow["channel"]), [])
         for spec in specs:
+            if "url" not in spec:
+                continue
             parts = urllib.parse.urlsplit(spec["url"])
             place = parts.netloc + "".join("/" + seg for seg in segments_of(parts.path))
             if ch["httpExchange"] and not (flow["channel"] == place or flow["channel"].startswith(place + "/")):
@@ -2447,7 +2471,10 @@ def compile_catalog(
                 "grammar": ch["grammar"],
                 "httpExchange": ch["httpExchange"],
                 "telling": resolve_telling_citations(manifest, ch["telling"]),
-                "servers": [server_of(manifest, spec["url"], spec["by"]) for spec in specs],
+                "servers": [
+                    server_of(manifest, spec["url"], spec["by"]) if "url" in spec else socket_server(manifest, spec)
+                    for spec in specs
+                ],
             }
         )
 
