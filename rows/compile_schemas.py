@@ -2177,6 +2177,18 @@ def requests_and_terms(
     return requests, terms, notes
 
 
+def licensed_outputs(manifest: dict[str, dict[str, Any]], outputs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A row's outputs as its meaning states them, each with the passages that license it (`by`)
+    resolved into the catalog's one citation form, each from a spec of its document and place."""
+    licensed = []
+    for output in outputs:
+        out = copy.deepcopy(output)
+        if "by" in out:
+            out["by"] = [resolve_citation_spec(manifest, spec) for spec in out["by"]]
+        licensed.append(out)
+    return licensed
+
+
 def load_meaning(meaning_dir: pathlib.Path) -> dict[str, dict[str, Any]]:
     """Each row's meaning, from its own file in `meaning_dir`: `<rowId>.json`, holding the row's
     `fields`, `instants` and `outputs`. Anything else there is refused, so nothing meant for a row
@@ -2311,7 +2323,7 @@ def compile_catalog(
             "passages": passages,
             "fixtures": rspec["fixtures"],
             "group": group,
-            "outputs": rm.get("outputs", []) if mode == "full" else [],
+            "outputs": licensed_outputs(manifest, rm.get("outputs", [])) if mode == "full" else [],
         }
         rows_out.append(row_obj)
         row_objs[rid] = row_obj

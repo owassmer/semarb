@@ -34,6 +34,7 @@
   },
   "outputs": [
     {
+      "by": [{"doc_key": "pmus_rulebook_2026_09_30_pdf"}, {"doc_key": "pmus_ws_private", "from": "## Order Intent", "through": "| `ORDER_INTENT_SELL_SHORT` | Sell NO contracts |"}],
       "scope": [1],
       "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_TRADE"}, "right": {"kind": "both", "left": {"kind": "isFlag", "flag": "is_aggressor", "is": true}, "right": {"kind": "either", "left": {"kind": "isCode", "key": "aggressor_intent", "is": "ORDER_INTENT_BUY_LONG"}, "right": {"kind": "isCode", "key": "aggressor_intent", "is": "ORDER_INTENT_BUY_SHORT"}}}},
       "key": {"registry": "polymarket-us trade", "first": "trade_id", "more": [], "at": null, "seq": null},
@@ -41,6 +42,7 @@
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "pmus_rulebook_2026_09_30_pdf"}}, "locator": {"kind": "stated", "stated": "Rule 5.1: Contracts Traded on the Trading System and Cleared on Polymarket Clearing"}}, "cause": {"kind": "at", "key": "trade_id"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "neg", "a": {"kind": "add", "a": {"kind": "input", "binding": "cost"}, "b": {"kind": "neg", "a": {"kind": "input", "binding": "aggressor_fee"}}}}, "resultingBalance": null}}
     },
     {
+      "by": [{"doc_key": "pmus_rulebook_2026_09_30_pdf"}, {"doc_key": "pmus_ws_private", "from": "## Order Intent", "through": "| `ORDER_INTENT_SELL_SHORT` | Sell NO contracts |"}],
       "scope": [1],
       "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_TRADE"}, "right": {"kind": "both", "left": {"kind": "isFlag", "flag": "is_aggressor", "is": true}, "right": {"kind": "either", "left": {"kind": "isCode", "key": "aggressor_intent", "is": "ORDER_INTENT_SELL_LONG"}, "right": {"kind": "isCode", "key": "aggressor_intent", "is": "ORDER_INTENT_SELL_SHORT"}}}},
       "key": {"registry": "polymarket-us trade", "first": "trade_id", "more": [], "at": null, "seq": null},
@@ -48,6 +50,7 @@
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "pmus_rulebook_2026_09_30_pdf"}}, "locator": {"kind": "stated", "stated": "Rule 5.1: Contracts Traded on the Trading System and Cleared on Polymarket Clearing"}}, "cause": {"kind": "at", "key": "trade_id"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "add", "a": {"kind": "input", "binding": "cost"}, "b": {"kind": "input", "binding": "aggressor_fee"}}, "resultingBalance": null}}
     },
     {
+      "by": [{"doc_key": "pmus_rulebook_2026_09_30_pdf"}, {"doc_key": "pmus_ws_private", "from": "## Order Intent", "through": "| `ORDER_INTENT_SELL_SHORT` | Sell NO contracts |"}],
       "scope": [1],
       "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_TRADE"}, "right": {"kind": "both", "left": {"kind": "isFlag", "flag": "is_aggressor", "is": false}, "right": {"kind": "either", "left": {"kind": "isCode", "key": "passive_intent", "is": "ORDER_INTENT_BUY_LONG"}, "right": {"kind": "isCode", "key": "passive_intent", "is": "ORDER_INTENT_BUY_SHORT"}}}},
       "key": {"registry": "polymarket-us trade", "first": "trade_id", "more": [], "at": null, "seq": null},
@@ -55,6 +58,7 @@
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "pmus_rulebook_2026_09_30_pdf"}}, "locator": {"kind": "stated", "stated": "Rule 5.1: Contracts Traded on the Trading System and Cleared on Polymarket Clearing"}}, "cause": {"kind": "at", "key": "trade_id"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "neg", "a": {"kind": "add", "a": {"kind": "input", "binding": "cost"}, "b": {"kind": "neg", "a": {"kind": "input", "binding": "passive_fee"}}}}, "resultingBalance": null}}
     },
     {
+      "by": [{"doc_key": "pmus_rulebook_2026_09_30_pdf"}, {"doc_key": "pmus_ws_private", "from": "## Order Intent", "through": "| `ORDER_INTENT_SELL_SHORT` | Sell NO contracts |"}],
       "scope": [1],
       "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_TRADE"}, "right": {"kind": "both", "left": {"kind": "isFlag", "flag": "is_aggressor", "is": false}, "right": {"kind": "either", "left": {"kind": "isCode", "key": "passive_intent", "is": "ORDER_INTENT_SELL_LONG"}, "right": {"kind": "isCode", "key": "passive_intent", "is": "ORDER_INTENT_SELL_SHORT"}}}},
       "key": {"registry": "polymarket-us trade", "first": "trade_id", "more": [], "at": null, "seq": null},
@@ -62,6 +66,7 @@
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "pmus_rulebook_2026_09_30_pdf"}}, "locator": {"kind": "stated", "stated": "Rule 5.1: Contracts Traded on the Trading System and Cleared on Polymarket Clearing"}}, "cause": {"kind": "at", "key": "trade_id"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "add", "a": {"kind": "input", "binding": "cost"}, "b": {"kind": "input", "binding": "passive_fee"}}, "resultingBalance": null}}
     },
     {
+      "by": [{"doc_key": "pmus_fees", "from": "### Standard Fee Rules", "through": "Maker rebates are computed per fill, independently."}],
       "scope": [1],
       "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_TRADE"}, "right": {"kind": "isFlag", "flag": "is_aggressor", "is": true}},
       "key": {"registry": "polymarket-us trade fee", "first": "trade_id", "more": [], "at": null, "seq": null},
@@ -69,6 +74,7 @@
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "pmus_fees"}}, "locator": {"kind": "stated", "stated": "Standard Fee Rules"}}, "cause": {"kind": "at", "key": "trade_id"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "neg", "a": {"kind": "input", "binding": "aggressor_fee"}}, "resultingBalance": null}}
     },
     {
+      "by": [{"doc_key": "pmus_fees", "from": "### Standard Fee Rules", "through": "Maker rebates are computed per fill, independently."}],
       "scope": [1],
       "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_TRADE"}, "right": {"kind": "isFlag", "flag": "is_aggressor", "is": false}},
       "key": {"registry": "polymarket-us trade fee", "first": "trade_id", "more": [], "at": null, "seq": null},
@@ -83,6 +89,7 @@
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "at", "key": "resolved_market"}, "locator": {"kind": "stated", "stated": "settlement"}}, "cause": {"kind": "at", "key": "resolved_market"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "mul", "a": {"kind": "input", "binding": "net_position"}, "b": {"kind": "input", "binding": "side_price"}}, "resultingBalance": null}}
     },
     {
+      "by": [{"doc_key": "pmus_participant_agreement_2026_08_06_pdf"}],
       "scope": [1],
       "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"}, "right": {"kind": "isCode", "key": "status", "is": "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED"}},
       "key": {"registry": "polymarket-us balance change", "first": "balance_change", "more": [], "at": null, "seq": null},
@@ -90,6 +97,7 @@
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "pmus_participant_agreement_2026_08_06_pdf"}}, "locator": {"kind": "stated", "stated": "11: collateral transferred to or deposited with Polymarket Clearing"}}, "cause": {"kind": "at", "key": "balance_change"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "input", "binding": "change_amount"}, "resultingBalance": null}}
     },
     {
+      "by": [{"doc_key": "pmus_participant_agreement_2026_08_06_pdf"}],
       "scope": [1, 1],
       "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"}, "right": {"kind": "isCode", "key": "status", "is": "ACCOUNT_BALANCE_CHANGE_STATUS_PENDING"}},
       "key": {"registry": "polymarket-us balance change", "first": "balance_change", "more": [], "at": null, "seq": null},
@@ -97,6 +105,7 @@
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "pmus_participant_agreement_2026_08_06_pdf"}}, "locator": {"kind": "stated", "stated": "11: collateral transferred to or deposited with Polymarket Clearing"}}, "cause": {"kind": "at", "key": "balance_change"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "input", "binding": "advanced"}, "resultingBalance": null}}
     },
     {
+      "by": [{"doc_key": "pmus_participant_agreement_2026_08_06_pdf"}],
       "scope": [1],
       "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_ACCOUNT_DEPOSIT"}, "right": {"kind": "isCode", "key": "status", "is": "ACCOUNT_BALANCE_CHANGE_STATUS_REJECTED"}},
       "key": {"registry": "polymarket-us balance change", "first": "balance_change", "more": [], "at": null, "seq": null},
@@ -111,11 +120,12 @@
       "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "polymarket-us promotion", "code": "referral bonus"}}, "locator": {"kind": "stated", "stated": "the bonus credited to the account"}}, "cause": {"kind": "at", "key": "balance_change"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "input", "binding": "change_amount"}, "resultingBalance": null}}
     },
     {
+      "by": [{"doc_key": "pmus_fees", "from": "#### Taker rebate tiers", "through": "This includes the 70% API taker rebate."}],
       "scope": [1],
       "condition": {"kind": "both", "left": {"kind": "isCode", "key": "type", "is": "ACTIVITY_TYPE_TAKER_FEE_REBATE"}, "right": {"kind": "isCode", "key": "status", "is": "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED"}},
       "key": {"registry": "polymarket-us balance change", "first": "balance_change", "more": [], "at": null, "seq": null},
       "valid": null,
-      "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "pmus_fees"}}, "locator": {"kind": "stated", "stated": "Taker fee rates"}}, "cause": {"kind": "at", "key": "balance_change"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "input", "binding": "change_amount"}, "resultingBalance": null}}
+      "written": {"kind": "keeper", "account": {"kind": "credential", "registry": "polymarket-us credential"}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "pmus_fees"}}, "locator": {"kind": "stated", "stated": "Taker rebate tiers"}}, "cause": {"kind": "at", "key": "balance_change"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "input", "binding": "change_amount"}, "resultingBalance": null}}
     }
   ]
 }
