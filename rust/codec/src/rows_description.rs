@@ -42,7 +42,7 @@ use exact::schema::{ByteSpan, Digest};
 use exact::terms::{
     BalancePrecisionWritten, DrawWritten, Fault, FillPayWritten, FoldWritten, LeastFill,
     LeastFillWritten, OrderWritten, PayWritten, PayoutWritten, PrecedenceWritten, ProtocolWritten,
-    Rule, ScheduleWritten, StateWritten, StepEffect, StepWritten, TermIs, Terms,
+    Rule, ScheduleWritten, StateWritten, StepEffect, StepWritten, TermIs, TermValuesWritten, Terms,
 };
 use exact::text::Text;
 use exact::tree::{held_under, Held, Member, Node, Segment};
@@ -3987,6 +3987,11 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
     for (i, term) in payouts_arr.iter().enumerate() {
         payouts.push(parse_payout(term, &format!("{path}.payouts[{i}]"))?);
     }
+    let term_values_arr = req_array(m, "termValues", path)?;
+    let mut term_values = Vec::with_capacity(term_values_arr.len());
+    for (i, term) in term_values_arr.iter().enumerate() {
+        term_values.push(parse_term_values(term, &format!("{path}.termValues[{i}]"))?);
+    }
     let fault = exact::terms::first_fault(&protocols, &schedules, &pay, &fill_pay)
         .or_else(|| exact::terms::first_draw_fault(&protocols, &draws))
         .or_else(|| exact::terms::first_fold_fault(&protocols, &folds))
@@ -3994,7 +3999,8 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
         .or_else(|| exact::terms::first_balance_precision_fault(&protocols, &balance_precisions))
         .or_else(|| exact::terms::first_order_fault(&protocols, &orders))
         .or_else(|| exact::terms::first_precedence_fault(&precedences))
-        .or_else(|| exact::terms::first_payout_fault(&protocols, &payouts));
+        .or_else(|| exact::terms::first_payout_fault(&protocols, &payouts))
+        .or_else(|| exact::terms::first_term_values_fault(&fill_pay, &term_values));
     if let Some(fault) = fault {
         let written = TermsWritten {
             protocols: &protocols,
@@ -4008,6 +4014,7 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
             orders: &orders,
             precedences: &precedences,
             payouts: &payouts,
+            term_values: &term_values,
         };
         return Err(terms_fault(path, fault, &written));
     }
@@ -4019,6 +4026,7 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
         .and_then(|terms| terms.with_orders(orders))
         .and_then(|terms| terms.with_precedences(precedences))
         .and_then(|terms| terms.with_payouts(payouts))
+        .and_then(|terms| terms.with_term_values(term_values))
         .ok_or_else(|| {
             DescriptionError::new(
                 path,
@@ -4068,6 +4076,22 @@ fn parse_least_fill(node: &Node, path: &str) -> Result<LeastFillWritten, Descrip
 /// Whose statement of a term stands between two agreements a listing is under: the term, the
 /// registry of the agreements whose statement stands (`over`) and of those whose statement yields
 /// (`under`), and the passages that state it.
+/// The values a term a charge's conditions name can hold, as the venue states them: the term,
+/// each code it can name, and the passages that state them.
+fn parse_term_values(node: &Node, path: &str) -> Result<TermValuesWritten, DescriptionError> {
+    let m = expect_object(node, path)?;
+    let values_arr = req_array(m, "values", path)?;
+    let mut values = Vec::with_capacity(values_arr.len());
+    for (i, value) in values_arr.iter().enumerate() {
+        values.push(parse_code(value, &format!("{path}.values[{i}]"))?);
+    }
+    Ok(TermValuesWritten {
+        term: parse_code(req_member(m, "term", path)?, &format!("{path}.term"))?,
+        values,
+        passages: parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?,
+    })
+}
+
 fn parse_precedence(node: &Node, path: &str) -> Result<PrecedenceWritten, DescriptionError> {
     let m = expect_object(node, path)?;
     Ok(PrecedenceWritten {
@@ -4252,6 +4276,7 @@ struct TermsWritten<'a> {
     orders: &'a [OrderWritten],
     precedences: &'a [PrecedenceWritten],
     payouts: &'a [PayoutWritten],
+    term_values: &'a [TermValuesWritten],
 }
 
 /// What a fill draws on buying power: the protocol of its order, the side of its listing's book,
@@ -4312,6 +4337,7 @@ fn terms_fault(path: &str, fault: Fault, written: &TermsWritten) -> DescriptionE
         orders,
         precedences,
         payouts,
+        term_values,
     } = written;
     let named = |code: &Code| String::from_utf8_lossy(code.code.bytes()).into_owned();
     let (at, term, rule) = match fault {
@@ -4438,6 +4464,11 @@ fn terms_fault(path: &str, fault: Fault, written: &TermsWritten) -> DescriptionE
             ),
             rule,
         ),
+        Fault::TermValues { at, rule } => (
+            format!("{path}.termValues[{at}]"),
+            format!("values of term `{}`", named(&term_values[at].term)),
+            rule,
+        ),
     };
     DescriptionError::new(at, format!("{term} {}", breaks(rule)))
 }
@@ -4461,6 +4492,11 @@ fn breaks(rule: Rule) -> &'static str {
             "puts an agreement over its own kind, or over one another precedence of its term puts \
              over it"
         }
+        Rule::Uncovered => {
+            "leaves an assignment of its terms' stated values that no charge of its protocol and \
+             role holds, or states no value"
+        }
+        Rule::NotAStatedValue => "names a code its term's stated values do not hold",
     }
 }
 
@@ -4699,7 +4735,7 @@ mod tests {
                     "steps": [{}], "passages": {protocol_passages}}}],
                   "schedules": [], "pay": [], "fillPay": [], "draws": [], "folds": [],
                   "leastFills": [], "balancePrecisions": [], "orders": [],
-                  "precedences": [], "payouts": []}}"#,
+                  "precedences": [], "payouts": [], "termValues": []}}"#,
                 step(step_passages)
             );
             let node = parse_json_node(written.as_bytes()).expect("the terms are JSON");

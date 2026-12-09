@@ -1275,7 +1275,11 @@ fn pmus_s_events_state_their_markets_terms_and_whether_exactly_one_pays() {
         "a ladder has no window start"
     );
     assert!(term(params, "strike").is_none(), "a range has no strike");
-    assert_eq!(params.len(), 13, "the market's terms, each once");
+    assert!(matches!(
+        term(params, "product kind"),
+        Some(ParamValue::Quantity { quantity }) if quantity.id().code() == b"straight"
+    ));
+    assert_eq!(params.len(), 14, "the market's terms, each once");
 
     let mut control = fixture["payload"].clone();
     control["events"][0]["markets"][0]["assetPriceTerms"]["marketType"] =
@@ -1588,6 +1592,104 @@ fn pmus_capture() -> Vec<Captured> {
     replies
 }
 
+/// The parameters a fill of the desk's own PMUS order on a straight is charged under, each taken
+/// from an entry the catalog establishes, as admission takes them: the order's entry, which PMUS's
+/// API create states of every order it makes (its own term "order entry"), and the listing's
+/// product kind, which PMUS's events reply states of every market it lists ("product kind").
+fn pmus_desk_straight_terms(catalog: &LoadedCatalog) -> Vec<Param> {
+    let orders = "api.polymarket.us/v1/orders";
+    let Some(meta) = catalog.sent_channel("polymarket-us", orders) else {
+        panic!("the catalog describes nothing the desk sends on polymarket-us | {orders}");
+    };
+    let body = serde_json::json!({
+        "marketSlug": "cpc-btc-updown-15m-2026-12-03-1300z",
+        "type": "ORDER_TYPE_LIMIT",
+        "intent": "ORDER_INTENT_BUY_LONG",
+        "price": {"value": "0.62", "currency": "USD"},
+        "quantity": 10,
+        "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
+        "participateDontInitiate": false,
+        "manualOrderIndicator": "MANUAL_ORDER_INDICATOR_AUTOMATIC"
+    });
+    let bytes = serde_json::to_vec(&body).expect("a body");
+    let node = match codec::project_grammar_node(&meta.grammar, &bytes) {
+        Ok(node) => node,
+        Err(err) => panic!("not of the grammar {}: {err}", meta.grammar),
+    };
+    let mut request =
+        codec::tree::http_request_node(45, "POST", "/v1/orders", Some(node)).expect("a request");
+    // An act's frame is the request as instructed: the record it is sent as is the custodian's.
+    if let Node::Object { members } = &mut request {
+        members.retain(|member| !member.key.is(b"record"));
+    }
+    let Some(DeskEntry::Requested { terms: asked, .. }) = exact::evidence::asks(
+        catalog.descriptions(),
+        &Flow::Sent {
+            origin: Text::from_bytes(b"polymarket-us"),
+            channel: Text::from_bytes(orders.as_bytes()),
+        },
+        &Opt::Some {
+            value: Text::from_bytes(PMUS_KEY.as_bytes()),
+        },
+        &request,
+    ) else {
+        panic!("the desk's PMUS create asks its order's terms");
+    };
+    let Some(entry) = asked
+        .into_iter()
+        .find(|param| param.quantity.id().code() == b"order entry")
+    else {
+        panic!("PMUS's API create states its order's entry");
+    };
+
+    let events = "gateway.polymarket.us/v1/events";
+    let fixture: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            root()
+                .join("rows/evidence/fixtures/polymarket-us/catalog/rest_events_price_range.json"),
+        )
+        .expect("a fixture"),
+    )
+    .expect("JSON");
+    let bytes = serde_json::to_vec(&fixture["payload"]).expect("a payload");
+    let got = received(
+        catalog,
+        "polymarket-us",
+        events,
+        exchange(
+            "/v1/events?limit=1&active=true&closed=false&tagSlug=bitcoin-neg-risk",
+            &[],
+            body_of(catalog, "polymarket-us", events, &bytes),
+        ),
+        Opt::None,
+    );
+    let Establishes::What { assertions } = got else {
+        panic!("{}", said(&got));
+    };
+    let kind = assertions
+        .iter()
+        .find_map(|assertion| match &assertion.occurrence().written {
+            Written::Venue {
+                entry: VenueEntry::ListingTerms { params, .. },
+                ..
+            } => params
+                .iter()
+                .find(|param| param.quantity.id().code() == b"product kind")
+                .cloned(),
+            Written::Publisher { .. }
+            | Written::Power { .. }
+            | Written::Venue { .. }
+            | Written::Rail { .. }
+            | Written::Keeper { .. }
+            | Written::Issuer { .. }
+            | Written::Parties { .. } => None,
+        });
+    let Some(kind) = kind else {
+        panic!("PMUS's events reply states each market's product kind");
+    };
+    vec![entry, kind]
+}
+
 /// The credential the tie's replies are read under: the lowercase-hex SPKI digest of a key this
 /// test states. The capture records no key, so the account its replies name is this statement, the
 /// same in every reply; the law held is the account's, whichever key names it.
@@ -1834,6 +1936,12 @@ fn pmus_s_fills_are_charged_through_the_order_s_fold() {
             } else {
                 &trade["passiveExecution"]
             };
+            assert!(
+                trade["comboLegDetails"]
+                    .as_array()
+                    .is_some_and(|legs| legs.is_empty()),
+                "every trade of the capture is of a straight"
+            );
             let text = |value: &serde_json::Value| value.as_str().expect("a string").to_owned();
             stated.insert(
                 text(&mine["id"]),
@@ -1949,12 +2057,49 @@ fn pmus_s_fills_are_charged_through_the_order_s_fold() {
 
     let cent = decimal("0.01");
     let quantum = PosQ::unit_fraction(PosMag::from_u64(100).expect("a hundred is more than zero"));
+    // The parameters each fill's charge is in force under, as the catalog establishes them: its
+    // order placed through PMUS's API (the capture's orders are the earlier desk's own, every one an
+    // automated order PMUS states so, as the API's create states of every order it makes), and its
+    // listing a straight (no trade of the capture has a combo's legs).
+    let straight = pmus_desk_straight_terms(&catalog);
+    // And the account's maker rebate tier, which PMUS states only through an API our key does not
+    // reach, as its own fills establish it: of the tiers PMUS states, the one under which the
+    // order's fold gives every fill what PMUS charged it, a maker's rebate being credited at its
+    // fill. Exactly one does: Tier 1, under which a straight's maker fill is charged nothing.
+    let maker_tier = exact::description::Code {
+        registry: Text::from_bytes(b"term"),
+        code: Text::from_bytes(b"maker rebate tier"),
+    };
+    let Opt::Some { value: tiers } = terms.term_value_params(&maker_tier) else {
+        panic!("PMUS states its maker rebate tiers");
+    };
+    let cent_grid = decimal("0.01");
+    let under = |tier: &Param| -> Vec<Param> {
+        let mut with = straight.clone();
+        with.push(tier.clone());
+        with
+    };
+    let reproducing: Vec<Param> = tiers
+        .iter()
+        .filter(|tier| {
+            fills_reproduced(terms, &protocol, &orders, &under(tier), &cent_grid) == 1258
+        })
+        .cloned()
+        .collect();
+    let [tier] = reproducing.as_slice() else {
+        panic!("exactly one stated maker tier reproduces the account's fills");
+    };
+    assert!(
+        matches!(&tier.value, ParamValue::Quantity { quantity } if quantity.id().code() == b"1"),
+        "the account made at Tier 1"
+    );
+    let in_force = under(tier);
     let exact_of = |fill: &FillSeen| match terms.fill_charge(
         &protocol,
         &fill.role,
         &fill.qty,
         &fill.price,
-        &[],
+        &in_force,
     ) {
         Opt::Some { value } => value,
         Opt::None => panic!("the terms fix a charge on every fill"),
@@ -1987,13 +2132,13 @@ fn pmus_s_fills_are_charged_through_the_order_s_fold() {
     assert_eq!(at_cap, 645, "orders charged exactly that rounding");
 
     // The fold gives every fill its charge.
-    let reproduced = fills_reproduced(terms, &protocol, &orders, &[], &cent);
+    let reproduced = fills_reproduced(terms, &protocol, &orders, &in_force, &cent);
     let unreproduced: Vec<&str> = orders
         .iter()
         .filter(|(_, order_fills)| {
             !sequences(order_fills).iter().any(|sequence| {
                 let stated: Vec<Q> = sequence.iter().map(|fill| fill.charged.clone()).collect();
-                charged_through(terms, &protocol, sequence, &[], &cent) == stated
+                charged_through(terms, &protocol, sequence, &in_force, &cent) == stated
             })
         })
         .map(|(order, _)| order.as_str())

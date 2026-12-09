@@ -80,6 +80,7 @@ ORIGIN_LISTS = (
     "orders",
     "precedences",
     "payouts",
+    "termValues",
 )
 ORIGIN_MAPS = ("asked", "channelServers", "takes")
 SHARED_SECTIONS = ("schemaVersion", "dialects", "queryListsAsked")
@@ -3194,6 +3195,28 @@ def requests_and_terms(
             }
         )
 
+    # The values a term a charge's conditions name can hold, as the venue states them: the term, in
+    # the registry of terms; each value, a code of the registry stated; cited. Where every term a
+    # protocol's charges in one role are conditioned on has its values stated, the charges must hold
+    # each assignment of them exactly once, which exact::terms checks.
+    term_values: list[dict[str, Any]] = []
+    for stated in sources_cfg.get("termValues", []):
+        unread = sorted(set(stated) - {"origin", "term", "registry", "values", "why", "by"})
+        if unread:
+            raise ValueError(f"a term's values stated with members no reader reads: {unread}")
+        what = f"{stated['origin']}: the values of {stated['term']!r}"
+        if not stated.get("by"):
+            raise ValueError(f"{what} cite no passage")
+        if not stated.get("values"):
+            raise ValueError(f"{what} state no value")
+        term_values.append(
+            {
+                "term": code_of("term", stated["term"]),
+                "values": [code_of(stated["registry"], value) for value in stated["values"]],
+                "passages": [resolve_citation_spec(manifest, spec) for spec in stated["by"]],
+            }
+        )
+
     terms = {
         "protocols": [
             {
@@ -3213,6 +3236,7 @@ def requests_and_terms(
         "orders": orders,
         "precedences": precedences,
         "payouts": payouts,
+        "termValues": term_values,
         "schedules": schedules,
     }
     return requests, terms, notes

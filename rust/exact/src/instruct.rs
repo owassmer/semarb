@@ -1581,10 +1581,10 @@ mod tests {
     use crate::schema::{ByteSpan, Digest, Param, ParamValue};
     use crate::terms::{
         first_balance_precision_fault, first_draw_fault, first_fault, first_fold_fault,
-        first_least_fill_fault, first_precedence_fault, in_force, BalancePrecisionWritten,
-        DrawWritten, Fault, FillPayWritten, FoldWritten, LeastFill, LeastFillWritten, PayWritten,
-        PrecedenceWritten, ProtocolWritten, Rule, ScheduleWritten, StateWritten, StepEffect,
-        StepWritten, TermIs, Terms,
+        first_least_fill_fault, first_precedence_fault, first_term_values_fault, in_force,
+        BalancePrecisionWritten, DrawWritten, Fault, FillPayWritten, FoldWritten, LeastFill,
+        LeastFillWritten, PayWritten, PrecedenceWritten, ProtocolWritten, Rule, ScheduleWritten,
+        StateWritten, StepEffect, StepWritten, TermIs, TermValuesWritten, Terms,
     };
     use crate::text::Text;
     use crate::tree::{Member, Node};
@@ -2060,6 +2060,114 @@ mod tests {
             },
             passages: vec![passage()],
         }
+    }
+
+    /// A maker's charge in force where these terms name these codes, of this coefficient times the
+    /// contracts and the price.
+    fn maker_where(when: &[(&str, &str, &str)], coefficient: Q) -> FillPayWritten {
+        FillPayWritten {
+            protocol: code("protocol", "a venue order"),
+            role: code("role", "maker"),
+            asset: code("iso4217", "USD"),
+            when: when
+                .iter()
+                .map(|(term, registry, is)| TermIs {
+                    term: code("term", term),
+                    is: code(registry, is),
+                })
+                .collect(),
+            reads: Vec::new(),
+            amount: ScalarExpr::Mul {
+                a: Box::new(ScalarExpr::Const { value: coefficient }),
+                b: Box::new(ScalarExpr::Mul {
+                    a: Box::new(ScalarExpr::Input { name: 0 }),
+                    b: Box::new(ScalarExpr::Input { name: 1 }),
+                }),
+            },
+            passages: vec![passage()],
+        }
+    }
+
+    /// The values a term can hold, as stated.
+    fn values_of(term: &str, registry: &str, values: &[&str]) -> TermValuesWritten {
+        TermValuesWritten {
+            term: code("term", term),
+            values: values.iter().map(|value| code(registry, value)).collect(),
+            passages: vec![passage()],
+        }
+    }
+
+    /// Where every term a role's charges are conditioned on has its values stated, the charges
+    /// partition every assignment of them, as PMUS's maker charges do: a straight's by its maker
+    /// rebate tier (Tier 1 nothing, Tiers 2 to 4 a rebate), a combo's one charge at every tier. A
+    /// tier left out is an assignment no charge holds, a condition naming a tier the table lacks
+    /// names no stated value, and a term's values stated twice are said twice; a term whose values
+    /// are not stated (Kalshi's fee formula) leaves its charges unchecked.
+    #[test]
+    fn charges_partition_the_values_their_terms_state() {
+        let kind = "a venue's product kind";
+        let tier = "a venue's maker tier";
+        let maker_charges = |tiers: &[&str]| -> Vec<FillPayWritten> {
+            let mut charges: Vec<FillPayWritten> = tiers
+                .iter()
+                .map(|t| {
+                    maker_where(
+                        &[("product kind", kind, "straight"), ("maker tier", tier, t)],
+                        Q::zero(),
+                    )
+                })
+                .collect();
+            charges.push(maker_where(
+                &[("product kind", kind, "combo")],
+                ratio(Sign::Pos, 3, 100),
+            ));
+            charges
+        };
+        let stated = vec![
+            values_of("product kind", kind, &["straight", "combo"]),
+            values_of("maker tier", tier, &["1", "2", "3", "4"]),
+        ];
+        assert!(first_term_values_fault(&maker_charges(&["1", "2", "3", "4"]), &stated).is_none());
+        assert!(
+            first_term_values_fault(&maker_charges(&["1", "2", "4"]), &stated)
+                == Some(Fault::FillPay {
+                    at: 0,
+                    rule: Rule::Uncovered
+                })
+        );
+        assert!(
+            first_term_values_fault(&maker_charges(&["1", "2", "3", "4", "5"]), &stated)
+                == Some(Fault::FillPay {
+                    at: 4,
+                    rule: Rule::NotAStatedValue
+                })
+        );
+        let twice = vec![
+            values_of("product kind", kind, &["straight", "combo"]),
+            values_of("maker tier", tier, &["1", "2", "3", "4"]),
+            values_of("maker tier", tier, &["1"]),
+        ];
+        assert!(
+            first_term_values_fault(&maker_charges(&["1", "2", "3", "4"]), &twice)
+                == Some(Fault::TermValues {
+                    at: 2,
+                    rule: Rule::SaidTwice
+                })
+        );
+        let by_series = vec![fee_by_series("maker", "quadratic", Q::zero())];
+        assert!(first_term_values_fault(&by_series, &stated).is_none());
+        let terms = in_force(
+            protocols(),
+            Vec::new(),
+            Vec::new(),
+            maker_charges(&["1", "2", "3", "4"]),
+        )
+        .and_then(|terms| terms.with_term_values(stated))
+        .expect("the charges partition the stated values");
+        assert!(matches!(
+            terms.term_values(&code("term", "maker tier")),
+            Opt::Some { value } if value.len() == 4
+        ));
     }
 
     /// A listing's terms naming its fee formula and its fee multiplier.

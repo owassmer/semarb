@@ -349,6 +349,19 @@ pub struct FixedUnder {
     pub locator: Text,
 }
 
+/// The values a term a charge's conditions name can hold, as the venue states them: the term,
+/// each code it can name, and the passages that state them. Where every term the conditions of a
+/// protocol's charges in one role name has its values stated, those charges partition every
+/// assignment of the values: each assignment is held by exactly one charge. So where a fill's
+/// parameters leave such a term unsaid, the charge is one of those the assignments consistent with
+/// what is said hold, and the most of them bounds it: PMUS's maker rebate tier, stated only through
+/// an API our key does not reach, bounds a straight's maker fill at Tier 1's nothing.
+pub struct TermValuesWritten {
+    pub term: Code,
+    pub values: Vec<Code>,
+    pub passages: Vec<Citation>,
+}
+
 /// The terms in force: protocols, schedules and pay terms of which none is said twice, each
 /// schedule of protocols there are, and each pay term of a step there is.
 pub struct Terms {
@@ -363,6 +376,7 @@ pub struct Terms {
     orders: Vec<OrderWritten>,
     precedences: Vec<PrecedenceWritten>,
     payouts: Vec<PayoutWritten>,
+    term_values: Vec<TermValuesWritten>,
 }
 
 /// A rule of what makes written terms a set.
@@ -395,6 +409,11 @@ pub enum Rule {
     /// A precedence puts an agreement over its own kind, or over one another precedence of the
     /// same term puts over it.
     BothWays,
+    /// An assignment of the values the terms state for a protocol's charges in one role is held by
+    /// none of them, or a term's values are stated as none.
+    Uncovered,
+    /// A charge's condition names a code its term's stated values do not hold.
+    NotAStatedValue,
 }
 
 /// Where written terms first break a rule: the term, by its place among them, and the rule.
@@ -432,6 +451,8 @@ pub enum Fault {
     Fold { at: usize, rule: Rule },
     /// The least fill at this place.
     LeastFill { at: usize, rule: Rule },
+    /// The statement of a term's values at this place.
+    TermValues { at: usize, rule: Rule },
     /// The balance precision at this place.
     BalancePrecision { at: usize, rule: Rule },
     /// An order a step opens, the statement at this place.
@@ -2429,6 +2450,7 @@ pub fn in_force(
             orders: Vec::new(),
             precedences: Vec::new(),
             payouts: Vec::new(),
+            term_values: Vec::new(),
         }),
     }
 }
@@ -2731,6 +2753,7 @@ fn terms_with_draws_unless(
             orders: stated.orders,
             precedences: stated.precedences,
             payouts: stated.payouts,
+            term_values: stated.term_values,
         }),
     }
 }
@@ -2757,6 +2780,7 @@ fn terms_with_folds_unless(
             orders: stated.orders,
             precedences: stated.precedences,
             payouts: stated.payouts,
+            term_values: stated.term_values,
         }),
     }
 }
@@ -2782,6 +2806,7 @@ fn terms_with_least_fills_unless(
             orders: stated.orders,
             precedences: stated.precedences,
             payouts: stated.payouts,
+            term_values: stated.term_values,
         }),
     }
 }
@@ -2808,6 +2833,7 @@ fn terms_with_balance_precisions_unless(
             orders: stated.orders,
             precedences: stated.precedences,
             payouts: stated.payouts,
+            term_values: stated.term_values,
         }),
     }
 }
@@ -2834,6 +2860,7 @@ fn terms_with_orders_unless(
             orders,
             precedences: stated.precedences,
             payouts: stated.payouts,
+            term_values: stated.term_values,
         }),
     }
 }
@@ -2859,6 +2886,7 @@ fn terms_with_precedences_unless(
             orders: stated.orders,
             precedences,
             payouts: stated.payouts,
+            term_values: stated.term_values,
         }),
     }
 }
@@ -2884,8 +2912,342 @@ fn terms_with_payouts_unless(
             orders: stated.orders,
             precedences: stated.precedences,
             payouts,
+            term_values: stated.term_values,
         }),
     }
+}
+
+/// Terms with these statements of terms' values, where no fault was found in them; none where one
+/// was. Outside `impl Terms`, and naming its terms `stated`, for the reasons
+/// `terms_with_draws_unless` gives.
+fn terms_with_term_values_unless(
+    fault: Option<Fault>,
+    stated: Terms,
+    term_values: Vec<TermValuesWritten>,
+) -> Option<Terms> {
+    match fault {
+        Some(_) => None,
+        None => Some(Terms {
+            protocols: stated.protocols,
+            schedules: stated.schedules,
+            pay: stated.pay,
+            fill_pay: stated.fill_pay,
+            draws: stated.draws,
+            folds: stated.folds,
+            least_fills: stated.least_fills,
+            balance_precisions: stated.balance_precisions,
+            orders: stated.orders,
+            precedences: stated.precedences,
+            payouts: stated.payouts,
+            term_values,
+        }),
+    }
+}
+
+/// A parameter of this term naming each of these codes, in order.
+fn params_naming(term: &Code, values: &[Code]) -> Vec<Param> {
+    let mut out: Vec<Param> = Vec::new();
+    let mut i: usize = 0;
+    while i < values.len() {
+        out.push(Param {
+            quantity: Quantity::of(Scoped::of(term.registry.bytes(), term.code.bytes())),
+            value: ParamValue::Quantity {
+                quantity: Quantity::of(Scoped::of(
+                    values[i].registry.bytes(),
+                    values[i].code.bytes(),
+                )),
+            },
+        });
+        i += 1;
+    }
+    out
+}
+
+/// The place of the statement of this term's values among these, where one states it.
+fn values_place(term_values: &[TermValuesWritten], term: &Code) -> Opt<usize> {
+    let mut found: Opt<usize> = Opt::None;
+    let mut i: usize = 0;
+    while i < term_values.len() {
+        if same_code(&term_values[i].term, term) {
+            found = Opt::Some { value: i };
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Whether one of these codes is this one.
+fn holds_code(codes: &[Code], code: &Code) -> bool {
+    let mut found = false;
+    let mut i: usize = 0;
+    while i < codes.len() {
+        let here = same_code(&codes[i], code);
+        found = either(found, here);
+        i += 1;
+    }
+    found
+}
+
+/// Whether a code comes twice among these.
+fn a_code_twice(codes: &[Code]) -> bool {
+    let mut twice = false;
+    let mut i: usize = 0;
+    while i < codes.len() {
+        let mut j: usize = 0;
+        while j < i {
+            let same = same_code(&codes[i], &codes[j]);
+            twice = either(twice, same);
+            j += 1;
+        }
+        i += 1;
+    }
+    twice
+}
+
+/// The fault of the statement of a term's values at `at`, where it breaks a rule: an earlier one
+/// states the same term, or it states a value twice; it states no value; or it cites no passage.
+fn term_values_own_fault(term_values: &[TermValuesWritten], at: usize) -> Option<Fault> {
+    let it = &term_values[at];
+    let mut earlier = false;
+    let mut j: usize = 0;
+    while j < at {
+        let same = same_code(&term_values[j].term, &it.term);
+        earlier = either(earlier, same);
+        j += 1;
+    }
+    let twice = either(earlier, a_code_twice(&it.values));
+    let rule = if twice {
+        Some(Rule::SaidTwice)
+    } else if it.values.is_empty() {
+        Some(Rule::Uncovered)
+    } else if it.passages.is_empty() {
+        Some(Rule::Uncited)
+    } else {
+        None
+    };
+    match rule {
+        Some(rule) => Some(Fault::TermValues { at, rule }),
+        None => None,
+    }
+}
+
+/// Whether two charges on fills are of one protocol and role.
+fn of_one_group(left: &FillPayWritten, right: &FillPayWritten) -> bool {
+    let of_protocol = same_code(&left.protocol, &right.protocol);
+    let of_role = same_code(&left.role, &right.role);
+    both(of_protocol, of_role)
+}
+
+/// Whether a charge before this place is of its protocol and role, so this one heads no group.
+fn group_seen(fill_pay: &[FillPayWritten], at: usize) -> bool {
+    let mut seen = false;
+    let mut j: usize = 0;
+    while j < at {
+        let same = of_one_group(&fill_pay[j], &fill_pay[at]);
+        seen = either(seen, same);
+        j += 1;
+    }
+    seen
+}
+
+/// The places of the statements of the values of every term the conditions of the group headed at
+/// `head` name, each once; none where a term they name has no values stated.
+fn group_terms(
+    fill_pay: &[FillPayWritten],
+    term_values: &[TermValuesWritten],
+    head: usize,
+) -> Opt<Vec<usize>> {
+    let mut places: Vec<usize> = Vec::new();
+    let mut all_stated = true;
+    let mut k: usize = head;
+    while k < fill_pay.len() {
+        if of_one_group(&fill_pay[k], &fill_pay[head]) {
+            let mut w: usize = 0;
+            while w < fill_pay[k].when.len() {
+                match values_place(term_values, &fill_pay[k].when[w].term) {
+                    Opt::Some { value } => {
+                        let mut listed = false;
+                        let mut p: usize = 0;
+                        while p < places.len() {
+                            listed = either(listed, places[p] == value);
+                            p += 1;
+                        }
+                        if !listed {
+                            places.push(value);
+                        }
+                    }
+                    Opt::None => all_stated = false,
+                }
+                w += 1;
+            }
+        }
+        k += 1;
+    }
+    if all_stated {
+        Opt::Some { value: places }
+    } else {
+        Opt::None
+    }
+}
+
+/// The first charge of the group headed at `head` whose condition names a code its term's stated
+/// values do not hold.
+fn unstated_value(
+    fill_pay: &[FillPayWritten],
+    term_values: &[TermValuesWritten],
+    head: usize,
+) -> Option<Fault> {
+    let mut found: Option<Fault> = None;
+    let mut k: usize = head;
+    while k < fill_pay.len() {
+        if of_one_group(&fill_pay[k], &fill_pay[head]) {
+            let mut w: usize = 0;
+            while w < fill_pay[k].when.len() {
+                let condition = &fill_pay[k].when[w];
+                let stated = match values_place(term_values, &condition.term) {
+                    Opt::Some { value } => holds_code(&term_values[value].values, &condition.is),
+                    Opt::None => true,
+                };
+                if !stated {
+                    found = or_first(
+                        found,
+                        Some(Fault::FillPay {
+                            at: k,
+                            rule: Rule::NotAStatedValue,
+                        }),
+                    );
+                }
+                w += 1;
+            }
+        }
+        k += 1;
+    }
+    found
+}
+
+/// The value the assignment numbered `number` gives the term at `slot` among these, counting the
+/// assignments with the first term's values changing fastest.
+fn assigned<'a>(
+    term_values: &'a [TermValuesWritten],
+    places: &[usize],
+    number: usize,
+    slot: usize,
+) -> &'a Code {
+    let mut rest = number;
+    let mut t: usize = 0;
+    while t < slot {
+        rest /= term_values[places[t]].values.len();
+        t += 1;
+    }
+    let values = &term_values[places[slot]].values;
+    &values[rest % values.len()]
+}
+
+/// Whether a charge's conditions hold under the assignment numbered `number` of the values of the
+/// terms at these places.
+fn holds_under(
+    when: &[TermIs],
+    term_values: &[TermValuesWritten],
+    places: &[usize],
+    number: usize,
+) -> bool {
+    let mut all = true;
+    let mut w: usize = 0;
+    while w < when.len() {
+        let mut slot: usize = 0;
+        while slot < places.len() {
+            if same_code(&term_values[places[slot]].term, &when[w].term) {
+                let value = assigned(term_values, places, number, slot);
+                all = both(all, same_code(value, &when[w].is));
+            }
+            slot += 1;
+        }
+        w += 1;
+    }
+    all
+}
+
+/// Whether some charge of the group headed at `head` holds under the assignment numbered `number`.
+fn assignment_held(
+    fill_pay: &[FillPayWritten],
+    term_values: &[TermValuesWritten],
+    places: &[usize],
+    head: usize,
+    number: usize,
+) -> bool {
+    let mut held = false;
+    let mut k: usize = head;
+    while k < fill_pay.len() {
+        if of_one_group(&fill_pay[k], &fill_pay[head]) {
+            let here = holds_under(&fill_pay[k].when, term_values, places, number);
+            held = either(held, here);
+        }
+        k += 1;
+    }
+    held
+}
+
+/// The fault of the group of charges headed at `head`, where every term its conditions name has
+/// its values stated: a condition names a value not stated, or an assignment of the stated values
+/// is held by no charge of the group. Two charges holding one assignment at once is refused already,
+/// as a charge said twice.
+fn group_fault(
+    fill_pay: &[FillPayWritten],
+    term_values: &[TermValuesWritten],
+    head: usize,
+) -> Option<Fault> {
+    match group_terms(fill_pay, term_values, head) {
+        Opt::None => None,
+        Opt::Some { value: places } => match unstated_value(fill_pay, term_values, head) {
+            Some(fault) => Some(fault),
+            None => {
+                let mut total: usize = 1;
+                let mut t: usize = 0;
+                while t < places.len() {
+                    total *= term_values[places[t]].values.len();
+                    t += 1;
+                }
+                let mut uncovered = false;
+                let mut number: usize = 0;
+                while number < total {
+                    let held = assignment_held(fill_pay, term_values, &places, head, number);
+                    uncovered = either(uncovered, !held);
+                    number += 1;
+                }
+                if uncovered {
+                    Some(Fault::FillPay {
+                        at: head,
+                        rule: Rule::Uncovered,
+                    })
+                } else {
+                    None
+                }
+            }
+        },
+    }
+}
+
+/// The first statement of a term's values, or group of charges on fills, that breaks a rule: a
+/// statement's own, then each group whose conditions name only terms with stated values. None
+/// where the charges partition every assignment of the values stated for them.
+pub fn first_term_values_fault(
+    fill_pay: &[FillPayWritten],
+    term_values: &[TermValuesWritten],
+) -> Option<Fault> {
+    let mut found: Option<Fault> = None;
+    let mut v: usize = 0;
+    while v < term_values.len() {
+        found = or_first(found, term_values_own_fault(term_values, v));
+        v += 1;
+    }
+    let mut head: usize = 0;
+    while head < fill_pay.len() {
+        if !group_seen(fill_pay, head) {
+            found = or_first(found, group_fault(fill_pay, term_values, head));
+        }
+        head += 1;
+    }
+    found
 }
 
 /// Whether a precedence says that agreements of this registry stand over those of that registry
@@ -2967,6 +3329,7 @@ impl Terms {
             orders: Vec::new(),
             precedences: Vec::new(),
             payouts: Vec::new(),
+            term_values: Vec::new(),
         }
     }
 
@@ -3003,6 +3366,37 @@ impl Terms {
     pub fn with_precedences(self, precedences: Vec<PrecedenceWritten>) -> Option<Terms> {
         let fault = first_precedence_fault(&precedences);
         terms_with_precedences_unless(fault, self, precedences)
+    }
+
+    /// These terms with the values the terms of charges' conditions can hold, where the statements
+    /// are a set and the charges partition every assignment of them (`first_term_values_fault`).
+    pub fn with_term_values(self, term_values: Vec<TermValuesWritten>) -> Option<Terms> {
+        let fault = first_term_values_fault(&self.fill_pay, &term_values);
+        terms_with_term_values_unless(fault, self, term_values)
+    }
+
+    /// The values the terms state a term of charges' conditions can hold, where they state them:
+    /// where a fill's parameters leave the term unsaid, its charge is one an assignment of these
+    /// holds, and the most of those bounds it.
+    pub fn term_values(&self, term: &Code) -> Opt<Vec<Code>> {
+        match values_place(&self.term_values, term) {
+            Opt::Some { value } => Opt::Some {
+                value: self.term_values[value].values.clone(),
+            },
+            Opt::None => Opt::None,
+        }
+    }
+
+    /// Each parameter naming one of the values the terms state for a term, in the order stated:
+    /// the parameters a fill's terms can hold for it, where its values are stated. The worst over
+    /// a term left unsaid ranges over them, and a value an entry establishes is one of them.
+    pub fn term_value_params(&self, term: &Code) -> Opt<Vec<Param>> {
+        match values_place(&self.term_values, term) {
+            Opt::Some { value } => Opt::Some {
+                value: params_naming(term, &self.term_values[value].values),
+            },
+            Opt::None => Opt::None,
+        }
     }
 
     /// Whether the terms say that, for this term, the statement of an agreement of the registry

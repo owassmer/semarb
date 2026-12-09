@@ -729,6 +729,13 @@
                 "fields": [
                   {"quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "count"}}, "value": {"kind": "input", "binding": "count"}},
                   {"quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "price"}}, "value": {"kind": "input", "binding": "price"}}
+                ],
+                "terms": [
+                  {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "order entry"}}, "value": {"kind": "quantity", "quantity": {"kind": "stated", "code": {"registry": "polymarket-us order entry", "code": "api"}}}},
+                  {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "order type"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "order_type"}}},
+                  {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "time in force"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "time_in_force"}}},
+                  {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "post only"}}, "value": {"kind": "flag", "flag": {"kind": "at", "flag": "post_only"}}},
+                  {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "manual order indicator"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "manual_order_indicator"}}}
                 ]
               }
             }
@@ -737,7 +744,9 @@
             {"doc_key": "pmus_orders_openapi", "from": "\"summary\": \"Create Order\",", "through": "\"operationId\": \"OrdersService_CreateOrder\","},
             {"doc_key": "pmus_orders_openapi", "from": "Time in force policy. `TIME_IN_FORCE_DAY` expires at end of trading day.", "through": "`TIME_IN_FORCE_FILL_OR_KILL` (FOK) must fill entirely or cancel."},
             {"doc_key": "pmus_orders_openapi", "from": "If true, order must rest on the book prior to matching (maker only).", "through": "Order will be rejected if it would immediately match."},
-            {"doc_key": "pmus_collateral_and_margin", "from": "If you attempt a trade that would cause your buying power to fall below zero, the trade will fail automatically.", "through": "If you attempt a trade that would cause your buying power to fall below zero, the trade will fail automatically."}
+            {"doc_key": "pmus_collateral_and_margin", "from": "If you attempt a trade that would cause your buying power to fall below zero, the trade will fail automatically.", "through": "If you attempt a trade that would cause your buying power to fall below zero, the trade will fail automatically."},
+            {"doc_key": "pmus_fees", "from": "all taker trades placed through the Polymarket US API (straight and combos)", "through": "all taker trades placed through the Polymarket US API (straight and combos)"},
+            {"doc_key": "pmus_orders_openapi", "from": "Indicates whether the order was placed manually by a user or automatically by a trading system", "through": "Indicates whether the order was placed manually by a user or automatically by a trading system"}
           ]
         },
         {
@@ -845,27 +854,220 @@
       "kind": "order",
       "role": "taker",
       "asset": "USD",
-      "when": [],
+      "when": [{"term": "order entry", "is": {"registry": "polymarket-us order entry", "code": "api"}}, {"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "straight"}}],
       "reads": [],
       "amount": {"kind": "mul", "a": {"kind": "const", "value": "0.0695"}, "b": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}},
-      "why": "An API taker fill is charged Θ × C × p × (1 − p) at Θ = 0.0695, the exact fee before any rounding: PMUS rounds each fill's fee to the cent half to even and holds an order's total to the rounding of its cumulative exact fee, which the order's fold states, so this term is the fold's input. The 70% API taker rebate is paid daily, as a posting of its own, not at the fill.",
+      "why": "A taker fill of a straight whose order was placed through PMUS's API is charged Θ × C × p × (1 − p) at Θ = 0.0695, whatever the account's volume, the exact fee before any rounding: the order's fold rounds it and caps the order. The 70% API taker rebate is paid daily, a posting of its own, not part of the fill's charge.",
       "by": [
+        {"doc_key": "pmus_fees", "from": "all taker trades placed through the Polymarket US API (straight and combos)", "through": "all taker trades placed through the Polymarket US API (straight and combos)"},
         {"doc_key": "pmus_fees", "from": "**API traders:** A flat taker fee coefficient of 0.0695 applies to all API taker trades, with no minimum volume requirement.", "through": "**API traders:** A flat taker fee coefficient of 0.0695 applies to all API taker trades, with no minimum volume requirement."},
-        {"doc_key": "pmus_fees", "from": "Standard taker fees and maker rebates are computed using a symmetric formula that scales with price uncertainty:", "through": "is the fee coefficient"},
-        {"doc_key": "pmus_fees", "from": "* Standard taker fees and maker rebates are symmetric around p = 0.50", "through": "Maker rebates are computed per fill, independently."}
+        {"doc_key": "pmus_fees", "from": "Standard taker fees and maker rebates are computed using a symmetric formula that scales with price uncertainty:", "through": "is the fee coefficient"}
       ]
     },
     {
-      "origin": "polymarket-us",
-      "kind": "order",
-      "role": "maker",
-      "asset": "USD",
-      "when": [],
+      "origin": "polymarket-us", "kind": "order", "role": "taker", "asset": "USD",
+      "when": [{"term": "order entry", "is": {"registry": "polymarket-us order entry", "code": "api"}}, {"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "combo"}}],
+      "reads": [],
+      "amount": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "mul", "a": {"kind": "const", "value": "0.0695"}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}, "b": {"kind": "mul", "a": {"kind": "const", "value": "0.06"}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}}}}}},
+      "why": "A taker fill of a combo placed through PMUS's API is charged C × p × [Θ × (1 − p) + 0.06 × (1 − p)^4] at Θ = 0.0695, on the combo execution as a whole.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "all taker trades placed through the Polymarket US API (straight and combos)", "through": "all taker trades placed through the Polymarket US API (straight and combos)"},
+        {"doc_key": "pmus_fees", "from": "The combo taker fee is:", "through": "The curve applies to the combo execution as a whole, not separately to its component legs."}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "kind": "order", "role": "taker", "asset": "USD",
+      "when": [{"term": "order entry", "is": {"registry": "polymarket-us order entry", "code": "app"}}, {"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "straight"}}, {"term": "taker fee tier", "is": {"registry": "polymarket-us taker fee tier", "code": "onboarding"}}],
+      "reads": [],
+      "amount": {"kind": "mul", "a": {"kind": "const", "value": "0.0695"}, "b": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}},
+      "why": "An app or web taker fill of a straight in its account's first seven days is charged at Θ = 0.0695, whatever its volume.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "taker fee coefficient `0.0695`, regardless of volume.", "through": "taker fee coefficient `0.0695`, regardless of volume."},
+        {"doc_key": "pmus_fees", "from": "Standard taker fees and maker rebates are computed using a symmetric formula that scales with price uncertainty:", "through": "is the fee coefficient"}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "kind": "order", "role": "taker", "asset": "USD",
+      "when": [{"term": "order entry", "is": {"registry": "polymarket-us order entry", "code": "app"}}, {"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "straight"}}, {"term": "taker fee tier", "is": {"registry": "polymarket-us taker fee tier", "code": "1"}}],
+      "reads": [],
+      "amount": {"kind": "mul", "a": {"kind": "const", "value": "0.11"}, "b": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}},
+      "why": "An app or web taker fill of a straight at taker fee Tier 1 is charged at Θ = 0.11.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "* **App / web traders:** Your taker fee coefficient is tiered based on your trailing 30-day taker volume.", "through": "| Tier 4 | \\$250,000 or more | 0.0695 |"},
+        {"doc_key": "pmus_fees", "from": "Standard taker fees and maker rebates are computed using a symmetric formula that scales with price uncertainty:", "through": "is the fee coefficient"}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "kind": "order", "role": "taker", "asset": "USD",
+      "when": [{"term": "order entry", "is": {"registry": "polymarket-us order entry", "code": "app"}}, {"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "straight"}}, {"term": "taker fee tier", "is": {"registry": "polymarket-us taker fee tier", "code": "2"}}],
+      "reads": [],
+      "amount": {"kind": "mul", "a": {"kind": "const", "value": "0.10"}, "b": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}},
+      "why": "An app or web taker fill of a straight at taker fee Tier 2 is charged at Θ = 0.10.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "* **App / web traders:** Your taker fee coefficient is tiered based on your trailing 30-day taker volume.", "through": "| Tier 4 | \\$250,000 or more | 0.0695 |"},
+        {"doc_key": "pmus_fees", "from": "Standard taker fees and maker rebates are computed using a symmetric formula that scales with price uncertainty:", "through": "is the fee coefficient"}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "kind": "order", "role": "taker", "asset": "USD",
+      "when": [{"term": "order entry", "is": {"registry": "polymarket-us order entry", "code": "app"}}, {"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "straight"}}, {"term": "taker fee tier", "is": {"registry": "polymarket-us taker fee tier", "code": "3"}}],
+      "reads": [],
+      "amount": {"kind": "mul", "a": {"kind": "const", "value": "0.09"}, "b": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}},
+      "why": "An app or web taker fill of a straight at taker fee Tier 3 is charged at Θ = 0.09.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "* **App / web traders:** Your taker fee coefficient is tiered based on your trailing 30-day taker volume.", "through": "| Tier 4 | \\$250,000 or more | 0.0695 |"},
+        {"doc_key": "pmus_fees", "from": "Standard taker fees and maker rebates are computed using a symmetric formula that scales with price uncertainty:", "through": "is the fee coefficient"}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "kind": "order", "role": "taker", "asset": "USD",
+      "when": [{"term": "order entry", "is": {"registry": "polymarket-us order entry", "code": "app"}}, {"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "straight"}}, {"term": "taker fee tier", "is": {"registry": "polymarket-us taker fee tier", "code": "4"}}],
+      "reads": [],
+      "amount": {"kind": "mul", "a": {"kind": "const", "value": "0.0695"}, "b": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}},
+      "why": "An app or web taker fill of a straight at taker fee Tier 4 is charged at Θ = 0.0695.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "* **App / web traders:** Your taker fee coefficient is tiered based on your trailing 30-day taker volume.", "through": "| Tier 4 | \\$250,000 or more | 0.0695 |"},
+        {"doc_key": "pmus_fees", "from": "Standard taker fees and maker rebates are computed using a symmetric formula that scales with price uncertainty:", "through": "is the fee coefficient"}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "kind": "order", "role": "taker", "asset": "USD",
+      "when": [{"term": "order entry", "is": {"registry": "polymarket-us order entry", "code": "app"}}, {"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "combo"}}, {"term": "taker fee tier", "is": {"registry": "polymarket-us taker fee tier", "code": "onboarding"}}],
+      "reads": [],
+      "amount": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "mul", "a": {"kind": "const", "value": "0.0695"}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}, "b": {"kind": "mul", "a": {"kind": "const", "value": "0.06"}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}}}}}},
+      "why": "An app or web taker fill of a combo in its account's first seven days is charged C × p × [Θ × (1 − p) + 0.06 × (1 − p)^4] at Θ = 0.0695.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "taker fee coefficient `0.0695`, regardless of volume.", "through": "taker fee coefficient `0.0695`, regardless of volume."},
+        {"doc_key": "pmus_fees", "from": "The combo taker fee is:", "through": "The curve applies to the combo execution as a whole, not separately to its component legs."}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "kind": "order", "role": "taker", "asset": "USD",
+      "when": [{"term": "order entry", "is": {"registry": "polymarket-us order entry", "code": "app"}}, {"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "combo"}}, {"term": "taker fee tier", "is": {"registry": "polymarket-us taker fee tier", "code": "1"}}],
+      "reads": [],
+      "amount": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "mul", "a": {"kind": "const", "value": "0.11"}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}, "b": {"kind": "mul", "a": {"kind": "const", "value": "0.06"}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}}}}}},
+      "why": "An app or web taker fill of a combo at taker fee Tier 1 is charged C × p × [Θ × (1 − p) + 0.06 × (1 − p)^4] at Θ = 0.11.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "* **App / web traders:** Your taker fee coefficient is tiered based on your trailing 30-day taker volume.", "through": "| Tier 4 | \\$250,000 or more | 0.0695 |"},
+        {"doc_key": "pmus_fees", "from": "The combo taker fee is:", "through": "The curve applies to the combo execution as a whole, not separately to its component legs."}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "kind": "order", "role": "taker", "asset": "USD",
+      "when": [{"term": "order entry", "is": {"registry": "polymarket-us order entry", "code": "app"}}, {"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "combo"}}, {"term": "taker fee tier", "is": {"registry": "polymarket-us taker fee tier", "code": "2"}}],
+      "reads": [],
+      "amount": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "mul", "a": {"kind": "const", "value": "0.10"}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}, "b": {"kind": "mul", "a": {"kind": "const", "value": "0.06"}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}}}}}},
+      "why": "An app or web taker fill of a combo at taker fee Tier 2 is charged C × p × [Θ × (1 − p) + 0.06 × (1 − p)^4] at Θ = 0.10.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "* **App / web traders:** Your taker fee coefficient is tiered based on your trailing 30-day taker volume.", "through": "| Tier 4 | \\$250,000 or more | 0.0695 |"},
+        {"doc_key": "pmus_fees", "from": "The combo taker fee is:", "through": "The curve applies to the combo execution as a whole, not separately to its component legs."}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "kind": "order", "role": "taker", "asset": "USD",
+      "when": [{"term": "order entry", "is": {"registry": "polymarket-us order entry", "code": "app"}}, {"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "combo"}}, {"term": "taker fee tier", "is": {"registry": "polymarket-us taker fee tier", "code": "3"}}],
+      "reads": [],
+      "amount": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "mul", "a": {"kind": "const", "value": "0.09"}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}, "b": {"kind": "mul", "a": {"kind": "const", "value": "0.06"}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}}}}}},
+      "why": "An app or web taker fill of a combo at taker fee Tier 3 is charged C × p × [Θ × (1 − p) + 0.06 × (1 − p)^4] at Θ = 0.09.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "* **App / web traders:** Your taker fee coefficient is tiered based on your trailing 30-day taker volume.", "through": "| Tier 4 | \\$250,000 or more | 0.0695 |"},
+        {"doc_key": "pmus_fees", "from": "The combo taker fee is:", "through": "The curve applies to the combo execution as a whole, not separately to its component legs."}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "kind": "order", "role": "taker", "asset": "USD",
+      "when": [{"term": "order entry", "is": {"registry": "polymarket-us order entry", "code": "app"}}, {"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "combo"}}, {"term": "taker fee tier", "is": {"registry": "polymarket-us taker fee tier", "code": "4"}}],
+      "reads": [],
+      "amount": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "mul", "a": {"kind": "const", "value": "0.0695"}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}, "b": {"kind": "mul", "a": {"kind": "const", "value": "0.06"}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "mul", "a": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}}}}}},
+      "why": "An app or web taker fill of a combo at taker fee Tier 4 is charged C × p × [Θ × (1 − p) + 0.06 × (1 − p)^4] at Θ = 0.0695.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "* **App / web traders:** Your taker fee coefficient is tiered based on your trailing 30-day taker volume.", "through": "| Tier 4 | \\$250,000 or more | 0.0695 |"},
+        {"doc_key": "pmus_fees", "from": "The combo taker fee is:", "through": "The curve applies to the combo execution as a whole, not separately to its component legs."}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "kind": "order", "role": "maker", "asset": "USD",
+      "when": [{"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "straight"}}, {"term": "maker rebate tier", "is": {"registry": "polymarket-us maker rebate tier", "code": "1"}}],
       "reads": [],
       "amount": {"kind": "const", "value": "0"},
-      "why": "A maker fill on a straight is charged no fee, and earns a rebate only from maker Tier 2, at $10,000,000 of qualifying maker volume; below it, Tier 1, there is no maker rebate. The account's maker volume is far below that.",
+      "why": "A maker fill of a straight at maker rebate Tier 1 is charged nothing and earns no rebate.",
       "by": [
-        {"doc_key": "pmus_fees", "from": "Maker rebates apply to standard trades and are credited at the fill.", "through": "No maker rebate"}
+        {"doc_key": "pmus_fees", "from": "Maker rebates apply to standard trades and are credited at the fill.", "through": "| Tier 4 | \\$200,000,000+ | -0.0104 | about 15% |"}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "kind": "order", "role": "maker", "asset": "USD",
+      "when": [{"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "straight"}}, {"term": "maker rebate tier", "is": {"registry": "polymarket-us maker rebate tier", "code": "2"}}],
+      "reads": [],
+      "amount": {"kind": "mul", "a": {"kind": "const", "value": "-0.0035"}, "b": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}},
+      "why": "A maker fill of a straight at maker rebate Tier 2 is credited 0.0035 × C × p × (1 − p) at the fill, a charge of its negative.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "Maker rebates apply to standard trades and are credited at the fill.", "through": "| Tier 4 | \\$200,000,000+ | -0.0104 | about 15% |"},
+        {"doc_key": "pmus_fees", "from": "Standard taker fees and maker rebates are computed using a symmetric formula that scales with price uncertainty:", "through": "is the fee coefficient"}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "kind": "order", "role": "maker", "asset": "USD",
+      "when": [{"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "straight"}}, {"term": "maker rebate tier", "is": {"registry": "polymarket-us maker rebate tier", "code": "3"}}],
+      "reads": [],
+      "amount": {"kind": "mul", "a": {"kind": "const", "value": "-0.0070"}, "b": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}},
+      "why": "A maker fill of a straight at maker rebate Tier 3 is credited 0.0070 × C × p × (1 − p) at the fill, a charge of its negative.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "Maker rebates apply to standard trades and are credited at the fill.", "through": "| Tier 4 | \\$200,000,000+ | -0.0104 | about 15% |"},
+        {"doc_key": "pmus_fees", "from": "Standard taker fees and maker rebates are computed using a symmetric formula that scales with price uncertainty:", "through": "is the fee coefficient"}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "kind": "order", "role": "maker", "asset": "USD",
+      "when": [{"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "straight"}}, {"term": "maker rebate tier", "is": {"registry": "polymarket-us maker rebate tier", "code": "4"}}],
+      "reads": [],
+      "amount": {"kind": "mul", "a": {"kind": "const", "value": "-0.0104"}, "b": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}},
+      "why": "A maker fill of a straight at maker rebate Tier 4 is credited 0.0104 × C × p × (1 − p) at the fill, a charge of its negative.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "Maker rebates apply to standard trades and are credited at the fill.", "through": "| Tier 4 | \\$200,000,000+ | -0.0104 | about 15% |"},
+        {"doc_key": "pmus_fees", "from": "Standard taker fees and maker rebates are computed using a symmetric formula that scales with price uncertainty:", "through": "is the fee coefficient"}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "kind": "order", "role": "maker", "asset": "USD",
+      "when": [{"term": "product kind", "is": {"registry": "polymarket-us product kind", "code": "combo"}}],
+      "reads": [],
+      "amount": {"kind": "mul", "a": {"kind": "const", "value": "0.03"}, "b": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}},
+      "why": "A maker fill of a combo is charged 0.03 × C × p × (1 − p), at every maker tier: combo fills carry no maker rebate.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "The combo maker fee is:", "through": "* `p` is the combo execution price in decimal dollars."},
+        {"doc_key": "pmus_fees", "from": "Combo fills carry no maker rebate. A participant's taker rebate percentage", "through": "Combo fills carry no maker rebate. A participant's taker rebate percentage"}
+      ]
+    }
+  ],
+  "termValues": [
+    {
+      "origin": "polymarket-us", "term": "order entry", "registry": "polymarket-us order entry", "values": ["api", "app"],
+      "why": "PMUS charges takers by how they trade: an order placed through its API, or through its app or website.",
+      "by": [{"doc_key": "pmus_fees", "from": "Taker fees differ based on how you trade:", "through": "**API traders:** A flat taker fee coefficient of 0.0695 applies to all API taker trades, with no minimum volume requirement."}]
+    },
+    {
+      "origin": "polymarket-us", "term": "taker fee tier", "registry": "polymarket-us taker fee tier", "values": ["onboarding", "1", "2", "3", "4"],
+      "why": "An app or web trader's taker coefficient is its taker fee tier's, Tier 1 to Tier 4 by trailing 30-day taker volume, or 0.0695 in its account's first seven days whatever its volume.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "* **App / web traders:** Your taker fee coefficient is tiered based on your trailing 30-day taker volume.", "through": "| Tier 4 | \\$250,000 or more | 0.0695 |"},
+        {"doc_key": "pmus_fees", "from": "taker fee coefficient `0.0695`, regardless of volume.", "through": "taker fee coefficient `0.0695`, regardless of volume."}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "term": "maker rebate tier", "registry": "polymarket-us maker rebate tier", "values": ["1", "2", "3", "4"],
+      "why": "An account's maker rebate tier is Tier 1 to Tier 4, set by its qualifying maker volume; a manual override or accelerated placement assigns one of these tiers.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "Maker rebates apply to standard trades and are credited at the fill.", "through": "| Tier 4 | \\$200,000,000+ | -0.0104 | about 15% |"},
+        {"doc_key": "pmus_fees", "from": "Your maker rebate tier (Tier 1 to Tier 4) uses maker volume only", "through": "Your maker rebate tier (Tier 1 to Tier 4) uses maker volume only"}
+      ]
+    },
+    {
+      "origin": "polymarket-us", "term": "product kind", "registry": "polymarket-us product kind", "values": ["straight", "combo"],
+      "why": "PMUS trades straights, its markets, under its Standard Trading fees, and combos under its Combo Trading fees.",
+      "by": [
+        {"doc_key": "pmus_fees", "from": "For combo fees, see [Combo Trading](#combo-trading).", "through": "For combo fees, see [Combo Trading](#combo-trading)."},
+        {"doc_key": "pmus_fees", "from": "all taker trades placed through the Polymarket US API (straight and combos)", "through": "all taker trades placed through the Polymarket US API (straight and combos)"}
       ]
     }
   ],

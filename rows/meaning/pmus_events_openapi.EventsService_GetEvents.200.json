@@ -95,7 +95,9 @@
         {"doc_key": "pmus_events_openapi", "from": "Reference index the market settles on", "through": "\"description\": \"Terms of a market settled against an external reference (index) price."},
         {"doc_key": "pmus_markets_api_overview", "from": "Use `orderPriceMinTickSize` and `minimumTradeQty` from the market response before submitting orders.", "through": "means the market supports 1% contract increments"},
         {"doc_key": "pmus_fractional_contracts", "from": "These markets trade in steps of", "through": "still trade in **whole contracts** only."},
-        {"doc_key": "pmus_changelog", "from": "Initial partials use `fractionalQtyScale == 100` and `minimumTradeQty == 1`", "through": "so the minimum order is **1% of a contract**."}
+        {"doc_key": "pmus_changelog", "from": "Initial partials use `fractionalQtyScale == 100` and `minimumTradeQty == 1`", "through": "so the minimum order is **1% of a contract**."},
+        {"doc_key": "pmus_changelog", "from": "The coefficient on `(1 - p)` will use your taker fee coefficient", "through": "matching straight markets"},
+        {"doc_key": "pmus_fees", "from": "all taker trades placed through the Polymarket US API (straight and combos)", "through": "all taker trades placed through the Polymarket US API (straight and combos)"}
       ],
       "scope": [12, 0],
       "condition": {"kind": "always"},
@@ -103,6 +105,7 @@
       "valid": null,
       "written": {"kind": "venue", "listing": {"kind": "at", "key": "market"}, "entry": {"kind": "listingTerms", "params": [
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "event"}}, "value": {"kind": "agreement", "agreement": {"kind": "at", "key": "event"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "product kind"}}, "value": {"kind": "quantity", "quantity": {"kind": "stated", "code": {"registry": "polymarket-us product kind", "code": "straight"}}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "market type"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "market_type"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "asset class"}}, "value": {"kind": "quantity", "quantity": {"kind": "at", "key": "asset_class"}}},
         {"quantity": {"kind": "stated", "code": {"registry": "term", "code": "tick"}}, "value": {"kind": "number", "value": {"kind": "input", "binding": "tick"}}},
