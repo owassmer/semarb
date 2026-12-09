@@ -127829,7 +127829,7 @@
                       "read": {
                         "label": "time_in_force",
                         "kind": "keyOf",
-                        "registry": "kalshi.time_in_force",
+                        "registry": "kalshi time in force",
                         "table": [
                           {
                             "token": {
@@ -127861,12 +127861,31 @@
                   {
                     "kind": "of",
                     "key": "post_only",
-                    "presence": "mayBeLeftOut",
+                    "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "flag"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "post_only",
+                        "kind": "flagOf",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "flag",
+                              "value": true
+                            },
+                            "symbol": true
+                          },
+                          {
+                            "token": {
+                              "kind": "flag",
+                              "value": false
+                            },
+                            "symbol": false
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -127876,9 +127895,9 @@
                     "shape": {
                       "kind": "token",
                       "read": {
-                        "label": "self_trade_prevention_type",
+                        "label": "self_trade_prevention",
                         "kind": "keyOf",
-                        "registry": "kalshi.self_trade_prevention_type",
+                        "registry": "kalshi self trade prevention",
                         "table": [
                           {
                             "token": {
@@ -127903,23 +127922,61 @@
                   {
                     "kind": "of",
                     "key": "cancel_order_on_pause",
-                    "presence": "mayBeLeftOut",
+                    "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "flag"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "cancel_order_on_pause",
+                        "kind": "flagOf",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "flag",
+                              "value": true
+                            },
+                            "symbol": true
+                          },
+                          {
+                            "token": {
+                              "kind": "flag",
+                              "value": false
+                            },
+                            "symbol": false
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
                     "kind": "of",
                     "key": "reduce_only",
-                    "presence": "mayBeLeftOut",
+                    "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "flag"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "reduce_only",
+                        "kind": "flagOf",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "flag",
+                              "value": true
+                            },
+                            "symbol": true
+                          },
+                          {
+                            "token": {
+                              "kind": "flag",
+                              "value": false
+                            },
+                            "symbol": false
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
