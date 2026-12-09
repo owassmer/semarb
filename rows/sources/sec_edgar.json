@@ -76,8 +76,13 @@
       "protocols": [
         "request"
       ],
-      "why": "The SEC states that what it presents on sec.gov is public information anyone may copy and redistribute without its permission, and that its data.sec.gov APIs take no authentication or key, so its reads are charged nothing.",
+      "why": "The SEC states that anyone can access and download EDGAR's information for free, that what it presents on sec.gov is public information anyone may copy and redistribute without its permission, and that its data.sec.gov APIs take no authentication or key, so its reads are charged nothing.",
       "passages": [
+        {
+          "doc_key": "sec_accessing_edgar_data",
+          "from": "All companies, foreign and domestic, are required to file registration statements",
+          "through": "download this information for free</a>"
+        },
         {
           "doc_key": "sec_website_policies",
           "from": "is considered public information and may be copied or further distributed by users of the web site without the SEC",

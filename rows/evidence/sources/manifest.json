@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 153,
-  "total_bytes": 17621647,
+  "document_count": 154,
+  "total_bytes": 17701743,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -1840,6 +1840,18 @@
       "http_or_ftp_status": 200,
       "content_type": "text/html; charset=utf-8",
       "bytes": 92711
+    },
+    {
+      "doc_key": "sec_accessing_edgar_data",
+      "sha256": "bb740873a50fb6c516cbd483c49f611aca3bc89130bf92fdedfaffcdf6dd6668",
+      "file": "bb740873a50fb6c516cbd483c49f611aca3bc89130bf92fdedfaffcdf6dd6668.html",
+      "origin": "sec_edgar",
+      "issuer": "U.S. Securities and Exchange Commission",
+      "url": "https://www.sec.gov/search-filings/edgar-search-assistance/accessing-edgar-data",
+      "fetched_utc": "2026-12-09T06:37:16.043774+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/html; charset=utf-8",
+      "bytes": 80096
     }
   ]
 }

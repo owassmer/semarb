@@ -279425,6 +279425,17 @@
           {
             "source": {
               "registry": "source",
+              "code": "sec_accessing_edgar_data"
+            },
+            "version": "bb740873a50fb6c516cbd483c49f611aca3bc89130bf92fdedfaffcdf6dd6668",
+            "span": {
+              "start": 51722,
+              "stop": 52091
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
               "code": "sec_website_policies"
             },
             "version": "199e5682fd4eda66668e813d362f999bbee78c94a5ea910a6b03a8bd204e722d",
