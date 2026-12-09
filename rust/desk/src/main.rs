@@ -16,6 +16,11 @@
 //!   fold: for each origin and channel, its streams, the frames received and sent and their bytes,
 //!   and how its streams ended; the statements on each channel; and the first frames of every
 //!   stream of each origin or channel named, as bytes.
+//! - `desk books <tape>` reads the tape through the desk's fold to where it stands now, then reads
+//!   the book of every listing a venue stated one of, under the protocol it named, and tallies the
+//!   view's replies: fixed whole, fixed to its top (with how far each top's instant stands behind
+//!   the latest), hidden, or wanting the venue's read-back or coverage. The learned state is not
+//!   stepped.
 //!
 //! The catalog it reads by is the one the desk reads, `rows/compiled/full.json`, as it stood when
 //! the program was built: a count is made under the catalog of the commit that built it. The
@@ -30,12 +35,17 @@ use std::time::{Duration, Instant};
 use desk::carried::{Carried, Owed, Wanted};
 use desk::Desk;
 use exact::evidence::{BootClock, Descriptions};
+use exact::history::{BookExtent, Occurrence, VenueEntry, Written};
 use exact::instruct::{instruction_to, Claim, Connection, Deadline, Instruction, Intent};
+use exact::name::{Agreement, Protocol};
+use exact::num::Int;
 use exact::num::Mag;
 use exact::opt::Opt;
 use exact::terms::Terms;
 use exact::text::Text;
-use exact::view::{Desk as Channels, Gave, View, Writers};
+use exact::view::{
+    Desk as Channels, Gave, Read as ViewRead, Reply, View, Wanted as Lacks, Writers,
+};
 use intake::count::{Count, Uses};
 use intake::door::{DESK_SOURCE, INSTRUCTS_ON, SENDS_ON};
 use intake::fold::{Fold, Took};
@@ -190,6 +200,182 @@ fn count(tape: &Path) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The bytes a book is told apart by: its listing's and its protocol's names.
+fn book_name(listing: &Agreement, protocol: &Protocol) -> Vec<u8> {
+    let mut name = Vec::new();
+    for part in [
+        listing.id().registry(),
+        listing.id().code(),
+        protocol.id().registry(),
+        protocol.id().code(),
+    ] {
+        name.extend_from_slice(&part.len().to_be_bytes());
+        name.extend_from_slice(part);
+    }
+    name
+}
+
+/// How the view answers a read of a book: fixed whole, fixed to its top, hidden, or what would fix
+/// it; and the instant of the statement a top was read from, in nanoseconds, where it is one.
+fn book_read(reply: &Reply) -> (&'static str, Option<u128>) {
+    match reply {
+        Reply::NotFixed {
+            wants: Lacks::ReadBack { .. },
+        } => ("wanting the venue's read-back", None),
+        Reply::NotFixed {
+            wants: Lacks::Coverage { .. },
+        } => ("wanting coverage", None),
+        Reply::Fixed { entries } => {
+            let Some(Occurrence {
+                key,
+                written: Written::Venue { entry, .. },
+            }) = entries.first()
+            else {
+                return ("fixed as no venue's entry", None);
+            };
+            if let VenueEntry::BookSnapshot {
+                extent: BookExtent::Whole,
+                ..
+            } = entry
+            {
+                ("fixed whole", None)
+            } else if let VenueEntry::BookSnapshot {
+                extent: BookExtent::Top,
+                ..
+            } = entry
+            {
+                let at = match &key.at_utc {
+                    Opt::Some { value } => nanoseconds(value.ticks_ns()),
+                    Opt::None => None,
+                };
+                ("fixed to its top", at)
+            } else if matches!(entry, VenueEntry::BookHidden { .. }) {
+                ("fixed hidden", None)
+            } else {
+                ("fixed as another entry", None)
+            }
+        }
+    }
+}
+
+/// Nanoseconds after the Unix epoch, where an instant is after it and within a word's reach.
+fn nanoseconds(ticks: &Int) -> Option<u128> {
+    let Int::Of {
+        sign: exact::num::Sign::Pos,
+        mag,
+    } = ticks
+    else {
+        return None;
+    };
+    match mag.as_mag() {
+        Mag::Small { value } => Some(u128::from(*value)),
+        Mag::Wide { .. } => None,
+    }
+}
+
+/// Read the tape to where it stands now and say how the view reads every book a venue stated.
+fn books(tape: &Path) -> ExitCode {
+    let mut fold = match Fold::of_catalog(CATALOG, view) {
+        Ok(fold) => fold,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut reader = Reader::open(tape);
+    let mut stated: BTreeMap<Vec<u8>, (Agreement, Protocol)> = BTreeMap::new();
+    let mut records: u64 = 0;
+    let started = Instant::now();
+    loop {
+        match reader.next_delivered() {
+            Ok(Delivery::Record(delivered)) => {
+                records += 1;
+                match fold.take(&delivered) {
+                    Ok(Took::Gave {
+                        gave: Gave::World { held },
+                        ..
+                    }) => {
+                        for one in &held {
+                            let written = &one.stated().occurrence().written;
+                            let Written::Venue { listing, entry } = written else {
+                                continue;
+                            };
+                            let protocol = match entry {
+                                VenueEntry::BookSnapshot { protocol, .. }
+                                | VenueEntry::BookHidden { protocol } => protocol,
+                                VenueEntry::LevelNow { .. }
+                                | VenueEntry::LevelChange { .. }
+                                | VenueEntry::RowInserted { .. }
+                                | VenueEntry::RowUpdated { .. }
+                                | VenueEntry::RowDeleted { .. }
+                                | VenueEntry::RowsReset { .. }
+                                | VenueEntry::Trade { .. }
+                                | VenueEntry::Fill { .. }
+                                | VenueEntry::InterestStep { .. }
+                                | VenueEntry::InterestState { .. }
+                                | VenueEntry::Refusal { .. }
+                                | VenueEntry::ListingTerms { .. }
+                                | VenueEntry::Attestation { .. } => continue,
+                            };
+                            stated
+                                .entry(book_name(listing, protocol))
+                                .or_insert_with(|| (listing.clone(), protocol.clone()));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(not_taken) => {
+                        eprintln!("the fold took record {records} no further: {not_taken}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            Ok(Delivery::Marked { .. }) => {}
+            Ok(Delivery::End(end)) => {
+                println!(
+                    "tape: {} ({end:?}): {records} records read in {:.1} s",
+                    tape.display(),
+                    started.elapsed().as_secs_f64()
+                );
+                break;
+            }
+            Err(error) => {
+                eprintln!("the tape could not be read on: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let view = fold.view();
+    let mut tally: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut tops: Vec<u128> = Vec::new();
+    for (listing, protocol) in stated.values() {
+        let reply = view.reply(&ViewRead::Book {
+            listing: listing.clone(),
+            protocol: protocol.clone(),
+        });
+        let (how, at) = book_read(&reply);
+        *tally.entry(how).or_default() += 1;
+        if let Some(at) = at {
+            tops.push(at);
+        }
+    }
+    let whole = u64::try_from(stated.len()).expect("a count of books fits 64 bits");
+    println!("books a venue stated: {whole}");
+    for (how, count) in &tally {
+        println!("  {how}: {count} ({})", percent(*count, whole));
+    }
+    if let Some(latest) = tops.iter().max().copied() {
+        let behind = |ns: u128| tops.iter().filter(|at| latest - **at > ns).count();
+        println!(
+            "tops behind the latest top's instant: over a second {}, over a minute {}, over an hour {}, of {}",
+            behind(1_000_000_000),
+            behind(60_000_000_000),
+            behind(3_600_000_000_000),
+            tops.len()
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 /// Follow the tape as it is written, until the program is stopped.
@@ -674,6 +860,7 @@ fn run() -> ExitCode {
         [word, tape] if word == "count" => count(Path::new(tape)),
         [word, tape] if word == "follow" => follow(Path::new(tape)),
         [word, tape] if word == "record" => record(Path::new(tape)),
+        [word, tape] if word == "books" => books(Path::new(tape)),
         [word, rest @ ..] if word == "streams" && !rest.is_empty() => {
             // The desk's command puts the tape last, after the origins named.
             let (tape, origins) = rest.split_last().expect("the tape is named");
@@ -681,7 +868,7 @@ fn run() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: desk count <tape> | desk follow <tape> | desk record <tape> | desk streams [origin or channel]... <tape>"
+                "usage: desk count <tape> | desk follow <tape> | desk record <tape> | desk books <tape> | desk streams [origin or channel]... <tape>"
             );
             ExitCode::from(2)
         }
