@@ -2324,6 +2324,26 @@
         {
           "path": "events.*.last_updated_ts",
           "grammar": "rfc3339"
+        },
+        {
+          "path": "events.*.markets.*.updated_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "events.*.markets.*.open_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "events.*.markets.*.close_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "events.*.markets.*.expected_expiration_time",
+          "grammar": "rfc3339"
+        },
+        {
+          "path": "events.*.markets.*.latest_expiration_time",
+          "grammar": "rfc3339"
         }
       ],
       "documents": [

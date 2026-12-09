@@ -213,6 +213,56 @@ pub const DATE_TIME_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
         ],
         DateTimeGrammar::Rfc3339,
     ),
+    (
+        &[
+            SliceStep::Key(b"events"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"markets"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"updated_time"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
+            SliceStep::Key(b"events"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"markets"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"open_time"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
+            SliceStep::Key(b"events"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"markets"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"close_time"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
+            SliceStep::Key(b"events"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"markets"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"expected_expiration_time"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
+            SliceStep::Key(b"events"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"markets"),
+            SliceStep::EachElement,
+            SliceStep::Key(b"latest_expiration_time"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
 ];
 
 /// Project one Kalshi Trade API v2 REST JSON body directly into [`Node`], with
