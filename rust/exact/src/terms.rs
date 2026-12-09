@@ -65,7 +65,7 @@ use alloc::vec::Vec;
 use crate::amount::{Inputs, ScalarExpr};
 use crate::description::{Citation, Code};
 use crate::history::NamedNumber;
-use crate::name::{Protocol, Role, Step};
+use crate::name::{Protocol, Role, State, Step};
 use crate::num::Q;
 use crate::opt::Opt;
 use crate::text::{same_bytes, Text};
@@ -856,6 +856,60 @@ fn step_in(protocols: &[ProtocolWritten], protocol: &Protocol, step: &Step) -> O
     found
 }
 
+// What the terms say of a state.
+
+/// Whether this state is terminal, where it is the state of this code, or what was found so far.
+fn terminal_if(written: &StateWritten, code: &[u8], so_far: Opt<bool>) -> Opt<bool> {
+    if same_bytes(written.code.bytes(), code) {
+        Opt::Some {
+            value: written.terminal,
+        }
+    } else {
+        so_far
+    }
+}
+
+fn terminal_among(states: &[StateWritten], code: &[u8]) -> Opt<bool> {
+    let mut found: Opt<bool> = Opt::None;
+    let mut k: usize = 0;
+    while k < states.len() {
+        found = terminal_if(&states[k], code, found);
+        k += 1;
+    }
+    found
+}
+
+/// Whether a state is terminal, where this is its protocol, the state is named in the protocol's
+/// own registry, and the protocol states it; or what was found so far.
+fn terminal_in_protocol(
+    written: &ProtocolWritten,
+    protocol: &Protocol,
+    state: &State,
+    so_far: Opt<bool>,
+) -> Opt<bool> {
+    let ours = is_protocol(written, protocol);
+    let of_it = same_bytes(state.id().registry(), written.protocol.code.bytes());
+    if both(ours, of_it) {
+        match terminal_among(&written.states, state.id().code()) {
+            Opt::Some { value } => Opt::Some { value },
+            Opt::None => so_far,
+        }
+    } else {
+        so_far
+    }
+}
+
+/// Whether a state of a protocol is terminal, where the terms state the state.
+fn state_in(protocols: &[ProtocolWritten], protocol: &Protocol, state: &State) -> Opt<bool> {
+    let mut found: Opt<bool> = Opt::None;
+    let mut i: usize = 0;
+    while i < protocols.len() {
+        found = terminal_in_protocol(&protocols[i], protocol, state, found);
+        i += 1;
+    }
+    found
+}
+
 /// The numbers a pay term reads, each the step's named number of that quantity.
 struct Read {
     values: Vec<Q>,
@@ -1020,6 +1074,12 @@ impl Terms {
     /// What a step of a protocol asks of its origin, where the terms state the step.
     pub fn effect(&self, protocol: &Protocol, step: &Step) -> Opt<StepEffect> {
         step_in(&self.protocols, protocol, step)
+    }
+
+    /// Whether a state of a protocol is terminal, where the terms state the protocol and the
+    /// state, named in the protocol's own registry.
+    pub fn terminal(&self, protocol: &Protocol, state: &State) -> Opt<bool> {
+        state_in(&self.protocols, protocol, state)
     }
 
     /// Whether the terms in hand fix that a step costs nothing: a schedule covers its protocol,

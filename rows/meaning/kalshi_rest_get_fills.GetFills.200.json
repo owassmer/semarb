@@ -1,9 +1,15 @@
 {
   "fields": {
     "body.fills.*.fill_id": {"kind": "token", "read": {"label": "fill", "kind": "key", "registry": "kalshi fill", "written": "text"}},
+    "body.fills.*.order_id": {"kind": "token", "read": {"label": "order", "kind": "key", "registry": "kalshi order", "written": "text"}},
+    "body.fills.*.ticker": {"kind": "token", "read": {"label": "market", "kind": "key", "registry": "kalshi market", "written": "text"}},
     "body.fills.*.subaccount_number": {"kind": "token", "read": {"label": "fill_subaccount", "kind": "key", "registry": "kalshi subaccount number", "written": "number"}},
-    "body.fills.*.count_fp": {"kind": "token", "read": {"label": "count", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "count"}, "denominator": null}}},
-    "body.fills.*.yes_price_dollars": {"kind": "token", "read": {"label": "yes_price", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": {"kind": "count"}}}},
+    "body.fills.*.count_fp": {"kind": "token", "read": {"label": "count", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "count"}, "denominator": null}}, "also": [
+      {"label": "fill_qty", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectQuantity"}}
+    ]},
+    "body.fills.*.yes_price_dollars": {"kind": "token", "read": {"label": "yes_price", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": {"kind": "count"}}}, "also": [
+      {"label": "fill_price", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectPrice"}}
+    ]},
     "body.fills.*.no_price_dollars": {"kind": "token", "read": {"label": "no_price", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": {"kind": "count"}}}},
     "body.fills.*.fee_cost": {"kind": "token", "read": {"label": "fee", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}}}
   },
@@ -42,6 +48,18 @@
       "key": {"registry": "kalshi fill fee", "first": "fill", "more": [], "at": null, "seq": null},
       "valid": null,
       "written": {"kind": "keeper", "account": {"kind": "parts", "registry": "kalshi subaccount", "parts": [{"kind": "credential", "registry": "kalshi credential"}, {"kind": "at", "key": "fill_subaccount"}]}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "kalshi_fee_schedule_pdf"}}, "locator": {"kind": "stated", "stated": "Trading Fees"}}, "cause": {"kind": "at", "key": "fill"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "neg", "a": {"kind": "input", "binding": "fee"}}, "resultingBalance": null}}
+    },
+    {
+      "by": [
+        {"doc_key": "kalshi_rest_get_fills", "from": "Unique identifier for this fill (legacy field name, same as fill_id)", "through": "Unique identifier for the market (legacy field name, same as ticker)"},
+        {"doc_key": "kalshi_rest_get_fills", "from": "`outcome_side` describes directional exposure only; it does not", "through": "opposite directions."},
+        {"doc_key": "kalshi_rest_get_fills", "from": "String representation of the number of contracts bought or sold in", "through": "Fill price for the yes side in fixed-point dollars"}
+      ],
+      "scope": [0],
+      "condition": {"kind": "always"},
+      "key": {"registry": "kalshi order fill", "first": "fill", "more": [], "at": null, "seq": null},
+      "valid": null,
+      "written": {"kind": "venue", "listing": {"kind": "at", "key": "market"}, "entry": {"kind": "fill", "interest": {"kind": "at", "key": "order"}, "account": {"kind": "parts", "registry": "kalshi subaccount", "parts": [{"kind": "credential", "registry": "kalshi credential"}, {"kind": "at", "key": "fill_subaccount"}]}, "liquidityRole": null, "tradeId": {"kind": "at", "key": "fill"}, "price": {"kind": "input", "binding": "fill_price"}, "qty": {"kind": "input", "binding": "fill_qty"}, "deliveredLegs": null, "spawnedInterest": null}}
     }
   ]
 }

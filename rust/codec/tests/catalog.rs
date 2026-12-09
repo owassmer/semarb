@@ -14,6 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use codec::rows_description::{Asked, LoadedCatalog};
+use exact::cumulative::{cumulative, Cumulative};
 use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading, Stamp, Writer};
 use exact::history::{KeeperEntry, Side, VenueEntry, Written};
 use exact::num::{Mag, PosMag, Sign, Q};
@@ -1571,6 +1572,126 @@ fn kalshi_s_account_ties_over_its_window() {
             .sub(&q(Sign::Pos, 53_437, 100))
             .is_zero(),
         "without the pair redemptions the balance is 534.37 above the postings"
+    );
+}
+
+/// Kalshi's order the order path is accepted on is filled by exactly the fills Kalshi states of
+/// it. Read under the catalog the desk reads, the 5 December capture's order replies state the
+/// order canceled, a terminal state of Kalshi's order protocol by its own terms, with 10.37
+/// filled; its fills replies state each fill of the order under its fill id, and they sum to
+/// 10.37. The control leaves a fill out: the law then states the difference.
+#[test]
+fn kalshi_s_accepted_order_is_filled_by_its_fills() {
+    let catalog = full_catalog();
+    let accepted = "01a23d7e-e0d8-7025-a35a-7ed277960096";
+    let signed = || Opt::Some {
+        value: Text::from_bytes(KALSHI_KEY.as_bytes()),
+    };
+    let mut fills: BTreeMap<String, Q> = BTreeMap::new();
+    for captured in &kalshi_capture() {
+        let body = body_of(&catalog, "kalshi", &captured.channel, &captured.bytes);
+        let node = exchange(&captured.target, &[], body);
+        let got = received(&catalog, "kalshi", &captured.channel, node, signed());
+        let Establishes::What { assertions } = got else {
+            panic!("{}: {}", captured.file, said(&got));
+        };
+        for assertion in &assertions {
+            if let Written::Venue {
+                entry:
+                    VenueEntry::Fill {
+                        interest,
+                        trade_id,
+                        qty,
+                        ..
+                    },
+                ..
+            } = &assertion.occurrence().written
+            {
+                if names_order(&utf8(interest.id().code()), accepted) {
+                    fills.insert(utf8(trade_id.code()), qty.clone());
+                }
+            }
+        }
+    }
+    let dir = root().join("rows/evidence/captures/20261205T0700Z");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("manifest.json")).expect("manifest"))
+            .expect("the manifest is JSON");
+    let mut stated: Vec<(Opt<Q>, Opt<bool>)> = Vec::new();
+    for entry in manifest["entries"].as_array().expect("entries") {
+        let file = entry["file"].as_str().expect("file");
+        let path = entry["path"].as_str().expect("path");
+        let segments: Vec<&str> = path.split('/').collect();
+        let channel = match segments.as_slice() {
+            ["", "trade-api", "v2", "portfolio", "orders"] => {
+                format!("external-api.kalshi.com{path}")
+            }
+            ["", "trade-api", "v2", "portfolio", "orders", _] => {
+                "external-api.kalshi.com/trade-api/v2/portfolio/orders/{order_id}".to_owned()
+            }
+            _ => continue,
+        };
+        let bytes = fs::read(dir.join(file)).expect("a reply's body");
+        let target = captured_target(path, entry["params"].as_object().expect("params"));
+        let body = body_of(&catalog, "kalshi", &channel, &bytes);
+        let got = received(
+            &catalog,
+            "kalshi",
+            &channel,
+            exchange(&target, &[], body),
+            signed(),
+        );
+        let Establishes::What { assertions } = got else {
+            panic!("{file}: {}", said(&got));
+        };
+        for assertion in &assertions {
+            if let Written::Venue {
+                entry:
+                    VenueEntry::InterestState {
+                        interest,
+                        protocol,
+                        state,
+                        fields,
+                        ..
+                    },
+                ..
+            } = &assertion.occurrence().written
+            {
+                if names_order(&utf8(interest.id().code()), accepted) {
+                    let filled = match fields
+                        .iter()
+                        .find(|named| utf8(named.quantity.id().code()) == "filled")
+                    {
+                        Some(named) => Opt::Some {
+                            value: named.value.clone(),
+                        },
+                        None => Opt::None,
+                    };
+                    stated.push((filled, catalog.terms().terminal(protocol, state)));
+                }
+            }
+        }
+    }
+    assert!(!stated.is_empty(), "the order is stated");
+    let quantities: Vec<Q> = fills.values().cloned().collect();
+    assert_eq!(quantities.len(), 2, "two fills of the order, each once");
+    for (filled, terminal) in &stated {
+        let Opt::Some { value: true } = terminal else {
+            panic!("canceled is terminal in Kalshi's order protocol");
+        };
+        let got = cumulative(filled, true, &quantities);
+        assert!(
+            got == Cumulative::Agrees {
+                filled: q(Sign::Pos, 1037, 100),
+                fills: 2
+            },
+            "10.37 is its fills' sum"
+        );
+    }
+    let short = cumulative(&stated[0].0, true, &quantities[..1]);
+    assert!(
+        matches!(short, Cumulative::Differs { .. }),
+        "a fill left out is a difference"
     );
 }
 

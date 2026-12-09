@@ -76057,10 +76057,15 @@
                               "key": "order_id",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "order",
+                                  "kind": "key",
+                                  "registry": "kalshi order",
+                                  "written": "text"
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -76068,10 +76073,15 @@
                               "key": "ticker",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "market",
+                                  "kind": "key",
+                                  "registry": "kalshi market",
+                                  "written": "text"
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -76234,7 +76244,23 @@
                                     "denominator": null
                                   }
                                 },
-                                "also": [],
+                                "also": [
+                                  {
+                                    "label": "fill_qty",
+                                    "kind": "number",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    },
+                                    "scale": {
+                                      "num": "1",
+                                      "den": "1"
+                                    },
+                                    "measure": {
+                                      "kind": "subjectQuantity"
+                                    }
+                                  }
+                                ],
                                 "unsaid": null
                               }
                             },
@@ -76272,7 +76298,23 @@
                                     }
                                   }
                                 },
-                                "also": [],
+                                "also": [
+                                  {
+                                    "label": "fill_price",
+                                    "kind": "number",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    },
+                                    "scale": {
+                                      "num": "1",
+                                      "den": "1"
+                                    },
+                                    "measure": {
+                                      "kind": "subjectPrice"
+                                    }
+                                  }
+                                ],
                                 "unsaid": null
                               }
                             },
@@ -76982,6 +77024,100 @@
                 }
               },
               "resultingBalance": null
+            }
+          }
+        },
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_fills"
+              },
+              "version": "fa4e329ec098d8fbd73b3f475cece2cb533113c8b2d5e93625bd4d77ac1516e3",
+              "span": {
+                "start": 7031,
+                "stop": 7455
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_fills"
+              },
+              "version": "fa4e329ec098d8fbd73b3f475cece2cb533113c8b2d5e93625bd4d77ac1516e3",
+              "span": {
+                "start": 8501,
+                "stop": 8825
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_fills"
+              },
+              "version": "fa4e329ec098d8fbd73b3f475cece2cb533113c8b2d5e93625bd4d77ac1516e3",
+              "span": {
+                "start": 9721,
+                "stop": 9967
+              }
+            }
+          ],
+          "scope": [
+            0
+          ],
+          "condition": {
+            "kind": "always"
+          },
+          "key": {
+            "registry": "kalshi order fill",
+            "first": "fill",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "market"
+            },
+            "entry": {
+              "kind": "fill",
+              "interest": {
+                "kind": "at",
+                "key": "order"
+              },
+              "account": {
+                "kind": "parts",
+                "registry": "kalshi subaccount",
+                "parts": [
+                  {
+                    "kind": "credential",
+                    "registry": "kalshi credential"
+                  },
+                  {
+                    "kind": "at",
+                    "key": "fill_subaccount"
+                  }
+                ]
+              },
+              "liquidityRole": null,
+              "tradeId": {
+                "kind": "at",
+                "key": "fill"
+              },
+              "price": {
+                "kind": "input",
+                "binding": "fill_price"
+              },
+              "qty": {
+                "kind": "input",
+                "binding": "fill_qty"
+              },
+              "deliveredLegs": null,
+              "spawnedInterest": null
             }
           }
         }
