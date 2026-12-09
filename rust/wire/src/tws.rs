@@ -115,6 +115,12 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// A handle by which another thread shuts this session's socket, ending a read or write in
+    /// progress ([`crate::tls::ShutdownHandle`]).
+    pub fn shutdown_handle(&self) -> io::Result<crate::tls::ShutdownHandle> {
+        crate::tls::ShutdownHandle::of(&self.sock)
+    }
+
     /// Open a stream, connect, and open the session: the opening, the server's reply, and the
     /// API's start made from it.
     pub fn connect<F>(

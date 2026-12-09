@@ -317,6 +317,70 @@ pub fn connect_tls(peer: &Peer<'_>) -> Result<TlsConnection, Box<TlsConnectError
 
 /// Resolve `addr` and connect over TCP to its addresses in the resolver's order (RFC 6724),
 /// until one connects: the connection, or the last address's failure.
+/// A second handle on a connection's TCP socket, by which another thread ends every read and
+/// write in progress on it: a stop shuts each connection's socket itself, and so never waits on a
+/// peer that keeps sending, however slowly.
+pub struct ShutdownHandle {
+    socket: TcpStream,
+}
+
+impl ShutdownHandle {
+    /// A handle on this socket.
+    pub fn of(socket: &TcpStream) -> io::Result<Self> {
+        Ok(Self {
+            socket: socket.try_clone()?,
+        })
+    }
+
+    /// Shut the socket in both directions (shutdown(2), both): a read in progress on it returns
+    /// at once, and so does a write, and the connection's owner records what it observed of the
+    /// unit in progress and ends its stream. A socket already shut, or whose peer has gone, is
+    /// shut: that is no fault.
+    pub fn shut(&self) -> io::Result<()> {
+        match self.socket.shutdown(std::net::Shutdown::Both) {
+            Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
+            shut => shut,
+        }
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::ShutdownHandle;
+    use std::io::Read as _;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A read blocked on a socket whose peer sends nothing, and has no timeout, returns once
+    /// another thread shuts the socket; shutting it again is no fault. Control: without the shut,
+    /// the read is still waiting when the test looks.
+    #[test]
+    fn a_shut_socket_ends_the_read_in_progress_on_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let handle = ShutdownHandle::of(&socket).unwrap();
+        let (done, ended) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut byte = [0u8; 1];
+            let read = socket.read(&mut byte);
+            done.send(()).unwrap();
+            read
+        });
+        assert!(
+            ended.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the read returned before the socket was shut"
+        );
+        handle.shut().unwrap();
+        ended
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the read did not return once the socket was shut");
+        assert_eq!(reader.join().unwrap().unwrap(), 0);
+        handle.shut().unwrap();
+    }
+}
+
 pub fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
     let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
     let mut last = None;

@@ -140,6 +140,12 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// A handle by which another thread shuts this connection's socket, ending a receive in
+    /// progress however steadily its peer keeps sending ([`crate::tls::ShutdownHandle`]).
+    pub fn shutdown_handle(&self) -> io::Result<crate::tls::ShutdownHandle> {
+        crate::tls::ShutdownHandle::of(&self.tls.sock)
+    }
+
     /// Open a stream and connect to the peer, recording the connection's addresses and the peer's
     /// verification (a failed one included).
     pub fn connect(

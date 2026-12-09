@@ -320,6 +320,12 @@ fn utf8_so_far(carry: &mut Vec<u8>, bytes: &[u8]) -> bool {
 }
 
 impl Connection {
+    /// A handle by which another thread shuts this connection's socket, ending a read or write in
+    /// progress ([`crate::tls::ShutdownHandle`]).
+    pub fn shutdown_handle(&self) -> io::Result<crate::tls::ShutdownHandle> {
+        crate::tls::ShutdownHandle::of(&self.tls.sock)
+    }
+
     /// Open a stream, connect to the peer, and upgrade the connection: the connection's addresses,
     /// the peer's verification, the upgrade request and the upgrade response's head go on the tape
     /// before any frame is read. Where the connection goes under a key, the upgrade is signed with
