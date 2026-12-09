@@ -32,6 +32,7 @@
 //! outcome relation settles from the origin's own records.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
@@ -49,8 +50,10 @@ use tape::gate::Gate;
 use tape::receipt::{Receipt, Synced, Waker};
 use tape::record::{Cut, StreamId};
 use wire::gate::{NotEntered, Sent, Write};
+use wire::poll::{WakeHandle, WakeablePoll};
 use wire::ring::Ring;
 use wire::tls::{Peer, TrustStore};
+use wire::ws::{self, Upgrade};
 use wire::{http1, ntp, Opening};
 
 use crate::{Custodian, Stopped};
@@ -65,6 +68,13 @@ pub enum Endpoint {
         server_name: String,
         host: String,
     },
+    /// A WebSocket over TLS (RFC 6455): as for HTTP, and the target its upgrade request names.
+    Ws {
+        connect: String,
+        server_name: String,
+        host: String,
+        target: String,
+    },
     /// An NTP exchange over UDP (RFC 5905): the address of the time server.
     Ntp { connect: String },
 }
@@ -73,7 +83,9 @@ impl Endpoint {
     /// The address the transport connects to, which the stream's opening names.
     fn connect(&self) -> &str {
         match self {
-            Endpoint::Http { connect, .. } | Endpoint::Ntp { connect } => connect,
+            Endpoint::Http { connect, .. }
+            | Endpoint::Ws { connect, .. }
+            | Endpoint::Ntp { connect } => connect,
         }
     }
 }
@@ -242,15 +254,43 @@ impl Owners {
     }
 }
 
-/// A connection's owner thread, and the way to hand it rights.
+/// A connection's owner thread, the way to hand it rights, and, for an owner that waits on its
+/// socket, the way to wake it.
 struct Owner {
     rights: Sender<Right>,
+    wake: Option<WakeHandle>,
     thread: JoinHandle<()>,
 }
 
-/// Start the owner of one connection, to the origin on the channel, at its endpoint.
-fn owner(owners: &Owners, origin: String, channel: String, endpoint: Endpoint) -> Owner {
+impl Owner {
+    /// Wake an owner that waits on its socket, so it takes what it was handed.
+    fn wake(&self) {
+        if let Some(wake) = &self.wake {
+            // A wake that fails leaves the owner to its socket's next readiness.
+            match wake.wake() {
+                Ok(()) | Err(_) => {}
+            }
+        }
+    }
+}
+
+/// Start the owner of one connection, to the origin on the channel under a key or none, at its
+/// endpoint.
+fn owner(
+    owners: &Owners,
+    origin: String,
+    channel: String,
+    credential: Option<String>,
+    endpoint: Endpoint,
+) -> io::Result<Owner> {
     let (rights, given) = mpsc::channel();
+    let (poll, wake) = match endpoint {
+        Endpoint::Ws { .. } => {
+            let (poll, wake) = WakeablePoll::new()?;
+            (Some(poll), Some(wake))
+        }
+        Endpoint::Http { .. } | Endpoint::Ntp { .. } => (None, None),
+    };
     let owners = owners.clone();
     let thread = thread::Builder::new()
         .name(format!("custodian: {origin} {channel}"))
@@ -260,17 +300,156 @@ fn owner(owners: &Owners, origin: String, channel: String, endpoint: Endpoint) -
                 channel: &channel,
                 endpoint: endpoint.connect(),
             };
-            match &endpoint {
-                Endpoint::Http {
-                    connect,
-                    server_name,
-                    host,
-                } => http(&owners, &opening, connect, server_name, host, &given),
-                Endpoint::Ntp { connect } => exchanges(&owners, &opening, connect, &given),
+            match (&endpoint, poll) {
+                (
+                    Endpoint::Http {
+                        connect,
+                        server_name,
+                        host,
+                    },
+                    _,
+                ) => http(&owners, &opening, connect, server_name, host, &given),
+                (Endpoint::Ntp { connect }, _) => exchanges(&owners, &opening, connect, &given),
+                (
+                    Endpoint::Ws {
+                        connect,
+                        server_name,
+                        host,
+                        target,
+                    },
+                    Some(poll),
+                ) => {
+                    let peer = Peer {
+                        connect_addr: connect,
+                        server_name,
+                        trust: &owners.trust,
+                        connect_timeout: owners.connect_timeout,
+                    };
+                    let upgrade = Upgrade {
+                        host,
+                        target,
+                        headers: &[],
+                        subprotocols: &[],
+                    };
+                    let socket = Socket {
+                        opening: &opening,
+                        peer: &peer,
+                        upgrade: &upgrade,
+                        credential: credential.as_deref(),
+                    };
+                    socket.own(&owners, &given, &poll);
+                }
+                (Endpoint::Ws { .. }, None) => {
+                    unreachable!("a WebSocket's owner is given its poll")
+                }
             }
-        })
-        .expect("a thread for a connection's owner");
-    Owner { rights, thread }
+        })?;
+    Ok(Owner {
+        rights,
+        wake,
+        thread,
+    })
+}
+
+/// A WebSocket connection's place: its stream's opening, its peer, its upgrade, and the key it
+/// goes under, the upgrade signed with it.
+struct Socket<'a> {
+    opening: &'a Opening<'a>,
+    peer: &'a Peer<'a>,
+    upgrade: &'a Upgrade<'a>,
+    credential: Option<&'a str>,
+}
+
+impl Socket<'_> {
+    /// Own the connection: connect when a right comes and none is open, send each act as a message
+    /// on it and state its use, and between rights read every message it receives, waiting on the
+    /// socket and on the fold's wake at once. A connection lost is opened again for the next
+    /// right. At the stop, the desk's side closes it (RFC 6455 section 7.1.2) and ends its stream.
+    fn own(&self, owners: &Owners, given: &Receiver<Right>, poll: &WakeablePoll) {
+        let mut connection: Option<ws::Connection> = None;
+        'run: loop {
+            loop {
+                match given.try_recv() {
+                    Ok(right) => self.spend(owners, right, &mut connection),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => break 'run,
+                }
+            }
+            let Some(made) = connection.as_mut() else {
+                // With no connection open there is nothing to read: wait for the next right.
+                match given.recv() {
+                    Ok(right) => self.spend(owners, right, &mut connection),
+                    Err(_) => break 'run,
+                }
+                continue;
+            };
+            let lost = match made.wait(poll, None) {
+                Ok(ready) if ready.socket_readable || ready.socket_hangup_or_err => {
+                    // The transport puts what arrives on the tape; a close from the origin, or a
+                    // fault, has ended the stream.
+                    matches!(made.recv(), Ok(ws::Event::Close) | Err(_))
+                }
+                Ok(_) => false,
+                Err(_) => true,
+            };
+            if lost {
+                if let Some(made) = connection.take() {
+                    match made.end() {
+                        Ok(()) | Err(_) => {}
+                    }
+                }
+            }
+        }
+        if let Some(mut made) = connection {
+            match made.close(1000, "the run stopped") {
+                Ok(_) | Err(_) => {}
+            }
+            match made.end() {
+                Ok(()) | Err(_) => {}
+            }
+        }
+    }
+
+    /// Spend a right on the connection, opening it first where none is open, and state its use.
+    fn spend(&self, owners: &Owners, right: Right, connection: &mut Option<ws::Connection>) {
+        if owners.stopping() {
+            owners.withhold(right, STOPPING.to_owned());
+            return;
+        }
+        if connection.is_none() {
+            let signer = match self.credential {
+                Some(key) => match owners.ring.signer(self.opening.origin, key) {
+                    Some(held) => Some(held),
+                    None => {
+                        let reason = format!("the run holds no key {key} for the act's origin");
+                        owners.withhold(right, reason);
+                        return;
+                    }
+                },
+                None => None,
+            };
+            match ws::Connection::connect(
+                &owners.receipt,
+                self.opening,
+                self.peer,
+                self.upgrade,
+                signer,
+                Some(owners.io_timeout),
+            ) {
+                Ok(made) => *connection = Some(made),
+                Err(error) => {
+                    owners.withhold(right, format!("the connection was not made: {error:?}"));
+                    return;
+                }
+            }
+        }
+        let Some(made) = connection.as_mut() else {
+            unreachable!("a connection was opened above");
+        };
+        let stream = made.stream();
+        let sent = made.send(right);
+        stated(&owners.receipt, use_of(sent, stream));
+    }
 }
 
 /// The owner of an HTTP/1.1 connection: it connects when a right comes and none is open that can
@@ -422,18 +601,35 @@ impl Carrier {
         let at = (scope.0, right.channel().to_owned(), scope.1);
         if !self.open.contains_key(&at) {
             let Some(endpoint) = (self.endpoint)(&at.0, &at.1) else {
-                let reason = "the run opens no connection for the act's channel".to_owned();
+                let reason = format!("the run opens no connection for {}", at.1);
                 self.give(Custodial::State(right.withhold(reason).statement()));
                 return;
             };
-            let started = owner(&self.owners, at.0.clone(), at.1.clone(), endpoint);
-            self.open.insert(at.clone(), started);
+            match owner(
+                &self.owners,
+                at.0.clone(),
+                at.1.clone(),
+                at.2.clone(),
+                endpoint,
+            ) {
+                Ok(started) => {
+                    self.open.insert(at.clone(), started);
+                }
+                Err(error) => {
+                    let reason = format!("the connection's owner did not start: {error}");
+                    self.give(Custodial::State(right.withhold(reason).statement()));
+                    return;
+                }
+            }
         }
         let owner = self.open.get(&at).expect("its owner was started above");
-        if let Err(mpsc::SendError(right)) = owner.rights.send(right) {
-            // An owner whose thread has ended spends no right of its own: withheld.
-            let reason = "the connection's owner has ended".to_owned();
-            self.give(Custodial::State(right.withhold(reason).statement()));
+        match owner.rights.send(right) {
+            Ok(()) => owner.wake(),
+            Err(mpsc::SendError(right)) => {
+                // An owner whose thread has ended spends no right of its own: withheld.
+                let reason = "the connection's owner has ended".to_owned();
+                self.give(Custodial::State(right.withhold(reason).statement()));
+            }
         }
     }
 }
@@ -535,8 +731,19 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
     let open = std::mem::take(&mut carrier.open);
     let threads: Vec<JoinHandle<()>> = open
         .into_values()
-        .map(|Owner { rights, thread }| {
+        .map(|owner| {
+            let Owner {
+                rights,
+                wake,
+                thread,
+            } = owner;
             drop(rights);
+            // An owner that waits on its socket is woken to find it is handed nothing more.
+            if let Some(wake) = wake {
+                match wake.wake() {
+                    Ok(()) | Err(_) => {}
+                }
+            }
             thread
         })
         .collect();

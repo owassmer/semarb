@@ -38,6 +38,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acts;
+pub mod endpoints;
 
 pub use acts::{Carrying, ChannelEndpoints, Endpoint, Stop};
 
