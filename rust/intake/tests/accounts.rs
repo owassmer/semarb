@@ -116,7 +116,9 @@ fn account_replies(
                 let value = match v {
                     Value::String(value) => value.clone(),
                     Value::Number(_) | Value::Bool(_) => v.to_string(),
-                    _ => panic!("capture parameter {k} is not a scalar"),
+                    Value::Array(_) | Value::Object(_) | Value::Null => {
+                        panic!("capture parameter {k} is not a scalar")
+                    }
                 };
                 format!(
                     "{}={}",
@@ -244,6 +246,9 @@ fn the_account_capture_reconciles_through_the_keeper_view() {
     };
     assert_eq!(coverage.records.len(), 71);
     assert!(coverage.at == end.at);
+    let mut anonymous = end.scope.clone();
+    anonymous.credential = Opt::None;
+    assert!(matches!(view.coverage(&anonymous), Opt::None));
     let read = Read::Whole {
         mechanism: Mechanism::Keeper {
             account: account.clone(),

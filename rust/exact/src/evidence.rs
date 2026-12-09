@@ -1342,8 +1342,12 @@ fn page_at(
     let Held::Once { value: request } = held_under(members, b"request") else {
         return None;
     };
-    let selection = selected(request, &pages.asked, 1, true)?;
-    let asked = cursor_asked(pages, request)?;
+    let Some(selection) = selected(request, &pages.asked, 1, true) else {
+        return None;
+    };
+    let Some(asked) = cursor_asked(pages, request) else {
+        return None;
+    };
     let mut page = Page {
         scope: PageSelection {
             row,
@@ -1360,7 +1364,10 @@ fn page_at(
     };
     match &pages.by {
         PagedBy::Cursor { returned, ends } => {
-            page.returned = cursor_of(at_path(root, returned, 0))?;
+            let Some(returned) = cursor_of(at_path(root, returned, 0)) else {
+                return None;
+            };
+            page.returned = returned;
             page.ended = list_ended(ends, &page.returned, root);
             page.first = matches!(page.asked, Opt::None);
         }
@@ -1368,11 +1375,16 @@ fn page_at(
             let Opt::Some { value } = &page.asked else {
                 return None;
             };
-            let skipped = decimal_of(value.bytes(), 0, Mag::zero())?;
+            let Some(skipped) = decimal_of(value.bytes(), 0, Mag::zero()) else {
+                return None;
+            };
             let Some(Node::Array { items }) = at_path(root, list, 0) else {
                 return None;
             };
-            let held = Mag::from_u64(u64::try_from(items.len()).ok()?);
+            let Ok(held) = u64::try_from(items.len()) else {
+                return None;
+            };
+            let held = Mag::from_u64(held);
             page.first = skipped.is_zero();
             page.ended = held.is_zero();
             page.returned = Opt::Some {
@@ -1595,29 +1607,48 @@ fn selected(request: &Node, cursor: &[Text], from: usize, top: bool) -> Option<N
     if !is_holder && !matches!(held_under(members, key.bytes()), Held::Once { .. }) {
         return None;
     }
-    let mut sorted: Vec<Member> = Vec::new();
+    let mut sorted = Some(Vec::new());
     for member in members {
-        let matches = member.key.is(key.bytes());
-        if either(
-            both(is_holder, matches),
-            both(top, member.key.is(b"record")),
-        ) {
-            continue;
-        }
-        let value = if matches {
-            selected(&member.value, cursor, from + 1, false)?
-        } else {
-            member.value.clone()
-        };
-        sorted = inserted(
-            sorted,
-            Member {
-                key: member.key.clone(),
-                value,
-            },
-        );
+        sorted = selected_member(sorted, member, cursor, from, top);
     }
-    Some(Node::Object { members: sorted })
+    match sorted {
+        Some(members) => Some(Node::Object { members }),
+        None => None,
+    }
+}
+
+fn selected_member(
+    sorted: Option<Vec<Member>>,
+    member: &Member,
+    cursor: &[Text],
+    from: usize,
+    top: bool,
+) -> Option<Vec<Member>> {
+    let Some(sorted) = sorted else {
+        return None;
+    };
+    let on_cursor_path = member.key.is(cursor[from].bytes());
+    if either(
+        both(from + 1 == cursor.len(), on_cursor_path),
+        both(top, member.key.is(b"record")),
+    ) {
+        return Some(sorted);
+    }
+    let value = if on_cursor_path {
+        let Some(value) = selected(&member.value, cursor, from + 1, false) else {
+            return None;
+        };
+        value
+    } else {
+        member.value.clone()
+    };
+    Some(inserted(
+        sorted,
+        Member {
+            key: member.key.clone(),
+            value,
+        },
+    ))
 }
 
 /// The selection of a request with a cursor at this path within the request.

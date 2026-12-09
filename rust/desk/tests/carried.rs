@@ -667,10 +667,6 @@ fn every_list_is_asked_page_after_page_to_its_end() {
     let set = recording::of(&catalog, KALSHI, false).unwrap();
     let open = markets_of(&set, "open");
     let settled = markets_of(&set, "settled");
-    let paged = open
-        .paged
-        .clone()
-        .expect("Kalshi's markets are paged by a cursor");
     let mut carried = Carried::default();
     carried.want(vec![public(&open), public(&settled)]);
     let mut reading = Reading::of(&directory, &catalog);

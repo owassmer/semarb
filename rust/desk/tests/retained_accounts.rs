@@ -220,7 +220,7 @@ fn the_normal_desk_reads_keeper_assertions_from_retained_order_histories() {
         (
             "polymarket-us",
             "api.polymarket.us/v1/portfolio/activities:",
-            "2676",
+            "3934", // 2,676 cash postings and 1,258 fill charges.
         ),
     ] {
         assert!(

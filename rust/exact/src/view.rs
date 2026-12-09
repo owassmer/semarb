@@ -6837,47 +6837,120 @@ struct Chained {
 /// Follow one list from its first page to each stated continuation, retaining the most recent
 /// completed traversal even where the next one has begun.
 fn chained(pages: &[Page], scope: &PageSelection) -> Chained {
-    let mut chain: Option<InHand> = None;
-    let mut found = None;
-    for page in pages {
-        if page.scope != *scope {
-            continue;
+    let mut traversal = Chained {
+        chain: None,
+        found: None,
+    };
+    let mut at = 0;
+    while at < pages.len() {
+        traversal = with_page(traversal, &pages[at], scope);
+        at += 1;
+    }
+    traversal
+}
+
+fn with_page(traversal: Chained, page: &Page, scope: &PageSelection) -> Chained {
+    if page.scope != *scope {
+        return traversal;
+    }
+    let Chained { chain, found } = traversal;
+    let mut hand = if page.first {
+        InHand {
+            records: Vec::new(),
+            party: page.party.clone(),
+            next: Opt::None,
         }
-        if page.first {
-            chain = Some(InHand {
-                records: Vec::new(),
-                party: page.party.clone(),
-                next: Opt::None,
-            });
-        }
-        let Some(mut hand) = chain else { continue };
-        let continues = both(
-            hand.party == page.party,
-            both(
-                matches!(page.asked, Opt::Some { .. }),
-                page.asked == hand.next,
-            ),
-        );
-        if !either(page.first, continues) {
-            chain = Some(hand);
-            continue;
-        }
-        hand.records.push(page.at.clone());
-        if page.ended {
-            found = Some(Coverage {
+    } else if let Some(hand) = chain {
+        hand
+    } else {
+        return Chained { chain: None, found };
+    };
+    let continues = both(
+        hand.party == page.party,
+        both(
+            matches!(page.asked, Opt::Some { .. }),
+            page.asked == hand.next,
+        ),
+    );
+    if !either(page.first, continues) {
+        return Chained {
+            chain: Some(hand),
+            found,
+        };
+    }
+    hand.records.push(page.at.clone());
+    if page.ended {
+        Chained {
+            chain: None,
+            found: Some(Coverage {
                 scope: scope.clone(),
                 first: hand.records[0].clone(),
                 at: page.at.clone(),
                 records: hand.records,
                 party: hand.party,
-            });
-            chain = None;
-        } else {
-            hand.next = page.returned.clone();
-            chain = Some(hand);
+            }),
+        }
+    } else {
+        hand.next = page.returned.clone();
+        Chained {
+            chain: Some(hand),
+            found,
         }
     }
-    Chained { chain, found }
+}
+
+/// For the visited keys, retain the reader's first obligation or the distinct entries resolved so far.
+enum PageEntries {
+    Reading {
+        seen: Map<bool>,
+        entries: Vec<Occurrence>,
+    },
+    Disputed { key: EntryKey },
+    Missing,
+}
+
+fn read_page_entry(
+    reading: PageEntries,
+    kept: &Map<Entered>,
+    place: &[u8],
+    prefix: &[u8],
+    through: &Opt<UtcInstant>,
+) -> PageEntries {
+    let PageEntries::Reading { mut seen, mut entries } = reading else {
+        return reading;
+    };
+    if matches!(lies(place, prefix), Lies::Among) && get(&seen, place).is_none() {
+        seen = put(seen, place.to_vec(), true);
+        match get(kept, place) {
+            Some(Entered::One { entry, .. }) => {
+                if at_most(&entry.key, through) {
+                    entries.push(entry.clone());
+                }
+            }
+            Some(Entered::Two { key, .. }) => {
+                if at_most(key, through) {
+                    return PageEntries::Disputed { key: key.clone() };
+                }
+            }
+            None => return PageEntries::Missing,
+        }
+    }
+    PageEntries::Reading { seen, entries }
+}
+
+fn read_page(
+    mut reading: PageEntries,
+    kept: &Map<Entered>,
+    page: &Page,
+    prefix: &[u8],
+    through: &Opt<UtcInstant>,
+) -> PageEntries {
+    let mut at = 0;
+    while at < page.places.len() {
+        reading = read_page_entry(reading, kept, &page.places[at], prefix, through);
+        at += 1;
+    }
+    reading
 }
 
 /// What came of an act, as the fold's own facts say it: the fact it asked obtained, at the record
@@ -7714,11 +7787,15 @@ fn of_world(
 
 /// The covered list names the same canonical keys as the obligation fold.
 fn page_with(page: Option<Page>, held: &[Held]) -> Option<Page> {
-    let mut page = page?;
-    for one in held {
-        if let Some(place) = obligation_place(one) {
+    let Some(mut page) = page else {
+        return None;
+    };
+    let mut at = 0;
+    while at < held.len() {
+        if let Some(place) = obligation_place(&held[at]) {
             page.places.push(place);
         }
+        at += 1;
     }
     Some(page)
 }
@@ -7919,43 +7996,30 @@ impl View {
         if let Opt::Some { value } = &range.registry {
             prefix = with_run(prefix, value.bytes());
         }
-        let mut entries = Vec::new();
-        let mut seen = Map::Empty;
+        let mut reading = PageEntries::Reading {
+            seen: Map::Empty,
+            entries: Vec::new(),
+        };
         let mut index = 0;
-        for page in &self.pages {
-            if index == coverage.records.len() {
-                break;
+        let mut at = 0;
+        while both(at < self.pages.len(), index < coverage.records.len()) {
+            let page = &self.pages[at];
+            if page.at == coverage.records[index] {
+                reading = read_page(reading, &self.kept, page, &prefix, &range.through);
+                index += 1;
             }
-            if page.at != coverage.records[index] {
-                continue;
-            }
-            index += 1;
-            for place in &page.places {
-                if !matches!(lies(place, &prefix), Lies::Among) || get(&seen, place).is_some() {
-                    continue;
-                }
-                seen = put(seen, place.clone(), true);
-                match get(&self.kept, place) {
-                    Some(Entered::One { entry, .. }) => {
-                        if at_most(&entry.key, &range.through) {
-                            entries.push(entry.clone());
-                        }
-                    }
-                    Some(Entered::Two { key, .. }) => {
-                        if at_most(key, &range.through) {
-                            return Reply::NotFixed {
-                                wants: Wanted::ReadBack {
-                                    mechanism: mechanism.clone(),
-                                    key: key.clone(),
-                                },
-                            };
-                        }
-                    }
-                    None => return wants_coverage(read),
-                }
-            }
+            at += 1;
         }
-        Reply::Fixed { entries }
+        match reading {
+            PageEntries::Reading { entries, .. } => Reply::Fixed { entries },
+            PageEntries::Disputed { key } => Reply::NotFixed {
+                wants: Wanted::ReadBack {
+                    mechanism: mechanism.clone(),
+                    key,
+                },
+            },
+            PageEntries::Missing => wants_coverage(read),
+        }
     }
 
     /// The view of the empty prefix, under these descriptions, these writers and these terms.

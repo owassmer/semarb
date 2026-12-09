@@ -62,6 +62,7 @@ const ALLOWED_EXTERNAL_SYMBOLS: &[&str] = &[
     "Usize.checked_mul",
     "alloc.boxed.Box",
     "alloc.vec.CloneVec.clone",
+    "alloc.vec.IntoIteratorVec.into_iter",
     "alloc.vec.Vec",
     "alloc.vec.Vec.deref",
     "alloc.vec.Vec.index",
@@ -70,6 +71,8 @@ const ALLOWED_EXTERNAL_SYMBOLS: &[&str] = &[
     "alloc.vec.Vec.len",
     "alloc.vec.Vec.new",
     "alloc.vec.Vec.push",
+    "alloc.vec.into_iter.IntoIter",
+    "alloc.vec.into_iter.IteratorIntoIter.next",
     "alloc.vec.partial_eq.PartialEqVec.eq",
     "core.clone.Clone",
     "core.clone.CloneBool",
@@ -79,6 +82,7 @@ const ALLOWED_EXTERNAL_SYMBOLS: &[&str] = &[
     "core.clone.CloneU64",
     "core.clone.CloneU128",
     "core.clone.CloneUsize",
+    "core.clone.CloneallocvecVec",
     "core.clone.impls.CloneBool.clone",
     "core.clone.impls.CloneU8.clone",
     "core.clone.impls.CloneU16.clone",
@@ -96,6 +100,7 @@ const ALLOWED_EXTERNAL_SYMBOLS: &[&str] = &[
     "core.cmp.PartialEqU64",
     "core.cmp.PartialEqU128",
     "core.cmp.PartialEqUsize",
+    "core.cmp.PartialEqVec",
     "core.cmp.impls.PartialEqBool.eq",
     "core.cmp.impls.PartialEqShared.eq",
     "core.cmp.impls.PartialEqU8.eq",
@@ -117,6 +122,7 @@ const ALLOWED_EXTERNAL_SYMBOLS: &[&str] = &[
     "core.num.U64.to_le_bytes",
     "core.num.U32.from_le_bytes",
     "core.num.U32.to_le_bytes",
+    "core.option.Option.is_some",
     "core.slice.Slice.is_empty",
     "core.slice.index.SliceIndexUsizeSlice",
 ];
@@ -1500,8 +1506,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        lean_tokens, release_profile_held, run_in_tree_controls, verify_exact_no_os_build,
-        verify_workspace_crate_graph, Paths,
+        audit_extracted_lean, lean_tokens, release_profile_held, run_in_tree_controls,
+        verify_exact_no_os_build, verify_workspace_crate_graph, Paths,
     };
 
     fn paths() -> Paths {
@@ -1549,6 +1555,13 @@ mod tests {
                 "b",
             ]
         );
+    }
+
+    #[test]
+    fn the_checked_in_model_uses_audited_lean_definitions() {
+        if let Err(error) = audit_extracted_lean(&paths().lean_dir.join("Exact")) {
+            panic!("{error}");
+        }
     }
 
     /// The release profile cargo resolves for the workspace's own units is the pinned one, and
