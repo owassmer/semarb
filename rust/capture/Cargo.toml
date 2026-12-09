@@ -11,6 +11,8 @@ publish.workspace = true
 codec = { path = "../codec" }
 exact = { path = "../exact" }
 intake = { path = "../intake" }
+# The free space of the tape's volume, for the run's floor (statvfs).
+rustix = { version = "1", features = ["fs"] }
 tape = { path = "../tape" }
 wire = { path = "../wire" }
 

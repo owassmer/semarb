@@ -13,6 +13,8 @@
 //!   only to the socket; the program prints, and the tape holds, its public identifier.
 //! - `--server CHANNEL=HOST`: the server a channel the catalog serves at several is connected to.
 //! - `--stop-file PATH`: the run stops, in order, once PATH exists.
+//! - `--floor BYTES`: the run stops, in order, once the free space of the tape's volume is under
+//!   BYTES, so it ends at a stop and never at a failed write (one gigabyte where none is given).
 //!
 //! The run also stops once its fold has let a record wait five seconds (the watch). A stop that has
 //! not finished thirty seconds after it was asked for ends the process, as a crash ends it.
@@ -38,7 +40,10 @@ use wire::tls::TrustStore;
 
 const USAGE: &str = "capture DIRECTORY CATALOG [--public ORIGIN]... \
                      [--key ORIGIN=ID_VAR:KEY_VAR]... [--server CHANNEL=HOST]... \
-                     [--stop-file PATH]";
+                     [--stop-file PATH] [--floor BYTES]";
+
+/// The free space under which a run stops, where the operator names none.
+const FLOOR: u64 = 1_000_000_000;
 
 /// What the operator gives a run.
 struct Arguments {
@@ -49,6 +54,7 @@ struct Arguments {
     keys: Vec<(String, String, String)>,
     servers: BTreeMap<String, String>,
     stop_file: Option<PathBuf>,
+    floor: u64,
 }
 
 fn arguments() -> Result<Arguments, String> {
@@ -63,6 +69,7 @@ fn arguments() -> Result<Arguments, String> {
         keys: Vec::new(),
         servers: BTreeMap::new(),
         stop_file: None,
+        floor: FLOOR,
     };
     while let Some(flag) = given.next() {
         let value = given
@@ -89,26 +96,65 @@ fn arguments() -> Result<Arguments, String> {
                     .insert(channel.to_owned(), host.to_owned());
             }
             "--stop-file" => arguments.stop_file = Some(PathBuf::from(value)),
+            "--floor" => {
+                arguments.floor = value
+                    .parse()
+                    .map_err(|_| format!("--floor {value} is not a count of bytes"))?;
+            }
             other => return Err(format!("no flag {other}; {USAGE}")),
         }
     }
     Ok(arguments)
 }
 
-/// A key's text, by its form: a PEM document by the first token of its encapsulation boundary,
-/// `-----BEGIN` (RFC 7468 section 2), and otherwise the base64 of an Ed25519 seed, 32 bytes in 44
-/// characters, or of the seed and its public key, 64 bytes.
-fn key_text(text: &str) -> KeyText<'_> {
-    let text = text.trim();
-    if text
-        .split_once(' ')
-        .is_some_and(|(first, _)| first == "-----BEGIN")
-    {
-        KeyText::Pem(text)
-    } else if text.len() <= 44 {
-        KeyText::Ed25519Seed(text)
-    } else {
-        KeyText::Ed25519SeedAndPublicKey(text)
+/// A key's text, in its form.
+enum KeyForm {
+    /// A PEM document (RFC 7468).
+    Pem(String),
+    /// The base64 of an Ed25519 seed, 32 bytes (RFC 8032 section 5.1.5).
+    Seed(String),
+    /// The base64 of an Ed25519 seed and its public key, 64 bytes.
+    SeedAndPublicKey(String),
+}
+
+impl KeyForm {
+    /// A key's text, by its form: a PEM document by the first token of its encapsulation boundary,
+    /// `-----BEGIN` (RFC 7468 section 2); the base64 of 32 bytes (43 or 44 characters) an Ed25519
+    /// seed, and of 64 bytes (86 to 88) a seed and its public key; and the base64 of any other
+    /// document a PKCS #8 private key (RFC 5958) without its armor, whose PEM is that base64
+    /// between the boundaries of the label `PRIVATE KEY`, in lines of 64 characters (RFC 7468
+    /// sections 2 and 10), its algorithm stated by its own identifier.
+    fn of(text: &str) -> KeyForm {
+        let text = text.trim();
+        if text
+            .split_once(' ')
+            .is_some_and(|(first, _)| first == "-----BEGIN")
+        {
+            return KeyForm::Pem(text.to_owned());
+        }
+        match text.len() {
+            43 | 44 => KeyForm::Seed(text.to_owned()),
+            86..=88 => KeyForm::SeedAndPublicKey(text.to_owned()),
+            _ => {
+                let lines: Vec<&str> = text
+                    .as_bytes()
+                    .chunks(64)
+                    .map(|line| std::str::from_utf8(line).expect("base64 is ASCII"))
+                    .collect();
+                KeyForm::Pem(format!(
+                    "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+                    lines.join("\n")
+                ))
+            }
+        }
+    }
+
+    fn text(&self) -> KeyText<'_> {
+        match self {
+            KeyForm::Pem(pem) => KeyText::Pem(pem),
+            KeyForm::Seed(seed) => KeyText::Ed25519Seed(seed),
+            KeyForm::SeedAndPublicKey(both) => KeyText::Ed25519SeedAndPublicKey(both),
+        }
     }
 }
 
@@ -135,7 +181,7 @@ fn carry() -> Result<Cut, String> {
     for (origin, id_variable, key_variable) in &arguments.keys {
         let id = env::var(id_variable).map_err(|_| format!("{id_variable} is not set"))?;
         let key = env::var(key_variable).map_err(|_| format!("{key_variable} is not set"))?;
-        ring.hold(origin, key_text(&key), &id)
+        ring.hold(origin, KeyForm::of(&key).text(), &id)
             .map_err(|error| format!("the key for {origin}: {error:?}"))?;
     }
     for held in ring.holdings() {
@@ -162,6 +208,28 @@ fn carry() -> Result<Cut, String> {
         let stop = stop.clone();
         custodian.watch(Duration::from_secs(5), move || stopping(&stop))
     };
+    {
+        // The floor: the free space of the tape's volume, looked at every five seconds.
+        let stop = stop.clone();
+        let directory = arguments.directory.clone();
+        let floor = arguments.floor;
+        thread::spawn(move || loop {
+            // Free space past what 64 bits count is above any floor.
+            let under = match rustix::fs::statvfs(&directory) {
+                Ok(volume) => volume
+                    .f_bavail
+                    .checked_mul(volume.f_frsize)
+                    .is_some_and(|free| free < floor),
+                Err(_) => false,
+            };
+            if under {
+                eprintln!("capture: the tape's volume is under its floor of {floor} bytes");
+                stopping(&stop);
+                return;
+            }
+            thread::sleep(Duration::from_secs(5));
+        });
+    }
     if let Some(path) = arguments.stop_file {
         let stop = stop.clone();
         thread::spawn(move || {
