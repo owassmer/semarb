@@ -32,14 +32,17 @@
 //! ## A claim
 //!
 //! A claim names the law whose hypotheses an instruction asserts of its act. The laws are a
-//! family, each a theorem of `Query.lean` or `Statement.lean`, and a member is here once what it
-//! reads is something the view holds. One is, so far:
+//! family, each a theorem of `Query.lean`, `Statement.lean` or the modules beside them, and a member
+//! is here once what it reads is something the view holds. Two are:
 //!
 //! - **information**: the step the act asks only informs, asking no change of state at the origin
 //!   by the origin's own statement of the step, and the origin's terms in hand fix that it costs
 //!   nothing. So no financial exposure of it remains once it is sent, and its use settles it.
+//! - **funding**: the pool the act draws on covers, in the venue's own measure of buying power,
+//!   every working order's reserve and the act's own worst debit however it fills
+//!   (`FundingReserves.lean`, `reserves_funded`; realized by `funding::funded`). It reads the view's
+//!   base and reserves, so the view judges it, not `admits`.
 //!
-//! The laws of an act that moves cash read its funding and its venue's fees, and come with them.
 //! Until a law is here, no instruction of an act that needs it is admitted.
 //!
 //! ## A deadline
@@ -136,6 +139,9 @@ pub enum Claim {
     /// The step the act asks only informs, asking no change of state at the origin, and the
     /// origin's terms in hand fix that it costs nothing.
     Informs,
+    /// The pool the act draws on covers every working order's reserve and the act's own worst
+    /// debit, in the venue's measure of buying power: Lean's `reserves_funded`.
+    Funded,
 }
 
 fn both(left: bool, right: bool) -> bool {
@@ -157,9 +163,11 @@ fn only_informs(effect: Opt<StepEffect>) -> bool {
     }
 }
 
-/// Whether a claim's law holds of what an act asks, under the terms in force.
+/// Whether a claim's law holds of what an act asks, under the terms in force. The funding law
+/// reads the view's base and reserves besides, so it is not decided here: the view judges it.
 pub fn admits(asked: &DeskEntry, claim: &Claim, terms_in_force: &Terms) -> bool {
     match claim {
+        Claim::Funded => false,
         Claim::Informs => match asked {
             DeskEntry::Requested {
                 protocol,
@@ -704,6 +712,13 @@ fn claim_from(node: &Node) -> Option<Claim> {
                     None
                 }
             }
+            1 => {
+                if form.items.len() == 1 {
+                    Some(Claim::Funded)
+                } else {
+                    None
+                }
+            }
             _ => None,
         },
     }
@@ -1045,6 +1060,7 @@ fn intent_to(act: &Intent) -> Node {
 fn claim_to(claim: &Claim) -> Node {
     match claim {
         Claim::Informs => array(with_item(Vec::new(), tag_to(0))),
+        Claim::Funded => array(with_item(Vec::new(), tag_to(1))),
     }
 }
 
@@ -1762,9 +1778,17 @@ mod tests {
         let mut no_head = whole();
         no_head[0] = number("0");
         assert!(instruction_from(&Node::Array { items: no_head }).is_none());
+        let mut funded = whole();
+        funded[2] = Node::Array {
+            items: vec![number("1")],
+        };
+        assert!(
+            instruction_from(&Node::Array { items: funded }).is_some(),
+            "the funding claim is a claim"
+        );
         let mut another_claim = whole();
         another_claim[2] = Node::Array {
-            items: vec![number("1")],
+            items: vec![number("2")],
         };
         assert!(instruction_from(&Node::Array {
             items: another_claim
