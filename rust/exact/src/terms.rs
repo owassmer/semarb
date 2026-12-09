@@ -1179,6 +1179,25 @@ fn covered(schedules: &[ScheduleWritten], protocol: &Protocol) -> bool {
     found
 }
 
+/// Terms with these draws, where no fault was found in them; none where one was. It stands outside
+/// `impl Terms`, since inside it the model Aeneas writes reads `None` as `Terms::none`.
+fn terms_with_draws_unless(
+    fault: Option<Fault>,
+    terms: Terms,
+    draws: Vec<DrawWritten>,
+) -> Option<Terms> {
+    match fault {
+        Some(_) => None,
+        None => Some(Terms {
+            protocols: terms.protocols,
+            schedules: terms.schedules,
+            pay: terms.pay,
+            fill_pay: terms.fill_pay,
+            draws,
+        }),
+    }
+}
+
 impl Terms {
     /// No terms: under them, no step's effect or cost is fixed.
     pub fn none() -> Terms {
@@ -1194,16 +1213,8 @@ impl Terms {
     /// These terms with what fills draw on buying power, where the draws are a set over these
     /// terms' protocols (`first_draw_fault`).
     pub fn with_draws(self, draws: Vec<DrawWritten>) -> Option<Terms> {
-        match first_draw_fault(&self.protocols, &draws) {
-            Some(_) => None,
-            None => Some(Terms {
-                protocols: self.protocols,
-                schedules: self.schedules,
-                pay: self.pay,
-                fill_pay: self.fill_pay,
-                draws,
-            }),
-        }
+        let fault = first_draw_fault(&self.protocols, &draws);
+        terms_with_draws_unless(fault, self, draws)
     }
 
     /// What a fill of an order of this protocol, on this side of its listing's book, opening a
