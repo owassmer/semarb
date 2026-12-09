@@ -37,6 +37,7 @@ pub mod description;
 pub mod establish;
 pub mod evidence;
 pub mod fit;
+pub mod funding;
 pub mod history;
 pub mod instant;
 pub mod instruct;
