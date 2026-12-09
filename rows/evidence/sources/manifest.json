@@ -2,8 +2,8 @@
   "schema_version": 2,
   "generated_utc": "2026-12-07T22:15:55+00:00",
   "note": "Every file in sources/ is the exact whole issuer document as fetched, named by its SHA-256 digest. Cited passages in rows.json are [byte_start, byte_end) spans of these exact bytes.",
-  "document_count": 143,
-  "total_bytes": 16155371,
+  "document_count": 148,
+  "total_bytes": 17309850,
   "documents": [
     {
       "doc_key": "kalshi_ws_connection",
@@ -1720,6 +1720,66 @@
       "http_or_ftp_status": 200,
       "content_type": "text/markdown; charset=utf-8",
       "bytes": 9996
+    },
+    {
+      "doc_key": "kalshi_openapi",
+      "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+      "file": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
+      "origin": "kalshi",
+      "issuer": "KalshiEX LLC",
+      "url": "https://docs.kalshi.com/openapi.yaml",
+      "fetched_utc": "2026-12-09T06:12:52.843508+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/yaml",
+      "bytes": 540278
+    },
+    {
+      "doc_key": "kalshi_asyncapi",
+      "sha256": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39",
+      "file": "0e23f347fb50a477a6a4efe8eeac8640caa8a02a89bc2a15f677b8c59647ba39.yaml",
+      "origin": "kalshi",
+      "issuer": "KalshiEX LLC",
+      "url": "https://docs.kalshi.com/asyncapi.yaml",
+      "fetched_utc": "2026-12-09T06:13:02.423466+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/yaml",
+      "bytes": 262371
+    },
+    {
+      "doc_key": "kalshi_perps_openapi",
+      "sha256": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab",
+      "file": "133baf419a293529ed03ac48f42b950c7be8f44b3e4cd31be5e58d71d44c2eab.yaml",
+      "origin": "kalshi",
+      "issuer": "KalshiEX LLC",
+      "url": "https://docs.kalshi.com/perps_openapi.yaml",
+      "fetched_utc": "2026-12-09T06:13:05.263506+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/yaml",
+      "bytes": 206174
+    },
+    {
+      "doc_key": "kalshi_perps_scm_openapi",
+      "sha256": "281321a17cb5a2cb800695193ffcc898411ebe02d0103f88a0e53908ca7beed2",
+      "file": "281321a17cb5a2cb800695193ffcc898411ebe02d0103f88a0e53908ca7beed2.yaml",
+      "origin": "kalshi",
+      "issuer": "KalshiEX LLC",
+      "url": "https://docs.kalshi.com/perps_scm_openapi.yaml",
+      "fetched_utc": "2026-12-09T06:13:08.059353+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/yaml",
+      "bytes": 75740
+    },
+    {
+      "doc_key": "kalshi_perps_asyncapi",
+      "sha256": "1ae67126404ee4be83ea7cf6418e2df1adadb45528d0390dd23ee86566f59a61",
+      "file": "1ae67126404ee4be83ea7cf6418e2df1adadb45528d0390dd23ee86566f59a61.yaml",
+      "origin": "kalshi",
+      "issuer": "KalshiEX LLC",
+      "url": "https://docs.kalshi.com/perps_asyncapi.yaml",
+      "fetched_utc": "2026-12-09T06:13:29.902897+00:00",
+      "http_or_ftp_status": 200,
+      "content_type": "text/yaml",
+      "bytes": 69916
     }
   ]
 }

@@ -1,0 +1,1517 @@
+openapi: 3.0.0
+info:
+  title: Kalshi Clearing Member API
+  version: 0.0.1
+  description: |
+    Klear API endpoints available to clearing members —
+    institutional users who clear margin activity directly with
+    Kalshi.
+
+    ## Authentication
+
+    All endpoints require an admin access token passed in the `Authorization` header:
+
+    `Authorization: Bearer <admin_user_id>:<access_token>`
+
+    To generate an access token and obtain your admin user id, sign in at
+    https://klearing.kalshi.com, and navigate to the "Security" page.
+
+    If you are in the process of onboarding to be a clearing member,
+    please contact your contact at Kalshi for credentials. Otherwise,
+    please contact institutional@kalshi.com.
+
+servers:
+  - url: https://api.klear.kalshi.com/klear-api/v1
+    description: Production
+  - url: https://demo-api.kalshi.co/klear-api/v1
+    description: Demo
+
+security:
+  - kalshiBearer: []
+
+paths:
+  /margin/reports:
+    get:
+      operationId: GetMarginReports
+      summary: Get Margin Reports
+      description: Margin reports for the authenticated clearing member, filterable by date range.
+
+      parameters:
+        - { name: start_date, in: query, required: true, schema: { type: string, format: date } }
+        - { name: end_date,   in: query, required: true, schema: { type: string, format: date }, description: "Exclusive end of the range. Must be after start_date and within 90 days of it." }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetMarginReportsResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/active_obligations:
+    get:
+      operationId: GetActiveMarginObligations
+      summary: Get Active Margin Obligations
+      description: |
+        Returns the clearing member's incomplete obligations across all settlement cycles,
+        ordered by asset class then obligation ID. Group by asset_class and execution_time
+        to reconcile one cycle. Each signed amount is the obligation's face value. Applied
+        receipts may have already paid part of a collection.
+
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetActiveMarginObligationsResponse' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/obligation_history:
+    get:
+      operationId: GetObligationHistory
+      summary: Get Obligation History
+      description: >-
+        Completed obligations from previous settlements, ordered by most recent
+        first. Each asset class can have a settlement obligation and a separate
+        tax withholding debit. Sum their signed amounts to get net cash. Markets whose PnL offsets still produce
+        a settlement obligation at $0.
+
+      parameters:
+        - { name: limit, in: query, required: false, schema: { type: integer, default: 20, maximum: 100 }, description: 'Number of results per page. A value below 1 or above 100 is not rejected: the request returns 20 results per page.' }
+        - { name: cursor, in: query, required: false, schema: { type: string }, description: Opaque cursor from a previous response to fetch the next page. }
+        - { name: settlement_start_ts, in: query, required: false, schema: { type: string, format: date-time }, description: Inclusive lower bound on settlement time. }
+        - { name: settlement_end_ts, in: query, required: false, schema: { type: string, format: date-time }, description: Inclusive upper bound on settlement time. }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetObligationHistoryResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/obligations/{obligation_id}/settlement_details:
+    get:
+      operationId: GetObligationSettlementDetails
+      summary: Get Obligation Settlement Details
+      description: >-
+        Pages the full per-market, per-subtrader settlement breakdown of one
+        obligation. The inline settlement_details array on obligation
+        responses is capped at 1000 rows (settlement_details_truncated is set
+        when the cap applied); this endpoint serves the complete set.
+      parameters:
+        - { name: obligation_id, in: path, required: true, schema: { type: string } }
+        - { name: limit, in: query, required: false, schema: { type: integer, default: 1000, maximum: 1000 }, description: Number of rows per page. }
+        - { name: cursor, in: query, required: false, schema: { type: string }, description: Opaque cursor from a previous response to fetch the next page. }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetObligationSettlementDetailsResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/obligations/{obligation_id}/funding_payments:
+    get:
+      operationId: GetObligationFundingPayments
+      summary: Get Obligation Funding Payments
+      description: >-
+        Pages the full per-market, per-subtrader, per-funding-period funding
+        breakdown of one obligation. The inline funding_payments array on
+        obligation responses is capped at 1000 rows (funding_payments_truncated
+        is set when the cap applied); this endpoint serves the complete set.
+      parameters:
+        - { name: obligation_id, in: path, required: true, schema: { type: string } }
+        - { name: limit, in: query, required: false, schema: { type: integer, default: 1000, maximum: 1000 }, description: Number of rows per page. }
+        - { name: cursor, in: query, required: false, schema: { type: string }, description: Opaque cursor from a previous response to fetch the next page. }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetObligationFundingPaymentsResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/obligations/{obligation_id}/corporate_action_payments:
+    get:
+      operationId: GetObligationCorporateActionPayments
+      summary: Get Obligation Corporate Action Payments
+      description: >-
+        Pages the cash and split corporate-action payments settled by one
+        obligation owned by the authenticated clearing member. For a withholding
+        obligation, only payments with tax withheld are returned. The inline
+        corporate_action_payments array is capped at 1000 rows;
+        corporate_action_payments_truncated indicates when to use this endpoint
+        for the complete set. Settlement PnL includes the gross payments.
+        The separate InstitutionalWithholding obligation collects the tax on those payments.
+      parameters:
+        - { name: obligation_id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: limit, in: query, required: false, schema: { type: integer, default: 1000, maximum: 1000 }, description: Number of rows per page. }
+        - { name: cursor, in: query, required: false, schema: { type: string }, description: Opaque cursor from a previous response to fetch the next page. }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetObligationCorporateActionPaymentsResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/obligations/{obligation_id}/maintenance_margin_details:
+    get:
+      operationId: GetObligationMaintenanceMarginDetails
+      summary: Get Obligation Maintenance Margin Details
+      description: >-
+        Pages the full per-subtrader maintenance margin breakdown of one
+        obligation. The inline maintenance_margin_details array on obligation
+        responses is capped at 1000 rows (maintenance_margin_details_truncated
+        is set when the cap applied); this endpoint serves the complete set.
+      parameters:
+        - { name: obligation_id, in: path, required: true, schema: { type: string } }
+        - { name: limit, in: query, required: false, schema: { type: integer, default: 1000, maximum: 1000 }, description: Number of rows per page. }
+        - { name: cursor, in: query, required: false, schema: { type: string }, description: Opaque cursor from a previous response to fetch the next page. }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetObligationMaintenanceMarginDetailsResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/funding_payments:
+    get:
+      operationId: GetMemberFundingPayments
+      summary: Get Member Funding Payments
+      description: >-
+        Returns the member's funding payments for a given funding time, if
+        available. Payments are written shortly after each funding execution,
+        before the settlement that carries them.
+      parameters:
+        - { name: funding_time, in: query, required: true, schema: { type: string, format: date-time }, description: "The funding execution to read, as an RFC3339 timestamp. Funding is scheduled in ET." }
+        - { name: market_ticker, in: query, required: false, schema: { type: string }, description: Restrict rows to one market. }
+        - { name: limit, in: query, required: false, schema: { type: integer, default: 1000, maximum: 10000 }, description: Number of rows per page. }
+        - { name: cursor, in: query, required: false, schema: { type: string }, description: Opaque cursor from a previous response to fetch the next page. }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetMemberFundingPaymentsResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/large_trader_positions:
+    get:
+      operationId: GetLargeTraderPositions
+      summary: Get Large Trader Positions
+      description: >-
+        Positions of the authenticated clearing member that meet the CFTC
+        large-trader reporting level for a settlement day (25 contracts in
+        every market; each row's reportable_threshold carries it), plus exit-day
+        positions that were reportable on the prior settlement day and are now
+        below the threshold.
+        Members with reportable positions are subject to their own CFTC Part 17
+        large-trader reporting obligations; this endpoint provides the position
+        data needed to meet them. Empty when no positions meet the reporting
+        level and no prior-day reportable positions need exit reporting. See the
+        [CFTC's Large Trader Reporting Program](https://www.cftc.gov/IndustryOversight/MarketSurveillance/LargeTraderReportingProgram/index.htm).
+
+      parameters:
+        - { name: report_date, in: query, required: false, schema: { type: string, format: date }, description: "ET settlement day to report, YYYY-MM-DD. Defaults to the most recent ET settlement day whose settlement window has closed." }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetLargeTraderPositionsResponse' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/estimate_maintenance_margin:
+    post:
+      operationId: EstimatePortfolioMaintenanceMargin
+      summary: Estimate Portfolio Maintenance Margin
+      description: >-
+        Maintenance margin requirement in dollars for a hypothetical portfolio,
+        margined under the rules that apply to the authenticated clearing
+        member. Positions and prices are supplied by the caller and need not
+        reflect positions held. Every market in `positions` must belong to
+        `asset_class`. The response includes the component breakdown of the
+        estimate; see the response schema for the semantics of each component.
+
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EstimatePortfolioMaintenanceMarginRequest' }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EstimatePortfolioMaintenanceMarginResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/estimate_maintenance_margin/metadata:
+    get:
+      operationId: GetMaintenanceMarginMetadata
+      summary: Get Maintenance Margin Metadata
+      description: Inputs to the maintenance margin calculation for an asset class.
+
+      parameters:
+        - { name: asset_class, in: query, required: true, schema: { $ref: '#/components/schemas/AssetClass' } }
+        - { name: date, in: query, required: true, schema: { type: string, format: date }, description: 'Return the matrices calibrated on this Eastern-time day (YYYY-MM-DD), the liquidation parameters in effect at the end of that day, and the current subgroups of the markets they cover for the caller. Returns 404 if no matrices were calibrated that day.' }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetMaintenanceMarginMetadataResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/settlement_estimate_by_asset_class:
+    get:
+      operationId: GetSettlementEstimateByAssetClass
+      summary: Get Settlement Estimate By Asset Class
+      description: >-
+        Estimated next settlement amounts for the authenticated clearing
+        member, keyed by asset class, including per-subtrader and per-group
+        breakdowns. Asset classes where the member has no margin activity are
+        omitted.
+        `subtrader_breakdowns` and `group_breakdowns` together contain at most
+        the 1,000 entries with the largest maintenance margin requirement;
+        `omitted_subtrader_count` and `omitted_group_count` report how many
+        entries of each type were left out. `user_breakdown` always aggregates
+        across all subtraders.
+
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetSettlementEstimateByAssetClassResponse' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/funding_estimate_by_asset_class:
+    get:
+      operationId: GetFundingEstimateByAssetClass
+      summary: Get Funding Estimate By Asset Class
+      description: >-
+        Estimated funding at the next scheduled funding time for the
+        authenticated clearing member, keyed by asset class.
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetFundingEstimateByAssetClassResponse' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/funding_schedule:
+    get:
+      operationId: GetMarginFundingSchedule
+      summary: Get Funding Schedule
+      description: >-
+        Returns an asset class's funding schedule as a cron expression
+        evaluated in US Eastern Time. Funding executes at each scheduled
+        tick; schedules differ by asset class.
+      parameters:
+        - { name: asset_class, in: query, required: true, schema: { $ref: '#/components/schemas/AssetClass' } }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetMarginFundingScheduleResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/settlement_prices:
+    get:
+      operationId: GetSettlementPrices
+      summary: Get Settlement Prices
+      description: >-
+        Settlement (mark) prices for the markets in an asset class at a given
+        settlement time. Empty when no settlement has run for that asset
+        class and settlement time.
+
+      parameters:
+        - { name: asset_class, in: query, required: true, schema: { $ref: '#/components/schemas/AssetClass' } }
+        - { name: settlement_time, in: query, required: true, schema: { type: string, format: date-time }, description: "Settlement cycle time, RFC3339." }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetSettlementPricesResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/settlement_balance:
+    get:
+      operationId: GetSettlementBalance
+      summary: Get Settlement Balance
+      description: Settlement buffer balance for the authenticated clearing member.
+
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetSettlementBalanceResponse' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/guaranty_fund_balance:
+    get:
+      operationId: GetGuarantyFundBalance
+      summary: Get Guaranty Fund Balance
+      description: Guaranty fund contribution balance for the authenticated clearing member.
+
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetGuarantyFundBalanceResponse' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/settlement_balance_history:
+    get:
+      operationId: GetSettlementBalanceHistory
+      summary: Get Settlement Balance History
+      description: |
+        Settlement balance changes for the authenticated clearing member, most recent first.
+        When tax is withheld, the gross settlement entry carries the settlement obligation ID and the tax debit carries the withholding obligation ID.
+
+      parameters:
+        - { name: limit, in: query, required: false, schema: { type: integer, default: 100, maximum: 500 }, description: Number of results per page. }
+        - { name: cursor, in: query, required: false, schema: { type: string }, description: Cursor from a previous response to fetch the next page. }
+        - { name: start_ts, in: query, required: false, schema: { type: string, format: date-time }, description: Inclusive lower bound on entry creation time. }
+        - { name: end_ts, in: query, required: false, schema: { type: string, format: date-time }, description: Inclusive upper bound on entry creation time. }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetSettlementBalanceHistoryResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /margin/settlement_balance_withdrawal:
+    post:
+      operationId: WithdrawSettlementBalance
+      summary: Withdraw Settlement Balance
+      description: Initiate a wire withdrawal from the clearing member's settlement buffer. Retry after settlement completes if the member has an active obligation. Accepted withdrawals are processed asynchronously.
+
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WithdrawSettlementBalanceRequest' }
+      responses:
+        '200':
+          description: Withdrawal initiated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WithdrawSettlementBalanceResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '409':
+          description: An open settlement obligation blocks the withdrawal. The error message tells the member to retry after completion for an in-progress obligation or to contact clearing operations for a failed obligation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+    get:
+      operationId: GetSettlementBalanceWithdrawal
+      summary: Get Settlement Balance Withdrawal
+      description: Get the status of a settlement balance withdrawal by ID.
+
+      parameters:
+        - { name: id, in: query, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetSettlementBalanceWithdrawalResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /fcm/margin/subtrader_groups:
+    get:
+      operationId: GetMarginSubtraderGroups
+      summary: Get Subtrader Groups
+      description: List the clearing member's margin subtrader groups and their members.
+
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GetMarginSubtraderGroupsResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+    post:
+      operationId: CreateMarginSubtraderGroup
+      summary: Create Subtrader Group
+      description: Create a margin subtrader group. Grouped subtraders are margined as one netted portfolio at each settlement.
+
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateMarginSubtraderGroupRequest' }
+      responses:
+        '200':
+          description: Group created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreateMarginSubtraderGroupResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '409': { $ref: '#/components/responses/ConflictError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /fcm/margin/subtrader_groups/{group_id}:
+    parameters:
+      - name: group_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    put:
+      operationId: UpdateMarginSubtraderGroup
+      summary: Update Subtrader Group
+      description: Replace a margin subtrader group's membership.
+
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateMarginSubtraderGroupRequest' }
+      responses:
+        '200': { description: Group updated }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '409': { $ref: '#/components/responses/ConflictError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+    delete:
+      operationId: DeleteMarginSubtraderGroup
+      summary: Delete Subtrader Group
+      description: Delete a margin subtrader group if it exists.
+
+      responses:
+        '200': { description: Group deleted or already absent }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /fcm/margin/api_keys:
+    post:
+      operationId: CreateMarginFcmApiKey
+      summary: Create Subtrader-Bound API Key
+      description: >-
+        FCM clearing members only. Mint an API key bound to one of your margin
+        subtraders using an RSA or Ed25519 public key you supply. The binding is set at
+        mint and immutable; the resulting key is the institution's trading
+        credential for that subtrader and cannot reach any REST endpoint,
+        including key management.
+
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateMarginFcmApiKeyRequest' }
+      responses:
+        '201':
+          description: API key created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreateMarginFcmApiKeyResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '409':
+          description: >-
+            The bound subtrader is not yet visible in the credential registry,
+            which updates asynchronously. Retry shortly after creating the
+            subtrader.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+    get:
+      operationId: ListMarginFcmApiKeys
+      summary: List Subtrader-Bound API Keys
+      description: >-
+        FCM clearing members only. List your API keys that carry a subtrader
+        binding, optionally filtered to one subtrader.
+
+      parameters:
+        - name: fcm_subtrader_id
+          in: query
+          required: false
+          schema: { type: string }
+          description: Return only keys bound to this subtrader.
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ListMarginFcmApiKeysResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /fcm/margin/api_keys/generate:
+    post:
+      operationId: GenerateMarginFcmApiKey
+      summary: Generate Subtrader-Bound API Key
+      description: >-
+        FCM clearing members only. Mint a subtrader-bound API key with a
+        platform-generated RSA key pair. The private key appears exactly once
+        in this response and cannot be retrieved again; store it securely
+        before leaving the page or discarding the response.
+
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GenerateMarginFcmApiKeyRequest' }
+      responses:
+        '201':
+          description: API key generated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GenerateMarginFcmApiKeyResponse' }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '409':
+          description: >-
+            The bound subtrader is not yet visible in the credential registry,
+            which updates asynchronously. Retry shortly after creating the
+            subtrader.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /fcm/margin/api_keys/{api_key_id}:
+    delete:
+      operationId: DeleteMarginFcmApiKey
+      summary: Delete Subtrader-Bound API Key
+      description: >-
+        FCM clearing members only. Permanently revoke a subtrader-bound API
+        key. Revocation cannot be undone; the institution's live sessions on
+        this key are terminated.
+
+      parameters:
+        - name: api_key_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: API key revoked }
+        '400': { $ref: '#/components/responses/BadRequestError' }
+        '401': { $ref: '#/components/responses/UnauthorizedError' }
+        '403': { $ref: '#/components/responses/ForbiddenError' }
+        '404': { $ref: '#/components/responses/NotFoundError' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+components:
+  securitySchemes:
+    kalshiBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: admin_user_id:access_token
+      description: |
+        Pass `Authorization: Bearer <admin_user_id>:<access_token>` on each request.
+
+  responses:
+    BadRequestError:
+      description: Bad request - invalid input
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    UnauthorizedError:
+      description: Missing or invalid authentication
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ForbiddenError:
+      description: Caller is not permitted to access this resource
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFoundError:
+      description: Resource not found
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ConflictError:
+      description: Request conflicts with existing state
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InternalServerError:
+      description: Internal server error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: Machine-readable error code.
+        message:
+          type: string
+          description: Human-readable error message.
+        details:
+          type: string
+        service:
+          type: string
+
+    MarginReport:
+      type: object
+      required: [report_type, url, date, created_ts, is_end_of_day]
+      properties:
+        report_type:
+          type: string
+          enum:
+            - trade_audit
+            - trade_audit_fp
+            - position_transfer_audit
+            - position_transfer_audit_fp
+            - position_snapshot
+            - position_snapshot_fp
+            - market_price_snapshot
+            - funding_periods
+            - funding_periods_fp
+            - settlement_periods
+            - settlement_periods_fp
+            - corporate_action_payments
+            - corporate_action_payments_fp
+            - maintenance_margin
+            - maintenance_margin_aggregate
+            - cash_balance_daily
+            - cash_balance_daily_fp
+            - cash_activity_daily
+            - cash_activity_daily_fp
+            - daily_financial_summary
+            - daily_financial_summary_fp
+            - interest_on_collateral_monthly
+            - interest_on_collateral_monthly_fp
+            - daily_statement
+          description: >-
+            Report file type. Every type is a CSV except `daily_statement`,
+            the end-of-day PDF statement that lays out the same date's
+            position, trade, settlement, funding, and cash files with an
+            account summary. The `_fp` variants are companion CSV files with
+            the same columns as the original report, selected monetary amounts
+            formatted to 6 decimal places, and contract quantities to 2 decimal
+            places. Prices, fees, and margin requirements retain their existing
+            precision. Companion filenames append `_fp` before `.csv`, after
+            the date, timestamp, or `intraday` suffix.
+        url: { type: string, description: Presigned download URL (omitted from logs). }
+        date:
+          type: string
+          format: date
+          description: >-
+            The ET report date the file belongs to. Intraday snapshots after
+            4pm ET belong to the next report date.
+        created_ts: { type: string, format: date-time }
+        is_end_of_day: { type: boolean }
+        snapshot_ts:
+          type: string
+          format: date-time
+          description: >-
+            Snapshot instant for intraday files (noon and hourly cycles);
+            omitted for end-of-day files.
+
+    GetMarginReportsResponse:
+      type: object
+      required: [reports]
+      properties:
+        reports:
+          type: array
+          items: { $ref: '#/components/schemas/MarginReport' }
+
+    AssetClass:
+      type: string
+      # TODO(randy): add other enums once SCMs should be aware of other asset classes
+      enum: [Crypto, Equities, Metals, Indices, Energy]
+      description: Asset class of the margin markets covered by this entry.
+
+    ObligationInfo:
+      type: object
+      required:
+        - id
+        - user_id
+        - obligation_type
+        - amount_centicents
+        - amount_fp
+        - fees_centicents
+        - maintenance_margin_centicents
+        - pnl_centicents
+        - pnl_fp
+        - execution_time
+        - last_updated_ts
+        - asset_class
+      properties:
+        id: { type: string }
+        user_id: { type: string }
+        obligation_type:
+          type: string
+          description: InstitutionalPay and InstitutionalReceive settle cash before tax. InstitutionalWithholding settles the separate tax debit.
+        amount_centicents:
+          type: integer
+          format: int64
+          description: |
+            Signed obligation amount in USD as centicents (1 USD = 10,000
+            centicents). Monetary fields ending in `_centicents` are integer
+            centicents; where an `_fp` counterpart exists, it carries the same
+            amount as a fixed-point dollar string with 6 decimal places. Total
+            the clearing member owes or is owed, including PnL, fees, and
+            maintenance margin changes, before tax withholding.
+            For a withholding obligation, the amount is the tax debit.
+            Negative means the clearing member pays
+            Kalshi Klear; positive means Kalshi Klear pays the clearing member.
+        amount_fp: { type: string, description: "Signed amount of this obligation as a fixed-point dollar string with 6 decimal places (e.g. \"10005.000000\")." }
+        fees_centicents: { type: integer, format: int64, description: Trading fees incurred during the settlement period. }
+        maintenance_margin_centicents:
+          type: integer
+          format: int64
+          description: |
+            Maintenance margin change settled by this obligation: the sum of
+            `maintenance_margin_delta_centicents` over all of its maintenance
+            margin details (when `maintenance_margin_details_truncated` is set,
+            page `/margin/obligations/{obligation_id}/maintenance_margin_details`
+            for the full set). Positive means margin released to the clearing
+            member; negative means additional margin the clearing member owes.
+            This is not the requirement: per-subtrader requirements are the
+            `maintenance_margin_centicents` values in the details.
+        pnl_centicents: { type: integer, format: int64, description: Sum of the settlement details’ PnL for this cycle before tax withholding. }
+        pnl_fp: { type: string, description: Total PnL before tax withholding as a fixed-point dollar string with 6 decimal places. }
+        execution_time: { type: string, format: date-time, description: Settlement cycle time this obligation belongs to. }
+        last_updated_ts: { type: string, format: date-time, description: Timestamp of the last status change on this obligation. }
+        asset_class: { $ref: '#/components/schemas/AssetClass' }
+
+    ObligationReceiveInfo:
+      type: object
+      required: [id, type, amount_centicents, amount_fp, external_reference, created_ts]
+      properties:
+        id: { type: string }
+        type: { type: string }
+        amount_centicents: { type: integer, format: int64 }
+        amount_fp: { type: string, description: amount_centicents as a fixed-point dollar string with 6 decimal places. }
+        external_reference: { type: string }
+        created_ts: { type: string, format: date-time }
+
+    SettlementDetail:
+      type: object
+      required:
+        - id
+        - market_ticker
+        - subtrader_id
+        - position_quantity_fp
+        - pnl_centicents
+        - pnl_fp
+        - total_fees_centicents
+        - total_amount_centicents
+        - total_amount_fp
+      properties:
+        id: { type: string }
+        market_ticker: { type: string }
+        subtrader_id: { type: string }
+        position_quantity_fp: { type: string, description: "Signed position at settlement as a fixed-point contract count (e.g. \"1.25\")." }
+        pnl_centicents: { type: integer, format: int64, description: "Total PnL for this market and subtrader over the settlement period, including the market's net funding (itemized per funding period in the entry's funding_payments)." }
+        pnl_fp: { type: string, description: pnl_centicents as a fixed-point dollar string with 6 decimal places. }
+        total_fees_centicents: { type: integer, format: int64, description: Total fees. }
+        total_amount_centicents: { type: integer, format: int64, description: Total amount. }
+        total_amount_fp: { type: string, description: total_amount_centicents as a fixed-point dollar string with 6 decimal places. }
+
+    FundingPaymentDetail:
+      type: object
+      required:
+        - id
+        - market_ticker
+        - subtrader_id
+        - funding_time
+        - position_quantity_fp
+        - notional_value_centicents
+        - notional_value_fp
+        - funding_amount_centicents
+        - funding_amount_fp
+      properties:
+        id: { type: string }
+        market_ticker: { type: string }
+        subtrader_id: { type: string }
+        funding_time: { type: string, format: date-time, description: The funding period this payment applies to. }
+        position_quantity_fp: { type: string, description: "Signed position at funding time as a fixed-point contract count (e.g. \"1.25\")." }
+        notional_value_centicents: { type: integer, format: int64, description: Signed notional value (position times mark price) the funding payment was computed from. }
+        notional_value_fp: { type: string, description: notional_value_centicents as a fixed-point dollar string with 6 decimal places. }
+        funding_amount_centicents: { type: integer, format: int64, description: "Signed funding amount; positive when received, negative when paid." }
+        funding_amount_fp: { type: string, description: funding_amount_centicents as a fixed-point dollar string with 6 decimal places. }
+
+    CorporateActionPaymentDetail:
+      type: object
+      description: Cash distributions and split adjustments already reflected in settlement PnL; these are not additional amounts to add to the obligation total.
+      required:
+        - id
+        - type
+        - ca_id
+        - market_id
+        - market_ticker
+        - asset_class
+        - subtrader_id
+        - position_quantity_fp
+        - post_position_quantity_fp
+        - payment_amount_centicents
+        - payment_amount_fp
+        - payment_time
+        - settlement_execution_time
+        - created_ts
+        - withholding_fp
+        - withholding_rate_bps
+        - withholding_reason
+      properties:
+        id: { type: string }
+        type: { type: string, description: Corporate-action type. }
+        ca_id: { type: string, description: Identifier of the corporate action that generated this payment. }
+        market_id: { type: string, format: uuid }
+        market_ticker: { type: string }
+        asset_class: { $ref: '#/components/schemas/AssetClass' }
+        subtrader_id: { type: string }
+        position_quantity_fp: { type: string, description: Signed position before the action as a fixed-point contract count. }
+        post_position_quantity_fp: { type: string, description: Signed position after the action as a fixed-point contract count; unchanged for cash distributions. }
+        payment_amount_centicents: { type: integer, format: int64, description: "Signed gross cash amount before withholding, positive when received and negative when paid. For splits this is cash in lieu and excludes position revaluation." }
+        payment_amount_fp: { type: string, description: Gross cash amount before withholding as a fixed-point dollar string with 6 decimal places. }
+        payment_time: { type: string, format: date-time, nullable: true, description: Scheduled cash payment time; null for splits. }
+        settlement_execution_time: { type: string, format: date-time, description: Settlement cycle that carries this payment. }
+        pre_split_price_centicents: { type: integer, format: int64, description: Mark price before the split; omitted when not applicable. }
+        post_split_price_centicents: { type: integer, format: int64, description: Mark price after the split; omitted when not applicable. }
+        exchange_ts: { type: string, format: date-time, description: Exchange event timestamp when available. }
+        created_ts: { type: string, format: date-time, description: Time the payment row was created. }
+        withholding_fp: { type: string, description: Tax withheld from this payment as a fixed-point dollar string with 6 decimal places. }
+        withholding_rate_bps: { type: integer, format: int32, description: Tax rate applied at issuance in basis points. }
+        withholding_reason: { type: string, description: Reason for tax withheld when the payment was issued. }
+
+    MaintenanceMarginDetail:
+      type: object
+      required:
+        - id
+        - subtrader_id
+        - maintenance_margin_centicents
+        - maintenance_margin_delta_centicents
+      properties:
+        id: { type: string }
+        subtrader_id: { type: string, description: Empty when not populated or when the subtrader is part of a subtrader group. }
+        margin_group_id: { type: string, description: Set when the subtrader is part of a subtrader group. }
+        maintenance_margin_centicents: { type: integer, format: int64, description: Maintenance margin requirement after this settlement. }
+        maintenance_margin_delta_centicents:
+          type: integer
+          format: int64
+          description: |
+            Requirement at the previous settlement minus the requirement after
+            this one. Positive means margin released to the clearing member;
+            negative means the requirement rose and the clearing member owes
+            the increase.
+
+    ObligationEntry:
+      allOf:
+        - $ref: '#/components/schemas/ObligationInfo'
+        - type: object
+          required: [receives, settlement_details, maintenance_margin_details, funding_payments, corporate_action_payments]
+          properties:
+            receives:
+              type: array
+              items: { $ref: '#/components/schemas/ObligationReceiveInfo' }
+            settlement_details:
+              type: array
+              items: { $ref: '#/components/schemas/SettlementDetail' }
+              description: |
+                Per-market, per-subtrader breakdown of the settlement amount.
+                This structure may change in future versions as margin
+                methodology evolves (e.g. portfolio margin).
+            maintenance_margin_details:
+              type: array
+              items: { $ref: '#/components/schemas/MaintenanceMarginDetail' }
+              description: |
+                Per-subtrader maintenance margin requirement after this
+                settlement and its delta from the prior settlement. Lists each
+                subtrader or subtrader group that holds positions at this
+                settlement or had a nonzero requirement at the prior one, so a
+                subtrader that goes flat appears with a requirement of 0.
+                Others are omitted.
+            funding_payments:
+              type: array
+              items: { $ref: '#/components/schemas/FundingPaymentDetail' }
+              description: |
+                Per-market, per-subtrader, per-funding-period breakdown of the
+                funding payments settled by this obligation.
+            corporate_action_payments:
+              type: array
+              items: { $ref: '#/components/schemas/CorporateActionPaymentDetail' }
+              description: Cash and split corporate-action payments settled by this obligation, already reflected in settlement PnL. Empty when no corporate-action payments apply.
+            corporate_action_payments_truncated:
+              type: boolean
+              description: Set when corporate_action_payments was capped at the 1000-row inline limit; page the full set via /margin/obligations/{obligation_id}/corporate_action_payments.
+            settlement_details_truncated:
+              type: boolean
+              description: Set when settlement_details was capped at the 1000-row inline limit; page the full set via /margin/obligations/{obligation_id}/settlement_details.
+            maintenance_margin_details_truncated:
+              type: boolean
+              description: Set when maintenance_margin_details was capped at the 1000-row inline limit; page the full set via /margin/obligations/{obligation_id}/maintenance_margin_details.
+            funding_payments_truncated:
+              type: boolean
+              description: Set when funding_payments was capped at the 1000-row inline limit; page the full set via /margin/obligations/{obligation_id}/funding_payments.
+
+    GetActiveMarginObligationsResponse:
+      type: object
+      required: [obligations]
+      properties:
+        obligations:
+          type: array
+          description: Incomplete settlement obligations across all cycles and asset classes, ordered by asset class then obligation ID.
+          items: { $ref: '#/components/schemas/ObligationEntry' }
+
+    GetLargeTraderPositionsResponse:
+      type: object
+      properties:
+        user_id: { type: string }
+        report_date: { type: string, format: date, description: ET settlement day the positions are reported for. }
+        positions:
+          type: array
+          items:
+            type: object
+            properties:
+              market_ticker: { type: string }
+              position: { type: integer, description: "Signed contract count; positive long, negative short. Can be below the reportable threshold when exit_day is true." }
+              exit_day: { type: boolean, description: True when this row is included because the same market was reportable on the prior settlement day but is now below the reportable threshold. }
+              reportable_threshold: { type: integer, format: int64, description: 'CFTC reporting level for this market, in contracts; 25 in every market. A position of at least this size in either direction is reportable.' }
+    EstimatePortfolioMaintenanceMarginPosition:
+      type: object
+      required: [market_ticker]
+      properties:
+        market_ticker: { type: string, description: Market to include in the hypothetical portfolio. Must belong to the request's asset class. }
+        quantity: { type: integer, format: int64, description: "Signed whole contract count; positive long, negative short. Must be non-zero. Provide `quantity` or `quantity_fp`." }
+        quantity_fp: { type: string, description: "Signed contract count as a fixed-point string with at most two decimal places (e.g. \"0.25\", \"-1.50\"); positive long, negative short. Must be non-zero and at most 1000000 in magnitude, and must equal `quantity` when both are given." }
+        price: { type: string, description: 'Price of one contract in USD, to at most four decimal places (e.g. "6.8000"). Must be positive. Omit to use the market''s mark price from its latest settlement (before the end of `date`, if set); returns 400 if there is none.' }
+
+    EstimatePortfolioMaintenanceMarginRequest:
+      type: object
+      required: [asset_class, positions]
+      properties:
+        asset_class: { $ref: '#/components/schemas/AssetClass' }
+        date:
+          type: string
+          format: date
+          description: Margin the portfolio against the matrices calibrated on this Eastern-time day (YYYY-MM-DD). Omit to use the current matrices. Returns 404 if no matrices were calibrated that day, or 400 if a requested market is absent from them.
+        clearing_type:
+          type: string
+          enum: [FCM, SelfClearing]
+          description: Clearing arrangement whose margin rules to apply. Omit to use the arrangement on record for the authenticated clearing member.
+        positions:
+          type: array
+          minItems: 1
+          maxItems: 500
+          description: Hypothetical portfolio to margin. Market tickers must be unique and must name markets that exist in the requested asset class.
+          items: { $ref: '#/components/schemas/EstimatePortfolioMaintenanceMarginPosition' }
+
+    EstimatePortfolioMaintenanceMarginResponse:
+      type: object
+      properties:
+        maintenance_margin_fp: { type: string, description: 'Maintenance margin requirement for the submitted portfolio, in USD (e.g. "1234.5600"). Equals base_margin_fp + funding_addon_fp + liquidation_addon_fp, subject to per-market minimums on gross-margined markets and to each component being rounded individually, so the components need not sum exactly to this total.' }
+        base_margin_fp: { type: string, description: 'Base scenario margin charged, in USD: the larger of the historical-VaR and APC candidates, taken per market for gross-margined markets and across the whole portfolio for portfolio-margined ones, then summed. Equals max(hvar_fp, apc_fp) only when the entire portfolio is portfolio-margined; with gross-margined markets it can exceed both.' }
+        hvar_fp: { type: string, description: 'Portfolio total of the historical-VaR candidate for the base scenario margin, in USD.' }
+        apc_fp: { type: string, description: 'Portfolio total of the APC candidate for the base scenario margin, in USD, computed over the pooled APC and augmented stress scenario set.' }
+        funding_addon_fp: { type: string, description: 'Funding margin add-on, in USD.' }
+        liquidation_addon_fp: { type: string, description: 'Liquidation margin add-on, in USD.' }
+
+    MaintenanceMarginMatrix:
+      type: object
+      required: [market_tickers, returns]
+      properties:
+        market_tickers: { type: array, items: { type: string }, description: "Markets covered by the matrix, in column order." }
+        returns:
+          type: array
+          items: { type: array, items: { type: number, format: double } }
+          description: One row per scenario; each row holds one return per entry in market_tickers.
+
+    MaintenanceMarginMatrices:
+      type: object
+      properties:
+        hvar: { $ref: '#/components/schemas/MaintenanceMarginMatrix' }
+        apc: { $ref: '#/components/schemas/MaintenanceMarginMatrix' }
+        aug: { $ref: '#/components/schemas/MaintenanceMarginMatrix' }
+        funding: { $ref: '#/components/schemas/MaintenanceMarginMatrix' }
+
+    MaintenanceMarginLiquidationConfig:
+      type: object
+      required: [market_ticker, market_impact_volatility, market_impact_coefficient, market_impact_exponent, market_impact_forecasted_volume, spread_rate]
+      properties:
+        market_ticker: { type: string }
+        market_impact_volatility: { type: number, format: double }
+        market_impact_coefficient: { type: number, format: double }
+        market_impact_exponent: { type: number, format: double }
+        market_impact_forecasted_volume: { type: number, format: double }
+        spread_rate: { type: number, format: double }
+
+    GetMaintenanceMarginMetadataResponse:
+      type: object
+      required: [asset_class, base_tail_percentile, funding_tail_percentile, matrices, liquidation_configs, subgroups]
+      properties:
+        asset_class: { $ref: '#/components/schemas/AssetClass' }
+        base_tail_percentile: { type: number, format: double, description: Lower-tail percentile of the scenario P&L distribution used for the base margin. }
+        funding_tail_percentile: { type: number, format: double, description: Lower-tail percentile of the scenario P&L distribution used for the funding margin. }
+        matrices: { $ref: '#/components/schemas/MaintenanceMarginMatrices' }
+        liquidation_configs:
+          type: array
+          description: Liquidation margin parameters for each active market with a calibrated margin config.
+          items: { $ref: '#/components/schemas/MaintenanceMarginLiquidationConfig' }
+        subgroups:
+          type: array
+          description: Partition of the asset class's active markets; positions within a subgroup are margined together.
+          items: { type: array, items: { type: string } }
+
+    GetObligationHistoryResponse:
+      type: object
+      required: [obligations]
+      properties:
+        obligations:
+          type: array
+          items: { $ref: '#/components/schemas/ObligationEntry' }
+        cursor:
+          type: string
+          description: Opaque cursor; pass as the `cursor` query param to fetch the next page until it is absent. The final page may be empty.
+
+    GetObligationSettlementDetailsResponse:
+      type: object
+      required: [settlement_details]
+      properties:
+        settlement_details:
+          type: array
+          items: { $ref: '#/components/schemas/SettlementDetail' }
+        cursor:
+          type: string
+          description: Opaque cursor; pass as the `cursor` query param to fetch the next page until it is absent. The final page may be empty.
+
+    GetObligationFundingPaymentsResponse:
+      type: object
+      required: [funding_payments]
+      properties:
+        funding_payments:
+          type: array
+          items: { $ref: '#/components/schemas/FundingPaymentDetail' }
+        cursor:
+          type: string
+          description: Opaque cursor; pass as the `cursor` query param to fetch the next page until it is absent. The final page may be empty.
+
+    GetObligationCorporateActionPaymentsResponse:
+      type: object
+      required: [corporate_action_payments]
+      properties:
+        corporate_action_payments:
+          type: array
+          items: { $ref: '#/components/schemas/CorporateActionPaymentDetail' }
+        cursor:
+          type: string
+          description: Opaque cursor; pass as the `cursor` query param to fetch the next page until it is absent. The final page may be empty.
+
+    MemberFundingPayment:
+      allOf:
+        - $ref: '#/components/schemas/FundingPaymentDetail'
+        - type: object
+          required: [settlement_execution_time]
+          properties:
+            settlement_execution_time: { type: string, format: date-time, description: Execution time of the FCM-to-clearinghouse omnibus settlement that will carry (or carried) this payment. }
+
+    GetMemberFundingPaymentsResponse:
+      type: object
+      required: [payments]
+      properties:
+        payments:
+          type: array
+          items: { $ref: '#/components/schemas/MemberFundingPayment' }
+        cursor:
+          type: string
+          description: Opaque cursor; pass as the `cursor` query param to fetch the next page until it is absent. The final page may be empty.
+
+    GetObligationMaintenanceMarginDetailsResponse:
+      type: object
+      required: [maintenance_margin_details]
+      properties:
+        maintenance_margin_details:
+          type: array
+          items: { $ref: '#/components/schemas/MaintenanceMarginDetail' }
+        cursor:
+          type: string
+          description: Opaque cursor; pass as the `cursor` query param to fetch the next page until it is absent. The final page may be empty.
+
+    MarketSettlementEstimate:
+      type: object
+      required:
+        - quantity_centicount
+        - variation_margin_centicents
+        - variation_margin_fp
+        - notional_value_centicents
+        - notional_value_fp
+      properties:
+        quantity_centicount: { type: integer, format: int64, description: Position quantity in centicounts. }
+        variation_margin_centicents: { type: integer, format: int64, description: Variation margin for this market. }
+        variation_margin_fp: { type: string, description: variation_margin_centicents as a fixed-point dollar string with 6 decimal places. }
+        notional_value_centicents: { type: integer, format: int64, description: Notional value for this market. }
+        notional_value_fp: { type: string, description: notional_value_centicents as a fixed-point dollar string with 6 decimal places. }
+        session_avg_price_fp: { type: string, description: "Average entry price for the current settlement session, as a fixed-point dollar string. Omitted when the position quantity is zero." }
+
+    SettlementEstimate:
+      type: object
+      required:
+        - variation_margin_centicents
+        - variation_margin_fp
+        - total_fees_centicents
+        - maintenance_margin_delta_centicents
+        - maintenance_margin_required_centicents
+        - total_amount_centicents
+        - total_amount_fp
+      properties:
+        variation_margin_centicents: { type: integer, format: int64, description: Variation margin. }
+        variation_margin_fp: { type: string, description: variation_margin_centicents as a fixed-point dollar string with 6 decimal places. }
+        total_fees_centicents: { type: integer, format: int64, description: Total fees. }
+        maintenance_margin_delta_centicents: { type: integer, format: int64, description: Change in maintenance margin requirement. }
+        maintenance_margin_required_centicents: { type: integer, format: int64, description: Maintenance margin requirement. }
+        total_amount_centicents: { type: integer, format: int64, description: Estimated total settlement amount. }
+        total_amount_fp: { type: string, description: total_amount_centicents as a fixed-point dollar string with 6 decimal places. }
+        positions:
+          type: object
+          description: Map of market ticker to that market's settlement estimate.
+          additionalProperties: { $ref: '#/components/schemas/MarketSettlementEstimate' }
+
+    AssetClassSettlementEstimate:
+      type: object
+      required: [next_runtime]
+      properties:
+        user_breakdown:
+          $ref: '#/components/schemas/SettlementEstimate'
+          description: Estimated next settlement for this asset class.
+        subtrader_breakdowns:
+          type: object
+          description: Map of subtrader ID to that portfolio's settlement estimate.
+          additionalProperties: { $ref: '#/components/schemas/SettlementEstimate' }
+        group_breakdowns:
+          type: object
+          description: Map of margin group ID to that portfolio's netted settlement estimate.
+          additionalProperties: { $ref: '#/components/schemas/SettlementEstimate' }
+        omitted_subtrader_count: { type: integer, format: int64, description: Number of subtraders omitted from subtrader_breakdowns. Their amounts are still included in user_breakdown. }
+        omitted_group_count: { type: integer, format: int64, description: Number of groups omitted from group_breakdowns. Their amounts are still included in user_breakdown. }
+        next_runtime: { type: string, format: date-time, description: Next settlement time for this asset class. }
+
+    GetSettlementEstimateByAssetClassResponse:
+      type: object
+      required: [estimates, settlement_balance_centicents, settlement_balance_fp]
+      properties:
+        estimates:
+          type: object
+          description: Map of asset class to the estimated next settlement for that asset class.
+          additionalProperties: { $ref: '#/components/schemas/AssetClassSettlementEstimate' }
+        settlement_balance_centicents: { type: integer, format: int64, description: Current settlement buffer balance. }
+        settlement_balance_fp: { type: string, description: settlement_balance_centicents as a fixed-point dollar string with 6 decimal places. }
+
+    MarketFundingEstimate:
+      type: object
+      required: [quantity_centicount, funding_amount_centicents, funding_amount_fp]
+      properties:
+        quantity_centicount: { type: integer, format: int64 }
+        funding_amount_centicents: { type: integer, format: int64 }
+        funding_amount_fp: { type: string, description: funding_amount_centicents as a fixed-point dollar string with 6 decimal places. }
+
+    FundingEstimate:
+      type: object
+      required: [funding_amount_centicents, funding_amount_fp]
+      properties:
+        funding_amount_centicents: { type: integer, format: int64 }
+        funding_amount_fp: { type: string, description: funding_amount_centicents as a fixed-point dollar string with 6 decimal places. }
+        positions:
+          type: object
+          description: Keyed by market ticker; only present on subtrader and group breakdowns.
+          additionalProperties: { $ref: '#/components/schemas/MarketFundingEstimate' }
+
+    AssetClassFundingEstimate:
+      type: object
+      required: [user_breakdown, omitted_subtrader_count, omitted_group_count, next_funding_time]
+      properties:
+        user_breakdown: { $ref: '#/components/schemas/FundingEstimate' }
+        subtrader_breakdowns:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/FundingEstimate' }
+        group_breakdowns:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/FundingEstimate' }
+        omitted_subtrader_count: { type: integer, format: int64 }
+        omitted_group_count: { type: integer, format: int64 }
+        next_funding_time: { type: string, format: date-time, description: Next scheduled funding time for this asset class. }
+
+    GetFundingEstimateByAssetClassResponse:
+      type: object
+      required: [estimates]
+      properties:
+        estimates:
+          type: object
+          description: Keyed by asset class.
+          additionalProperties: { $ref: '#/components/schemas/AssetClassFundingEstimate' }
+
+    GetMarginFundingScheduleResponse:
+      type: object
+      required: [schedule]
+      properties:
+        schedule:
+          type: string
+          description: Cron expression evaluated in US Eastern Time (e.g. "0 */8 * * *" = midnight, 8AM and 4PM ET).
+
+    GetSettlementPricesResponse:
+      type: object
+      required: [settlement_prices]
+      properties:
+        settlement_prices:
+          type: object
+          description: Map of market ticker to that market's settlement (mark) price at the requested settlement time, in centicents. Empty when no settlement ran for that asset class and settlement time.
+          additionalProperties: { type: integer, format: int64 }
+
+    GetSettlementBalanceResponse:
+      type: object
+      required: [user_id, balance_available_centicents, balance_available_fp]
+      properties:
+        user_id: { type: string }
+        balance_available_centicents: { type: integer, format: int64, description: Settlement buffer balance. }
+        balance_available_fp: { type: string, description: balance_available_centicents as a fixed-point dollar string with 6 decimal places. }
+        locked_balance_centicents: { type: integer, format: int64, description: Locked settlement balance (e.g. pending withdrawals). }
+        locked_balance_fp: { type: string, description: locked_balance_centicents as a fixed-point dollar string with 6 decimal places. }
+
+    GetGuarantyFundBalanceResponse:
+      type: object
+      required: [user_id, amount_centicents, updated_ts]
+      properties:
+        user_id: { type: string }
+        amount_centicents: { type: integer, format: int64, description: Guaranty fund contribution balance. Zero when no contribution has been made yet. }
+        updated_ts: { type: string, format: date-time, description: Timestamp of the most recent contribution entry. }
+
+    GetSettlementBalanceWithdrawalResponse:
+      type: object
+      required: [id, amount, status, created_ts]
+      properties:
+        id: { type: string }
+        amount: { type: string, description: "Withdrawal amount in USD as a fixed-point string (e.g. \"500.00\")." }
+        status: { type: string, enum: [pending, processing, processed, failed, cancelled] }
+        created_ts: { type: string, format: date-time }
+
+    WithdrawSettlementBalanceRequest:
+      type: object
+      required: [amount, mfa_code]
+      properties:
+        amount:
+          type: string
+          description: Amount to withdraw in USD as a fixed-point string (e.g. "500.00"). Must be positive and in whole cents.
+        mfa_code:
+          type: string
+          description: Code from the requesting user's multi-factor authentication method.
+
+    WithdrawSettlementBalanceResponse:
+      type: object
+      required: [id]
+      properties:
+        id:
+          type: string
+          description: ID of the withdrawal. The withdrawal is processed asynchronously.
+
+    SettlementBalanceHistoryEntry:
+      type: object
+      required: [balance_delta_centicents, balance_delta_fp, locked_balance_delta_centicents, locked_balance_delta_fp, reason, business_transaction_id, created_ts]
+      properties:
+        balance_delta_centicents: { type: integer, format: int64, description: Change to the settlement buffer balance. }
+        balance_delta_fp: { type: string, description: balance_delta_centicents as a fixed-point dollar string with 6 decimal places. }
+        locked_balance_delta_centicents: { type: integer, format: int64, description: Change to the locked settlement balance. Funds are locked during pending withdrawals. }
+        locked_balance_delta_fp: { type: string, description: locked_balance_delta_centicents as a fixed-point dollar string with 6 decimal places. }
+        reason: { type: string, description: Reason for the balance change. }
+        business_transaction_id: { type: string, description: Identifier of the business transaction that caused this entry. }
+        created_ts: { type: string, format: date-time, description: Timestamp when the entry was created. }
+
+    GetSettlementBalanceHistoryResponse:
+      type: object
+      required: [entries]
+      properties:
+        entries:
+          type: array
+          items: { $ref: '#/components/schemas/SettlementBalanceHistoryEntry' }
+        cursor:
+          type: string
+          description: Pass as the `cursor` query param to fetch the next page. Absent when there are no more results.
+
+    CreateMarginSubtraderGroupRequest:
+      type: object
+      required: [subtrader_ids]
+      properties:
+        subtrader_ids:
+          type: array
+          minItems: 1
+          items: { type: string, minLength: 1 }
+          description: List of subtrader IDs belonging to the clearing member that will comprise the group. Subtraders must not belong to another group.
+
+    CreateMarginSubtraderGroupResponse:
+      type: object
+      required: [group_id]
+      properties:
+        group_id: { type: string, format: uuid }
+
+    UpdateMarginSubtraderGroupRequest:
+      type: object
+      required: [subtrader_ids]
+      properties:
+        subtrader_ids:
+          type: array
+          minItems: 1
+          items: { type: string, minLength: 1 }
+          description: Full desired list of subtrader IDs belonging to the clearing member. Subtraders must not belong to another group.
+
+    MarginSubtraderGroup:
+      type: object
+      required: [group_id, member_subtrader_ids]
+      properties:
+        group_id: { type: string, format: uuid }
+        member_subtrader_ids:
+          type: array
+          items: { type: string }
+
+    GetMarginSubtraderGroupsResponse:
+      type: object
+      required: [groups]
+      properties:
+        groups:
+          type: array
+          items: { $ref: '#/components/schemas/MarginSubtraderGroup' }
+
+    CreateMarginFcmApiKeyRequest:
+      type: object
+      required: [name, public_key, fcm_subtrader_id]
+      properties:
+        name:
+          type: string
+          description: Name identifying the key's purpose, e.g. the institution it is issued to.
+        public_key:
+          type: string
+          description: RSA or Ed25519 public key in PEM format. Signatures on the institution's requests verify against it with the key's algorithm.
+        fcm_subtrader_id:
+          type: string
+          description: The subtrader to bind, spelled {your_account_id}_{suffix} with a suffix of 1-16 characters of [A-Za-z0-9]. Must already exist and belong to you.
+
+    CreateMarginFcmApiKeyResponse:
+      type: object
+      required: [api_key_id]
+      properties:
+        api_key_id: { type: string }
+        warning:
+          type: string
+          nullable: true
+          description: Present only when the bound subtrader is missing a per-subtrader risk control - the initial-margin cap (margin lane) or the event-contract daily cap. The mint still succeeds; the warning names each missing control - an event-contract subtrader without a daily cap has its event-contract orders rejected until one is set, while a margin subtrader without an initial-margin cap is bounded only by firm-level risk limits.
+
+    GenerateMarginFcmApiKeyRequest:
+      type: object
+      required: [name, fcm_subtrader_id]
+      properties:
+        name:
+          type: string
+          description: Name identifying the key's purpose, e.g. the institution it is issued to.
+        fcm_subtrader_id:
+          type: string
+          description: The subtrader to bind, spelled {your_account_id}_{suffix} with a suffix of 1-16 characters of [A-Za-z0-9]. Must already exist and belong to you.
+
+    GenerateMarginFcmApiKeyResponse:
+      type: object
+      required: [api_key_id, private_key]
+      properties:
+        api_key_id: { type: string }
+        private_key:
+          type: string
+          description: RSA private key in PEM format. Returned exactly once and never stored; it cannot be retrieved again.
+        warning:
+          type: string
+          nullable: true
+          description: Present only when the bound subtrader is missing a per-subtrader risk control - the initial-margin cap (margin lane) or the event-contract daily cap. The mint still succeeds; the warning names each missing control - an event-contract subtrader without a daily cap has its event-contract orders rejected until one is set, while a margin subtrader without an initial-margin cap is bounded only by firm-level risk limits.
+
+    MarginFcmApiKey:
+      type: object
+      required: [api_key_id, name, fcm_subtrader_id]
+      properties:
+        api_key_id: { type: string }
+        name: { type: string }
+        fcm_subtrader_id: { type: string }
+
+    ListMarginFcmApiKeysResponse:
+      type: object
+      required: [api_keys]
+      properties:
+        api_keys:
+          type: array
+          items: { $ref: '#/components/schemas/MarginFcmApiKey' }
