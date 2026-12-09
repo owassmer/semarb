@@ -19,7 +19,7 @@ use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading,
 use exact::history::{DeskEntry, KeeperEntry, Side, VenueEntry, Written};
 use exact::num::{Mag, PosMag, Sign, Q};
 use exact::opt::Opt;
-use exact::schema::{ParamValue, PostingTarget};
+use exact::schema::{Param, ParamValue, PostingTarget};
 use exact::text::Text;
 use exact::tree::{Member, Node, Segment};
 
@@ -863,6 +863,223 @@ fn a_kalshi_create_asks_its_order_s_terms() {
         asked(&body).is_none(),
         "a create that leaves out its time in force asks nothing"
     );
+}
+
+/// A listing's term by its name in the registry of terms, where its venue says it.
+fn term<'a>(params: &'a [Param], name: &str) -> Option<&'a ParamValue> {
+    params
+        .iter()
+        .find(|param| {
+            param.quantity.id().registry() == b"term"
+                && param.quantity.id().code() == name.as_bytes()
+        })
+        .map(|param| &param.value)
+}
+
+/// Whether a term is the name of a quantity in this registry, with this code.
+fn names(value: Option<&ParamValue>, registry: &str, code: &str) -> bool {
+    match value {
+        Some(ParamValue::Quantity { quantity }) => {
+            quantity.id().registry() == registry.as_bytes()
+                && quantity.id().code() == code.as_bytes()
+        }
+        Some(
+            ParamValue::Scalar { .. }
+            | ParamValue::Instant { .. }
+            | ParamValue::Asset { .. }
+            | ParamValue::Flag { .. }
+            | ParamValue::Agreement { .. }
+            | ParamValue::Legs { .. },
+        )
+        | None => false,
+    }
+}
+
+/// Whether a term names this agreement.
+fn under(value: Option<&ParamValue>, code: &str) -> bool {
+    match value {
+        Some(ParamValue::Agreement { agreement }) => agreement.id().code() == code.as_bytes(),
+        Some(
+            ParamValue::Scalar { .. }
+            | ParamValue::Instant { .. }
+            | ParamValue::Asset { .. }
+            | ParamValue::Flag { .. }
+            | ParamValue::Quantity { .. }
+            | ParamValue::Legs { .. },
+        )
+        | None => false,
+    }
+}
+
+/// Kalshi's events reply states each event's own terms, and the terms of each market nested in
+/// it, as the venue's listing terms, each under its own key at the venue's own update time. The
+/// live capture's two events are each stated whole: KXNEXTNATOSECGEN-99 mutually exclusive, its
+/// collateral returned MECNET, under its series; KXELONMARS-99 neither. A real KXBTC15M market,
+/// read nested in the captured NATO event (two captures put together), states the event it names
+/// itself, not the one it is nested in, its type, strike, notional value, times and settlement
+/// terms, and nothing its object leaves out (no cap strike, no settlement floor). The control
+/// drops the event's "mutually exclusive" term from its output, and the term is no longer said.
+#[test]
+fn kalshi_s_events_state_their_terms_and_their_markets_terms() {
+    let catalog = full_catalog();
+    let channel = "external-api.kalshi.com/trade-api/v2/events";
+    let fixture = |name: &str| -> serde_json::Value {
+        let path = root()
+            .join("rows/evidence/fixtures/kalshi/catalog")
+            .join(name);
+        serde_json::from_slice(&fs::read(path).expect("a fixture")).expect("JSON")
+    };
+    type Stated = (String, String, Vec<Param>);
+    let stated_of = |payload: &serde_json::Value, target: &str| -> Vec<Stated> {
+        let bytes = serde_json::to_vec(payload).expect("a payload");
+        let body = body_of(&catalog, "kalshi", channel, &bytes);
+        let got = received(
+            &catalog,
+            "kalshi",
+            channel,
+            exchange(target, &[], body),
+            Opt::None,
+        );
+        let Establishes::What { assertions } = got else {
+            panic!("{}", said(&got));
+        };
+        let mut stated = Vec::new();
+        for assertion in &assertions {
+            let occurrence = assertion.occurrence();
+            let Written::Venue {
+                listing,
+                entry:
+                    VenueEntry::ListingTerms {
+                        params,
+                        legs: _,
+                        trading_state,
+                    },
+            } = &occurrence.written
+            else {
+                continue;
+            };
+            assert!(
+                matches!(occurrence.key.at_utc, Opt::Some { .. }),
+                "terms are filed at the venue's own update time"
+            );
+            assert!(matches!(trading_state, Opt::None), "no state of trading");
+            stated.push((
+                utf8(occurrence.key.id.registry()),
+                utf8(listing.id().code()),
+                params.clone(),
+            ));
+        }
+        stated
+    };
+
+    let events = fixture("rest_events_list.json");
+    let stated = stated_of(
+        &events["payload"],
+        "/trade-api/v2/events?limit=2&status=open",
+    );
+    assert_eq!(stated.len(), 2, "each event's terms, once");
+    let (registry, listing, params) = &stated[1];
+    assert_eq!(
+        (registry.as_str(), listing.as_str()),
+        ("kalshi event terms", "KXNEXTNATOSECGEN-99")
+    );
+    assert!(term(params, "mutually exclusive") == Some(&ParamValue::Flag { value: true }));
+    assert!(names(
+        term(params, "collateral return"),
+        "kalshi collateral return",
+        "MECNET"
+    ));
+    assert!(under(term(params, "series"), "KXNEXTNATOSECGEN"));
+    assert_eq!(params.len(), 3, "no fee override is said");
+    let (_, listing, params) = &stated[0];
+    assert_eq!(listing, "KXELONMARS-99");
+    assert!(term(params, "mutually exclusive") == Some(&ParamValue::Flag { value: false }));
+    assert!(names(
+        term(params, "collateral return"),
+        "kalshi collateral return",
+        ""
+    ));
+
+    let market = fixture("rest_market_binary_strike.json")["payload"]["markets"][0].clone();
+    let mut nested = events["payload"].clone();
+    let nato = nested["events"][1].clone();
+    nested["events"] = serde_json::json!([nato]);
+    nested["events"][0]["markets"] = serde_json::json!([market]);
+    let stated = stated_of(
+        &nested,
+        "/trade-api/v2/events?limit=1&status=open&with_nested_markets=true",
+    );
+    assert_eq!(stated.len(), 2, "the event's terms and its market's");
+    let Some((_, _, params)) = stated
+        .iter()
+        .find(|(registry, _, _)| registry == "kalshi market terms")
+    else {
+        panic!("the nested market's terms are stated");
+    };
+    assert_eq!(stated[1].1, "KXBTC15M-26DEC071730-30");
+    assert!(
+        under(term(params, "event"), "KXBTC15M-26DEC071730"),
+        "a market names its own event"
+    );
+    assert!(names(
+        term(params, "market type"),
+        "kalshi market type",
+        "binary"
+    ));
+    assert!(names(
+        term(params, "strike type"),
+        "kalshi strike type",
+        "greater_or_equal"
+    ));
+    assert!(
+        term(params, "floor strike")
+            == Some(&ParamValue::Scalar {
+                value: q(Sign::Pos, 4_766_016, 100)
+            })
+    );
+    assert!(
+        term(params, "notional value")
+            == Some(&ParamValue::Scalar {
+                value: q(Sign::Pos, 1, 1)
+            })
+    );
+    assert!(
+        term(params, "settlement timer")
+            == Some(&ParamValue::Scalar {
+                value: q(Sign::Pos, 1, 1)
+            })
+    );
+    assert!(term(params, "can close early") == Some(&ParamValue::Flag { value: true }));
+    assert!(names(
+        term(params, "settlement bounds"),
+        "kalshi settlement bounds",
+        "default"
+    ));
+    assert!(names(
+        term(params, "price level structure"),
+        "kalshi price level structure",
+        "tapered_deci_cent"
+    ));
+    for instant in [
+        "open time",
+        "close time",
+        "expected expiration",
+        "latest expiration",
+    ] {
+        assert!(
+            matches!(term(params, instant), Some(ParamValue::Instant { .. })),
+            "{instant}"
+        );
+    }
+    assert!(
+        term(params, "cap strike").is_none(),
+        "no cap strike is said"
+    );
+    assert!(
+        term(params, "settlement floor").is_none(),
+        "no settlement floor is said"
+    );
+    assert_eq!(params.len(), 13, "the market's terms, each once");
 }
 
 /// The exchange tree `codec::tree::http_exchange_node` builds is the message its endpoint's

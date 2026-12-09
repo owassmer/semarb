@@ -104442,10 +104442,15 @@
                               "key": "event_ticker",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "event",
+                                  "kind": "key",
+                                  "registry": "kalshi event",
+                                  "written": "text"
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -104453,10 +104458,15 @@
                               "key": "series_ticker",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "series",
+                                  "kind": "key",
+                                  "registry": "kalshi series",
+                                  "written": "text"
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -104486,10 +104496,37 @@
                               "key": "collateral_return_type",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "collateral_return",
+                                  "kind": "keyOf",
+                                  "registry": "kalshi collateral return",
+                                  "table": [
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "MECNET"
+                                      },
+                                      "symbol": "MECNET"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "DIRECNET"
+                                      },
+                                      "symbol": "DIRECNET"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": ""
+                                      },
+                                      "symbol": ""
+                                    }
+                                  ]
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -104497,10 +104534,29 @@
                               "key": "mutually_exclusive",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "flag"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "mutually_exclusive",
+                                  "kind": "flagOf",
+                                  "table": [
+                                    {
+                                      "token": {
+                                        "kind": "flag",
+                                        "value": true
+                                      },
+                                      "symbol": true
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "flag",
+                                        "value": false
+                                      },
+                                      "symbol": false
+                                    }
+                                  ]
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -104551,10 +104607,15 @@
                                         "key": "ticker",
                                         "presence": "always",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
-                                            "kind": "text"
-                                          }
+                                          "kind": "token",
+                                          "read": {
+                                            "label": "market",
+                                            "kind": "key",
+                                            "registry": "kalshi market",
+                                            "written": "text"
+                                          },
+                                          "also": [],
+                                          "unsaid": null
                                         }
                                       },
                                       {
@@ -104562,10 +104623,15 @@
                                         "key": "event_ticker",
                                         "presence": "always",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
-                                            "kind": "text"
-                                          }
+                                          "kind": "token",
+                                          "read": {
+                                            "label": "market_event",
+                                            "kind": "key",
+                                            "registry": "kalshi event",
+                                            "written": "text"
+                                          },
+                                          "also": [],
+                                          "unsaid": null
                                         }
                                       },
                                       {
@@ -104577,7 +104643,7 @@
                                           "read": {
                                             "label": "market_type",
                                             "kind": "keyOf",
-                                            "registry": "kalshi.market_type",
+                                            "registry": "kalshi market type",
                                             "table": [
                                               {
                                                 "token": {
@@ -104659,9 +104725,210 @@
                                         "key": "updated_time",
                                         "presence": "always",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
-                                            "kind": "text"
+                                          "kind": "object",
+                                          "members": [
+                                            {
+                                              "kind": "of",
+                                              "key": "year",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "updated_time_year",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "month",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "updated_time_month",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "day",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "updated_time_day",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "hour",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "updated_time_hour",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "minute",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "updated_time_minute",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "second",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "updated_time_second",
+                                                  "kind": "number",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  },
+                                                  "scale": {
+                                                    "num": 1,
+                                                    "den": 1
+                                                  },
+                                                  "measure": {
+                                                    "kind": "stated",
+                                                    "numerator": {
+                                                      "kind": "count"
+                                                    },
+                                                    "denominator": null
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "offsetDirection",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "updated_time_offset_dir",
+                                                  "kind": "directionOf",
+                                                  "table": [
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "Z"
+                                                      },
+                                                      "symbol": "universal"
+                                                    },
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "z"
+                                                      },
+                                                      "symbol": "universal"
+                                                    },
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "+"
+                                                      },
+                                                      "symbol": "ahead"
+                                                    },
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "-"
+                                                      },
+                                                      "symbol": "behind"
+                                                    }
+                                                  ]
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "offsetHours",
+                                              "presence": "mayBeLeftOut",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "updated_time_offset_hours",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "offsetMinutes",
+                                              "presence": "mayBeLeftOut",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "updated_time_offset_minutes",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            }
+                                          ],
+                                          "additional": {
+                                            "kind": "absent"
                                           }
                                         }
                                       },
@@ -104670,9 +104937,210 @@
                                         "key": "open_time",
                                         "presence": "always",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
-                                            "kind": "text"
+                                          "kind": "object",
+                                          "members": [
+                                            {
+                                              "kind": "of",
+                                              "key": "year",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "open_time_year",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "month",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "open_time_month",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "day",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "open_time_day",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "hour",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "open_time_hour",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "minute",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "open_time_minute",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "second",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "open_time_second",
+                                                  "kind": "number",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  },
+                                                  "scale": {
+                                                    "num": 1,
+                                                    "den": 1
+                                                  },
+                                                  "measure": {
+                                                    "kind": "stated",
+                                                    "numerator": {
+                                                      "kind": "count"
+                                                    },
+                                                    "denominator": null
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "offsetDirection",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "open_time_offset_dir",
+                                                  "kind": "directionOf",
+                                                  "table": [
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "Z"
+                                                      },
+                                                      "symbol": "universal"
+                                                    },
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "z"
+                                                      },
+                                                      "symbol": "universal"
+                                                    },
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "+"
+                                                      },
+                                                      "symbol": "ahead"
+                                                    },
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "-"
+                                                      },
+                                                      "symbol": "behind"
+                                                    }
+                                                  ]
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "offsetHours",
+                                              "presence": "mayBeLeftOut",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "open_time_offset_hours",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "offsetMinutes",
+                                              "presence": "mayBeLeftOut",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "open_time_offset_minutes",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            }
+                                          ],
+                                          "additional": {
+                                            "kind": "absent"
                                           }
                                         }
                                       },
@@ -104681,9 +105149,210 @@
                                         "key": "close_time",
                                         "presence": "always",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
-                                            "kind": "text"
+                                          "kind": "object",
+                                          "members": [
+                                            {
+                                              "kind": "of",
+                                              "key": "year",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "close_time_year",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "month",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "close_time_month",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "day",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "close_time_day",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "hour",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "close_time_hour",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "minute",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "close_time_minute",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "second",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "close_time_second",
+                                                  "kind": "number",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  },
+                                                  "scale": {
+                                                    "num": 1,
+                                                    "den": 1
+                                                  },
+                                                  "measure": {
+                                                    "kind": "stated",
+                                                    "numerator": {
+                                                      "kind": "count"
+                                                    },
+                                                    "denominator": null
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "offsetDirection",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "close_time_offset_dir",
+                                                  "kind": "directionOf",
+                                                  "table": [
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "Z"
+                                                      },
+                                                      "symbol": "universal"
+                                                    },
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "z"
+                                                      },
+                                                      "symbol": "universal"
+                                                    },
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "+"
+                                                      },
+                                                      "symbol": "ahead"
+                                                    },
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "-"
+                                                      },
+                                                      "symbol": "behind"
+                                                    }
+                                                  ]
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "offsetHours",
+                                              "presence": "mayBeLeftOut",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "close_time_offset_hours",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "offsetMinutes",
+                                              "presence": "mayBeLeftOut",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "close_time_offset_minutes",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            }
+                                          ],
+                                          "additional": {
+                                            "kind": "absent"
                                           }
                                         }
                                       },
@@ -104692,9 +105361,210 @@
                                         "key": "expected_expiration_time",
                                         "presence": "mayBeLeftOutOrNull",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
-                                            "kind": "text"
+                                          "kind": "object",
+                                          "members": [
+                                            {
+                                              "kind": "of",
+                                              "key": "year",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "expected_expiration_time_year",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "month",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "expected_expiration_time_month",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "day",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "expected_expiration_time_day",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "hour",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "expected_expiration_time_hour",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "minute",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "expected_expiration_time_minute",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "second",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "expected_expiration_time_second",
+                                                  "kind": "number",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  },
+                                                  "scale": {
+                                                    "num": 1,
+                                                    "den": 1
+                                                  },
+                                                  "measure": {
+                                                    "kind": "stated",
+                                                    "numerator": {
+                                                      "kind": "count"
+                                                    },
+                                                    "denominator": null
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "offsetDirection",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "expected_expiration_time_offset_dir",
+                                                  "kind": "directionOf",
+                                                  "table": [
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "Z"
+                                                      },
+                                                      "symbol": "universal"
+                                                    },
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "z"
+                                                      },
+                                                      "symbol": "universal"
+                                                    },
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "+"
+                                                      },
+                                                      "symbol": "ahead"
+                                                    },
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "-"
+                                                      },
+                                                      "symbol": "behind"
+                                                    }
+                                                  ]
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "offsetHours",
+                                              "presence": "mayBeLeftOut",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "expected_expiration_time_offset_hours",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "offsetMinutes",
+                                              "presence": "mayBeLeftOut",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "expected_expiration_time_offset_minutes",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            }
+                                          ],
+                                          "additional": {
+                                            "kind": "absent"
                                           }
                                         }
                                       },
@@ -104703,9 +105573,210 @@
                                         "key": "latest_expiration_time",
                                         "presence": "always",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
-                                            "kind": "text"
+                                          "kind": "object",
+                                          "members": [
+                                            {
+                                              "kind": "of",
+                                              "key": "year",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "latest_expiration_time_year",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "month",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "latest_expiration_time_month",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "day",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "latest_expiration_time_day",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "hour",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "latest_expiration_time_hour",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "minute",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "latest_expiration_time_minute",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "second",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "latest_expiration_time_second",
+                                                  "kind": "number",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  },
+                                                  "scale": {
+                                                    "num": 1,
+                                                    "den": 1
+                                                  },
+                                                  "measure": {
+                                                    "kind": "stated",
+                                                    "numerator": {
+                                                      "kind": "count"
+                                                    },
+                                                    "denominator": null
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "offsetDirection",
+                                              "presence": "always",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "latest_expiration_time_offset_dir",
+                                                  "kind": "directionOf",
+                                                  "table": [
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "Z"
+                                                      },
+                                                      "symbol": "universal"
+                                                    },
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "z"
+                                                      },
+                                                      "symbol": "universal"
+                                                    },
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "+"
+                                                      },
+                                                      "symbol": "ahead"
+                                                    },
+                                                    {
+                                                      "token": {
+                                                        "kind": "text",
+                                                        "value": "-"
+                                                      },
+                                                      "symbol": "behind"
+                                                    }
+                                                  ]
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "offsetHours",
+                                              "presence": "mayBeLeftOut",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "latest_expiration_time_offset_hours",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            },
+                                            {
+                                              "kind": "of",
+                                              "key": "offsetMinutes",
+                                              "presence": "mayBeLeftOut",
+                                              "shape": {
+                                                "kind": "token",
+                                                "read": {
+                                                  "label": "latest_expiration_time_offset_minutes",
+                                                  "kind": "count",
+                                                  "written": "text",
+                                                  "exponents": {
+                                                    "kind": "none"
+                                                  }
+                                                },
+                                                "also": [],
+                                                "unsaid": null
+                                              }
+                                            }
+                                          ],
+                                          "additional": {
+                                            "kind": "absent"
                                           }
                                         }
                                       },
@@ -104714,14 +105785,32 @@
                                         "key": "settlement_timer_seconds",
                                         "presence": "always",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
-                                            "kind": "numeral",
+                                          "kind": "token",
+                                          "read": {
+                                            "label": "settlement_timer",
+                                            "kind": "number",
                                             "written": "number",
                                             "exponents": {
-                                              "kind": "none"
+                                              "kind": "upTo",
+                                              "greatest": 308
+                                            },
+                                            "scale": {
+                                              "num": "1",
+                                              "den": "1"
+                                            },
+                                            "measure": {
+                                              "kind": "subjectNamed",
+                                              "quantity": {
+                                                "kind": "stated",
+                                                "code": {
+                                                  "registry": "term",
+                                                  "code": "settlement timer"
+                                                }
+                                              }
                                             }
-                                          }
+                                          },
+                                          "also": [],
+                                          "unsaid": null
                                         }
                                       },
                                       {
@@ -104946,10 +106035,29 @@
                                         "key": "can_close_early",
                                         "presence": "always",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
-                                            "kind": "flag"
-                                          }
+                                          "kind": "token",
+                                          "read": {
+                                            "label": "can_close_early",
+                                            "kind": "flagOf",
+                                            "table": [
+                                              {
+                                                "token": {
+                                                  "kind": "flag",
+                                                  "value": true
+                                                },
+                                                "symbol": true
+                                              },
+                                              {
+                                                "token": {
+                                                  "kind": "flag",
+                                                  "value": false
+                                                },
+                                                "symbol": false
+                                              }
+                                            ]
+                                          },
+                                          "also": [],
+                                          "unsaid": null
                                         }
                                       },
                                       {
@@ -104968,10 +106076,31 @@
                                         "key": "notional_value_dollars",
                                         "presence": "always",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
-                                            "kind": "text"
-                                          }
+                                          "kind": "token",
+                                          "read": {
+                                            "label": "notional_value",
+                                            "kind": "number",
+                                            "written": "text",
+                                            "exponents": {
+                                              "kind": "none"
+                                            },
+                                            "scale": {
+                                              "num": "1",
+                                              "den": "1"
+                                            },
+                                            "measure": {
+                                              "kind": "subjectNamed",
+                                              "quantity": {
+                                                "kind": "stated",
+                                                "code": {
+                                                  "registry": "term",
+                                                  "code": "notional value"
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "also": [],
+                                          "unsaid": null
                                         }
                                       },
                                       {
@@ -105036,9 +106165,9 @@
                                         "shape": {
                                           "kind": "token",
                                           "read": {
-                                            "label": "settlement_bounds_type",
+                                            "label": "settlement_bounds",
                                             "kind": "keyOf",
-                                            "registry": "kalshi.settlement_bounds_type",
+                                            "registry": "kalshi settlement bounds",
                                             "table": [
                                               {
                                                 "token": {
@@ -105065,10 +106194,31 @@
                                         "key": "settlement_floor_dollars",
                                         "presence": "mayBeLeftOutOrNull",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
-                                            "kind": "text"
-                                          }
+                                          "kind": "token",
+                                          "read": {
+                                            "label": "settlement_floor",
+                                            "kind": "number",
+                                            "written": "text",
+                                            "exponents": {
+                                              "kind": "none"
+                                            },
+                                            "scale": {
+                                              "num": "1",
+                                              "den": "1"
+                                            },
+                                            "measure": {
+                                              "kind": "subjectNamed",
+                                              "quantity": {
+                                                "kind": "stated",
+                                                "code": {
+                                                  "registry": "term",
+                                                  "code": "settlement floor"
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "also": [],
+                                          "unsaid": null
                                         }
                                       },
                                       {
@@ -105124,7 +106274,7 @@
                                           "read": {
                                             "label": "strike_type",
                                             "kind": "keyOf",
-                                            "registry": "kalshi.strike_type",
+                                            "registry": "kalshi strike type",
                                             "table": [
                                               {
                                                 "token": {
@@ -105193,15 +106343,32 @@
                                         "key": "floor_strike",
                                         "presence": "mayBeLeftOutOrNull",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
-                                            "kind": "numeral",
+                                          "kind": "token",
+                                          "read": {
+                                            "label": "floor_strike",
+                                            "kind": "number",
                                             "written": "number",
                                             "exponents": {
                                               "kind": "upTo",
                                               "greatest": 308
+                                            },
+                                            "scale": {
+                                              "num": "1",
+                                              "den": "1"
+                                            },
+                                            "measure": {
+                                              "kind": "subjectNamed",
+                                              "quantity": {
+                                                "kind": "stated",
+                                                "code": {
+                                                  "registry": "term",
+                                                  "code": "floor strike"
+                                                }
+                                              }
                                             }
-                                          }
+                                          },
+                                          "also": [],
+                                          "unsaid": null
                                         }
                                       },
                                       {
@@ -105209,15 +106376,32 @@
                                         "key": "cap_strike",
                                         "presence": "mayBeLeftOutOrNull",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
-                                            "kind": "numeral",
+                                          "kind": "token",
+                                          "read": {
+                                            "label": "cap_strike",
+                                            "kind": "number",
                                             "written": "number",
                                             "exponents": {
                                               "kind": "upTo",
                                               "greatest": 308
+                                            },
+                                            "scale": {
+                                              "num": "1",
+                                              "den": "1"
+                                            },
+                                            "measure": {
+                                              "kind": "subjectNamed",
+                                              "quantity": {
+                                                "kind": "stated",
+                                                "code": {
+                                                  "registry": "term",
+                                                  "code": "cap strike"
+                                                }
+                                              }
                                             }
-                                          }
+                                          },
+                                          "also": [],
+                                          "unsaid": null
                                         }
                                       },
                                       {
@@ -105381,10 +106565,15 @@
                                         "key": "price_level_structure",
                                         "presence": "always",
                                         "shape": {
-                                          "kind": "notHeld",
-                                          "form": {
-                                            "kind": "text"
-                                          }
+                                          "kind": "token",
+                                          "read": {
+                                            "label": "price_level_structure",
+                                            "kind": "key",
+                                            "registry": "kalshi price level structure",
+                                            "written": "text"
+                                          },
+                                          "also": [],
+                                          "unsaid": null
                                         }
                                       },
                                       {
@@ -105492,7 +106681,133 @@
                                       }
                                     }
                                   },
-                                  "instants": []
+                                  "instants": [
+                                    {
+                                      "label": "market_updated",
+                                      "clock": {
+                                        "registry": "clock",
+                                        "code": "kalshi"
+                                      },
+                                      "precision": {
+                                        "stepNs": 1000
+                                      },
+                                      "made": {
+                                        "kind": "dateTime",
+                                        "year": "updated_time_year",
+                                        "month": "updated_time_month",
+                                        "day": "updated_time_day",
+                                        "hour": "updated_time_hour",
+                                        "minute": "updated_time_minute",
+                                        "second": "updated_time_second",
+                                        "offset": {
+                                          "kind": "message",
+                                          "direction": "updated_time_offset_dir",
+                                          "hours": "updated_time_offset_hours",
+                                          "minutes": "updated_time_offset_minutes"
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "label": "market_open",
+                                      "clock": {
+                                        "registry": "clock",
+                                        "code": "kalshi"
+                                      },
+                                      "precision": {
+                                        "stepNs": 1000
+                                      },
+                                      "made": {
+                                        "kind": "dateTime",
+                                        "year": "open_time_year",
+                                        "month": "open_time_month",
+                                        "day": "open_time_day",
+                                        "hour": "open_time_hour",
+                                        "minute": "open_time_minute",
+                                        "second": "open_time_second",
+                                        "offset": {
+                                          "kind": "message",
+                                          "direction": "open_time_offset_dir",
+                                          "hours": "open_time_offset_hours",
+                                          "minutes": "open_time_offset_minutes"
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "label": "market_close",
+                                      "clock": {
+                                        "registry": "clock",
+                                        "code": "kalshi"
+                                      },
+                                      "precision": {
+                                        "stepNs": 1000
+                                      },
+                                      "made": {
+                                        "kind": "dateTime",
+                                        "year": "close_time_year",
+                                        "month": "close_time_month",
+                                        "day": "close_time_day",
+                                        "hour": "close_time_hour",
+                                        "minute": "close_time_minute",
+                                        "second": "close_time_second",
+                                        "offset": {
+                                          "kind": "message",
+                                          "direction": "close_time_offset_dir",
+                                          "hours": "close_time_offset_hours",
+                                          "minutes": "close_time_offset_minutes"
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "label": "market_expected_expiration",
+                                      "clock": {
+                                        "registry": "clock",
+                                        "code": "kalshi"
+                                      },
+                                      "precision": {
+                                        "stepNs": 1000
+                                      },
+                                      "made": {
+                                        "kind": "dateTime",
+                                        "year": "expected_expiration_time_year",
+                                        "month": "expected_expiration_time_month",
+                                        "day": "expected_expiration_time_day",
+                                        "hour": "expected_expiration_time_hour",
+                                        "minute": "expected_expiration_time_minute",
+                                        "second": "expected_expiration_time_second",
+                                        "offset": {
+                                          "kind": "message",
+                                          "direction": "expected_expiration_time_offset_dir",
+                                          "hours": "expected_expiration_time_offset_hours",
+                                          "minutes": "expected_expiration_time_offset_minutes"
+                                        }
+                                      }
+                                    },
+                                    {
+                                      "label": "market_latest_expiration",
+                                      "clock": {
+                                        "registry": "clock",
+                                        "code": "kalshi"
+                                      },
+                                      "precision": {
+                                        "stepNs": 1000
+                                      },
+                                      "made": {
+                                        "kind": "dateTime",
+                                        "year": "latest_expiration_time_year",
+                                        "month": "latest_expiration_time_month",
+                                        "day": "latest_expiration_time_day",
+                                        "hour": "latest_expiration_time_hour",
+                                        "minute": "latest_expiration_time_minute",
+                                        "second": "latest_expiration_time_second",
+                                        "offset": {
+                                          "kind": "message",
+                                          "direction": "latest_expiration_time_offset_dir",
+                                          "hours": "latest_expiration_time_offset_hours",
+                                          "minutes": "latest_expiration_time_offset_minutes"
+                                        }
+                                      }
+                                    }
+                                  ]
                                 }
                               }
                             },
@@ -105777,10 +107092,44 @@
                               "key": "fee_type_override",
                               "presence": "mayBeLeftOutOrNull",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "fee_type_override",
+                                  "kind": "keyOf",
+                                  "registry": "kalshi fee type",
+                                  "table": [
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "quadratic"
+                                      },
+                                      "symbol": "quadratic"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "quadratic_with_maker_fees"
+                                      },
+                                      "symbol": "quadratic_with_maker_fees"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "quadratic_with_combo_maker_fees"
+                                      },
+                                      "symbol": "quadratic_with_combo_maker_fees"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "text",
+                                        "value": "flat"
+                                      },
+                                      "symbol": "flat"
+                                    }
+                                  ]
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -105788,15 +107137,32 @@
                               "key": "fee_multiplier_override",
                               "presence": "mayBeLeftOutOrNull",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "numeral",
+                                "kind": "token",
+                                "read": {
+                                  "label": "fee_multiplier_override",
+                                  "kind": "number",
                                   "written": "number",
                                   "exponents": {
                                     "kind": "upTo",
                                     "greatest": 308
+                                  },
+                                  "scale": {
+                                    "num": "1",
+                                    "den": "1"
+                                  },
+                                  "measure": {
+                                    "kind": "subjectNamed",
+                                    "quantity": {
+                                      "kind": "stated",
+                                      "code": {
+                                        "registry": "term",
+                                        "code": "fee multiplier override"
+                                      }
+                                    }
                                   }
-                                }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -105830,7 +107196,33 @@
                             }
                           }
                         },
-                        "instants": []
+                        "instants": [
+                          {
+                            "label": "event_updated",
+                            "clock": {
+                              "registry": "clock",
+                              "code": "kalshi"
+                            },
+                            "precision": {
+                              "stepNs": 1000
+                            },
+                            "made": {
+                              "kind": "dateTime",
+                              "year": "last_updated_ts_year",
+                              "month": "last_updated_ts_month",
+                              "day": "last_updated_ts_day",
+                              "hour": "last_updated_ts_hour",
+                              "minute": "last_updated_ts_minute",
+                              "second": "last_updated_ts_second",
+                              "offset": {
+                                "kind": "message",
+                                "direction": "last_updated_ts_offset_dir",
+                                "hours": "last_updated_ts_offset_hours",
+                                "minutes": "last_updated_ts_offset_minutes"
+                              }
+                            }
+                          }
+                        ]
                       }
                     }
                   },
@@ -106065,7 +107457,403 @@
         },
         "instants": []
       },
-      "outputs": []
+      "outputs": [
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 517551,
+                "stop": 521507
+              }
+            }
+          ],
+          "scope": [
+            0
+          ],
+          "condition": {
+            "kind": "always"
+          },
+          "key": {
+            "registry": "kalshi event terms",
+            "first": "event",
+            "more": [],
+            "at": "event_updated",
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "event"
+            },
+            "entry": {
+              "kind": "listingTerms",
+              "params": [
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "mutually exclusive"
+                    }
+                  },
+                  "value": {
+                    "kind": "flag",
+                    "flag": {
+                      "kind": "at",
+                      "flag": "mutually_exclusive"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "collateral return"
+                    }
+                  },
+                  "value": {
+                    "kind": "quantity",
+                    "quantity": {
+                      "kind": "at",
+                      "key": "collateral_return"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "series"
+                    }
+                  },
+                  "value": {
+                    "kind": "agreement",
+                    "agreement": {
+                      "kind": "at",
+                      "key": "series"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "fee formula override"
+                    }
+                  },
+                  "value": {
+                    "kind": "quantity",
+                    "quantity": {
+                      "kind": "at",
+                      "key": "fee_type_override"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "fee multiplier override"
+                    }
+                  },
+                  "value": {
+                    "kind": "number",
+                    "value": {
+                      "kind": "input",
+                      "binding": "fee_multiplier_override"
+                    }
+                  }
+                }
+              ],
+              "legs": null,
+              "tradingState": null
+            }
+          }
+        },
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 528682,
+                "stop": 539260
+              }
+            }
+          ],
+          "scope": [
+            0,
+            0
+          ],
+          "condition": {
+            "kind": "always"
+          },
+          "key": {
+            "registry": "kalshi market terms",
+            "first": "market",
+            "more": [],
+            "at": "market_updated",
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "market"
+            },
+            "entry": {
+              "kind": "listingTerms",
+              "params": [
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "event"
+                    }
+                  },
+                  "value": {
+                    "kind": "agreement",
+                    "agreement": {
+                      "kind": "at",
+                      "key": "market_event"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "market type"
+                    }
+                  },
+                  "value": {
+                    "kind": "quantity",
+                    "quantity": {
+                      "kind": "at",
+                      "key": "market_type"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "notional value"
+                    }
+                  },
+                  "value": {
+                    "kind": "number",
+                    "value": {
+                      "kind": "input",
+                      "binding": "notional_value"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "strike type"
+                    }
+                  },
+                  "value": {
+                    "kind": "quantity",
+                    "quantity": {
+                      "kind": "at",
+                      "key": "strike_type"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "floor strike"
+                    }
+                  },
+                  "value": {
+                    "kind": "number",
+                    "value": {
+                      "kind": "input",
+                      "binding": "floor_strike"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "cap strike"
+                    }
+                  },
+                  "value": {
+                    "kind": "number",
+                    "value": {
+                      "kind": "input",
+                      "binding": "cap_strike"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "open time"
+                    }
+                  },
+                  "value": {
+                    "kind": "instant",
+                    "at": "market_open"
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "close time"
+                    }
+                  },
+                  "value": {
+                    "kind": "instant",
+                    "at": "market_close"
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "expected expiration"
+                    }
+                  },
+                  "value": {
+                    "kind": "instant",
+                    "at": "market_expected_expiration"
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "latest expiration"
+                    }
+                  },
+                  "value": {
+                    "kind": "instant",
+                    "at": "market_latest_expiration"
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "settlement timer"
+                    }
+                  },
+                  "value": {
+                    "kind": "number",
+                    "value": {
+                      "kind": "input",
+                      "binding": "settlement_timer"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "can close early"
+                    }
+                  },
+                  "value": {
+                    "kind": "flag",
+                    "flag": {
+                      "kind": "at",
+                      "flag": "can_close_early"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "settlement bounds"
+                    }
+                  },
+                  "value": {
+                    "kind": "quantity",
+                    "quantity": {
+                      "kind": "at",
+                      "key": "settlement_bounds"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "settlement floor"
+                    }
+                  },
+                  "value": {
+                    "kind": "number",
+                    "value": {
+                      "kind": "input",
+                      "binding": "settlement_floor"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "price level structure"
+                    }
+                  },
+                  "value": {
+                    "kind": "quantity",
+                    "quantity": {
+                      "kind": "at",
+                      "key": "price_level_structure"
+                    }
+                  }
+                }
+              ],
+              "legs": null,
+              "tradingState": null
+            }
+          }
+        }
+      ]
     },
     {
       "rowId": {
