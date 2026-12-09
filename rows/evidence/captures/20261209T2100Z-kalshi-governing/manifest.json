@@ -1,0 +1,59 @@
+{
+  "origin": "kalshi",
+  "entries": [
+    {
+      "method": "GET",
+      "host": "external-api.kalshi.com",
+      "path": "/trade-api/v2/events/KXCPIYOY-26DEC",
+      "params": {
+        "with_nested_markets": "true"
+      },
+      "channel": "external-api.kalshi.com/trade-api/v2/events/{event_ticker}",
+      "content_type": "application/json",
+      "http_status": 200,
+      "sha256": "ae99aee1d9e7fe5067812f8257bf486d0e67dff89d5a3c37d9066bca5f48b100",
+      "bytes": 38527,
+      "acquired_utc": "2026-12-09T21:00:22Z",
+      "file": "event.json"
+    },
+    {
+      "method": "GET",
+      "host": "external-api.kalshi.com",
+      "path": "/trade-api/v2/series/KXCPIYOY",
+      "params": {},
+      "channel": "external-api.kalshi.com/trade-api/v2/series/{series_ticker}",
+      "content_type": "application/json",
+      "http_status": 200,
+      "sha256": "721de79c116024afaac6af2d878588580fe3caff85c0bd42dba06d7754f9b345",
+      "bytes": 815,
+      "acquired_utc": "2026-12-09T21:00:22Z",
+      "file": "series.json"
+    },
+    {
+      "method": "GET",
+      "host": "assets.kalshi.com",
+      "path": "/contract_terms/YOYCPI.pdf",
+      "params": {},
+      "channel": "assets.kalshi.com/contract_terms/{document}",
+      "content_type": "application/pdf",
+      "http_status": 200,
+      "sha256": "f16b89ea360ce49142ada62c06e9a9c7f7b1451ea88baab6b223656cb73f6660",
+      "bytes": 40103,
+      "acquired_utc": "2026-12-09T21:00:55Z",
+      "file": "../../sources/f16b89ea360ce49142ada62c06e9a9c7f7b1451ea88baab6b223656cb73f6660.pdf"
+    },
+    {
+      "method": "GET",
+      "host": "assets.kalshi.com",
+      "path": "/regulatory/product-certifications/YOYCPI.pdf",
+      "params": {},
+      "channel": "assets.kalshi.com/regulatory/product-certifications/{document}",
+      "content_type": "application/pdf",
+      "http_status": 200,
+      "sha256": "0d6bcc7868679ff70bbd9dbde3a505c3d6c30af04bc34b37ca0e782a7e589bdd",
+      "bytes": 199773,
+      "acquired_utc": "2026-12-09T21:00:22Z",
+      "file": "../../sources/0d6bcc7868679ff70bbd9dbde3a505c3d6c30af04bc34b37ca0e782a7e589bdd.pdf"
+    }
+  ]
+}

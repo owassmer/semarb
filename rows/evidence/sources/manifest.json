@@ -7200,6 +7200,18 @@
       "bytes": 7565
     },
     {
+      "doc_key": "kalshi_yoycpi_filing_pdf",
+      "sha256": "0d6bcc7868679ff70bbd9dbde3a505c3d6c30af04bc34b37ca0e782a7e589bdd",
+      "file": "0d6bcc7868679ff70bbd9dbde3a505c3d6c30af04bc34b37ca0e782a7e589bdd.pdf",
+      "origin": "kalshi",
+      "issuer": "KalshiEX LLC",
+      "url": "https://assets.kalshi.com/regulatory/product-certifications/YOYCPI.pdf",
+      "fetched_utc": "2026-12-09T21:00:22Z",
+      "http_or_ftp_status": 200,
+      "content_type": "application/pdf",
+      "bytes": 199773
+    },
+    {
       "doc_key": "coinbase_advanced_openapi",
       "sha256": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2",
       "file": "e1edecbc619a505853dfa5b7457f5660f0053c596af39d949899bd7993bba4b2.yaml",
