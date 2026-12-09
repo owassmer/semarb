@@ -824,6 +824,8 @@
       "kind": "order",
       "role": "taker",
       "asset": "USD",
+      "when": [],
+      "reads": [],
       "amount": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "mul", "a": {"kind": "const", "value": "0.0695"}, "b": {"kind": "mul", "a": {"kind": "input", "input": 0}, "b": {"kind": "mul", "a": {"kind": "input", "input": 1}, "b": {"kind": "add", "a": {"kind": "const", "value": "1"}, "b": {"kind": "neg", "a": {"kind": "input", "input": 1}}}}}}},
       "why": "An API taker fill is charged Θ × C × p × (1 − p) at Θ = 0.0695, rounded to the cent half to even. PMUS caps an order's total at the rounding of its cumulative exact fee, an adjustment that can only lower a fill's charge: so for a fill of an order with fills before it this is the charge before that adjustment, its greatest, until the fee is stated as a fold over the order's fills. The 70% API taker rebate is paid daily, as a posting of its own, not at the fill.",
       "by": [
@@ -837,6 +839,8 @@
       "kind": "order",
       "role": "maker",
       "asset": "USD",
+      "when": [],
+      "reads": [],
       "amount": {"kind": "const", "value": "0"},
       "why": "A maker fill on a straight is charged no fee, and earns a rebate only from maker Tier 2, at $10,000,000 of qualifying maker volume; below it, Tier 1, there is no maker rebate. The account's maker volume is far below that.",
       "by": [

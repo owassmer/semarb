@@ -2516,6 +2516,24 @@
           "doc_key": "kalshi_rulebook_v1_32_pdf"
         }
       ]
+    },
+    {
+      "origin": "kalshi",
+      "protocols": [
+        "order"
+      ],
+      "why": "Kalshi's own rule makes its fees the ones it posts: Rule 3.13(b)-(d) charges trading, settlement and account-activity fees in amounts reflected from time to time on Kalshi's website. Its posted schedule at this archived revision charges an order's fills, a taker's by the General Trading Fees formula and a maker's by the Maker Fees formula where the series has maker fees, at the series' fee formula and multiplier, and charges nothing for placing an order that rests or for canceling one: 'Trading fees are only charged for orders that are immediately matched', and maker fees 'are only charged when a trade is ultimately executed'. The order's fills are charged through its fee accumulator (the Fee Rounding page). A series of fee formula flat is charged by a Specific Trading Fees Table that this revision of the schedule does not hold, so its fills have no charge these terms fix. The premise, confirmed by the account holder (Owen, 9 December 2026): no charge beyond the posted schedule has been agreed or communicated for the account.",
+      "passages": [
+        {
+          "doc_key": "kalshi_fee_schedule_pdf"
+        },
+        {
+          "doc_key": "kalshi_rulebook_v1_32_pdf"
+        },
+        {
+          "doc_key": "kalshi_fee_rounding"
+        }
+      ]
     }
   ],
   "protocols": [
@@ -2942,5 +2960,928 @@
         ]
       }
     ]
-  }
+  },
+  "fillPay": [
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "role": "taker",
+      "asset": "USD",
+      "when": [
+        {
+          "term": "fee formula",
+          "is": {
+            "registry": "kalshi fee type",
+            "code": "quadratic"
+          }
+        }
+      ],
+      "reads": [
+        "fee multiplier"
+      ],
+      "amount": {
+        "kind": "round",
+        "mode": "up",
+        "quantum": {
+          "num": "1",
+          "den": "1000000"
+        },
+        "a": {
+          "kind": "mul",
+          "a": {
+            "kind": "mul",
+            "a": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 2
+              },
+              "b": {
+                "kind": "const",
+                "value": "0.07"
+              }
+            },
+            "b": {
+              "kind": "input",
+              "input": 0
+            }
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 1
+            },
+            "b": {
+              "kind": "add",
+              "a": {
+                "kind": "const",
+                "value": "1"
+              },
+              "b": {
+                "kind": "neg",
+                "a": {
+                  "kind": "input",
+                  "input": 1
+                }
+              }
+            }
+          }
+        }
+      },
+      "why": "A taker's fill of a series of fee formula quadratic is charged the General Trading Fees formula, M x 0.07 x C x P x (1 - P), M the series' fee multiplier (Series.fee_multiplier, 'applied to the fee calculations'), as Kalshi's trade fee: the model fee rounded up to $0.000001 (Fee Rounding, step 1). The schedule's 'round up such that the fee + positionCost is rounded to a centicent' is the order's fold, stated apart. P(1 - P) is the same for a contract's YES price and its NO price. Reproduced on every one of the 120 taker fills of 3 December 2026 retained in rows/evidence/captures/20261205T0700Z, at M = 1.",
+      "by": [
+        {
+          "doc_key": "kalshi_fee_schedule_pdf"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "FeeType is a string representing the series' fee structure.",
+          "through": "FeeMultiplier is a floating point multiplier applied to the fee calculations."
+        }
+      ]
+    },
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "role": "taker",
+      "asset": "USD",
+      "when": [
+        {
+          "term": "fee formula",
+          "is": {
+            "registry": "kalshi fee type",
+            "code": "quadratic_with_maker_fees"
+          }
+        }
+      ],
+      "reads": [
+        "fee multiplier"
+      ],
+      "amount": {
+        "kind": "round",
+        "mode": "up",
+        "quantum": {
+          "num": "1",
+          "den": "1000000"
+        },
+        "a": {
+          "kind": "mul",
+          "a": {
+            "kind": "mul",
+            "a": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 2
+              },
+              "b": {
+                "kind": "const",
+                "value": "0.07"
+              }
+            },
+            "b": {
+              "kind": "input",
+              "input": 0
+            }
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 1
+            },
+            "b": {
+              "kind": "add",
+              "a": {
+                "kind": "const",
+                "value": "1"
+              },
+              "b": {
+                "kind": "neg",
+                "a": {
+                  "kind": "input",
+                  "input": 1
+                }
+              }
+            }
+          }
+        }
+      },
+      "why": "A taker's fill of a series of fee formula quadratic_with_maker_fees is charged the General Trading Fees formula, M x 0.07 x C x P x (1 - P), M the series' fee multiplier (Series.fee_multiplier, 'applied to the fee calculations'), as Kalshi's trade fee: the model fee rounded up to $0.000001 (Fee Rounding, step 1). The schedule's 'round up such that the fee + positionCost is rounded to a centicent' is the order's fold, stated apart. P(1 - P) is the same for a contract's YES price and its NO price. Reproduced on every one of the 120 taker fills of 3 December 2026 retained in rows/evidence/captures/20261205T0700Z, at M = 1.",
+      "by": [
+        {
+          "doc_key": "kalshi_fee_schedule_pdf"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "FeeType is a string representing the series' fee structure.",
+          "through": "FeeMultiplier is a floating point multiplier applied to the fee calculations."
+        }
+      ]
+    },
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "role": "taker",
+      "asset": "USD",
+      "when": [
+        {
+          "term": "fee formula",
+          "is": {
+            "registry": "kalshi fee type",
+            "code": "quadratic_with_combo_maker_fees"
+          }
+        }
+      ],
+      "reads": [
+        "fee multiplier"
+      ],
+      "amount": {
+        "kind": "round",
+        "mode": "up",
+        "quantum": {
+          "num": "1",
+          "den": "1000000"
+        },
+        "a": {
+          "kind": "mul",
+          "a": {
+            "kind": "mul",
+            "a": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 2
+              },
+              "b": {
+                "kind": "const",
+                "value": "0.07"
+              }
+            },
+            "b": {
+              "kind": "input",
+              "input": 0
+            }
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 1
+            },
+            "b": {
+              "kind": "add",
+              "a": {
+                "kind": "const",
+                "value": "1"
+              },
+              "b": {
+                "kind": "neg",
+                "a": {
+                  "kind": "input",
+                  "input": 1
+                }
+              }
+            }
+          }
+        }
+      },
+      "why": "A taker's fill of a series of fee formula quadratic_with_combo_maker_fees is charged the General Trading Fees formula, M x 0.07 x C x P x (1 - P), M the series' fee multiplier (Series.fee_multiplier, 'applied to the fee calculations'), as Kalshi's trade fee: the model fee rounded up to $0.000001 (Fee Rounding, step 1). The schedule's 'round up such that the fee + positionCost is rounded to a centicent' is the order's fold, stated apart. P(1 - P) is the same for a contract's YES price and its NO price. Reproduced on every one of the 120 taker fills of 3 December 2026 retained in rows/evidence/captures/20261205T0700Z, at M = 1.",
+      "by": [
+        {
+          "doc_key": "kalshi_fee_schedule_pdf"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "FeeType is a string representing the series' fee structure.",
+          "through": "FeeMultiplier is a floating point multiplier applied to the fee calculations."
+        }
+      ]
+    },
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "role": "maker",
+      "asset": "USD",
+      "when": [
+        {
+          "term": "fee formula",
+          "is": {
+            "registry": "kalshi fee type",
+            "code": "quadratic"
+          }
+        }
+      ],
+      "reads": [],
+      "amount": {
+        "kind": "const",
+        "value": "0"
+      },
+      "why": "A maker's fill of a series of fee formula quadratic is charged nothing: Series.fee_type describes quadratic by the General Trading Fees Table alone, and the schedule's maker multiplier is 0 unless otherwise indicated. Every one of the 88 maker fills of 3 December 2026 retained in rows/evidence/captures/20261205T0700Z was charged nothing.",
+      "by": [
+        {
+          "doc_key": "kalshi_fee_schedule_pdf"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "FeeType is a string representing the series' fee structure.",
+          "through": "FeeMultiplier is a floating point multiplier applied to the fee calculations."
+        }
+      ]
+    },
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "role": "maker",
+      "asset": "USD",
+      "when": [
+        {
+          "term": "fee formula",
+          "is": {
+            "registry": "kalshi fee type",
+            "code": "quadratic_with_maker_fees"
+          }
+        }
+      ],
+      "reads": [
+        "fee multiplier"
+      ],
+      "amount": {
+        "kind": "round",
+        "mode": "up",
+        "quantum": {
+          "num": "1",
+          "den": "1000000"
+        },
+        "a": {
+          "kind": "mul",
+          "a": {
+            "kind": "mul",
+            "a": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 2
+              },
+              "b": {
+                "kind": "const",
+                "value": "0.0175"
+              }
+            },
+            "b": {
+              "kind": "input",
+              "input": 0
+            }
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 1
+            },
+            "b": {
+              "kind": "add",
+              "a": {
+                "kind": "const",
+                "value": "1"
+              },
+              "b": {
+                "kind": "neg",
+                "a": {
+                  "kind": "input",
+                  "input": 1
+                }
+              }
+            }
+          }
+        }
+      },
+      "why": "A maker's fill of a series of fee formula quadratic_with_maker_fees is charged the Maker Fees formula at the series' multiplier: 0.0175 x M x C x P x (1 - P), the 0.25 x 0.07 of the schedule's maker fee, or 0.5 x 0.07 for combo maker fees, as Series.fee_type states it, rounded up to $0.000001 as the trade fee. No retained fill confirms this branch yet.",
+      "by": [
+        {
+          "doc_key": "kalshi_fee_schedule_pdf"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "FeeType is a string representing the series' fee structure.",
+          "through": "FeeMultiplier is a floating point multiplier applied to the fee calculations."
+        }
+      ]
+    },
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "role": "maker",
+      "asset": "USD",
+      "when": [
+        {
+          "term": "fee formula",
+          "is": {
+            "registry": "kalshi fee type",
+            "code": "quadratic_with_combo_maker_fees"
+          }
+        }
+      ],
+      "reads": [
+        "fee multiplier"
+      ],
+      "amount": {
+        "kind": "round",
+        "mode": "up",
+        "quantum": {
+          "num": "1",
+          "den": "1000000"
+        },
+        "a": {
+          "kind": "mul",
+          "a": {
+            "kind": "mul",
+            "a": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 2
+              },
+              "b": {
+                "kind": "const",
+                "value": "0.035"
+              }
+            },
+            "b": {
+              "kind": "input",
+              "input": 0
+            }
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 1
+            },
+            "b": {
+              "kind": "add",
+              "a": {
+                "kind": "const",
+                "value": "1"
+              },
+              "b": {
+                "kind": "neg",
+                "a": {
+                  "kind": "input",
+                  "input": 1
+                }
+              }
+            }
+          }
+        }
+      },
+      "why": "A maker's fill of a series of fee formula quadratic_with_combo_maker_fees is charged the Maker Fees formula at the series' multiplier: 0.035 x M x C x P x (1 - P), the 0.25 x 0.07 of the schedule's maker fee, or 0.5 x 0.07 for combo maker fees, as Series.fee_type states it, rounded up to $0.000001 as the trade fee. No retained fill confirms this branch yet.",
+      "by": [
+        {
+          "doc_key": "kalshi_fee_schedule_pdf"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "FeeType is a string representing the series' fee structure.",
+          "through": "FeeMultiplier is a floating point multiplier applied to the fee calculations."
+        }
+      ]
+    }
+  ],
+  "folds": [
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "asset": "USD",
+      "state": [
+        "rounding carried"
+      ],
+      "charge": {
+        "kind": "add",
+        "a": {
+          "kind": "add",
+          "a": {
+            "kind": "input",
+            "input": 0
+          },
+          "b": {
+            "kind": "add",
+            "a": {
+              "kind": "add",
+              "a": {
+                "kind": "input",
+                "input": 1
+              },
+              "b": {
+                "kind": "neg",
+                "a": {
+                  "kind": "input",
+                  "input": 0
+                }
+              }
+            },
+            "b": {
+              "kind": "neg",
+              "a": {
+                "kind": "mul",
+                "a": {
+                  "kind": "round",
+                  "mode": "down",
+                  "quantum": {
+                    "num": "1",
+                    "den": "1"
+                  },
+                  "a": {
+                    "kind": "divOr",
+                    "a": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "input",
+                        "input": 1
+                      },
+                      "b": {
+                        "kind": "neg",
+                        "a": {
+                          "kind": "input",
+                          "input": 0
+                        }
+                      }
+                    },
+                    "b": {
+                      "kind": "input",
+                      "input": 2
+                    },
+                    "otherwise": {
+                      "kind": "const",
+                      "value": "0"
+                    }
+                  }
+                },
+                "b": {
+                  "kind": "input",
+                  "input": 2
+                }
+              }
+            }
+          }
+        },
+        "b": {
+          "kind": "neg",
+          "a": {
+            "kind": "mul",
+            "a": {
+              "kind": "round",
+              "mode": "down",
+              "quantum": {
+                "num": "1",
+                "den": "1"
+              },
+              "a": {
+                "kind": "divOr",
+                "a": {
+                  "kind": "least",
+                  "a": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "input",
+                      "input": 3
+                    },
+                    "b": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "input",
+                          "input": 1
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "input": 0
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "neg",
+                        "a": {
+                          "kind": "mul",
+                          "a": {
+                            "kind": "round",
+                            "mode": "down",
+                            "quantum": {
+                              "num": "1",
+                              "den": "1"
+                            },
+                            "a": {
+                              "kind": "divOr",
+                              "a": {
+                                "kind": "add",
+                                "a": {
+                                  "kind": "input",
+                                  "input": 1
+                                },
+                                "b": {
+                                  "kind": "neg",
+                                  "a": {
+                                    "kind": "input",
+                                    "input": 0
+                                  }
+                                }
+                              },
+                              "b": {
+                                "kind": "input",
+                                "input": 2
+                              },
+                              "otherwise": {
+                                "kind": "const",
+                                "value": "0"
+                              }
+                            }
+                          },
+                          "b": {
+                            "kind": "input",
+                            "input": 2
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "input",
+                      "input": 0
+                    },
+                    "b": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "input",
+                          "input": 1
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "input": 0
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "neg",
+                        "a": {
+                          "kind": "mul",
+                          "a": {
+                            "kind": "round",
+                            "mode": "down",
+                            "quantum": {
+                              "num": "1",
+                              "den": "1"
+                            },
+                            "a": {
+                              "kind": "divOr",
+                              "a": {
+                                "kind": "add",
+                                "a": {
+                                  "kind": "input",
+                                  "input": 1
+                                },
+                                "b": {
+                                  "kind": "neg",
+                                  "a": {
+                                    "kind": "input",
+                                    "input": 0
+                                  }
+                                }
+                              },
+                              "b": {
+                                "kind": "input",
+                                "input": 2
+                              },
+                              "otherwise": {
+                                "kind": "const",
+                                "value": "0"
+                              }
+                            }
+                          },
+                          "b": {
+                            "kind": "input",
+                            "input": 2
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "b": {
+                  "kind": "input",
+                  "input": 2
+                },
+                "otherwise": {
+                  "kind": "const",
+                  "value": "0"
+                }
+              }
+            },
+            "b": {
+              "kind": "input",
+              "input": 2
+            }
+          }
+        }
+      },
+      "next": [
+        {
+          "kind": "add",
+          "a": {
+            "kind": "add",
+            "a": {
+              "kind": "input",
+              "input": 3
+            },
+            "b": {
+              "kind": "add",
+              "a": {
+                "kind": "add",
+                "a": {
+                  "kind": "input",
+                  "input": 1
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 0
+                  }
+                }
+              },
+              "b": {
+                "kind": "neg",
+                "a": {
+                  "kind": "mul",
+                  "a": {
+                    "kind": "round",
+                    "mode": "down",
+                    "quantum": {
+                      "num": "1",
+                      "den": "1"
+                    },
+                    "a": {
+                      "kind": "divOr",
+                      "a": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "input",
+                          "input": 1
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "input": 0
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "input",
+                        "input": 2
+                      },
+                      "otherwise": {
+                        "kind": "const",
+                        "value": "0"
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "input",
+                    "input": 2
+                  }
+                }
+              }
+            }
+          },
+          "b": {
+            "kind": "neg",
+            "a": {
+              "kind": "mul",
+              "a": {
+                "kind": "round",
+                "mode": "down",
+                "quantum": {
+                  "num": "1",
+                  "den": "1"
+                },
+                "a": {
+                  "kind": "divOr",
+                  "a": {
+                    "kind": "least",
+                    "a": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "input",
+                        "input": 3
+                      },
+                      "b": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "add",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          },
+                          "b": {
+                            "kind": "neg",
+                            "a": {
+                              "kind": "input",
+                              "input": 0
+                            }
+                          }
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "mul",
+                            "a": {
+                              "kind": "round",
+                              "mode": "down",
+                              "quantum": {
+                                "num": "1",
+                                "den": "1"
+                              },
+                              "a": {
+                                "kind": "divOr",
+                                "a": {
+                                  "kind": "add",
+                                  "a": {
+                                    "kind": "input",
+                                    "input": 1
+                                  },
+                                  "b": {
+                                    "kind": "neg",
+                                    "a": {
+                                      "kind": "input",
+                                      "input": 0
+                                    }
+                                  }
+                                },
+                                "b": {
+                                  "kind": "input",
+                                  "input": 2
+                                },
+                                "otherwise": {
+                                  "kind": "const",
+                                  "value": "0"
+                                }
+                              }
+                            },
+                            "b": {
+                              "kind": "input",
+                              "input": 2
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "b": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "input",
+                        "input": 0
+                      },
+                      "b": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "add",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          },
+                          "b": {
+                            "kind": "neg",
+                            "a": {
+                              "kind": "input",
+                              "input": 0
+                            }
+                          }
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "mul",
+                            "a": {
+                              "kind": "round",
+                              "mode": "down",
+                              "quantum": {
+                                "num": "1",
+                                "den": "1"
+                              },
+                              "a": {
+                                "kind": "divOr",
+                                "a": {
+                                  "kind": "add",
+                                  "a": {
+                                    "kind": "input",
+                                    "input": 1
+                                  },
+                                  "b": {
+                                    "kind": "neg",
+                                    "a": {
+                                      "kind": "input",
+                                      "input": 0
+                                    }
+                                  }
+                                },
+                                "b": {
+                                  "kind": "input",
+                                  "input": 2
+                                },
+                                "otherwise": {
+                                  "kind": "const",
+                                  "value": "0"
+                                }
+                              }
+                            },
+                            "b": {
+                              "kind": "input",
+                              "input": 2
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "input",
+                    "input": 2
+                  },
+                  "otherwise": {
+                    "kind": "const",
+                    "value": "0"
+                  }
+                }
+              },
+              "b": {
+                "kind": "input",
+                "input": 2
+              }
+            }
+          }
+        }
+      ],
+      "why": "Kalshi's fee accumulator, per order across all its fills, taker and maker alike: the balance moves by the grid's floor of the fill's revenue less its trade fee, the difference is the rounding fee, added to what the order carries, and the carried rounding is rebated in whole steps of the grid, capped so the fill's net fee is not negative. Input 0 the trade fee (the charge on fills in force), 1 the revenue (negative for a buyer), 2 the account's balance grid ($0.0001 for a direct member, $0.01 for a non-direct one), 3 the rounding carried. On the 208 fills of 179 orders of 3 December 2026 retained in rows/evidence/captures/20261205T0700Z, every fill's fee_cost is reproduced at the $0.0001 grid, in a sequence its order's timestamps allow (13 orders have fills sharing a timestamp, whose sequence Kalshi's reply does not state); at the $0.01 grid, 67 are.",
+      "by": [
+        {
+          "doc_key": "kalshi_fee_rounding",
+          "from": "When a trade produces a balance change that is more precise than",
+          "through": "cannot become negative."
+        },
+        {
+          "doc_key": "kalshi_fee_schedule_pdf"
+        }
+      ]
+    }
+  ]
 }

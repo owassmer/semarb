@@ -37,8 +37,8 @@ use exact::num::{Mag, PosMag, PosQ, Q};
 use exact::opt::Opt;
 use exact::schema::{ByteSpan, Digest};
 use exact::terms::{
-    DrawWritten, Fault, FillPayWritten, PayWritten, ProtocolWritten, Rule, ScheduleWritten,
-    StateWritten, StepEffect, StepWritten, Terms,
+    DrawWritten, Fault, FillPayWritten, FoldWritten, PayWritten, ProtocolWritten, Rule,
+    ScheduleWritten, StateWritten, StepEffect, StepWritten, TermIs, Terms,
 };
 use exact::text::Text;
 use exact::tree::{held_under, Held, Member, Node, Segment};
@@ -3586,23 +3586,90 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
     for (i, term) in draws_arr.iter().enumerate() {
         draws.push(parse_draw(term, &format!("{path}.draws[{i}]"))?);
     }
+    let folds_arr = req_array(m, "folds", path)?;
+    let mut folds = Vec::with_capacity(folds_arr.len());
+    for (i, term) in folds_arr.iter().enumerate() {
+        folds.push(parse_fold(term, &format!("{path}.folds[{i}]"))?);
+    }
     let fault = match exact::terms::first_fault(&protocols, &schedules, &pay, &fill_pay) {
         Some(fault) => Some(fault),
-        None => exact::terms::first_draw_fault(&protocols, &draws),
+        None => match exact::terms::first_draw_fault(&protocols, &draws) {
+            Some(fault) => Some(fault),
+            None => exact::terms::first_fold_fault(&protocols, &folds),
+        },
     };
     if let Some(fault) = fault {
-        return Err(terms_fault(
-            path, fault, &protocols, &schedules, &pay, &fill_pay, &draws,
-        ));
+        let written = TermsWritten {
+            protocols: &protocols,
+            schedules: &schedules,
+            pay: &pay,
+            fill_pay: &fill_pay,
+            draws: &draws,
+            folds: &folds,
+        };
+        return Err(terms_fault(path, fault, &written));
     }
     exact::terms::in_force(protocols, schedules, pay, fill_pay)
         .and_then(|terms| terms.with_draws(draws))
+        .and_then(|terms| terms.with_folds(folds))
         .ok_or_else(|| {
             DescriptionError::new(
                 path,
-                "exact::terms refused terms in which exact::terms::first_fault and first_draw_fault found no fault",
+                "exact::terms refused terms in which first_fault, first_draw_fault and first_fold_fault found no fault",
             )
         })
+}
+
+/// What an interest carries from one fill to the next: the protocol of its interests, the asset of
+/// its charges, the amounts it carries by name, the charge on a fill and each amount's next value,
+/// expressions over the fill's trade charge (input 0), its revenue (input 1), the account's balance
+/// grid (input 2) and the amounts carried into it (inputs 3, 4, …), and the passages that state
+/// it.
+fn parse_fold(node: &Node, path: &str) -> Result<FoldWritten, DescriptionError> {
+    let m = expect_object(node, path)?;
+    let protocol = parse_code(
+        req_member(m, "protocol", path)?,
+        &format!("{path}.protocol"),
+    )?;
+    let asset = parse_code(req_member(m, "asset", path)?, &format!("{path}.asset"))?;
+    let state_arr = req_array(m, "state", path)?;
+    let mut state = Vec::with_capacity(state_arr.len());
+    for (i, amount) in state_arr.iter().enumerate() {
+        state.push(parse_code(amount, &format!("{path}.state[{i}]"))?);
+    }
+    let charge = parse_scalar_expr(
+        req_member(m, "charge", path)?,
+        &mut |at_m: &[Member], at: &str| req_usize(at_m, "input", at),
+        &format!("{path}.charge"),
+    )?;
+    let next_arr = req_array(m, "next", path)?;
+    let mut next = Vec::with_capacity(next_arr.len());
+    for (i, expr) in next_arr.iter().enumerate() {
+        next.push(parse_scalar_expr(
+            expr,
+            &mut |at_m: &[Member], at: &str| req_usize(at_m, "input", at),
+            &format!("{path}.next[{i}]"),
+        )?);
+    }
+    let passages = parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?;
+    Ok(FoldWritten {
+        protocol,
+        asset,
+        state,
+        charge,
+        next,
+        passages,
+    })
+}
+
+/// The catalog's terms as written, for naming the first that breaks a rule.
+struct TermsWritten<'a> {
+    protocols: &'a [ProtocolWritten],
+    schedules: &'a [ScheduleWritten],
+    pay: &'a [PayWritten],
+    fill_pay: &'a [FillPayWritten],
+    draws: &'a [DrawWritten],
+    folds: &'a [FoldWritten],
 }
 
 /// What a fill draws on buying power: the protocol of its order, the side of its listing's book,
@@ -3644,15 +3711,15 @@ fn parse_draw(node: &Node, path: &str) -> Result<DrawWritten, DescriptionError> 
 
 /// The error for the first term of the catalog's terms that breaks a rule, as
 /// `exact::terms::first_fault` finds it: its path, its name, and the rule it breaks.
-fn terms_fault(
-    path: &str,
-    fault: Fault,
-    protocols: &[ProtocolWritten],
-    schedules: &[ScheduleWritten],
-    pay: &[PayWritten],
-    fill_pay: &[FillPayWritten],
-    draws: &[DrawWritten],
-) -> DescriptionError {
+fn terms_fault(path: &str, fault: Fault, written: &TermsWritten) -> DescriptionError {
+    let TermsWritten {
+        protocols,
+        schedules,
+        pay,
+        fill_pay,
+        draws,
+        folds,
+    } = written;
     let named = |code: &Code| String::from_utf8_lossy(code.code.bytes()).into_owned();
     let (at, term, rule) = match fault {
         Fault::Protocol { at, rule } => (
@@ -3722,6 +3789,14 @@ fn terms_fault(
             ),
             rule,
         ),
+        Fault::Fold { at, rule } => (
+            format!("{path}.folds[{at}]"),
+            format!(
+                "fold of the fills of protocol `{}`",
+                named(&folds[at].protocol)
+            ),
+            rule,
+        ),
     };
     DescriptionError::new(at, format!("{term} {}", breaks(rule)))
 }
@@ -3740,6 +3815,7 @@ fn breaks(rule: Rule) -> &'static str {
         Rule::StateTwiceInAStep => "names one state twice among those it leaves or reaches",
         Rule::ReachesNoState => "reaches no state",
         Rule::LeavesATerminalState => "leaves a terminal state",
+        Rule::NotOnePerAmount => "has next values that are not one for each amount it carries",
     }
 }
 
@@ -3832,8 +3908,9 @@ fn parse_step(node: &Node, path: &str) -> Result<StepWritten, DescriptionError> 
 }
 
 /// A charge on fills: the protocol whose interests' fills it charges, the liquidity role it
-/// charges, the asset it is paid in, and its amount, an expression over the fill's quantity
-/// (input 0) and price (input 1).
+/// charges, the asset it is paid in, the terms of the listing it is in force under (each a term
+/// and the code it names), the listing's numbers it reads by name, and its amount, an expression
+/// over the fill's quantity (input 0), price (input 1) and each number read (inputs 2, 3, …).
 fn parse_fill_pay(node: &Node, path: &str) -> Result<FillPayWritten, DescriptionError> {
     let m = expect_object(node, path)?;
     let protocol = parse_code(
@@ -3842,6 +3919,21 @@ fn parse_fill_pay(node: &Node, path: &str) -> Result<FillPayWritten, Description
     )?;
     let role = parse_code(req_member(m, "role", path)?, &format!("{path}.role"))?;
     let asset = parse_code(req_member(m, "asset", path)?, &format!("{path}.asset"))?;
+    let when_arr = req_array(m, "when", path)?;
+    let mut when = Vec::with_capacity(when_arr.len());
+    for (i, item) in when_arr.iter().enumerate() {
+        let at = format!("{path}.when[{i}]");
+        let im = expect_object(item, &at)?;
+        when.push(TermIs {
+            term: parse_code(req_member(im, "term", &at)?, &format!("{at}.term"))?,
+            is: parse_code(req_member(im, "is", &at)?, &format!("{at}.is"))?,
+        });
+    }
+    let reads_arr = req_array(m, "reads", path)?;
+    let mut reads = Vec::with_capacity(reads_arr.len());
+    for (i, name) in reads_arr.iter().enumerate() {
+        reads.push(parse_code(name, &format!("{path}.reads[{i}]"))?);
+    }
     let amount = parse_scalar_expr(
         req_member(m, "amount", path)?,
         &mut |at_m: &[Member], at: &str| req_usize(at_m, "input", at),
@@ -3852,6 +3944,8 @@ fn parse_fill_pay(node: &Node, path: &str) -> Result<FillPayWritten, Description
         protocol,
         role,
         asset,
+        when,
+        reads,
         amount,
         passages,
     })
@@ -3921,7 +4015,7 @@ mod tests {
                 r#"{{"protocols": [{{"protocol": {{"registry": "protocol", "code": "a venue request"}},
                     "states": [{{"code": "answered", "terminal": true}}],
                     "steps": [{}], "passages": {protocol_passages}}}],
-                  "schedules": [], "pay": [], "fillPay": [], "draws": []}}"#,
+                  "schedules": [], "pay": [], "fillPay": [], "draws": [], "folds": []}}"#,
                 step(step_passages)
             );
             let node = parse_json_node(written.as_bytes()).expect("the terms are JSON");

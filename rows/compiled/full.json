@@ -287564,6 +287564,591 @@
       {
         "protocol": {
           "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "taker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "fee formula"
+            },
+            "is": {
+              "registry": "kalshi fee type",
+              "code": "quadratic"
+            }
+          }
+        ],
+        "reads": [
+          {
+            "registry": "term",
+            "code": "fee multiplier"
+          }
+        ],
+        "amount": {
+          "kind": "round",
+          "mode": "up",
+          "quantum": {
+            "num": "1",
+            "den": "1000000"
+          },
+          "a": {
+            "kind": "mul",
+            "a": {
+              "kind": "mul",
+              "a": {
+                "kind": "mul",
+                "a": {
+                  "kind": "input",
+                  "input": 2
+                },
+                "b": {
+                  "kind": "const",
+                  "value": "0.07"
+                }
+              },
+              "b": {
+                "kind": "input",
+                "input": 0
+              }
+            },
+            "b": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 1
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "const",
+                  "value": "1"
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_fee_schedule_pdf"
+            },
+            "version": "c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601",
+            "span": {
+              "start": 0,
+              "stop": 281129
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 523893,
+              "stop": 524561
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "taker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "fee formula"
+            },
+            "is": {
+              "registry": "kalshi fee type",
+              "code": "quadratic_with_maker_fees"
+            }
+          }
+        ],
+        "reads": [
+          {
+            "registry": "term",
+            "code": "fee multiplier"
+          }
+        ],
+        "amount": {
+          "kind": "round",
+          "mode": "up",
+          "quantum": {
+            "num": "1",
+            "den": "1000000"
+          },
+          "a": {
+            "kind": "mul",
+            "a": {
+              "kind": "mul",
+              "a": {
+                "kind": "mul",
+                "a": {
+                  "kind": "input",
+                  "input": 2
+                },
+                "b": {
+                  "kind": "const",
+                  "value": "0.07"
+                }
+              },
+              "b": {
+                "kind": "input",
+                "input": 0
+              }
+            },
+            "b": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 1
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "const",
+                  "value": "1"
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_fee_schedule_pdf"
+            },
+            "version": "c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601",
+            "span": {
+              "start": 0,
+              "stop": 281129
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 523893,
+              "stop": 524561
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "taker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "fee formula"
+            },
+            "is": {
+              "registry": "kalshi fee type",
+              "code": "quadratic_with_combo_maker_fees"
+            }
+          }
+        ],
+        "reads": [
+          {
+            "registry": "term",
+            "code": "fee multiplier"
+          }
+        ],
+        "amount": {
+          "kind": "round",
+          "mode": "up",
+          "quantum": {
+            "num": "1",
+            "den": "1000000"
+          },
+          "a": {
+            "kind": "mul",
+            "a": {
+              "kind": "mul",
+              "a": {
+                "kind": "mul",
+                "a": {
+                  "kind": "input",
+                  "input": 2
+                },
+                "b": {
+                  "kind": "const",
+                  "value": "0.07"
+                }
+              },
+              "b": {
+                "kind": "input",
+                "input": 0
+              }
+            },
+            "b": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 1
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "const",
+                  "value": "1"
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_fee_schedule_pdf"
+            },
+            "version": "c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601",
+            "span": {
+              "start": 0,
+              "stop": 281129
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 523893,
+              "stop": 524561
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "maker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "fee formula"
+            },
+            "is": {
+              "registry": "kalshi fee type",
+              "code": "quadratic"
+            }
+          }
+        ],
+        "reads": [],
+        "amount": {
+          "kind": "const",
+          "value": "0"
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_fee_schedule_pdf"
+            },
+            "version": "c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601",
+            "span": {
+              "start": 0,
+              "stop": 281129
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 523893,
+              "stop": 524561
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "maker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "fee formula"
+            },
+            "is": {
+              "registry": "kalshi fee type",
+              "code": "quadratic_with_maker_fees"
+            }
+          }
+        ],
+        "reads": [
+          {
+            "registry": "term",
+            "code": "fee multiplier"
+          }
+        ],
+        "amount": {
+          "kind": "round",
+          "mode": "up",
+          "quantum": {
+            "num": "1",
+            "den": "1000000"
+          },
+          "a": {
+            "kind": "mul",
+            "a": {
+              "kind": "mul",
+              "a": {
+                "kind": "mul",
+                "a": {
+                  "kind": "input",
+                  "input": 2
+                },
+                "b": {
+                  "kind": "const",
+                  "value": "0.0175"
+                }
+              },
+              "b": {
+                "kind": "input",
+                "input": 0
+              }
+            },
+            "b": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 1
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "const",
+                  "value": "1"
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_fee_schedule_pdf"
+            },
+            "version": "c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601",
+            "span": {
+              "start": 0,
+              "stop": 281129
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 523893,
+              "stop": 524561
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "maker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "fee formula"
+            },
+            "is": {
+              "registry": "kalshi fee type",
+              "code": "quadratic_with_combo_maker_fees"
+            }
+          }
+        ],
+        "reads": [
+          {
+            "registry": "term",
+            "code": "fee multiplier"
+          }
+        ],
+        "amount": {
+          "kind": "round",
+          "mode": "up",
+          "quantum": {
+            "num": "1",
+            "den": "1000000"
+          },
+          "a": {
+            "kind": "mul",
+            "a": {
+              "kind": "mul",
+              "a": {
+                "kind": "mul",
+                "a": {
+                  "kind": "input",
+                  "input": 2
+                },
+                "b": {
+                  "kind": "const",
+                  "value": "0.035"
+                }
+              },
+              "b": {
+                "kind": "input",
+                "input": 0
+              }
+            },
+            "b": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 1
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "const",
+                  "value": "1"
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_fee_schedule_pdf"
+            },
+            "version": "c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601",
+            "span": {
+              "start": 0,
+              "stop": 281129
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 523893,
+              "stop": 524561
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
           "code": "polymarket-us order"
         },
         "role": {
@@ -287574,6 +288159,8 @@
           "registry": "asset",
           "code": "USD"
         },
+        "when": [],
+        "reads": [],
         "amount": {
           "kind": "round",
           "mode": "halfEven",
@@ -287666,6 +288253,8 @@
           "registry": "asset",
           "code": "USD"
         },
+        "when": [],
+        "reads": [],
         "amount": {
           "kind": "const",
           "value": "0"
@@ -287686,6 +288275,522 @@
       }
     ],
     "draws": [],
+    "folds": [
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "state": [
+          {
+            "registry": "term",
+            "code": "rounding carried"
+          }
+        ],
+        "charge": {
+          "kind": "add",
+          "a": {
+            "kind": "add",
+            "a": {
+              "kind": "input",
+              "input": 0
+            },
+            "b": {
+              "kind": "add",
+              "a": {
+                "kind": "add",
+                "a": {
+                  "kind": "input",
+                  "input": 1
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 0
+                  }
+                }
+              },
+              "b": {
+                "kind": "neg",
+                "a": {
+                  "kind": "mul",
+                  "a": {
+                    "kind": "round",
+                    "mode": "down",
+                    "quantum": {
+                      "num": "1",
+                      "den": "1"
+                    },
+                    "a": {
+                      "kind": "divOr",
+                      "a": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "input",
+                          "input": 1
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "input": 0
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "input",
+                        "input": 2
+                      },
+                      "otherwise": {
+                        "kind": "const",
+                        "value": "0"
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "input",
+                    "input": 2
+                  }
+                }
+              }
+            }
+          },
+          "b": {
+            "kind": "neg",
+            "a": {
+              "kind": "mul",
+              "a": {
+                "kind": "round",
+                "mode": "down",
+                "quantum": {
+                  "num": "1",
+                  "den": "1"
+                },
+                "a": {
+                  "kind": "divOr",
+                  "a": {
+                    "kind": "least",
+                    "a": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "input",
+                        "input": 3
+                      },
+                      "b": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "add",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          },
+                          "b": {
+                            "kind": "neg",
+                            "a": {
+                              "kind": "input",
+                              "input": 0
+                            }
+                          }
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "mul",
+                            "a": {
+                              "kind": "round",
+                              "mode": "down",
+                              "quantum": {
+                                "num": "1",
+                                "den": "1"
+                              },
+                              "a": {
+                                "kind": "divOr",
+                                "a": {
+                                  "kind": "add",
+                                  "a": {
+                                    "kind": "input",
+                                    "input": 1
+                                  },
+                                  "b": {
+                                    "kind": "neg",
+                                    "a": {
+                                      "kind": "input",
+                                      "input": 0
+                                    }
+                                  }
+                                },
+                                "b": {
+                                  "kind": "input",
+                                  "input": 2
+                                },
+                                "otherwise": {
+                                  "kind": "const",
+                                  "value": "0"
+                                }
+                              }
+                            },
+                            "b": {
+                              "kind": "input",
+                              "input": 2
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "b": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "input",
+                        "input": 0
+                      },
+                      "b": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "add",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          },
+                          "b": {
+                            "kind": "neg",
+                            "a": {
+                              "kind": "input",
+                              "input": 0
+                            }
+                          }
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "mul",
+                            "a": {
+                              "kind": "round",
+                              "mode": "down",
+                              "quantum": {
+                                "num": "1",
+                                "den": "1"
+                              },
+                              "a": {
+                                "kind": "divOr",
+                                "a": {
+                                  "kind": "add",
+                                  "a": {
+                                    "kind": "input",
+                                    "input": 1
+                                  },
+                                  "b": {
+                                    "kind": "neg",
+                                    "a": {
+                                      "kind": "input",
+                                      "input": 0
+                                    }
+                                  }
+                                },
+                                "b": {
+                                  "kind": "input",
+                                  "input": 2
+                                },
+                                "otherwise": {
+                                  "kind": "const",
+                                  "value": "0"
+                                }
+                              }
+                            },
+                            "b": {
+                              "kind": "input",
+                              "input": 2
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "input",
+                    "input": 2
+                  },
+                  "otherwise": {
+                    "kind": "const",
+                    "value": "0"
+                  }
+                }
+              },
+              "b": {
+                "kind": "input",
+                "input": 2
+              }
+            }
+          }
+        },
+        "next": [
+          {
+            "kind": "add",
+            "a": {
+              "kind": "add",
+              "a": {
+                "kind": "input",
+                "input": 3
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "add",
+                  "a": {
+                    "kind": "input",
+                    "input": 1
+                  },
+                  "b": {
+                    "kind": "neg",
+                    "a": {
+                      "kind": "input",
+                      "input": 0
+                    }
+                  }
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "mul",
+                    "a": {
+                      "kind": "round",
+                      "mode": "down",
+                      "quantum": {
+                        "num": "1",
+                        "den": "1"
+                      },
+                      "a": {
+                        "kind": "divOr",
+                        "a": {
+                          "kind": "add",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          },
+                          "b": {
+                            "kind": "neg",
+                            "a": {
+                              "kind": "input",
+                              "input": 0
+                            }
+                          }
+                        },
+                        "b": {
+                          "kind": "input",
+                          "input": 2
+                        },
+                        "otherwise": {
+                          "kind": "const",
+                          "value": "0"
+                        }
+                      }
+                    },
+                    "b": {
+                      "kind": "input",
+                      "input": 2
+                    }
+                  }
+                }
+              }
+            },
+            "b": {
+              "kind": "neg",
+              "a": {
+                "kind": "mul",
+                "a": {
+                  "kind": "round",
+                  "mode": "down",
+                  "quantum": {
+                    "num": "1",
+                    "den": "1"
+                  },
+                  "a": {
+                    "kind": "divOr",
+                    "a": {
+                      "kind": "least",
+                      "a": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "input",
+                          "input": 3
+                        },
+                        "b": {
+                          "kind": "add",
+                          "a": {
+                            "kind": "add",
+                            "a": {
+                              "kind": "input",
+                              "input": 1
+                            },
+                            "b": {
+                              "kind": "neg",
+                              "a": {
+                                "kind": "input",
+                                "input": 0
+                              }
+                            }
+                          },
+                          "b": {
+                            "kind": "neg",
+                            "a": {
+                              "kind": "mul",
+                              "a": {
+                                "kind": "round",
+                                "mode": "down",
+                                "quantum": {
+                                  "num": "1",
+                                  "den": "1"
+                                },
+                                "a": {
+                                  "kind": "divOr",
+                                  "a": {
+                                    "kind": "add",
+                                    "a": {
+                                      "kind": "input",
+                                      "input": 1
+                                    },
+                                    "b": {
+                                      "kind": "neg",
+                                      "a": {
+                                        "kind": "input",
+                                        "input": 0
+                                      }
+                                    }
+                                  },
+                                  "b": {
+                                    "kind": "input",
+                                    "input": 2
+                                  },
+                                  "otherwise": {
+                                    "kind": "const",
+                                    "value": "0"
+                                  }
+                                }
+                              },
+                              "b": {
+                                "kind": "input",
+                                "input": 2
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "input",
+                          "input": 0
+                        },
+                        "b": {
+                          "kind": "add",
+                          "a": {
+                            "kind": "add",
+                            "a": {
+                              "kind": "input",
+                              "input": 1
+                            },
+                            "b": {
+                              "kind": "neg",
+                              "a": {
+                                "kind": "input",
+                                "input": 0
+                              }
+                            }
+                          },
+                          "b": {
+                            "kind": "neg",
+                            "a": {
+                              "kind": "mul",
+                              "a": {
+                                "kind": "round",
+                                "mode": "down",
+                                "quantum": {
+                                  "num": "1",
+                                  "den": "1"
+                                },
+                                "a": {
+                                  "kind": "divOr",
+                                  "a": {
+                                    "kind": "add",
+                                    "a": {
+                                      "kind": "input",
+                                      "input": 1
+                                    },
+                                    "b": {
+                                      "kind": "neg",
+                                      "a": {
+                                        "kind": "input",
+                                        "input": 0
+                                      }
+                                    }
+                                  },
+                                  "b": {
+                                    "kind": "input",
+                                    "input": 2
+                                  },
+                                  "otherwise": {
+                                    "kind": "const",
+                                    "value": "0"
+                                  }
+                                }
+                              },
+                              "b": {
+                                "kind": "input",
+                                "input": 2
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "b": {
+                      "kind": "input",
+                      "input": 2
+                    },
+                    "otherwise": {
+                      "kind": "const",
+                      "value": "0"
+                    }
+                  }
+                },
+                "b": {
+                  "kind": "input",
+                  "input": 2
+                }
+              }
+            }
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_fee_rounding"
+            },
+            "version": "de3dc0453cfe2ff17b4694211464fa98b7d1f00ec64e4f1797c3ee05f0ea87ce",
+            "span": {
+              "start": 872,
+              "stop": 4001
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_fee_schedule_pdf"
+            },
+            "version": "c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601",
+            "span": {
+              "start": 0,
+              "stop": 281129
+            }
+          }
+        ]
+      }
+    ],
     "schedules": [
       {
         "protocols": [
@@ -287815,6 +288920,49 @@
             "span": {
               "start": 0,
               "stop": 1890515
+            }
+          }
+        ]
+      },
+      {
+        "protocols": [
+          {
+            "registry": "protocol",
+            "code": "kalshi order"
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_fee_schedule_pdf"
+            },
+            "version": "c326a69f596a11e8f8be2620402d39a8d4823920c21cc97c93a114d862699601",
+            "span": {
+              "start": 0,
+              "stop": 281129
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_rulebook_v1_32_pdf"
+            },
+            "version": "707a90e23a59821cf53af76e80cab4d5a02408ab6db26599a16e36b13e603259",
+            "span": {
+              "start": 0,
+              "stop": 1890515
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_fee_rounding"
+            },
+            "version": "de3dc0453cfe2ff17b4694211464fa98b7d1f00ec64e4f1797c3ee05f0ea87ce",
+            "span": {
+              "start": 0,
+              "stop": 4115
             }
           }
         ]

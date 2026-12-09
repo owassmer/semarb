@@ -1153,10 +1153,11 @@ mod tests {
     use crate::num::{Mag, Q};
     use crate::num::{PosMag, PosQ, Sign};
     use crate::opt::Opt;
-    use crate::schema::{ByteSpan, Digest};
+    use crate::schema::{ByteSpan, Digest, Param, ParamValue};
     use crate::terms::{
-        first_draw_fault, first_fault, in_force, DrawWritten, Fault, FillPayWritten, PayWritten,
-        ProtocolWritten, Rule, ScheduleWritten, StateWritten, StepEffect, StepWritten, Terms,
+        first_draw_fault, first_fault, first_fold_fault, in_force, DrawWritten, Fault,
+        FillPayWritten, FoldWritten, PayWritten, ProtocolWritten, Rule, ScheduleWritten,
+        StateWritten, StepEffect, StepWritten, TermIs, Terms,
     };
     use crate::text::Text;
     use crate::tree::{Member, Node};
@@ -1477,6 +1478,8 @@ mod tests {
             protocol: code("protocol", "a venue order"),
             role: code("role", "taker"),
             asset: code("iso4217", "USD"),
+            when: Vec::new(),
+            reads: Vec::new(),
             amount: ScalarExpr::Round {
                 mode: Rounding::Up,
                 quantum: PosQ::of(
@@ -1516,6 +1519,7 @@ mod tests {
                 &taker,
                 &Q::from_u64(count),
                 &ratio(Sign::Pos, price, 100),
+                &[],
             );
             assert!(
                 charged
@@ -1525,13 +1529,23 @@ mod tests {
                 "{count} at 0.{price}"
             );
         }
-        let resting =
-            terms.fill_charge(&order, &maker, &Q::from_u64(10), &ratio(Sign::Pos, 52, 100));
+        let resting = terms.fill_charge(
+            &order,
+            &maker,
+            &Q::from_u64(10),
+            &ratio(Sign::Pos, 52, 100),
+            &[],
+        );
         assert!(resting == Opt::Some { value: Q::zero() });
         let uncovered = in_force(protocols(), Vec::new(), Vec::new(), vec![taker_fee()])
             .expect("the terms are a set");
-        let unfixed =
-            uncovered.fill_charge(&order, &maker, &Q::from_u64(10), &ratio(Sign::Pos, 52, 100));
+        let unfixed = uncovered.fill_charge(
+            &order,
+            &maker,
+            &Q::from_u64(10),
+            &ratio(Sign::Pos, 52, 100),
+            &[],
+        );
         assert!(unfixed == Opt::None);
         let fault = |fill_pay: Vec<FillPayWritten>| first_fault(&protocols(), &[], &[], &fill_pay);
         let mut stray = taker_fee();
@@ -1564,6 +1578,378 @@ mod tests {
         assert!(
             fault(vec![uncited])
                 == Some(Fault::FillPay {
+                    at: 0,
+                    rule: Rule::Uncited
+                })
+        );
+    }
+
+    fn micro() -> PosQ {
+        PosQ::of(
+            PosMag::from_u64(1).expect("positive"),
+            PosMag::from_u64(1_000_000).expect("positive"),
+        )
+    }
+
+    /// A dollar amount in millionths, with its sign.
+    fn micros(sign: Sign, millionths: u64) -> Q {
+        ratio(sign, millionths, 1_000_000)
+    }
+
+    /// Kalshi's fee by its series' fee formula and multiplier, in one liquidity role: in force for
+    /// a listing whose fee formula is `formula`, reading its fee multiplier M as input 2, and
+    /// charging ceil to $0.000001 of M x coefficient x C x P x (1 - P), the trade charge before
+    /// the order's fold.
+    fn fee_by_series(role: &str, formula: &str, coefficient: Q) -> FillPayWritten {
+        let input = |name: usize| ScalarExpr::Input { name };
+        let value = |v: Q| ScalarExpr::Const { value: v };
+        let times = |a: ScalarExpr<usize>, b: ScalarExpr<usize>| ScalarExpr::Mul {
+            a: Box::new(a),
+            b: Box::new(b),
+        };
+        let one_less_price = ScalarExpr::Add {
+            a: Box::new(value(Q::from_u64(1))),
+            b: Box::new(ScalarExpr::Neg {
+                a: Box::new(input(1)),
+            }),
+        };
+        FillPayWritten {
+            protocol: code("protocol", "a venue order"),
+            role: code("role", role),
+            asset: code("iso4217", "USD"),
+            when: vec![TermIs {
+                term: code("term", "fee formula"),
+                is: code("a venue's fee formula", formula),
+            }],
+            reads: vec![code("term", "fee multiplier")],
+            amount: ScalarExpr::Round {
+                mode: Rounding::Up,
+                quantum: micro(),
+                a: Box::new(times(
+                    times(times(input(2), value(coefficient)), input(0)),
+                    times(input(1), one_less_price),
+                )),
+            },
+            passages: vec![passage()],
+        }
+    }
+
+    /// A listing's terms naming its fee formula and its fee multiplier.
+    fn series_terms(formula: &str, multiplier: Q) -> Vec<Param> {
+        vec![
+            Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"fee formula")),
+                value: ParamValue::Quantity {
+                    quantity: Quantity::of(Scoped::of(
+                        b"a venue's fee formula",
+                        formula.as_bytes(),
+                    )),
+                },
+            },
+            Param {
+                quantity: Quantity::of(Scoped::of(b"term", b"fee multiplier")),
+                value: ParamValue::Scalar { value: multiplier },
+            },
+        ]
+    }
+
+    /// A charge on fills is in force for the listings whose terms name its branch, and reads the
+    /// listing's own numbers: Kalshi's fee by its series' fee formula and multiplier. Kalshi's
+    /// taker fill of 41 at 0.15 has the trade charge 0.07 x 41 x 0.15 x 0.85 = $0.365925 on a
+    /// series at multiplier 1, and twice that at 2; a maker's fill under a formula with no maker
+    /// fee is charged the nothing its branch states. A listing whose formula no branch states, or
+    /// whose multiplier is unsaid or said two ways, has no charge the terms fix, though a schedule
+    /// covers the protocol: unstated is not zero. Branches a listing could hold at once are one
+    /// charge said twice; branches of different formulas are not.
+    #[test]
+    fn a_fill_is_charged_by_the_branch_its_listing_is_under() {
+        let order = Protocol::of(Scoped::of(b"protocol", b"a venue order"));
+        let taker = Role::of(Scoped::of(b"role", b"taker"));
+        let maker = Role::of(Scoped::of(b"role", b"maker"));
+        let covered = vec![ScheduleWritten {
+            protocols: vec![code("protocol", "a venue order")],
+            passages: vec![passage()],
+        }];
+        let no_maker_fee = FillPayWritten {
+            reads: Vec::new(),
+            amount: ScalarExpr::Const { value: Q::zero() },
+            ..fee_by_series("maker", "quadratic", Q::zero())
+        };
+        let charges = vec![
+            fee_by_series("taker", "quadratic", ratio(Sign::Pos, 7, 100)),
+            no_maker_fee,
+        ];
+        let terms =
+            in_force(protocols(), covered, Vec::new(), charges).expect("the terms are a set");
+        let one = series_terms("quadratic", Q::from_u64(1));
+        let two = series_terms("quadratic", Q::from_u64(2));
+        let taken = |listing: &[Param]| {
+            terms.fill_charge(
+                &order,
+                &taker,
+                &Q::from_u64(41),
+                &ratio(Sign::Pos, 15, 100),
+                listing,
+            )
+        };
+        assert!(
+            taken(&one)
+                == Opt::Some {
+                    value: micros(Sign::Pos, 365_925)
+                }
+        );
+        assert!(
+            taken(&two)
+                == Opt::Some {
+                    value: micros(Sign::Pos, 731_850)
+                }
+        );
+        let resting = terms.fill_charge(
+            &order,
+            &maker,
+            &Q::from_u64(10),
+            &ratio(Sign::Pos, 52, 100),
+            &one,
+        );
+        assert!(resting == Opt::Some { value: Q::zero() });
+        assert!(taken(&series_terms("flat", Q::from_u64(1))) == Opt::None);
+        let formula_alone: Vec<Param> = vec![one[0].clone()];
+        assert!(taken(&formula_alone) == Opt::None);
+        let mut two_multipliers = one.clone();
+        two_multipliers.push(two[1].clone());
+        assert!(taken(&two_multipliers) == Opt::None);
+
+        let coefficient = || ratio(Sign::Pos, 7, 100);
+        let fault = |fill_pay: Vec<FillPayWritten>| first_fault(&protocols(), &[], &[], &fill_pay);
+        assert!(fault(vec![
+            fee_by_series("taker", "quadratic", coefficient()),
+            fee_by_series("taker", "flat", coefficient()),
+        ])
+        .is_none());
+        assert!(
+            fault(vec![
+                fee_by_series("taker", "quadratic", coefficient()),
+                fee_by_series("taker", "quadratic", coefficient()),
+            ]) == Some(Fault::FillPay {
+                at: 1,
+                rule: Rule::SaidTwice
+            })
+        );
+        let everywhere = FillPayWritten {
+            when: Vec::new(),
+            ..fee_by_series("taker", "quadratic", coefficient())
+        };
+        assert!(
+            fault(vec![
+                everywhere,
+                fee_by_series("taker", "flat", coefficient()),
+            ]) == Some(Fault::FillPay {
+                at: 1,
+                rule: Rule::SaidTwice
+            })
+        );
+        let mut past = fee_by_series("taker", "quadratic", coefficient());
+        past.amount = ScalarExpr::Input { name: 3 };
+        assert!(
+            fault(vec![past])
+                == Some(Fault::FillPay {
+                    at: 0,
+                    rule: Rule::PastItsInputs
+                })
+        );
+    }
+
+    /// Kalshi's fee accumulator as a fold over an order's fills: input 0 the trade charge, 1 the
+    /// revenue, 2 the grid, 3 the rounding the order carries. The balance moves by the grid's
+    /// floor of revenue less trade charge; the difference is the rounding fee, added to what the
+    /// order carries; and whole steps of the grid of what it carries are rebated, never more than
+    /// the fill's own charge (docs.kalshi.com/getting_started/fee_rounding.md).
+    fn kalshi_fold() -> FoldWritten {
+        let input = |name: usize| ScalarExpr::Input { name };
+        let plus = |a: ScalarExpr<usize>, b: ScalarExpr<usize>| ScalarExpr::Add {
+            a: Box::new(a),
+            b: Box::new(b),
+        };
+        let less = |a: ScalarExpr<usize>, b: ScalarExpr<usize>| ScalarExpr::Add {
+            a: Box::new(a),
+            b: Box::new(ScalarExpr::Neg { a: Box::new(b) }),
+        };
+        let floor_grid = |x: ScalarExpr<usize>| ScalarExpr::Mul {
+            a: Box::new(ScalarExpr::Round {
+                mode: Rounding::Down,
+                quantum: PosQ::one(),
+                a: Box::new(ScalarExpr::DivOr {
+                    a: Box::new(x),
+                    b: Box::new(input(2)),
+                    otherwise: Box::new(ScalarExpr::Const { value: Q::zero() }),
+                }),
+            }),
+            b: Box::new(input(2)),
+        };
+        let moved = less(input(1), input(0));
+        let rounding = less(moved.clone(), floor_grid(moved));
+        let carried = plus(input(3), rounding.clone());
+        let fee = plus(input(0), rounding);
+        let rebate = floor_grid(ScalarExpr::Least {
+            a: Box::new(carried.clone()),
+            b: Box::new(fee.clone()),
+        });
+        FoldWritten {
+            protocol: code("protocol", "a venue order"),
+            asset: code("iso4217", "USD"),
+            state: vec![code("term", "rounding carried")],
+            charge: less(fee, rebate.clone()),
+            next: vec![less(carried, rebate)],
+            passages: vec![passage()],
+        }
+    }
+
+    /// One fill through the order protocol's fold: its charge and what it carries on.
+    fn folded(terms: &Terms, pay: Q, revenue: Q, grid: &Q, state: &[Q]) -> (Q, Vec<Q>) {
+        let order = Protocol::of(Scoped::of(b"protocol", b"a venue order"));
+        match terms.fold_fill(&order, &pay, &revenue, grid, state) {
+            Opt::Some { value } => (value.charge, value.state),
+            Opt::None => panic!("the amounts carried in are the fold's"),
+        }
+    }
+
+    /// An interest's fills are charged through its protocol's fold, each by what came before it in
+    /// its order. Kalshi's fee accumulator gives the Fee Rounding page's own examples: a fill of
+    /// -$0.055 revenue and a $0.003639 trade charge on the cent grid moves the balance by -$0.06
+    /// and is charged $0.005; three fills each adding $0.004 of rounding carry $0.004, then
+    /// $0.008, and the third, whose charge covers it, takes a $0.01 rebate and carries $0.002. And
+    /// it gives a real order of 3 December 2026 what Kalshi charged: on the $0.0001 grid, a
+    /// 1-contract fill at 0.15 then a 41-contract fill at 0.15 are charged $0.0090 and $0.3659,
+    /// the second taking the $0.0001 the two carried. Taken the other way round they are charged
+    /// $0.3660 and $0.0089, so a fill's charge is no function of the fill alone; a protocol no
+    /// fold is stated for charges a fill its trade charge and carries nothing.
+    #[test]
+    fn an_interest_s_fills_are_charged_through_its_fold() {
+        let order = Protocol::of(Scoped::of(b"protocol", b"a venue order"));
+        let terms = in_force(protocols(), Vec::new(), Vec::new(), Vec::new())
+            .and_then(|terms| terms.with_folds(vec![kalshi_fold()]))
+            .expect("the terms are a set");
+        let start = terms.fold_start(&order);
+        assert!(start == vec![Q::zero()]);
+        let cent = ratio(Sign::Pos, 1, 100);
+        let (charge, carried) = folded(
+            &terms,
+            micros(Sign::Pos, 3_639),
+            micros(Sign::Neg, 55_000),
+            &cent,
+            &start,
+        );
+        assert!(charge == micros(Sign::Pos, 5_000));
+        assert!(carried == vec![micros(Sign::Pos, 1_361)]);
+
+        let (first, after_first) = folded(
+            &terms,
+            micros(Sign::Pos, 2_000),
+            micros(Sign::Neg, 54_000),
+            &cent,
+            &start,
+        );
+        assert!(first == micros(Sign::Pos, 6_000));
+        assert!(after_first == vec![micros(Sign::Pos, 4_000)]);
+        let (second, after_second) = folded(
+            &terms,
+            micros(Sign::Pos, 2_000),
+            micros(Sign::Neg, 54_000),
+            &cent,
+            &after_first,
+        );
+        assert!(second == micros(Sign::Pos, 6_000));
+        assert!(after_second == vec![micros(Sign::Pos, 8_000)]);
+        let (third, after_third) = folded(
+            &terms,
+            micros(Sign::Pos, 7_000),
+            micros(Sign::Neg, 49_000),
+            &cent,
+            &after_second,
+        );
+        assert!(third == micros(Sign::Pos, 1_000));
+        assert!(after_third == vec![micros(Sign::Pos, 2_000)]);
+
+        let grid = ratio(Sign::Pos, 1, 10_000);
+        let one_lot = || (micros(Sign::Pos, 8_925), micros(Sign::Neg, 150_000));
+        let forty_one = || (micros(Sign::Pos, 365_925), micros(Sign::Neg, 6_150_000));
+        let (pay, revenue) = one_lot();
+        let (small, carried) = folded(&terms, pay, revenue, &grid, &start);
+        let (pay, revenue) = forty_one();
+        let (large, _) = folded(&terms, pay, revenue, &grid, &carried);
+        assert!(small == micros(Sign::Pos, 9_000));
+        assert!(large == micros(Sign::Pos, 365_900));
+        let (pay, revenue) = forty_one();
+        let (large_first, carried) = folded(&terms, pay, revenue, &grid, &start);
+        let (pay, revenue) = one_lot();
+        let (small_second, _) = folded(&terms, pay, revenue, &grid, &carried);
+        assert!(large_first == micros(Sign::Pos, 366_000));
+        assert!(small_second == micros(Sign::Pos, 8_900));
+
+        let unfolded =
+            in_force(protocols(), Vec::new(), Vec::new(), Vec::new()).expect("the terms are a set");
+        assert!(unfolded.fold_start(&order).is_empty());
+        let (pay, revenue) = forty_one();
+        let (charge, carried) = folded(&unfolded, pay, revenue, &grid, &[]);
+        assert!(charge == micros(Sign::Pos, 365_925));
+        assert!(carried.is_empty());
+        assert!(matches!(
+            terms.fold_fill(
+                &order,
+                &micros(Sign::Pos, 1),
+                &micros(Sign::Neg, 1),
+                &grid,
+                &[]
+            ),
+            Opt::None
+        ));
+    }
+
+    /// Folds are a set: of a protocol the terms state, one per protocol, a next value for each
+    /// amount carried, reading only a fill's three numbers and the amounts carried, and cited.
+    #[test]
+    fn folds_are_a_set() {
+        let fault = |folds: Vec<FoldWritten>| first_fold_fault(&protocols(), &folds);
+        assert!(fault(vec![kalshi_fold()]).is_none());
+        let mut stray = kalshi_fold();
+        stray.protocol = code("protocol", "a venue's transfers");
+        assert!(
+            fault(vec![stray])
+                == Some(Fault::Fold {
+                    at: 0,
+                    rule: Rule::NoSuchProtocol
+                })
+        );
+        assert!(
+            fault(vec![kalshi_fold(), kalshi_fold()])
+                == Some(Fault::Fold {
+                    at: 1,
+                    rule: Rule::SaidTwice
+                })
+        );
+        let mut unpaired = kalshi_fold();
+        unpaired.next = Vec::new();
+        assert!(
+            fault(vec![unpaired])
+                == Some(Fault::Fold {
+                    at: 0,
+                    rule: Rule::NotOnePerAmount
+                })
+        );
+        let mut past = kalshi_fold();
+        past.charge = ScalarExpr::Input { name: 4 };
+        assert!(
+            fault(vec![past])
+                == Some(Fault::Fold {
+                    at: 0,
+                    rule: Rule::PastItsInputs
+                })
+        );
+        let mut uncited = kalshi_fold();
+        uncited.passages = Vec::new();
+        assert!(
+            fault(vec![uncited])
+                == Some(Fault::Fold {
                     at: 0,
                     rule: Rule::Uncited
                 })

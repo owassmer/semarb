@@ -68,6 +68,7 @@ ORIGIN_LISTS = (
     "representations",
     "fillPay",
     "draws",
+    "folds",
 )
 ORIGIN_MAPS = ("asked", "channelServers")
 SHARED_SECTIONS = ("schemaVersion", "dialects", "queryListsAsked")
@@ -2508,16 +2509,28 @@ def requests_and_terms(
                     cited.append(copy.deepcopy(passage))
         return cited
 
-    # Charges on fills: each a protocol's fills in one liquidity role, charged an amount over the
-    # fill's quantity (input 0) and price (input 1), cited.
+    # Charges on fills: each a protocol's fills in one liquidity role, in force for the listings
+    # whose terms name its branch (`when`: each a term and the code it names, none for every
+    # listing) and reading the listing's numbers it names (`reads`), charged an amount over the
+    # fill's quantity (input 0), its price (input 1) and each number read (inputs 2, 3, ...), cited.
+    # `when` and `reads` are stated on every charge, empty where there are none: nothing here
+    # supplies them.
     fill_pay: list[dict[str, Any]] = []
     for charge in sources_cfg.get("fillPay", []):
-        unread = sorted(set(charge) - {"origin", "kind", "role", "asset", "amount", "why", "by"})
+        unread = sorted(
+            set(charge)
+            - {"origin", "kind", "role", "asset", "when", "reads", "amount", "why", "by"}
+        )
         if unread:
             raise ValueError(f"a charge on fills stated with members no reader reads: {unread}")
         name = f"{charge['origin']} {charge['kind']}"
         if name not in protocols:
             raise ValueError(f"a charge on the fills of {name!r}, which is no protocol")
+        for member in ("when", "reads"):
+            if member not in charge:
+                raise ValueError(
+                    f"{name}: a charge on {charge['role']} fills states no `{member}` (empty where none)"
+                )
         if not charge.get("by"):
             raise ValueError(f"{name}: a charge on {charge['role']} fills cites no passage")
         fill_pay.append(
@@ -2525,8 +2538,42 @@ def requests_and_terms(
                 "protocol": code_of("protocol", name),
                 "role": code_of("role", charge["role"]),
                 "asset": code_of("asset", charge["asset"]),
+                "when": [
+                    {"term": code_of("term", held["term"]), "is": copy.deepcopy(held["is"])}
+                    for held in charge["when"]
+                ],
+                "reads": [code_of("term", read) for read in charge["reads"]],
                 "amount": copy.deepcopy(charge["amount"]),
                 "passages": [resolve_citation_spec(manifest, spec) for spec in charge["by"]],
+            }
+        )
+
+    # What an interest carries from one fill to the next: a protocol's fold over its interests'
+    # fills, the amounts it carries by name, each fill's charge and each amount's next value, over
+    # the fill's trade charge (input 0), its revenue (input 1), the account's balance grid (input 2)
+    # and the amounts carried into it (inputs 3, 4, ...), cited.
+    folds: list[dict[str, Any]] = []
+    for fold in sources_cfg.get("folds", []):
+        unread = sorted(
+            set(fold) - {"origin", "kind", "asset", "state", "charge", "next", "why", "by"}
+        )
+        if unread:
+            raise ValueError(f"a fold stated with members no reader reads: {unread}")
+        name = f"{fold['origin']} {fold['kind']}"
+        if name not in protocols:
+            raise ValueError(f"a fold of the fills of {name!r}, which is no protocol")
+        if len(fold["next"]) != len(fold["state"]):
+            raise ValueError(f"{name}: a fold's next values are not one for each amount it carries")
+        if not fold.get("by"):
+            raise ValueError(f"{name}: a fold cites no passage")
+        folds.append(
+            {
+                "protocol": code_of("protocol", name),
+                "asset": code_of("asset", fold["asset"]),
+                "state": [code_of("term", amount) for amount in fold["state"]],
+                "charge": copy.deepcopy(fold["charge"]),
+                "next": copy.deepcopy(fold["next"]),
+                "passages": [resolve_citation_spec(manifest, spec) for spec in fold["by"]],
             }
         )
 
@@ -2572,6 +2619,7 @@ def requests_and_terms(
         "pay": [],
         "fillPay": fill_pay,
         "draws": draws,
+        "folds": folds,
         "schedules": schedules,
     }
     return requests, terms, notes

@@ -56,6 +56,15 @@
 //! digest names. The view takes the terms at construction, as it takes the descriptions, until
 //! terms arrive as records.
 //!
+//! A venue that charges by the fill states a charge on fills per liquidity role, in force for the
+//! listings whose terms name its branch (a Kalshi series' fee formula) and reading the listing's
+//! numbers it names (that series' fee multiplier); a protocol with branches charges a fill of a
+//! listing no branch is in force for nothing the terms fix, never zero. Where the venue rounds an
+//! order's charges together, a **fold** carries amounts from one fill of an interest to the next,
+//! and gives each fill's charge from its trade charge, its revenue, the account's balance grid and
+//! what came before it: Kalshi's fee accumulator, which rebates an order's rounding in steps of the
+//! grid, and Polymarket US's cap on an order's rounded total are folds.
+//!
 //! Where these differ from `Schema.lean`: a step holds only what the laws here read, its states
 //! and what it asks. Its sender's role, its fields' specifications, its validity and what it
 //! spawns come with the laws that read them.
@@ -68,6 +77,7 @@ use crate::history::{NamedNumber, Side};
 use crate::name::{Protocol, Role, State, Step};
 use crate::num::Q;
 use crate::opt::Opt;
+use crate::schema::{Param, ParamValue};
 use crate::text::{same_bytes, Text};
 
 /// What a step asks of its origin, by the origin's own statement of it.
@@ -124,16 +134,28 @@ pub struct PayWritten {
     pub passages: Vec<Citation>,
 }
 
+/// A term of a listing and the code the listing's terms name by it: a charge on fills is in force
+/// for a listing whose terms name this code by this term, as a Kalshi series names its fee
+/// formula.
+pub struct TermIs {
+    pub term: Code,
+    pub is: Code,
+}
+
 /// A charge on each fill of an interest of a protocol in one liquidity role, as it is written:
-/// the protocol, the role (a taker's fill or a maker's), the asset it is paid in, its amount as an
-/// expression over the fill's quantity (input 0) and its price (input 1), and the passages that
-/// state it. A venue that charges by the fill charges each fill by its own numbers and role, which
-/// no step of the desk's says: a taker's fill happens inside the step that crossed, at prices that
-/// step does not state, and a maker's is the origin's own move.
+/// the protocol, the role (a taker's fill or a maker's), the asset it is paid in, the terms of the
+/// fill's listing it is in force under (none, where it is in force for every listing), the
+/// listing's numbers its amount reads, by name, its amount as an expression over the fill's
+/// quantity (input 0), its price (input 1) and each number it reads in order (inputs 2, 3, …),
+/// and the passages that state it. A venue that charges by the fill charges each fill by its own
+/// numbers and role, which no step of the desk's says: a taker's fill happens inside the step that
+/// crossed, at prices that step does not state, and a maker's is the origin's own move.
 pub struct FillPayWritten {
     pub protocol: Code,
     pub role: Code,
     pub asset: Code,
+    pub when: Vec<TermIs>,
+    pub reads: Vec<Code>,
     pub amount: ScalarExpr<usize>,
     pub passages: Vec<Citation>,
 }
@@ -155,6 +177,30 @@ pub struct DrawWritten {
     pub passages: Vec<Citation>,
 }
 
+/// What an interest of a protocol carries from one of its fills to the next, as written: the
+/// amounts it carries, by name, each zero before the interest's first fill; and for each fill, in
+/// the order the origin takes them, the charge it makes and each amount's next value. Each is an
+/// expression over the fill's trade charge (input 0, what the charge on fills in force for it
+/// gives), its revenue (input 1, what the fill moves the account's balance by before any charge,
+/// negative for a buyer), the grid the account's balance is held to (input 2), and the amounts
+/// carried into it (inputs 3, 4, …, in order); and the passages that state it. A venue that rounds
+/// an order's charges together charges a fill by what came before it in its order.
+pub struct FoldWritten {
+    pub protocol: Code,
+    pub asset: Code,
+    pub state: Vec<Code>,
+    pub charge: ScalarExpr<usize>,
+    pub next: Vec<ScalarExpr<usize>>,
+    pub passages: Vec<Citation>,
+}
+
+/// A fill through its protocol's fold: what it is charged, and the amounts its interest carries
+/// on to its next fill.
+pub struct Folded {
+    pub charge: Q,
+    pub state: Vec<Q>,
+}
+
 /// A schedule as it is written: the protocols whose steps' pay terms it makes the whole of what
 /// the origin charges for them, under one agreement, and the passages that make it so.
 pub struct ScheduleWritten {
@@ -170,6 +216,7 @@ pub struct Terms {
     pay: Vec<PayWritten>,
     fill_pay: Vec<FillPayWritten>,
     draws: Vec<DrawWritten>,
+    folds: Vec<FoldWritten>,
 }
 
 /// A rule of what makes written terms a set.
@@ -197,6 +244,8 @@ pub enum Rule {
     NoSuchStep,
     /// A pay term's amount reads past the inputs it names.
     PastItsInputs,
+    /// A fold's next values are not one for each amount it carries.
+    NotOnePerAmount,
 }
 
 /// Where written terms first break a rule: the term, by its place among them, and the rule.
@@ -230,6 +279,8 @@ pub enum Fault {
     FillPay { at: usize, rule: Rule },
     /// What fills draw on buying power, the term at this place.
     Draw { at: usize, rule: Rule },
+    /// What an interest carries from one fill to the next, the fold at this place.
+    Fold { at: usize, rule: Rule },
 }
 
 fn both(left: bool, right: bool) -> bool {
@@ -666,20 +717,54 @@ fn pay_fault(protocols: &[ProtocolWritten], pay: &[PayWritten], at: usize) -> Op
     }
 }
 
-/// Whether a charge on fills before this place is of this protocol and role.
-fn fill_pay_before(
-    fill_pay: &[FillPayWritten],
-    before: usize,
-    protocol: &Code,
-    role: &Code,
-) -> bool {
+/// Whether a listing's terms can hold both of these terms: they are of different terms, or name
+/// one code by the same term.
+fn terms_agree(left: &TermIs, right: &TermIs) -> bool {
+    let same_term = same_code(&left.term, &right.term);
+    let same_is = same_code(&left.is, &right.is);
+    either(!same_term, same_is)
+}
+
+/// Whether a term agrees with every one of these.
+fn agrees_with_all(term: &TermIs, these: &[TermIs]) -> bool {
+    let mut all = true;
+    let mut j: usize = 0;
+    while j < these.len() {
+        let here = terms_agree(term, &these[j]);
+        all = both(all, here);
+        j += 1;
+    }
+    all
+}
+
+/// Whether some listing's terms can hold every term of both of these: no term of one names
+/// another code than the other names by it.
+fn whens_overlap(left: &[TermIs], right: &[TermIs]) -> bool {
+    let mut all = true;
+    let mut i: usize = 0;
+    while i < left.len() {
+        let here = agrees_with_all(&left[i], right);
+        all = both(all, here);
+        i += 1;
+    }
+    all
+}
+
+/// Whether two charges on fills can be in force for one fill: of one protocol and role, under
+/// terms of the listing that some listing can hold together.
+fn same_charge(left: &FillPayWritten, right: &FillPayWritten) -> bool {
+    let of_protocol = same_code(&left.protocol, &right.protocol);
+    let of_role = same_code(&left.role, &right.role);
+    let overlap = whens_overlap(&left.when, &right.when);
+    both(both(of_protocol, of_role), overlap)
+}
+
+/// Whether a charge on fills before this place can be in force for a fill this one is.
+fn fill_pay_before(fill_pay: &[FillPayWritten], before: usize, term: &FillPayWritten) -> bool {
     let mut found = false;
     let mut j: usize = 0;
     while j < before {
-        let same = both(
-            same_code(&fill_pay[j].protocol, protocol),
-            same_code(&fill_pay[j].role, role),
-        );
+        let same = same_charge(&fill_pay[j], term);
         found = either(found, same);
         j += 1;
     }
@@ -687,8 +772,9 @@ fn fill_pay_before(
 }
 
 /// The fault of the charge on fills at `at`, where it breaks a rule: its protocol is none the terms
-/// state; a charge on the same protocol's fills in the same role came before it; its amount reads
-/// past the fill's two numbers; or it cites no passage.
+/// state; a charge on the same protocol's fills in the same role, in force under terms a listing
+/// can hold with its own, came before it; its amount reads past the fill's two numbers and the
+/// listing's numbers it names; or it cites no passage.
 fn fill_pay_fault(
     protocols: &[ProtocolWritten],
     fill_pay: &[FillPayWritten],
@@ -696,8 +782,9 @@ fn fill_pay_fault(
 ) -> Option<Fault> {
     let term = &fill_pay[at];
     let stated = protocol_before(protocols, protocols.len(), &term.protocol);
-    let twice = fill_pay_before(fill_pay, at, &term.protocol, &term.role);
-    let within = reads_within(&term.amount, 2);
+    let twice = fill_pay_before(fill_pay, at, term);
+    let width = 2 + term.reads.len();
+    let within = reads_within(&term.amount, width);
     let cited = !term.passages.is_empty();
     match fill_pay_rule(stated, twice, within, cited) {
         Some(rule) => Some(Fault::FillPay { at, rule }),
@@ -733,10 +820,148 @@ fn is_fill_pay_of(term: &FillPayWritten, protocol: &Protocol, role: &Role) -> bo
     both(of_protocol, of_role)
 }
 
-/// What a charge on fills charges a fill of this quantity at this price.
-fn fill_pay_amount(term: &FillPayWritten, qty: &Q, price: &Q) -> Q {
-    let values = and_value(and_value(Vec::new(), qty.clone()), price.clone());
-    term.amount.eval(&Read { values })
+/// Whether a parameter of a listing names this code by this term: it is the term, and holds the
+/// named code.
+fn param_names(param: &Param, term: &TermIs) -> bool {
+    let of_term = names(
+        &term.term,
+        param.quantity.id().registry(),
+        param.quantity.id().code(),
+    );
+    let is_code = match &param.value {
+        ParamValue::Quantity { quantity } => {
+            names(&term.is, quantity.id().registry(), quantity.id().code())
+        }
+        ParamValue::Scalar { value: _ }
+        | ParamValue::Instant { value: _ }
+        | ParamValue::Asset { asset: _ }
+        | ParamValue::Flag { value: _ }
+        | ParamValue::Legs { items: _ }
+        | ParamValue::Agreement { agreement: _ } => false,
+    };
+    both(of_term, is_code)
+}
+
+/// Whether a listing's terms name this code by this term.
+fn term_holds(term: &TermIs, listing: &[Param]) -> bool {
+    let mut found = false;
+    let mut k: usize = 0;
+    while k < listing.len() {
+        let here = param_names(&listing[k], term);
+        found = either(found, here);
+        k += 1;
+    }
+    found
+}
+
+/// Whether a listing's terms hold every one of these.
+fn when_holds(when: &[TermIs], listing: &[Param]) -> bool {
+    let mut all = true;
+    let mut i: usize = 0;
+    while i < when.len() {
+        let here = term_holds(&when[i], listing);
+        all = both(all, here);
+        i += 1;
+    }
+    all
+}
+
+/// What a listing's readings of one number come to, with one more parameter, where it is of the
+/// name and holds a number.
+fn param_said_with(so_far: Said, param: &Param, name: &Code) -> Said {
+    let of_name = names(
+        name,
+        param.quantity.id().registry(),
+        param.quantity.id().code(),
+    );
+    if of_name {
+        match &param.value {
+            ParamValue::Scalar { value } => said_again(so_far, value),
+            ParamValue::Instant { value: _ }
+            | ParamValue::Asset { asset: _ }
+            | ParamValue::Quantity { quantity: _ }
+            | ParamValue::Flag { value: _ }
+            | ParamValue::Legs { items: _ }
+            | ParamValue::Agreement { agreement: _ } => Said::Disagree,
+        }
+    } else {
+        so_far
+    }
+}
+
+/// What the readings so far come to, with one more value of the number.
+fn said_again(so_far: Said, value: &Q) -> Said {
+    match so_far {
+        Said::Unsaid => Said::One {
+            value: value.clone(),
+        },
+        Said::One { value: held } => {
+            if held == *value {
+                Said::One { value: held }
+            } else {
+                Said::Disagree
+            }
+        }
+        Said::Disagree => Said::Disagree,
+    }
+}
+
+/// The number a listing's terms state by this name, where every parameter of the name holds one
+/// number and the same one.
+fn number_named(name: &Code, listing: &[Param]) -> Opt<Q> {
+    let mut said = Said::Unsaid;
+    let mut k: usize = 0;
+    while k < listing.len() {
+        said = param_said_with(said, &listing[k], name);
+        k += 1;
+    }
+    match said {
+        Said::One { value } => Opt::Some { value },
+        Said::Unsaid | Said::Disagree => Opt::None,
+    }
+}
+
+/// The values an expression reads so far, and whether every one of them is said.
+struct Reading {
+    values: Vec<Q>,
+    said: bool,
+}
+
+/// The values read so far, and the listing's number of this name after them, where it is said.
+fn with_number(so_far: Reading, name: &Code, listing: &[Param]) -> Reading {
+    match number_named(name, listing) {
+        Opt::Some { value } => Reading {
+            values: and_value(so_far.values, value),
+            said: so_far.said,
+        },
+        Opt::None => Reading {
+            values: so_far.values,
+            said: false,
+        },
+    }
+}
+
+/// What a charge on fills charges a fill of this quantity at this price of a listing with these
+/// terms, where every number of the listing it reads is said.
+fn fill_pay_amount(term: &FillPayWritten, qty: &Q, price: &Q, listing: &[Param]) -> Opt<Q> {
+    let mut reading = Reading {
+        values: and_value(and_value(Vec::new(), qty.clone()), price.clone()),
+        said: true,
+    };
+    let mut i: usize = 0;
+    while i < term.reads.len() {
+        reading = with_number(reading, &term.reads[i], listing);
+        i += 1;
+    }
+    if reading.said {
+        Opt::Some {
+            value: term.amount.eval(&Read {
+                values: reading.values,
+            }),
+        }
+    } else {
+        Opt::None
+    }
 }
 
 /// Values with one more after them. Written out, since `vec!` with elements reaches Aeneas through
@@ -747,22 +972,59 @@ fn and_value(so_far: Vec<Q>, value: Q) -> Vec<Q> {
     out
 }
 
-/// The charge on a fill of this term, where the term is of the fill's protocol and role, or the
-/// charge found so far.
-fn charged_if(
+/// What the charges on fills say of one fill so far: none is of its protocol and role; some are,
+/// none in force for its listing; or one is in force, with its charge where what it reads is
+/// said.
+enum Found {
+    NoCharge,
+    NoneInForce,
+    InForce { charge: Opt<Q> },
+}
+
+/// What is found so far, with a charge of the fill's protocol and role not in force for its
+/// listing.
+fn none_in_force(so_far: Found) -> Found {
+    match so_far {
+        Found::NoCharge => Found::NoneInForce,
+        Found::NoneInForce => Found::NoneInForce,
+        Found::InForce { charge } => Found::InForce { charge },
+    }
+}
+
+/// What is found for a fill with one more charge on fills: its charge, where it is of the fill's
+/// protocol and role and in force for its listing; otherwise what was found so far.
+fn found_with(
+    so_far: Found,
     term: &FillPayWritten,
     protocol: &Protocol,
     role: &Role,
     qty: &Q,
     price: &Q,
-    so_far: Opt<Q>,
-) -> Opt<Q> {
-    if is_fill_pay_of(term, protocol, role) {
-        Opt::Some {
-            value: fill_pay_amount(term, qty, price),
+    listing: &[Param],
+) -> Found {
+    let of_it = is_fill_pay_of(term, protocol, role);
+    let in_force = when_holds(&term.when, listing);
+    if of_it {
+        if in_force {
+            Found::InForce {
+                charge: fill_pay_amount(term, qty, price, listing),
+            }
+        } else {
+            none_in_force(so_far)
         }
     } else {
         so_far
+    }
+}
+
+/// The charge found for a fill: the one in force; nothing, where no charge is of its protocol and
+/// role and a schedule covers the protocol; and no charge the terms fix where charges of its
+/// protocol and role are stated and none is in force for its listing.
+fn charge_of_found(found: Found, is_covered: bool) -> Opt<Q> {
+    match found {
+        Found::NoCharge => charge_or_nothing(Opt::None, is_covered),
+        Found::NoneInForce => Opt::None,
+        Found::InForce { charge } => charge,
     }
 }
 
@@ -885,6 +1147,191 @@ fn drawn_if(
     }
 }
 
+/// Whether a fold before this place is of this protocol.
+fn fold_before(folds: &[FoldWritten], before: usize, protocol: &Code) -> bool {
+    let mut found = false;
+    let mut j: usize = 0;
+    while j < before {
+        let same = same_code(&folds[j].protocol, protocol);
+        found = either(found, same);
+        j += 1;
+    }
+    found
+}
+
+/// Whether every one of these expressions reads only inputs below `width`.
+fn all_within(exprs: &[ScalarExpr<usize>], width: usize) -> bool {
+    let mut all = true;
+    let mut i: usize = 0;
+    while i < exprs.len() {
+        let here = reads_within(&exprs[i], width);
+        all = both(all, here);
+        i += 1;
+    }
+    all
+}
+
+/// The rule a fold breaks, from what holds of it: whether its protocol is stated, whether a fold
+/// of the protocol came before it, whether its next values are one for each amount it carries,
+/// whether its expressions read within their inputs, and whether it cites a passage.
+fn fold_rule(
+    stated: bool,
+    twice: bool,
+    per_amount: bool,
+    within: bool,
+    cited: bool,
+) -> Option<Rule> {
+    if !stated {
+        Some(Rule::NoSuchProtocol)
+    } else if twice {
+        Some(Rule::SaidTwice)
+    } else if !per_amount {
+        Some(Rule::NotOnePerAmount)
+    } else if !within {
+        Some(Rule::PastItsInputs)
+    } else if cited {
+        None
+    } else {
+        Some(Rule::Uncited)
+    }
+}
+
+/// The fault of the fold at `at`, where it breaks a rule: its protocol is none the terms state; a
+/// fold of the same protocol came before it; its next values are not one for each amount it
+/// carries; an expression of it reads past the fill's three numbers and the amounts carried; or it
+/// cites no passage.
+fn fold_fault(protocols: &[ProtocolWritten], folds: &[FoldWritten], at: usize) -> Option<Fault> {
+    let term = &folds[at];
+    let stated = protocol_before(protocols, protocols.len(), &term.protocol);
+    let twice = fold_before(folds, at, &term.protocol);
+    let per_amount = term.next.len() == term.state.len();
+    let width = 3 + term.state.len();
+    let charge_within = reads_within(&term.charge, width);
+    let next_within = all_within(&term.next, width);
+    let within = both(charge_within, next_within);
+    let cited = !term.passages.is_empty();
+    match fold_rule(stated, twice, per_amount, within, cited) {
+        Some(rule) => Some(Fault::Fold { at, rule }),
+        None => None,
+    }
+}
+
+/// The first fold that breaks a rule over these protocols, in their order. None where they are a
+/// set.
+pub fn first_fold_fault(protocols: &[ProtocolWritten], folds: &[FoldWritten]) -> Option<Fault> {
+    let mut found: Option<Fault> = None;
+    let mut f: usize = 0;
+    while f < folds.len() {
+        found = or_first(found, fold_fault(protocols, folds, f));
+        f += 1;
+    }
+    found
+}
+
+/// Whether a fold is of this protocol, by the protocol's name.
+fn fold_names(term: &FoldWritten, protocol: &Protocol) -> bool {
+    names(
+        &term.protocol,
+        protocol.id().registry(),
+        protocol.id().code(),
+    )
+}
+
+/// The place of the fold of this protocol, where one is found here, or the place found so far.
+fn fold_place_if(
+    term: &FoldWritten,
+    protocol: &Protocol,
+    at: usize,
+    so_far: Opt<usize>,
+) -> Opt<usize> {
+    if fold_names(term, protocol) {
+        Opt::Some { value: at }
+    } else {
+        so_far
+    }
+}
+
+/// The place of the fold of this protocol among these, where one is stated.
+fn fold_place(folds: &[FoldWritten], protocol: &Protocol) -> Opt<usize> {
+    let mut found: Opt<usize> = Opt::None;
+    let mut i: usize = 0;
+    while i < folds.len() {
+        found = fold_place_if(&folds[i], protocol, i, found);
+        i += 1;
+    }
+    found
+}
+
+/// Zero, this many times.
+fn zeros(count: usize) -> Vec<Q> {
+    let mut out: Vec<Q> = Vec::new();
+    let mut i: usize = 0;
+    while i < count {
+        out = and_value(out, Q::zero());
+        i += 1;
+    }
+    out
+}
+
+/// The values a fold reads for one fill: its trade charge, its revenue, the account's grid, and
+/// the amounts carried into it.
+fn fold_values(pay: &Q, revenue: &Q, grid: &Q, state: &[Q]) -> Vec<Q> {
+    let mut values = and_value(
+        and_value(and_value(Vec::new(), pay.clone()), revenue.clone()),
+        grid.clone(),
+    );
+    let mut i: usize = 0;
+    while i < state.len() {
+        values = and_value(values, state[i].clone());
+        i += 1;
+    }
+    values
+}
+
+/// Each of these expressions' value on one fill's values.
+fn next_values(next: &[ScalarExpr<usize>], read: &Read) -> Vec<Q> {
+    let mut out: Vec<Q> = Vec::new();
+    let mut i: usize = 0;
+    while i < next.len() {
+        out = and_value(out, next[i].eval(read));
+        i += 1;
+    }
+    out
+}
+
+/// A fill through a fold, where the amounts carried into it are the fold's.
+fn fold_through(fold: &FoldWritten, pay: &Q, revenue: &Q, grid: &Q, state: &[Q]) -> Opt<Folded> {
+    let its_amounts = state.len() == fold.state.len();
+    if its_amounts {
+        let read = Read {
+            values: fold_values(pay, revenue, grid, state),
+        };
+        Opt::Some {
+            value: Folded {
+                charge: fold.charge.eval(&read),
+                state: next_values(&fold.next, &read),
+            },
+        }
+    } else {
+        Opt::None
+    }
+}
+
+/// A fill of a protocol no fold is stated for: its charge is its trade charge, and it carries
+/// nothing, where nothing is carried into it.
+fn unfolded(pay: &Q, state: &[Q]) -> Opt<Folded> {
+    if state.is_empty() {
+        Opt::Some {
+            value: Folded {
+                charge: pay.clone(),
+                state: Vec::new(),
+            },
+        }
+    } else {
+        Opt::None
+    }
+}
+
 /// The first term of written terms that breaks a rule of what makes them a set, in their order:
 /// the protocols, each with its states and steps, then the schedules, then the pay terms, then
 /// the charges on fills. None where they are a set.
@@ -934,6 +1381,7 @@ pub fn in_force(
             pay,
             fill_pay,
             draws: Vec::new(),
+            folds: Vec::new(),
         }),
     }
 }
@@ -1196,7 +1644,55 @@ fn terms_with_draws_unless(
             pay: stated.pay,
             fill_pay: stated.fill_pay,
             draws,
+            folds: stated.folds,
         }),
+    }
+}
+
+/// Terms with these folds, where no fault was found in them; none where one was. It stands outside
+/// `impl Terms` for the reason `terms_with_draws_unless` does, and names its terms `stated` for the
+/// same reason.
+fn terms_with_folds_unless(
+    fault: Option<Fault>,
+    stated: Terms,
+    folds: Vec<FoldWritten>,
+) -> Option<Terms> {
+    match fault {
+        Some(_) => None,
+        None => Some(Terms {
+            protocols: stated.protocols,
+            schedules: stated.schedules,
+            pay: stated.pay,
+            fill_pay: stated.fill_pay,
+            draws: stated.draws,
+            folds,
+        }),
+    }
+}
+
+/// The amounts an interest of a protocol starts with, by these folds: zero for each the
+/// protocol's fold carries, and none where no fold of the protocol is stated. Outside `impl
+/// Terms`, as `terms_with_draws_unless` is.
+fn fold_start_in(folds: &[FoldWritten], protocol: &Protocol) -> Vec<Q> {
+    match fold_place(folds, protocol) {
+        Opt::Some { value } => zeros(folds[value].state.len()),
+        Opt::None => Vec::new(),
+    }
+}
+
+/// A fill of an interest of a protocol through the protocol's fold among these. Outside `impl
+/// Terms`, as `terms_with_draws_unless` is.
+fn fold_fill_in(
+    folds: &[FoldWritten],
+    protocol: &Protocol,
+    pay: &Q,
+    revenue: &Q,
+    grid: &Q,
+    state: &[Q],
+) -> Opt<Folded> {
+    match fold_place(folds, protocol) {
+        Opt::Some { value } => fold_through(&folds[value], pay, revenue, grid, state),
+        Opt::None => unfolded(pay, state),
     }
 }
 
@@ -1209,6 +1705,7 @@ impl Terms {
             pay: Vec::new(),
             fill_pay: Vec::new(),
             draws: Vec::new(),
+            folds: Vec::new(),
         }
     }
 
@@ -1217,6 +1714,36 @@ impl Terms {
     pub fn with_draws(self, draws: Vec<DrawWritten>) -> Option<Terms> {
         let fault = first_draw_fault(&self.protocols, &draws);
         terms_with_draws_unless(fault, self, draws)
+    }
+
+    /// These terms with what interests carry from one fill to the next, where the folds are a set
+    /// over these terms' protocols (`first_fold_fault`).
+    pub fn with_folds(self, folds: Vec<FoldWritten>) -> Option<Terms> {
+        let fault = first_fold_fault(&self.protocols, &folds);
+        terms_with_folds_unless(fault, self, folds)
+    }
+
+    /// The amounts an interest of a protocol starts with: zero for each its protocol's fold
+    /// carries, and none where no fold of the protocol is stated.
+    pub fn fold_start(&self, protocol: &Protocol) -> Vec<Q> {
+        fold_start_in(&self.folds, protocol)
+    }
+
+    /// A fill of an interest of a protocol through the protocol's fold, from its trade charge (what
+    /// `fill_charge` gives), its revenue (what it moves the balance by before any charge, negative
+    /// for a buyer), the grid the account's balance is held to, and the amounts carried into it:
+    /// what the fill is charged and the amounts carried on. Where no fold of the protocol is
+    /// stated, its charge is its trade charge and it carries nothing. Unshown where the amounts
+    /// carried in are not the fold's.
+    pub fn fold_fill(
+        &self,
+        protocol: &Protocol,
+        pay: &Q,
+        revenue: &Q,
+        grid: &Q,
+        state: &[Q],
+    ) -> Opt<Folded> {
+        fold_fill_in(&self.folds, protocol, pay, revenue, grid, state)
     }
 
     /// What a fill of an order of this protocol, on this side of its listing's book, opening a
@@ -1233,18 +1760,37 @@ impl Terms {
     }
 
     /// What the terms in hand charge a fill of an interest of a protocol, in its liquidity role,
-    /// of this quantity at this price: the charge on fills of that protocol and role, where one
-    /// is stated; nothing, where none is and a schedule covers the protocol, since its charges
-    /// are then the whole of what the origin charges; and no charge the terms fix otherwise.
-    pub fn fill_charge(&self, protocol: &Protocol, role: &Role, qty: &Q, price: &Q) -> Opt<Q> {
-        let mut charged: Opt<Q> = Opt::None;
+    /// of this quantity at this price, on a listing with these terms (the parameters in force for
+    /// it: Kalshi's series fee formula and multiplier, the event's where it overrides them): the
+    /// charge on fills of that protocol and role in force for the listing, where the numbers of the
+    /// listing it reads are said; nothing, where no charge of the protocol and role is stated and a
+    /// schedule covers the protocol, since its charges are then the whole of what the origin
+    /// charges; and no charge the terms fix otherwise, a listing no stated charge is in force for
+    /// included. Before an interest's fold: its trade charge.
+    pub fn fill_charge(
+        &self,
+        protocol: &Protocol,
+        role: &Role,
+        qty: &Q,
+        price: &Q,
+        listing: &[Param],
+    ) -> Opt<Q> {
+        let mut found = Found::NoCharge;
         let mut i: usize = 0;
         while i < self.fill_pay.len() {
-            charged = charged_if(&self.fill_pay[i], protocol, role, qty, price, charged);
+            found = found_with(
+                found,
+                &self.fill_pay[i],
+                protocol,
+                role,
+                qty,
+                price,
+                listing,
+            );
             i += 1;
         }
         let is_covered = covered(&self.schedules, protocol);
-        charge_or_nothing(charged, is_covered)
+        charge_of_found(found, is_covered)
     }
 
     /// What a step of a protocol asks of its origin, where the terms state the step.
