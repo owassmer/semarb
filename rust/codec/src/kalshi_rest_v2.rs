@@ -176,6 +176,13 @@ pub const DATE_TIME_PATHS: &[(&[SliceStep], DateTimeGrammar)] = &[
     ),
     (
         &[
+            SliceStep::Key(b"order"),
+            SliceStep::Key(b"last_update_time"),
+        ],
+        DateTimeGrammar::Rfc3339,
+    ),
+    (
+        &[
             SliceStep::Key(b"fills"),
             SliceStep::EachElement,
             SliceStep::Key(b"created_time"),

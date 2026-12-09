@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use codec::rows_description::{Asked, LoadedCatalog};
 use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading, Stamp, Writer};
-use exact::history::{KeeperEntry, Written};
+use exact::history::{KeeperEntry, VenueEntry, Written};
 use exact::num::{Mag, PosMag, Sign, Q};
 use exact::opt::Opt;
 use exact::schema::PostingTarget;
@@ -1307,6 +1307,192 @@ fn kalshi_s_account_ties_over_its_window() {
             .is_zero(),
         "without the pair redemptions the balance is 534.37 above the postings"
     );
+}
+
+/// A request's target as a captured manifest records it: its path, and its query from the
+/// parameters, each a text or a number.
+fn captured_target(path: &str, params: &serde_json::Map<String, serde_json::Value>) -> String {
+    let query: Vec<String> = params
+        .iter()
+        .map(|(key, value)| {
+            let value = match value {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Number(number) => number.to_string(),
+                serde_json::Value::Null
+                | serde_json::Value::Bool(_)
+                | serde_json::Value::Array(_)
+                | serde_json::Value::Object(_) => panic!("a query value is a text or a number"),
+            };
+            format!(
+                "{}={}",
+                codec::percent_encode(key),
+                codec::percent_encode(&value)
+            )
+        })
+        .collect();
+    if query.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{}", query.join("&"))
+    }
+}
+
+/// What a venue states of an order: its interest and state, and its named numbers in order.
+type OrderStated = (String, Vec<(String, Q)>);
+
+/// An order's id as the name of an interest holds it: the id, or the id after its length.
+fn names_order(code: &str, order: &str) -> bool {
+    code == order || code == format!("{}:{order}", order.len())
+}
+
+/// Kalshi states where each of the member's orders stands, and the two routes that read an order
+/// agree on it. Every order reply of the 5 December capture is read under the catalog the desk
+/// reads: the executed, canceled and resting pages, and three orders read by their ids. Each
+/// order is stated once, under its id at Kalshi's update time, in a state of Kalshi's order
+/// protocol, for the subaccount it names, with its filled and remaining counts, its fill cost
+/// and its fees. The order the order path is accepted on, canceled with 10.37 of 11 filled, is
+/// stated so: canceled, 10.37 filled, none remaining, 5.3924 paid, no fees; and read again by its
+/// id, it is stated the same, under the same key. A replay states nothing twice.
+#[test]
+fn kalshi_states_where_each_order_stands() {
+    let catalog = full_catalog();
+    let dir = root().join("rows/evidence/captures/20261205T0700Z");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("manifest.json")).expect("manifest"))
+            .expect("the manifest is JSON");
+    let mut replies = Vec::new();
+    let mut listed: BTreeMap<String, ()> = BTreeMap::new();
+    for entry in manifest["entries"].as_array().expect("entries") {
+        let file = entry["file"].as_str().expect("file");
+        let path = entry["path"].as_str().expect("path");
+        let segments: Vec<&str> = path.split('/').collect();
+        let channel = match segments.as_slice() {
+            ["", "trade-api", "v2", "portfolio", "orders"] => {
+                format!("api.elections.kalshi.com{path}")
+            }
+            ["", "trade-api", "v2", "portfolio", "orders", _] => {
+                "api.elections.kalshi.com/trade-api/v2/portfolio/orders/{order_id}".to_owned()
+            }
+            _ => continue,
+        };
+        let bytes = fs::read(dir.join(file)).expect("a reply's body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
+        for order in body["orders"].as_array().into_iter().flatten() {
+            listed.insert(
+                order["order_id"]
+                    .as_str()
+                    .expect("an order's id")
+                    .to_owned(),
+                (),
+            );
+        }
+        let params = entry["params"].as_object().expect("params");
+        replies.push(Captured {
+            file: file.to_owned(),
+            channel,
+            target: captured_target(path, params),
+            bytes,
+        });
+    }
+    assert_eq!(replies.len(), 7, "four pages and three orders read by id");
+    let mut stated: BTreeMap<(String, String), OrderStated> = BTreeMap::new();
+    let mut conflicts: Vec<String> = Vec::new();
+    for _ in 0..2 {
+        for captured in &replies {
+            let body = body_of(&catalog, "kalshi", &captured.channel, &captured.bytes);
+            let got = received(
+                &catalog,
+                "kalshi",
+                &captured.channel,
+                exchange(&captured.target, &[], body),
+                Opt::Some {
+                    value: Text::from_bytes(KALSHI_KEY.as_bytes()),
+                },
+            );
+            let Establishes::What { assertions } = got else {
+                panic!("{}: {}", captured.file, said(&got));
+            };
+            for assertion in &assertions {
+                let occurrence = assertion.occurrence();
+                let Written::Venue {
+                    listing: _,
+                    entry:
+                        VenueEntry::InterestState {
+                            interest,
+                            protocol,
+                            state,
+                            account,
+                            fields,
+                        },
+                } = &occurrence.written
+                else {
+                    continue;
+                };
+                assert_eq!(utf8(protocol.id().code()), "kalshi order");
+                assert!(matches!(account, Opt::Some { .. }), "an order's subaccount");
+                assert!(
+                    matches!(occurrence.key.at_utc, Opt::Some { .. }),
+                    "an order's state is filed at Kalshi's update time"
+                );
+                let key = (
+                    utf8(occurrence.key.id.code()),
+                    utf8(occurrence.key.id.registry()),
+                );
+                let content = (
+                    format!("{}|{}", utf8(interest.id().code()), utf8(state.id().code())),
+                    fields
+                        .iter()
+                        .map(|named| (utf8(named.quantity.id().code()), named.value.clone()))
+                        .collect::<Vec<_>>(),
+                );
+                match stated.get(&key) {
+                    Some(held) if *held != content => conflicts.push(key.0.clone()),
+                    Some(_) => {}
+                    None => {
+                        stated.insert(key, content);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        conflicts.is_empty(),
+        "orders stated two ways: {conflicts:?}"
+    );
+    assert_eq!(
+        stated.len(),
+        listed.len(),
+        "each order stated once, under its id at its update time"
+    );
+    let accepted = "01a23d7e-e0d8-7025-a35a-7ed277960096";
+    let found: Vec<&OrderStated> = stated
+        .values()
+        .filter(|(named, _)| {
+            let (order, _) = named.split_once('|').expect("order and state");
+            names_order(order, accepted)
+        })
+        .collect();
+    assert_eq!(
+        found.len(),
+        1,
+        "the accepted order, stated once by both its routes"
+    );
+    let (named, fields) = found[0];
+    assert_eq!(
+        named.split_once('|').map(|(_, state)| state),
+        Some("canceled")
+    );
+    let expected = [
+        ("filled", q(Sign::Pos, 1037, 100)),
+        ("remaining", Q::zero()),
+        ("fill cost", q(Sign::Pos, 53_924, 10_000)),
+        ("fees", Q::zero()),
+    ];
+    assert_eq!(fields.len(), expected.len());
+    for ((quantity, value), (want, amount)) in fields.iter().zip(expected.iter()) {
+        assert_eq!(quantity, want);
+        assert!(*value == *amount, "{quantity}");
+    }
 }
 
 /// The sample reply of Amazon's ListObjectsV2 reference ("Using a continuation token"), as the

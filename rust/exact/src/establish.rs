@@ -1779,7 +1779,8 @@ mod tests {
             | VenueEntry::InterestStep { .. }
             | VenueEntry::Refusal { .. }
             | VenueEntry::ListingTerms { .. }
-            | VenueEntry::Attestation { .. } => panic!("the first entry is the trade"),
+            | VenueEntry::Attestation { .. }
+            | VenueEntry::InterestState { .. } => panic!("the first entry is the trade"),
         }
         // Kalshi's own example of a change: fifty-four fewer, entered as that.
         let change = VenueEntry::LevelChange {
@@ -2068,7 +2069,8 @@ mod tests {
             | VenueEntry::Fill { .. }
             | VenueEntry::Refusal { .. }
             | VenueEntry::ListingTerms { .. }
-            | VenueEntry::Attestation { .. } => panic!("the fourth entry is a step"),
+            | VenueEntry::Attestation { .. }
+            | VenueEntry::InterestState { .. } => panic!("the fourth entry is a step"),
         }
     }
 
@@ -2387,7 +2389,8 @@ mod tests {
                 | VenueEntry::Fill { .. }
                 | VenueEntry::InterestStep { .. }
                 | VenueEntry::Refusal { .. }
-                | VenueEntry::Attestation { .. } => panic!("the entry is the listing's terms"),
+                | VenueEntry::Attestation { .. }
+                | VenueEntry::InterestState { .. } => panic!("the entry is the listing's terms"),
             }
         };
         let (params, legs, trading_state) = terms_of(&product_frame(None));

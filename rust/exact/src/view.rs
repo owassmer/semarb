@@ -605,7 +605,7 @@ fn place_of(mechanism: &Mechanism, key: &EntryKey) -> Vec<u8> {
 }
 
 /// Whether a venue's entry is of the record of obligations: the listing's terms, and the
-/// interests, fills and refusals of the desk's own acts. A book, a trade and the venue's
+/// interests, their states, fills and refusals of the desk's own acts. A book, a trade and the venue's
 /// statement of what its own logs determine are market data.
 fn venue_obligation(entry: &VenueEntry) -> bool {
     match entry {
@@ -628,6 +628,13 @@ fn venue_obligation(entry: &VenueEntry) -> bool {
             deadline: _,
             causing_act: _,
             spawned_interest: _,
+        }
+        | VenueEntry::InterestState {
+            interest: _,
+            protocol: _,
+            state: _,
+            account: _,
+            fields: _,
         }
         | VenueEntry::Refusal {
             causing_act: _,
@@ -2973,7 +2980,8 @@ mod tests {
                         | VenueEntry::Fill { .. }
                         | VenueEntry::InterestStep { .. }
                         | VenueEntry::ListingTerms { .. }
-                        | VenueEntry::Attestation { .. } => panic!("the entry is a refusal"),
+                        | VenueEntry::Attestation { .. }
+                        | VenueEntry::InterestState { .. } => panic!("the entry is a refusal"),
                     },
                     Entry::Publisher { .. }
                     | Entry::Power { .. }

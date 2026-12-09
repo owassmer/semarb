@@ -1,0 +1,41 @@
+{
+  "fields": {
+    "body.order.order_id": {"kind": "token", "read": {"label": "order", "kind": "key", "registry": "kalshi order", "written": "text"}},
+    "body.order.ticker": {"kind": "token", "read": {"label": "market", "kind": "key", "registry": "kalshi market", "written": "text"}},
+    "body.order.status": {"kind": "token", "read": {"label": "order_state", "kind": "keyOf", "registry": "kalshi order", "table": [
+      {"token": {"kind": "text", "value": "resting"}, "symbol": "resting"},
+      {"token": {"kind": "text", "value": "canceled"}, "symbol": "canceled"},
+      {"token": {"kind": "text", "value": "executed"}, "symbol": "executed"}
+    ]}},
+    "body.order.subaccount_number": {"kind": "token", "read": {"label": "order_subaccount", "kind": "key", "registry": "kalshi subaccount number", "written": "number"}},
+    "body.order.fill_count_fp": {"kind": "token", "read": {"label": "filled", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "filled"}}}}},
+    "body.order.remaining_count_fp": {"kind": "token", "read": {"label": "remaining", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "remaining"}}}}},
+    "body.order.taker_fill_cost_dollars": {"kind": "token", "read": {"label": "taker_fill_cost", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "fill cost"}}}}},
+    "body.order.maker_fill_cost_dollars": {"kind": "token", "read": {"label": "maker_fill_cost", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "fill cost"}}}}},
+    "body.order.taker_fees_dollars": {"kind": "token", "read": {"label": "taker_fees", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "fees"}}}}},
+    "body.order.maker_fees_dollars": {"kind": "token", "read": {"label": "maker_fees", "kind": "number", "written": "text", "exponents": {"kind": "none"}, "scale": {"num": "1", "den": "1"}, "measure": {"kind": "subjectNamed", "quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "fees"}}}}}
+  },
+  "instants": {
+    "": [
+      {"label": "order_updated", "clock": {"registry": "clock", "code": "kalshi"}, "precision": {"stepNs": 1000}, "made": {"kind": "slicedDateTime", "path": "body.order.last_update_time"}}
+    ]
+  },
+  "outputs": [
+    {
+      "by": [
+        {"doc_key": "kalshi_rest_get_order"},
+        {"doc_key": "kalshi_rest_get_orders", "from": "> Restricts the response to orders that have a certain status: resting, canceled, or executed.", "through": "> Restricts the response to orders that have a certain status: resting, canceled, or executed."}
+      ],
+      "scope": [],
+      "condition": {"kind": "always"},
+      "key": {"registry": "kalshi order state", "first": "order", "more": [], "at": "order_updated", "seq": null},
+      "valid": null,
+      "written": {"kind": "venue", "listing": {"kind": "at", "key": "market"}, "entry": {"kind": "interestState", "interest": {"kind": "at", "key": "order"}, "protocol": {"kind": "stated", "code": {"registry": "protocol", "code": "kalshi order"}}, "state": {"kind": "at", "key": "order_state"}, "account": {"kind": "parts", "registry": "kalshi subaccount", "parts": [{"kind": "credential", "registry": "kalshi credential"}, {"kind": "at", "key": "order_subaccount"}]}, "fields": [
+        {"quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "filled"}}, "value": {"kind": "input", "binding": "filled"}},
+        {"quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "remaining"}}, "value": {"kind": "input", "binding": "remaining"}},
+        {"quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "fill cost"}}, "value": {"kind": "add", "a": {"kind": "input", "binding": "taker_fill_cost"}, "b": {"kind": "input", "binding": "maker_fill_cost"}}},
+        {"quantity": {"kind": "stated", "code": {"registry": "quantity", "code": "fees"}}, "value": {"kind": "add", "a": {"kind": "input", "binding": "taker_fees"}, "b": {"kind": "input", "binding": "maker_fees"}}}
+      ]}}
+    }
+  ]
+}

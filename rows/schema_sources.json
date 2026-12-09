@@ -4599,6 +4599,10 @@
           "grammar": "rfc3339"
         },
         {
+          "path": "order.last_update_time",
+          "grammar": "rfc3339"
+        },
+        {
           "path": "fills.*.created_time",
           "grammar": "rfc3339"
         },

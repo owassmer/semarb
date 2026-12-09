@@ -162,6 +162,7 @@ fn note(state: &mut LatentState, record: &Record, key: &[u8]) {
             | VenueEntry::Trade { .. }
             | VenueEntry::Fill { .. }
             | VenueEntry::InterestStep { .. }
+            | VenueEntry::InterestState { .. }
             | VenueEntry::Refusal { .. }
             | VenueEntry::Attestation { .. } => {}
         },

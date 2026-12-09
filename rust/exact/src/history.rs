@@ -276,6 +276,18 @@ pub enum VenueEntry {
         causing_act: Opt<Scoped>,
         spawned_interest: Opt<Interest>,
     },
+    /// The venue's own statement of where an interest stands: the state of its protocol it is
+    /// in, with the named numbers the venue states of it (filled, remaining, average price,
+    /// fees). A statement of the state, not of the step that brought the interest there: one
+    /// state may be reached by several steps. Filed under the interest at the venue's update
+    /// time; whether it is terminal is its state's own flag in the protocol.
+    InterestState {
+        interest: Interest,
+        protocol: Protocol,
+        state: State,
+        account: Opt<Agreement>,
+        fields: Vec<NamedNumber>,
+    },
     /// An act refused.
     Refusal {
         causing_act: Scoped,

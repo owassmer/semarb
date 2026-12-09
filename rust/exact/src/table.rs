@@ -103,6 +103,10 @@ macro_rules! venue_entries {
                 interest, protocol, step, account, fields, deadline, causing_act,
                 spawned_interest
             };
+            InterestState {
+                interest: name(Interest), protocol: name(Protocol), state: name(State),
+                account: opt_agreement, fields: named
+            } => VenueEntry::InterestState { interest, protocol, state, account, fields };
             Refusal { causing_act: code, code: text, reason: text }
                 => VenueEntry::Refusal { causing_act, code, reason };
             // No slot reads legs yet: no row has a listing's legs to read. So the legs are not

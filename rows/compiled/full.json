@@ -69525,10 +69525,15 @@
                               "key": "order_id",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "order",
+                                  "kind": "key",
+                                  "registry": "kalshi order",
+                                  "written": "text"
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -69558,10 +69563,15 @@
                               "key": "ticker",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "market",
+                                  "kind": "key",
+                                  "registry": "kalshi market",
+                                  "written": "text"
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -69726,9 +69736,9 @@
                               "shape": {
                                 "kind": "token",
                                 "read": {
-                                  "label": "status",
+                                  "label": "order_state",
                                   "kind": "keyOf",
-                                  "registry": "kalshi.status",
+                                  "registry": "kalshi order",
                                   "table": [
                                     {
                                       "token": {
@@ -69784,10 +69794,31 @@
                               "key": "fill_count_fp",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "filled",
+                                  "kind": "number",
+                                  "written": "text",
+                                  "exponents": {
+                                    "kind": "none"
+                                  },
+                                  "scale": {
+                                    "num": "1",
+                                    "den": "1"
+                                  },
+                                  "measure": {
+                                    "kind": "subjectNamed",
+                                    "quantity": {
+                                      "kind": "stated",
+                                      "code": {
+                                        "registry": "quantity",
+                                        "code": "filled"
+                                      }
+                                    }
+                                  }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -69795,10 +69826,31 @@
                               "key": "remaining_count_fp",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "remaining",
+                                  "kind": "number",
+                                  "written": "text",
+                                  "exponents": {
+                                    "kind": "none"
+                                  },
+                                  "scale": {
+                                    "num": "1",
+                                    "den": "1"
+                                  },
+                                  "measure": {
+                                    "kind": "subjectNamed",
+                                    "quantity": {
+                                      "kind": "stated",
+                                      "code": {
+                                        "registry": "quantity",
+                                        "code": "remaining"
+                                      }
+                                    }
+                                  }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -69817,10 +69869,31 @@
                               "key": "taker_fill_cost_dollars",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "taker_fill_cost",
+                                  "kind": "number",
+                                  "written": "text",
+                                  "exponents": {
+                                    "kind": "none"
+                                  },
+                                  "scale": {
+                                    "num": "1",
+                                    "den": "1"
+                                  },
+                                  "measure": {
+                                    "kind": "subjectNamed",
+                                    "quantity": {
+                                      "kind": "stated",
+                                      "code": {
+                                        "registry": "quantity",
+                                        "code": "fill cost"
+                                      }
+                                    }
+                                  }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -69828,10 +69901,31 @@
                               "key": "maker_fill_cost_dollars",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "maker_fill_cost",
+                                  "kind": "number",
+                                  "written": "text",
+                                  "exponents": {
+                                    "kind": "none"
+                                  },
+                                  "scale": {
+                                    "num": "1",
+                                    "den": "1"
+                                  },
+                                  "measure": {
+                                    "kind": "subjectNamed",
+                                    "quantity": {
+                                      "kind": "stated",
+                                      "code": {
+                                        "registry": "quantity",
+                                        "code": "fill cost"
+                                      }
+                                    }
+                                  }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -69839,10 +69933,31 @@
                               "key": "taker_fees_dollars",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "taker_fees",
+                                  "kind": "number",
+                                  "written": "text",
+                                  "exponents": {
+                                    "kind": "none"
+                                  },
+                                  "scale": {
+                                    "num": "1",
+                                    "den": "1"
+                                  },
+                                  "measure": {
+                                    "kind": "subjectNamed",
+                                    "quantity": {
+                                      "kind": "stated",
+                                      "code": {
+                                        "registry": "quantity",
+                                        "code": "fees"
+                                      }
+                                    }
+                                  }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -69850,10 +69965,31 @@
                               "key": "maker_fees_dollars",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "maker_fees",
+                                  "kind": "number",
+                                  "written": "text",
+                                  "exponents": {
+                                    "kind": "none"
+                                  },
+                                  "scale": {
+                                    "num": "1",
+                                    "den": "1"
+                                  },
+                                  "measure": {
+                                    "kind": "subjectNamed",
+                                    "quantity": {
+                                      "kind": "stated",
+                                      "code": {
+                                        "registry": "quantity",
+                                        "code": "fees"
+                                      }
+                                    }
+                                  }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -70148,14 +70284,15 @@
                               "key": "subaccount_number",
                               "presence": "mayBeLeftOutOrNull",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "numeral",
-                                  "written": "number",
-                                  "exponents": {
-                                    "kind": "none"
-                                  }
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "order_subaccount",
+                                  "kind": "key",
+                                  "registry": "kalshi subaccount number",
+                                  "written": "number"
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -70189,7 +70326,33 @@
                             }
                           }
                         },
-                        "instants": []
+                        "instants": [
+                          {
+                            "label": "order_updated",
+                            "clock": {
+                              "registry": "clock",
+                              "code": "kalshi"
+                            },
+                            "precision": {
+                              "stepNs": 1000
+                            },
+                            "made": {
+                              "kind": "dateTime",
+                              "year": "last_update_time_year",
+                              "month": "last_update_time_month",
+                              "day": "last_update_time_day",
+                              "hour": "last_update_time_hour",
+                              "minute": "last_update_time_minute",
+                              "second": "last_update_time_second",
+                              "offset": {
+                                "kind": "message",
+                                "direction": "last_update_time_offset_dir",
+                                "hours": "last_update_time_offset_hours",
+                                "minutes": "last_update_time_offset_minutes"
+                              }
+                            }
+                          }
+                        ]
                       }
                     }
                   },
@@ -70228,7 +70391,155 @@
         },
         "instants": []
       },
-      "outputs": []
+      "outputs": [
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_orders"
+              },
+              "version": "bc261ab283cd5a4da91ee447667d5c4c12f61a1dac67b42e1ab0c80fa80354ba",
+              "span": {
+                "start": 0,
+                "stop": 15803
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_orders"
+              },
+              "version": "bc261ab283cd5a4da91ee447667d5c4c12f61a1dac67b42e1ab0c80fa80354ba",
+              "span": {
+                "start": 192,
+                "stop": 286
+              }
+            }
+          ],
+          "scope": [
+            0
+          ],
+          "condition": {
+            "kind": "always"
+          },
+          "key": {
+            "registry": "kalshi order state",
+            "first": "order",
+            "more": [],
+            "at": "order_updated",
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "market"
+            },
+            "entry": {
+              "kind": "interestState",
+              "interest": {
+                "kind": "at",
+                "key": "order"
+              },
+              "protocol": {
+                "kind": "stated",
+                "code": {
+                  "registry": "protocol",
+                  "code": "kalshi order"
+                }
+              },
+              "state": {
+                "kind": "at",
+                "key": "order_state"
+              },
+              "account": {
+                "kind": "parts",
+                "registry": "kalshi subaccount",
+                "parts": [
+                  {
+                    "kind": "credential",
+                    "registry": "kalshi credential"
+                  },
+                  {
+                    "kind": "at",
+                    "key": "order_subaccount"
+                  }
+                ]
+              },
+              "fields": [
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "quantity",
+                      "code": "filled"
+                    }
+                  },
+                  "value": {
+                    "kind": "input",
+                    "binding": "filled"
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "quantity",
+                      "code": "remaining"
+                    }
+                  },
+                  "value": {
+                    "kind": "input",
+                    "binding": "remaining"
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "quantity",
+                      "code": "fill cost"
+                    }
+                  },
+                  "value": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "input",
+                      "binding": "taker_fill_cost"
+                    },
+                    "b": {
+                      "kind": "input",
+                      "binding": "maker_fill_cost"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "quantity",
+                      "code": "fees"
+                    }
+                  },
+                  "value": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "input",
+                      "binding": "taker_fees"
+                    },
+                    "b": {
+                      "kind": "input",
+                      "binding": "maker_fees"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
     },
     {
       "rowId": {
@@ -71948,10 +72259,15 @@
                           "key": "order_id",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "order",
+                              "kind": "key",
+                              "registry": "kalshi order",
+                              "written": "text"
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -71981,10 +72297,15 @@
                           "key": "ticker",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "market",
+                              "kind": "key",
+                              "registry": "kalshi market",
+                              "written": "text"
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -72149,9 +72470,9 @@
                           "shape": {
                             "kind": "token",
                             "read": {
-                              "label": "status",
+                              "label": "order_state",
                               "kind": "keyOf",
-                              "registry": "kalshi.status",
+                              "registry": "kalshi order",
                               "table": [
                                 {
                                   "token": {
@@ -72207,10 +72528,31 @@
                           "key": "fill_count_fp",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "filled",
+                              "kind": "number",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              },
+                              "scale": {
+                                "num": "1",
+                                "den": "1"
+                              },
+                              "measure": {
+                                "kind": "subjectNamed",
+                                "quantity": {
+                                  "kind": "stated",
+                                  "code": {
+                                    "registry": "quantity",
+                                    "code": "filled"
+                                  }
+                                }
+                              }
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -72218,10 +72560,31 @@
                           "key": "remaining_count_fp",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "remaining",
+                              "kind": "number",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              },
+                              "scale": {
+                                "num": "1",
+                                "den": "1"
+                              },
+                              "measure": {
+                                "kind": "subjectNamed",
+                                "quantity": {
+                                  "kind": "stated",
+                                  "code": {
+                                    "registry": "quantity",
+                                    "code": "remaining"
+                                  }
+                                }
+                              }
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -72240,10 +72603,31 @@
                           "key": "taker_fill_cost_dollars",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "taker_fill_cost",
+                              "kind": "number",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              },
+                              "scale": {
+                                "num": "1",
+                                "den": "1"
+                              },
+                              "measure": {
+                                "kind": "subjectNamed",
+                                "quantity": {
+                                  "kind": "stated",
+                                  "code": {
+                                    "registry": "quantity",
+                                    "code": "fill cost"
+                                  }
+                                }
+                              }
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -72251,10 +72635,31 @@
                           "key": "maker_fill_cost_dollars",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "maker_fill_cost",
+                              "kind": "number",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              },
+                              "scale": {
+                                "num": "1",
+                                "den": "1"
+                              },
+                              "measure": {
+                                "kind": "subjectNamed",
+                                "quantity": {
+                                  "kind": "stated",
+                                  "code": {
+                                    "registry": "quantity",
+                                    "code": "fill cost"
+                                  }
+                                }
+                              }
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -72262,10 +72667,31 @@
                           "key": "taker_fees_dollars",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "taker_fees",
+                              "kind": "number",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              },
+                              "scale": {
+                                "num": "1",
+                                "den": "1"
+                              },
+                              "measure": {
+                                "kind": "subjectNamed",
+                                "quantity": {
+                                  "kind": "stated",
+                                  "code": {
+                                    "registry": "quantity",
+                                    "code": "fees"
+                                  }
+                                }
+                              }
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -72273,10 +72699,31 @@
                           "key": "maker_fees_dollars",
                           "presence": "always",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "maker_fees",
+                              "kind": "number",
+                              "written": "text",
+                              "exponents": {
+                                "kind": "none"
+                              },
+                              "scale": {
+                                "num": "1",
+                                "den": "1"
+                              },
+                              "measure": {
+                                "kind": "subjectNamed",
+                                "quantity": {
+                                  "kind": "stated",
+                                  "code": {
+                                    "registry": "quantity",
+                                    "code": "fees"
+                                  }
+                                }
+                              }
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -72306,9 +72753,210 @@
                           "key": "last_update_time",
                           "presence": "mayBeLeftOutOrNull",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
+                            "kind": "object",
+                            "members": [
+                              {
+                                "kind": "of",
+                                "key": "year",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "last_update_time_year",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "month",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "last_update_time_month",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "day",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "last_update_time_day",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "hour",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "last_update_time_hour",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "minute",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "last_update_time_minute",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "second",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "last_update_time_second",
+                                    "kind": "number",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    },
+                                    "scale": {
+                                      "num": 1,
+                                      "den": 1
+                                    },
+                                    "measure": {
+                                      "kind": "stated",
+                                      "numerator": {
+                                        "kind": "count"
+                                      },
+                                      "denominator": null
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "offsetDirection",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "last_update_time_offset_dir",
+                                    "kind": "directionOf",
+                                    "table": [
+                                      {
+                                        "token": {
+                                          "kind": "text",
+                                          "value": "Z"
+                                        },
+                                        "symbol": "universal"
+                                      },
+                                      {
+                                        "token": {
+                                          "kind": "text",
+                                          "value": "z"
+                                        },
+                                        "symbol": "universal"
+                                      },
+                                      {
+                                        "token": {
+                                          "kind": "text",
+                                          "value": "+"
+                                        },
+                                        "symbol": "ahead"
+                                      },
+                                      {
+                                        "token": {
+                                          "kind": "text",
+                                          "value": "-"
+                                        },
+                                        "symbol": "behind"
+                                      }
+                                    ]
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "offsetHours",
+                                "presence": "mayBeLeftOut",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "last_update_time_offset_hours",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "offsetMinutes",
+                                "presence": "mayBeLeftOut",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "last_update_time_offset_minutes",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              }
+                            ],
+                            "additional": {
+                              "kind": "absent"
                             }
                           }
                         },
@@ -72370,14 +73018,15 @@
                           "key": "subaccount_number",
                           "presence": "mayBeLeftOutOrNull",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "numeral",
-                              "written": "number",
-                              "exponents": {
-                                "kind": "none"
-                              }
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "order_subaccount",
+                              "kind": "key",
+                              "registry": "kalshi subaccount number",
+                              "written": "number"
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -72434,9 +73083,181 @@
             "kind": "absent"
           }
         },
-        "instants": []
+        "instants": [
+          {
+            "label": "order_updated",
+            "clock": {
+              "registry": "clock",
+              "code": "kalshi"
+            },
+            "precision": {
+              "stepNs": 1000
+            },
+            "made": {
+              "kind": "dateTime",
+              "year": "last_update_time_year",
+              "month": "last_update_time_month",
+              "day": "last_update_time_day",
+              "hour": "last_update_time_hour",
+              "minute": "last_update_time_minute",
+              "second": "last_update_time_second",
+              "offset": {
+                "kind": "message",
+                "direction": "last_update_time_offset_dir",
+                "hours": "last_update_time_offset_hours",
+                "minutes": "last_update_time_offset_minutes"
+              }
+            }
+          }
+        ]
       },
-      "outputs": []
+      "outputs": [
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_order"
+              },
+              "version": "2c694c4d999f642190a2e2e41171433a77451595baeb764611940b52e783dc88",
+              "span": {
+                "start": 0,
+                "stop": 13241
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_rest_get_orders"
+              },
+              "version": "bc261ab283cd5a4da91ee447667d5c4c12f61a1dac67b42e1ab0c80fa80354ba",
+              "span": {
+                "start": 192,
+                "stop": 286
+              }
+            }
+          ],
+          "scope": [],
+          "condition": {
+            "kind": "always"
+          },
+          "key": {
+            "registry": "kalshi order state",
+            "first": "order",
+            "more": [],
+            "at": "order_updated",
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "market"
+            },
+            "entry": {
+              "kind": "interestState",
+              "interest": {
+                "kind": "at",
+                "key": "order"
+              },
+              "protocol": {
+                "kind": "stated",
+                "code": {
+                  "registry": "protocol",
+                  "code": "kalshi order"
+                }
+              },
+              "state": {
+                "kind": "at",
+                "key": "order_state"
+              },
+              "account": {
+                "kind": "parts",
+                "registry": "kalshi subaccount",
+                "parts": [
+                  {
+                    "kind": "credential",
+                    "registry": "kalshi credential"
+                  },
+                  {
+                    "kind": "at",
+                    "key": "order_subaccount"
+                  }
+                ]
+              },
+              "fields": [
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "quantity",
+                      "code": "filled"
+                    }
+                  },
+                  "value": {
+                    "kind": "input",
+                    "binding": "filled"
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "quantity",
+                      "code": "remaining"
+                    }
+                  },
+                  "value": {
+                    "kind": "input",
+                    "binding": "remaining"
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "quantity",
+                      "code": "fill cost"
+                    }
+                  },
+                  "value": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "input",
+                      "binding": "taker_fill_cost"
+                    },
+                    "b": {
+                      "kind": "input",
+                      "binding": "maker_fill_cost"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "quantity",
+                      "code": "fees"
+                    }
+                  },
+                  "value": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "input",
+                      "binding": "taker_fees"
+                    },
+                    "b": {
+                      "kind": "input",
+                      "binding": "maker_fees"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
     },
     {
       "rowId": {
