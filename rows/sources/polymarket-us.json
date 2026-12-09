@@ -569,6 +569,10 @@
         {
           "path": "events.*.markets.*.assetPriceTerms.windowEnd",
           "grammar": "rfc3339"
+        },
+        {
+          "path": "marketData.transactTime",
+          "grammar": "rfc3339"
         }
       ],
       "documents": [
@@ -884,7 +888,7 @@
             "a": {"kind": "round", "mode": "halfEven", "quantum": {"num": "1", "den": "100"}, "a": {"kind": "add", "a": {"kind": "input", "input": 3}, "b": {"kind": "input", "input": 0}}},
             "b": {"kind": "neg", "a": {"kind": "input", "input": 4}}}}}
       ],
-      "why": "PMUS's order-level cap, per order across all its fills: each fill is charged its exact fee rounded to the cent half to even, unless that would take the order's total past the rounding of its cumulative exact fee, when it is charged what is left under that rounding. So a fill is charged the lesser of its own rounded fee and the rounded cumulative exact fee less what the order has been charged, and both amounts carry on. Input 0 the fill's exact fee (the charge on fills in force: 0.0695 x C x p x (1 - p) for an API taker, nothing for a maker below Tier 2), 1 its revenue, 2 the account's balance grid, 3 the cumulative exact fee carried, 4 the order's charge so far. The charge is never negative: what the order has been charged never exceeds the rounding of its cumulative exact fee, which only grows.",
+      "why": "PMUS's order-level cap, per order across all its fills: each fill is charged its exact fee rounded to the cent half to even, unless that would take the order's total past the rounding of its cumulative exact fee, when it is charged what is left under that rounding. So a fill is charged the lesser of its own rounded fee and the rounded cumulative exact fee less what the order has been charged, and both amounts carry on. Input 0 the fill's exact fee (the charge on fills in force: 0.0695 x C x p x (1 - p) for an API taker, nothing for a maker below Tier 2), 1 its revenue, 2 the account's balance grid, 3 the cumulative exact fee carried, 4 the order's charge so far. The charge is never negative: what the order has been charged never exceeds the rounding of its cumulative exact fee, which only grows. On the 1,258 fills of 650 orders retained in rows/evidence/captures/20261205T073848Z (codec's pmus_s_fills_are_charged_through_the_order_s_fold), every fill of 647 orders is charged what PMUS charged it, in a sequence its order's timestamps allow; in each of the other three PMUS charged one fill a cent above its own rounding, which its page says the adjustment never does; and no order was charged more than the rounding of its cumulative exact fee.",
       "by": [
         {"doc_key": "pmus_fees", "from": "* All fees and rebates are rounded to the nearest", "through": "The adjustment can only reduce a fill's charge, never increase it."}
       ]

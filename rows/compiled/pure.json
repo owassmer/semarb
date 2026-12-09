@@ -560180,9 +560180,210 @@
                           "key": "transactTime",
                           "presence": "mayBeLeftOut",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
+                            "kind": "object",
+                            "members": [
+                              {
+                                "kind": "of",
+                                "key": "year",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_year",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "month",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_month",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "day",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_day",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "hour",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_hour",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "minute",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_minute",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "second",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_second",
+                                    "kind": "number",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    },
+                                    "scale": {
+                                      "num": 1,
+                                      "den": 1
+                                    },
+                                    "measure": {
+                                      "kind": "stated",
+                                      "numerator": {
+                                        "kind": "count"
+                                      },
+                                      "denominator": null
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "offsetDirection",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_offset_dir",
+                                    "kind": "directionOf",
+                                    "table": [
+                                      {
+                                        "token": {
+                                          "kind": "text",
+                                          "value": "Z"
+                                        },
+                                        "symbol": "universal"
+                                      },
+                                      {
+                                        "token": {
+                                          "kind": "text",
+                                          "value": "z"
+                                        },
+                                        "symbol": "universal"
+                                      },
+                                      {
+                                        "token": {
+                                          "kind": "text",
+                                          "value": "+"
+                                        },
+                                        "symbol": "ahead"
+                                      },
+                                      {
+                                        "token": {
+                                          "kind": "text",
+                                          "value": "-"
+                                        },
+                                        "symbol": "behind"
+                                      }
+                                    ]
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "offsetHours",
+                                "presence": "mayBeLeftOut",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_offset_hours",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "offsetMinutes",
+                                "presence": "mayBeLeftOut",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_offset_minutes",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              }
+                            ],
+                            "additional": {
+                              "kind": "absent"
                             }
                           }
                         }
@@ -692735,42 +692936,34 @@
         "when": [],
         "reads": [],
         "amount": {
-          "kind": "round",
-          "mode": "halfEven",
-          "quantum": {
-            "num": "1",
-            "den": "100"
-          },
+          "kind": "mul",
           "a": {
+            "kind": "const",
+            "value": "0.0695"
+          },
+          "b": {
             "kind": "mul",
             "a": {
-              "kind": "const",
-              "value": "0.0695"
+              "kind": "input",
+              "input": 0
             },
             "b": {
               "kind": "mul",
               "a": {
                 "kind": "input",
-                "input": 0
+                "input": 1
               },
               "b": {
-                "kind": "mul",
+                "kind": "add",
                 "a": {
-                  "kind": "input",
-                  "input": 1
+                  "kind": "const",
+                  "value": "1"
                 },
                 "b": {
-                  "kind": "add",
+                  "kind": "neg",
                   "a": {
-                    "kind": "const",
-                    "value": "1"
-                  },
-                  "b": {
-                    "kind": "neg",
-                    "a": {
-                      "kind": "input",
-                      "input": 1
-                    }
+                    "kind": "input",
+                    "input": 1
                   }
                 }
               }
@@ -693612,6 +693805,147 @@
             "span": {
               "start": 0,
               "stop": 281129
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "state": [
+          {
+            "registry": "term",
+            "code": "cumulative exact fee"
+          },
+          {
+            "registry": "term",
+            "code": "charged"
+          }
+        ],
+        "charge": {
+          "kind": "least",
+          "a": {
+            "kind": "round",
+            "mode": "halfEven",
+            "quantum": {
+              "num": "1",
+              "den": "100"
+            },
+            "a": {
+              "kind": "input",
+              "input": 0
+            }
+          },
+          "b": {
+            "kind": "add",
+            "a": {
+              "kind": "round",
+              "mode": "halfEven",
+              "quantum": {
+                "num": "1",
+                "den": "100"
+              },
+              "a": {
+                "kind": "add",
+                "a": {
+                  "kind": "input",
+                  "input": 3
+                },
+                "b": {
+                  "kind": "input",
+                  "input": 0
+                }
+              }
+            },
+            "b": {
+              "kind": "neg",
+              "a": {
+                "kind": "input",
+                "input": 4
+              }
+            }
+          }
+        },
+        "next": [
+          {
+            "kind": "add",
+            "a": {
+              "kind": "input",
+              "input": 3
+            },
+            "b": {
+              "kind": "input",
+              "input": 0
+            }
+          },
+          {
+            "kind": "add",
+            "a": {
+              "kind": "input",
+              "input": 4
+            },
+            "b": {
+              "kind": "least",
+              "a": {
+                "kind": "round",
+                "mode": "halfEven",
+                "quantum": {
+                  "num": "1",
+                  "den": "100"
+                },
+                "a": {
+                  "kind": "input",
+                  "input": 0
+                }
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "round",
+                  "mode": "halfEven",
+                  "quantum": {
+                    "num": "1",
+                    "den": "100"
+                  },
+                  "a": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "input",
+                      "input": 3
+                    },
+                    "b": {
+                      "kind": "input",
+                      "input": 0
+                    }
+                  }
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 4
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 12223,
+              "stop": 12643
             }
           }
         ]

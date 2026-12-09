@@ -14,9 +14,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use codec::rows_description::{Asked, LoadedCatalog};
+use exact::amount::Rounding;
 use exact::cumulative::{cumulative, Cumulative};
 use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading, Stamp, Writer};
-use exact::history::{DeskEntry, KeeperEntry, Side, VenueEntry, Written};
+use exact::history::{BookExtent, DeskEntry, KeeperEntry, Side, VenueEntry, Written};
 use exact::name::{Agreement, Asset, Protocol, Role};
 use exact::num::{Int, Mag, Part, PosMag, PosQ, Sign, Q};
 use exact::opt::Opt;
@@ -1765,6 +1766,312 @@ fn pmus_s_account_ties_to_its_own_balance() {
             .sub(&Q::from_u64(10))
             .is_zero(),
         "without its advance the balance is 10 above the postings"
+    );
+}
+
+/// PMUS's fills are on the view as fills, each charged what PMUS charged it by the catalog's own
+/// order terms. Each trade of the 5 December capture states a fill: the account's own execution,
+/// the order it filled, its role (taker where the account was the aggressor), its price on the
+/// YES book and its quantity, under the order protocol PMUS's own book statement names. A fill's
+/// charge is its exact fee by the term in force (0.0695 x C x p x (1 - p) for an API taker,
+/// nothing for a maker below Tier 2) through the order's fold: rounded to the cent half to even,
+/// the order's total held to the rounding of its cumulative exact fee (PMUS's Standard Fee Rules).
+/// All 1,258 fills of 650 orders, 244 taker, each of an order the API entered: no order was charged
+/// more than the rounding of its cumulative exact fee, the bound funding reads; the fold gives every
+/// fill of 647 orders its charge, in a sequence its timestamps allow, the four fills PMUS cut below
+/// their own rounding to hold an order to its cap among them; and in each of the other three PMUS
+/// charged one fill a cent above its own rounding, which its page says the adjustment never does.
+#[test]
+fn pmus_s_fills_are_charged_through_the_order_s_fold() {
+    let catalog = full_catalog();
+    let terms = catalog.terms();
+
+    let frame: serde_json::Value = serde_json::from_slice(
+        &fs::read(root().join("rows/evidence/fixtures/polymarket-us/book_open_no_settlement.json"))
+            .expect("a book frame"),
+    )
+    .expect("JSON");
+    let channel = "polymarket-us/v1/ws/markets";
+    let bytes = serde_json::to_vec(&frame["payload"]).expect("a payload");
+    let book = received(
+        &catalog,
+        "polymarket-us",
+        channel,
+        body_of(&catalog, "polymarket-us", channel, &bytes),
+        Opt::None,
+    );
+    let Establishes::What { assertions } = book else {
+        panic!("{}", said(&book));
+    };
+    let mut protocol: Option<Protocol> = None;
+    for assertion in &assertions {
+        if let Written::Venue {
+            entry: VenueEntry::BookSnapshot { protocol: of, .. },
+            ..
+        } = &assertion.occurrence().written
+        {
+            protocol = Some(of.clone());
+        }
+    }
+    let protocol = protocol.expect("PMUS's book names its order protocol");
+
+    let replies = pmus_capture();
+    let mut stated: BTreeMap<String, (Q, String, String)> = BTreeMap::new();
+    for captured in &replies {
+        if !captured.file.contains("portfolio_activities") {
+            continue;
+        }
+        let page: serde_json::Value =
+            serde_json::from_slice(&captured.bytes).expect("a page is JSON");
+        for activity in page["activities"].as_array().expect("activities") {
+            let trade = &activity["trade"];
+            if trade.is_null() {
+                continue;
+            }
+            let mine = if trade["isAggressor"].as_bool().expect("a flag") {
+                &trade["aggressorExecution"]
+            } else {
+                &trade["passiveExecution"]
+            };
+            let text = |value: &serde_json::Value| value.as_str().expect("a string").to_owned();
+            stated.insert(
+                text(&mine["id"]),
+                (
+                    decimal(&text(&mine["commissionNotionalCollected"]["value"])),
+                    instant_key(&text(&mine["transactTime"])),
+                    text(&mine["order"]["manualOrderIndicator"]),
+                ),
+            );
+        }
+    }
+
+    // Each fill as the catalog establishes it, and the cash each of the account's executions moved
+    // before its fee, as its keeper posting states it (the fold's revenue).
+    let mut found: Vec<(String, String, Role, Q, Q)> = Vec::new();
+    let mut revenue_of: BTreeMap<String, Q> = BTreeMap::new();
+    for captured in &replies {
+        let body = body_of(&catalog, "polymarket-us", &captured.channel, &captured.bytes);
+        let got = received(
+            &catalog,
+            "polymarket-us",
+            &captured.channel,
+            exchange(&captured.target, &[], body),
+            Opt::Some {
+                value: Text::from_bytes(PMUS_KEY.as_bytes()),
+            },
+        );
+        let Establishes::What { assertions } = got else {
+            panic!("{}: {}", captured.file, said(&got));
+        };
+        for assertion in &assertions {
+            let occurrence = assertion.occurrence();
+            match &occurrence.written {
+                Written::Keeper {
+                    entry: KeeperEntry::Posting { amount, .. },
+                    ..
+                } if occurrence.key.id.registry() == b"polymarket-us execution" => {
+                    revenue_of.insert(utf8(occurrence.key.id.code()), amount.clone());
+                }
+                Written::Venue {
+                    entry:
+                        VenueEntry::Fill {
+                            interest,
+                            liquidity_role,
+                            trade_id,
+                            price,
+                            qty,
+                            ..
+                        },
+                    ..
+                } => {
+                    let role = match liquidity_role {
+                        Opt::Some { value } => value.clone(),
+                        Opt::None => panic!("the fill {} states its role", utf8(trade_id.code())),
+                    };
+                    found.push((
+                        utf8(interest.id().code()),
+                        utf8(trade_id.code()),
+                        role,
+                        qty.clone(),
+                        price.clone(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut orders: BTreeMap<String, Vec<FillSeen>> = BTreeMap::new();
+    let mut automatic: BTreeMap<String, Vec<FillSeen>> = BTreeMap::new();
+    let mut takers = 0;
+    for (order, id, role, qty, price) in found {
+        let (charged, at, indicator) = stated[&id].clone();
+        let Some(revenue) = revenue_of.get(&format!("{}:{id}", id.len())) else {
+            panic!("the execution {id} posts the cash it moved");
+        };
+        if role.id().code() == b"taker" {
+            takers += 1;
+        }
+        let fill = FillSeen {
+            role,
+            qty,
+            price,
+            revenue: revenue.clone(),
+            charged,
+            at,
+        };
+        if indicator == "MANUAL_ORDER_INDICATOR_AUTOMATIC" {
+            automatic
+                .entry(order.clone())
+                .or_default()
+                .push(fill.clone());
+        }
+        orders.entry(order).or_default().push(fill);
+    }
+    let fills: usize = orders.values().map(Vec::len).sum();
+    let automatic_fills: usize = automatic.values().map(Vec::len).sum();
+    assert_eq!(
+        (fills, takers, orders.len(), automatic_fills),
+        (1258, 244, 650, 1258),
+        "every trade of the account is a fill, of an order the API entered"
+    );
+
+    let cent = decimal("0.01");
+    let quantum = PosQ::unit_fraction(PosMag::from_u64(100).expect("a hundred is more than zero"));
+    let exact_of = |fill: &FillSeen| match terms.fill_charge(
+        &protocol,
+        &fill.role,
+        &fill.qty,
+        &fill.price,
+        &[],
+    ) {
+        Opt::Some { value } => value,
+        Opt::None => panic!("the terms fix a charge on every fill"),
+    };
+
+    // The cap funding's bound reads: no order is charged more than the rounding of its cumulative
+    // exact fee.
+    let mut at_cap = 0;
+    for (order, order_fills) in &orders {
+        let exact = order_fills
+            .iter()
+            .fold(Q::zero(), |sum, fill| sum.add(&exact_of(fill)));
+        let charged = order_fills
+            .iter()
+            .fold(Q::zero(), |sum, fill| sum.add(&fill.charged));
+        match Rounding::HalfEven.apply(&quantum, &exact).sub(&charged) {
+            Q::Zero => at_cap += 1,
+            Q::Of {
+                sign: Sign::Pos, ..
+            } => {}
+            Q::Of {
+                sign: Sign::Neg, ..
+            } => panic!("{order} was charged more than the rounding of its cumulative exact fee"),
+        }
+    }
+    assert_eq!(at_cap, 645, "orders charged exactly that rounding");
+
+    // The fold, PMUS's rule as its page states it, gives every fill its charge but the fills of
+    // three orders.
+    assert_eq!(
+        fills_reproduced(terms, &protocol, &orders, &[], &cent),
+        1248
+    );
+    let unreproduced: Vec<&str> = orders
+        .iter()
+        .filter(|(_, order_fills)| {
+            !sequences(order_fills).iter().any(|sequence| {
+                let stated: Vec<Q> = sequence.iter().map(|fill| fill.charged.clone()).collect();
+                charged_through(terms, &protocol, sequence, &[], &cent) == stated
+            })
+        })
+        .map(|(order, _)| order.as_str())
+        .collect();
+    assert_eq!(
+        unreproduced,
+        ["E3HJ6Z3G15P9", "E3KDFGY015P1", "E3Q9FS8015P6"]
+    );
+
+    // Each fill against its own rounded exact fee: PMUS cut four below it, each to hold its order to
+    // the cap, which the fold reproduces; and charged three above it, one in each of those three
+    // orders, which PMUS's page says its adjustment never does.
+    let (mut cut, mut above) = (0, 0);
+    for fill in orders.values().flatten() {
+        match Rounding::HalfEven
+            .apply(&quantum, &exact_of(fill))
+            .sub(&fill.charged)
+        {
+            Q::Zero => {}
+            Q::Of {
+                sign: Sign::Pos, ..
+            } => cut += 1,
+            Q::Of {
+                sign: Sign::Neg, ..
+            } => above += 1,
+        }
+    }
+    assert_eq!((cut, above), (4, 3));
+}
+
+/// PMUS's order book read states a market's whole book ("Get full market order book and stats"),
+/// each level a price and the contracts at it, under PMUS's order protocol, at the instant of the
+/// book's last update (`transactTime`, "Server timestamp of update" in PMUS's shared message
+/// reference), filed apart from the socket's statement of its top levels, since the two state
+/// different extents. The read of 9 December 2026 at 16:58:10 UTC states 8 bids from 792.10 at
+/// 0.19 and 14 offers from 0.10 at 0.20, as of 16:57:21.705825970 UTC.
+#[test]
+fn a_pmus_book_read_is_its_market_s_whole_book_at_its_last_update() {
+    let catalog = full_catalog();
+    let fixture: serde_json::Value = serde_json::from_slice(
+        &fs::read(root().join("rows/evidence/fixtures/polymarket-us/catalog/rest_market_book.json"))
+            .expect("a fixture"),
+    )
+    .expect("JSON");
+    let channel = "gateway.polymarket.us/v1/markets/{slug}/book";
+    let bytes = serde_json::to_vec(&fixture["payload"]).expect("a payload");
+    let body = body_of(&catalog, "polymarket-us", channel, &bytes);
+    let got = received(
+        &catalog,
+        "polymarket-us",
+        channel,
+        exchange(
+            "/v1/markets/cpc-btc-pricerange-yr-12-31-2026-47500/book",
+            &[],
+            body,
+        ),
+        Opt::None,
+    );
+    let Establishes::What { assertions } = got else {
+        panic!("{}", said(&got));
+    };
+    assert_eq!(assertions.len(), 1, "a book read establishes one entry");
+    let occurrence = assertions[0].occurrence();
+    let Written::Venue {
+        listing,
+        entry:
+            VenueEntry::BookSnapshot {
+                protocol,
+                bids,
+                asks,
+                extent,
+            },
+    } = &occurrence.written
+    else {
+        panic!("the entry is not a venue's book");
+    };
+    assert_eq!(
+        listing.id().code(),
+        b"cpc-btc-pricerange-yr-12-31-2026-47500"
+    );
+    assert_eq!(protocol.id().code(), b"polymarket-us order");
+    assert!(*extent == BookExtent::Whole, "PMUS states its book read whole");
+    assert_eq!((bids.len(), asks.len()), (8, 14));
+    assert!(bids[0].price == decimal("0.19") && bids[0].qty == decimal("792.1"));
+    assert!(asks[0].price == decimal("0.2") && asks[0].qty == decimal("0.1"));
+    assert_eq!(occurrence.key.id.registry(), b"polymarket-us book read");
+    assert!(matches!(occurrence.key.seq, Opt::None), "a read numbers no deliveries");
+    assert!(
+        matches!(&occurrence.key.at_utc, Opt::Some { value } if *value.ticks_ns() == Int::of(Sign::Pos, Mag::from_u64(1_796_835_441_705_825_970))),
+        "the read is filed at the instant of the book's last update"
     );
 }
 

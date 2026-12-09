@@ -574426,10 +574426,15 @@
                           "key": "marketSlug",
                           "presence": "mayBeLeftOut",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "market",
+                              "kind": "key",
+                              "registry": "polymarket-us market",
+                              "written": "text"
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -574454,10 +574459,24 @@
                                           "key": "value",
                                           "presence": "always",
                                           "shape": {
-                                            "kind": "notHeld",
-                                            "form": {
-                                              "kind": "text"
-                                            }
+                                            "kind": "token",
+                                            "read": {
+                                              "label": "bid_price",
+                                              "kind": "number",
+                                              "written": "text",
+                                              "exponents": {
+                                                "kind": "none"
+                                              },
+                                              "scale": {
+                                                "num": 1,
+                                                "den": 1
+                                              },
+                                              "measure": {
+                                                "kind": "subjectPrice"
+                                              }
+                                            },
+                                            "also": [],
+                                            "unsaid": null
                                           }
                                         },
                                         {
@@ -574493,10 +574512,24 @@
                                     "key": "qty",
                                     "presence": "mayBeLeftOut",
                                     "shape": {
-                                      "kind": "notHeld",
-                                      "form": {
-                                        "kind": "text"
-                                      }
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "bid_qty",
+                                        "kind": "number",
+                                        "written": "text",
+                                        "exponents": {
+                                          "kind": "none"
+                                        },
+                                        "scale": {
+                                          "num": 1,
+                                          "den": 1
+                                        },
+                                        "measure": {
+                                          "kind": "subjectQuantity"
+                                        }
+                                      },
+                                      "also": [],
+                                      "unsaid": null
                                     }
                                   }
                                 ],
@@ -574541,10 +574574,24 @@
                                           "key": "value",
                                           "presence": "always",
                                           "shape": {
-                                            "kind": "notHeld",
-                                            "form": {
-                                              "kind": "text"
-                                            }
+                                            "kind": "token",
+                                            "read": {
+                                              "label": "ask_price",
+                                              "kind": "number",
+                                              "written": "text",
+                                              "exponents": {
+                                                "kind": "none"
+                                              },
+                                              "scale": {
+                                                "num": 1,
+                                                "den": 1
+                                              },
+                                              "measure": {
+                                                "kind": "subjectPrice"
+                                              }
+                                            },
+                                            "also": [],
+                                            "unsaid": null
                                           }
                                         },
                                         {
@@ -574580,10 +574627,24 @@
                                     "key": "qty",
                                     "presence": "mayBeLeftOut",
                                     "shape": {
-                                      "kind": "notHeld",
-                                      "form": {
-                                        "kind": "text"
-                                      }
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "ask_qty",
+                                        "kind": "number",
+                                        "written": "text",
+                                        "exponents": {
+                                          "kind": "none"
+                                        },
+                                        "scale": {
+                                          "num": 1,
+                                          "den": 1
+                                        },
+                                        "measure": {
+                                          "kind": "subjectQuantity"
+                                        }
+                                      },
+                                      "also": [],
+                                      "unsaid": null
                                     }
                                   }
                                 ],
@@ -575557,9 +575618,210 @@
                           "key": "transactTime",
                           "presence": "mayBeLeftOut",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
+                            "kind": "object",
+                            "members": [
+                              {
+                                "kind": "of",
+                                "key": "year",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_year",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "month",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_month",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "day",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_day",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "hour",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_hour",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "minute",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_minute",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "second",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_second",
+                                    "kind": "number",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    },
+                                    "scale": {
+                                      "num": 1,
+                                      "den": 1
+                                    },
+                                    "measure": {
+                                      "kind": "stated",
+                                      "numerator": {
+                                        "kind": "count"
+                                      },
+                                      "denominator": null
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "offsetDirection",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_offset_dir",
+                                    "kind": "directionOf",
+                                    "table": [
+                                      {
+                                        "token": {
+                                          "kind": "text",
+                                          "value": "Z"
+                                        },
+                                        "symbol": "universal"
+                                      },
+                                      {
+                                        "token": {
+                                          "kind": "text",
+                                          "value": "z"
+                                        },
+                                        "symbol": "universal"
+                                      },
+                                      {
+                                        "token": {
+                                          "kind": "text",
+                                          "value": "+"
+                                        },
+                                        "symbol": "ahead"
+                                      },
+                                      {
+                                        "token": {
+                                          "kind": "text",
+                                          "value": "-"
+                                        },
+                                        "symbol": "behind"
+                                      }
+                                    ]
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "offsetHours",
+                                "presence": "mayBeLeftOut",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_offset_hours",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "offsetMinutes",
+                                "presence": "mayBeLeftOut",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_offset_minutes",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              }
+                            ],
+                            "additional": {
+                              "kind": "absent"
                             }
                           }
                         }
@@ -575602,9 +575864,138 @@
             "kind": "absent"
           }
         },
-        "instants": []
+        "instants": [
+          {
+            "label": "transacted",
+            "clock": {
+              "registry": "clock",
+              "code": "polymarket-us"
+            },
+            "precision": {
+              "stepNs": 1
+            },
+            "made": {
+              "kind": "dateTime",
+              "year": "transactTime_year",
+              "month": "transactTime_month",
+              "day": "transactTime_day",
+              "hour": "transactTime_hour",
+              "minute": "transactTime_minute",
+              "second": "transactTime_second",
+              "offset": {
+                "kind": "message",
+                "direction": "transactTime_offset_dir",
+                "hours": "transactTime_offset_hours",
+                "minutes": "transactTime_offset_minutes"
+              }
+            }
+          }
+        ]
       },
-      "outputs": []
+      "outputs": [
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_markets_api_overview"
+              },
+              "version": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c",
+              "span": {
+                "start": 575,
+                "stop": 651
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_markets_api_overview"
+              },
+              "version": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c",
+              "span": {
+                "start": 22956,
+                "stop": 23047
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_stream_mktdata"
+              },
+              "version": "e44cc8582b29f8bc18ac34b7ac3c3a905cf988a4d4f49ceee684d276dda98c09",
+              "span": {
+                "start": 24660,
+                "stop": 25360
+              }
+            }
+          ],
+          "scope": [],
+          "condition": {
+            "kind": "always"
+          },
+          "key": {
+            "registry": "polymarket-us book read",
+            "first": "market",
+            "more": [],
+            "at": "transacted",
+            "seq": null
+          },
+          "valid": "transacted",
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "market"
+            },
+            "entry": {
+              "kind": "bookSnapshot",
+              "protocol": {
+                "kind": "stated",
+                "code": {
+                  "registry": "protocol",
+                  "code": "polymarket-us order"
+                }
+              },
+              "bids": {
+                "list": 0,
+                "when": {
+                  "kind": "always"
+                },
+                "each": {
+                  "price": {
+                    "kind": "input",
+                    "binding": "bid_price"
+                  },
+                  "qty": {
+                    "kind": "input",
+                    "binding": "bid_qty"
+                  }
+                }
+              },
+              "asks": {
+                "list": 1,
+                "when": {
+                  "kind": "always"
+                },
+                "each": {
+                  "price": {
+                    "kind": "input",
+                    "binding": "ask_price"
+                  },
+                  "qty": {
+                    "kind": "input",
+                    "binding": "ask_qty"
+                  }
+                }
+              },
+              "extent": {
+                "kind": "stated",
+                "extent": "whole"
+              }
+            }
+          }
+        }
+      ]
     },
     {
       "rowId": {
@@ -623670,10 +624061,15 @@
                                     "key": "marketSlug",
                                     "presence": "mayBeLeftOut",
                                     "shape": {
-                                      "kind": "notHeld",
-                                      "form": {
-                                        "kind": "text"
-                                      }
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "traded_market",
+                                        "kind": "key",
+                                        "registry": "polymarket-us market",
+                                        "written": "text"
+                                      },
+                                      "also": [],
+                                      "unsaid": null
                                     }
                                   },
                                   {
@@ -623776,10 +624172,24 @@
                                           "key": "value",
                                           "presence": "always",
                                           "shape": {
-                                            "kind": "notHeld",
-                                            "form": {
-                                              "kind": "text"
-                                            }
+                                            "kind": "token",
+                                            "read": {
+                                              "label": "fill_price",
+                                              "kind": "number",
+                                              "written": "text",
+                                              "exponents": {
+                                                "kind": "none"
+                                              },
+                                              "scale": {
+                                                "num": "1",
+                                                "den": "1"
+                                              },
+                                              "measure": {
+                                                "kind": "subjectPrice"
+                                              }
+                                            },
+                                            "also": [],
+                                            "unsaid": null
                                           }
                                         },
                                         {
@@ -623831,7 +624241,29 @@
                                         "label": "is_aggressor",
                                         "kind": "flag"
                                       },
-                                      "also": [],
+                                      "also": [
+                                        {
+                                          "label": "role",
+                                          "kind": "keyOf",
+                                          "registry": "role",
+                                          "table": [
+                                            {
+                                              "token": {
+                                                "kind": "flag",
+                                                "value": true
+                                              },
+                                              "symbol": "taker"
+                                            },
+                                            {
+                                              "token": {
+                                                "kind": "flag",
+                                                "value": false
+                                              },
+                                              "symbol": "maker"
+                                            }
+                                          ]
+                                        }
+                                      ],
                                       "unsaid": null
                                     }
                                   },
@@ -623932,10 +624364,24 @@
                                     "key": "qtyDecimal",
                                     "presence": "mayBeLeftOut",
                                     "shape": {
-                                      "kind": "notHeld",
-                                      "form": {
-                                        "kind": "text"
-                                      }
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "fill_qty",
+                                        "kind": "number",
+                                        "written": "text",
+                                        "exponents": {
+                                          "kind": "none"
+                                        },
+                                        "scale": {
+                                          "num": "1",
+                                          "den": "1"
+                                        },
+                                        "measure": {
+                                          "kind": "subjectQuantity"
+                                        }
+                                      },
+                                      "also": [],
+                                      "unsaid": null
                                     }
                                   },
                                   {
@@ -624280,6 +624726,46 @@
                                               }
                                             }
                                           }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "order",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "object",
+                                            "members": [
+                                              {
+                                                "kind": "of",
+                                                "key": "id",
+                                                "presence": "mayBeLeftOut",
+                                                "shape": {
+                                                  "kind": "token",
+                                                  "read": {
+                                                    "label": "aggressor_order",
+                                                    "kind": "key",
+                                                    "registry": "polymarket-us order",
+                                                    "written": "text"
+                                                  },
+                                                  "also": [],
+                                                  "unsaid": null
+                                                }
+                                              }
+                                            ],
+                                            "additional": {
+                                              "kind": "unread",
+                                              "by": {
+                                                "source": {
+                                                  "registry": "source",
+                                                  "code": "oas_3_0_3"
+                                                },
+                                                "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                                                "span": {
+                                                  "start": 92433,
+                                                  "stop": 92666
+                                                }
+                                              }
+                                            }
+                                          }
                                         }
                                       ],
                                       "additional": {
@@ -624383,6 +624869,46 @@
                                                         "symbol": "USD"
                                                       }
                                                     ]
+                                                  },
+                                                  "also": [],
+                                                  "unsaid": null
+                                                }
+                                              }
+                                            ],
+                                            "additional": {
+                                              "kind": "unread",
+                                              "by": {
+                                                "source": {
+                                                  "registry": "source",
+                                                  "code": "oas_3_0_3"
+                                                },
+                                                "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                                                "span": {
+                                                  "start": 92433,
+                                                  "stop": 92666
+                                                }
+                                              }
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "order",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "object",
+                                            "members": [
+                                              {
+                                                "kind": "of",
+                                                "key": "id",
+                                                "presence": "mayBeLeftOut",
+                                                "shape": {
+                                                  "kind": "token",
+                                                  "read": {
+                                                    "label": "passive_order",
+                                                    "kind": "key",
+                                                    "registry": "polymarket-us order",
+                                                    "written": "text"
                                                   },
                                                   "also": [],
                                                   "unsaid": null
@@ -627166,6 +627692,178 @@
                 "binding": "change_amount"
               },
               "resultingBalance": null
+            }
+          }
+        },
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_portfolio_openapi"
+              },
+              "version": "b4589054a412dfd634a31b3ba2a6f347c5eef8b18ec28787735f795e1de50baa",
+              "span": {
+                "start": 2615,
+                "stop": 2708
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_orders_data_model"
+              },
+              "version": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+              "span": {
+                "start": 4968,
+                "stop": 5121
+              }
+            }
+          ],
+          "scope": [
+            1
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "type",
+              "is": "ACTIVITY_TYPE_TRADE"
+            },
+            "right": {
+              "kind": "isFlag",
+              "flag": "is_aggressor",
+              "is": true
+            }
+          },
+          "key": {
+            "registry": "polymarket-us fill",
+            "first": "aggressor_execution",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "traded_market"
+            },
+            "entry": {
+              "kind": "fill",
+              "interest": {
+                "kind": "at",
+                "key": "aggressor_order"
+              },
+              "account": {
+                "kind": "credential",
+                "registry": "polymarket-us credential"
+              },
+              "liquidityRole": {
+                "kind": "at",
+                "key": "role"
+              },
+              "tradeId": {
+                "kind": "at",
+                "key": "aggressor_execution"
+              },
+              "price": {
+                "kind": "input",
+                "binding": "fill_price"
+              },
+              "qty": {
+                "kind": "input",
+                "binding": "fill_qty"
+              },
+              "deliveredLegs": null,
+              "spawnedInterest": null
+            }
+          }
+        },
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_portfolio_openapi"
+              },
+              "version": "b4589054a412dfd634a31b3ba2a6f347c5eef8b18ec28787735f795e1de50baa",
+              "span": {
+                "start": 2615,
+                "stop": 2708
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_orders_data_model"
+              },
+              "version": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+              "span": {
+                "start": 4968,
+                "stop": 5121
+              }
+            }
+          ],
+          "scope": [
+            1
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "type",
+              "is": "ACTIVITY_TYPE_TRADE"
+            },
+            "right": {
+              "kind": "isFlag",
+              "flag": "is_aggressor",
+              "is": false
+            }
+          },
+          "key": {
+            "registry": "polymarket-us fill",
+            "first": "passive_execution",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "traded_market"
+            },
+            "entry": {
+              "kind": "fill",
+              "interest": {
+                "kind": "at",
+                "key": "passive_order"
+              },
+              "account": {
+                "kind": "credential",
+                "registry": "polymarket-us credential"
+              },
+              "liquidityRole": {
+                "kind": "at",
+                "key": "role"
+              },
+              "tradeId": {
+                "kind": "at",
+                "key": "passive_execution"
+              },
+              "price": {
+                "kind": "input",
+                "binding": "fill_price"
+              },
+              "qty": {
+                "kind": "input",
+                "binding": "fill_qty"
+              },
+              "deliveredLegs": null,
+              "spawnedInterest": null
             }
           }
         }

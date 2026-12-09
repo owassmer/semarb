@@ -40,15 +40,15 @@
         "op": "add_property",
         "path": ["body", "activities", "*", "trade"],
         "key": "aggressorExecution",
-        "schema": {"type": "object", "properties": {"id": {"type": "string"}, "commissionNotionalCollected": {"type": "object", "properties": {"value": {"type": "string"}, "currency": {"type": "string"}}}}},
-        "evidence": "polymarket-us/account/activities_20261205: observed, not documented, on all 1,258 trades: the aggressor's execution, its own id (distinct from the trade's, which both sides share), and the commission collected on it"
+        "schema": {"type": "object", "properties": {"id": {"type": "string"}, "commissionNotionalCollected": {"type": "object", "properties": {"value": {"type": "string"}, "currency": {"type": "string"}}}, "order": {"type": "object", "properties": {"id": {"type": "string"}}}}},
+        "evidence": "polymarket-us/account/activities_20261205: observed, not documented, on all 1,258 trades: the aggressor's execution, its own id (distinct from the trade's, which both sides share), the commission collected on it, and the order it filled (order.id, the exchange's order id, as PMUS's order reads state it)"
       },
       {
         "op": "add_property",
         "path": ["body", "activities", "*", "trade"],
         "key": "passiveExecution",
-        "schema": {"type": "object", "properties": {"id": {"type": "string"}, "commissionNotionalCollected": {"type": "object", "properties": {"value": {"type": "string"}, "currency": {"type": "string"}}}}},
-        "evidence": "polymarket-us/account/activities_20261205: observed, not documented, on all 1,258 trades: the passive side's execution, its own id (distinct from the trade's, which both sides share), and the commission collected on it"
+        "schema": {"type": "object", "properties": {"id": {"type": "string"}, "commissionNotionalCollected": {"type": "object", "properties": {"value": {"type": "string"}, "currency": {"type": "string"}}}, "order": {"type": "object", "properties": {"id": {"type": "string"}}}}},
+        "evidence": "polymarket-us/account/activities_20261205: observed, not documented, on all 1,258 trades: the passive side's execution, its own id (distinct from the trade's, which both sides share), the commission collected on it, and the order it filled (order.id, the exchange's order id)"
       },
       {
         "op": "add_property",
