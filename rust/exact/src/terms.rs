@@ -867,10 +867,11 @@ fn when_holds(when: &[TermIs], listing: &[Param]) -> bool {
 }
 
 /// What a listing's readings of one number come to, with one more parameter, where it is of the
-/// name and holds a number.
-fn param_said_with(so_far: Said, param: &Param, name: &Code) -> Said {
+/// name and holds a number. The name is `named`, since in the model Aeneas writes a parameter
+/// called `name` hides the module `name` that `Quantity` and `Scoped` are read from.
+fn param_said_with(so_far: Said, param: &Param, named: &Code) -> Said {
     let of_name = names(
-        name,
+        named,
         param.quantity.id().registry(),
         param.quantity.id().code(),
     );
