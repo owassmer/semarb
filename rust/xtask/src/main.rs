@@ -696,6 +696,11 @@ fn release_units(paths: &Paths, dir: &Path, scratch: &Path) -> Result<Vec<Releas
                 "cargo's unit graph has a unit of `{package}` with no target"
             ));
         };
+        // Running a build script compiles nothing: the script was built by its own unit, and the
+        // profile cargo states for the running is none any code is built with.
+        if unit.get("mode").and_then(Value::as_str) == Some("run-custom-build") {
+            continue;
+        }
         found.push(ReleaseUnit {
             package: package.clone(),
             target: target.to_owned(),

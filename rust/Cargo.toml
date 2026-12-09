@@ -46,6 +46,13 @@ publish = false
 overflow-checks = true
 codegen-units = 1
 
+# A build script is a unit of its package too (capture's and desk's state the source they were built
+# from), and cargo builds it in this profile, not in the release profile itself; the gate holds every
+# unit of the workspace's own packages to the same two settings.
+[profile.release.build-override]
+overflow-checks = true
+codegen-units = 1
+
 # What the tests build in. Every crate of the workspace keeps its line tables, so a panic's
 # backtrace names the file and line, and no dependency keeps any debug information: nothing here
 # runs a debugger, and on macOS full debug information also keeps every object file of a library
