@@ -2,10 +2,14 @@
 //! by the publisher's own documents, and among several the one the run names.
 //!
 //! A channel served at one server goes there. A channel served at several goes to the one the run
-//! names among them, and opens no connection where the run names none. A channel served nowhere,
-//! or by a transport the custodian has no owner for, opens no connection, so every right to send
-//! on it is withheld. A name for a server the catalog does not state the channel is served at is
-//! refused before the run opens anything.
+//! names for the channel itself, or else to the one host the run names for the channel's origin
+//! among the channel's servers (an origin's operations served at several hosts of one exchange
+//! instance, all to the host the run prefers; an origin names one host for each transport it
+//! serves at different hosts, as Kalshi's REST host and its socket host differ), and opens no
+//! connection where the run names none. A channel served nowhere, or by a transport the custodian
+//! has no owner for, opens no connection, so every right to send on it is withheld. A name that
+//! picks out no server, and two names that each pick out a server of one channel, are refused
+//! before the run opens anything.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -15,21 +19,41 @@ use codec::transport;
 
 use crate::acts::{ChannelEndpoints, Endpoint};
 
-/// A name the run gives a channel's server that names no one server the catalog states the channel
-/// is served at: none of them, or several (a host alone, where the servers share it).
+/// How a run's names for servers pick out no one server.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NotServed {
-    pub channel: String,
-    pub host: String,
+pub enum NotServed {
+    /// A name the run gives a channel's server that names no one server the catalog states the
+    /// channel is served at: none of them, or several (a host alone, where the servers share it).
+    Channel { channel: String, host: String },
+    /// A host the run names for an origin at which none of the origin's channels is served.
+    Origin { origin: String, host: String },
+    /// Two hosts the run names for a channel's origin that each pick out one of the channel's
+    /// servers, so the run names no one of them for it.
+    Ambiguous {
+        channel: String,
+        hosts: (String, String),
+    },
 }
 
 impl fmt::Display for NotServed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} names no one of the servers the catalog states for the channel {}",
-            self.host, self.channel
-        )
+        match self {
+            NotServed::Channel { channel, host } => write!(
+                f,
+                "{host} names no one of the servers the catalog states for the channel {channel}"
+            ),
+            NotServed::Origin { origin, host } => {
+                write!(f, "{host} serves none of the channels of {origin}")
+            }
+            NotServed::Ambiguous {
+                channel,
+                hosts: (first, second),
+            } => write!(
+                f,
+                "{first} and {second} each name a server of the channel {channel}; name its server \
+                 for the channel itself"
+            ),
+        }
     }
 }
 
@@ -91,11 +115,14 @@ fn is_named(server: &Server, name: &str) -> bool {
 }
 
 /// Where each of the catalog's channels is served, as its servers state it, with the run's names
-/// for the channels served at several: the host it connects to, by the channel. A name for a server
-/// the catalog does not state the channel is served at is refused.
+/// for the channels served at several: the server named for the channel itself, by the channel,
+/// or else the one of the hosts named for its origin, by the origin, that is among its servers. A
+/// name that picks out no server, and two hosts of an origin that each pick out a server of one
+/// channel, are refused.
 pub fn served(
     channels: &[ChannelMeta],
     named: &BTreeMap<String, String>,
+    hosts: &BTreeMap<String, Vec<String>>,
 ) -> Result<ChannelEndpoints, NotServed> {
     for (channel, host) in named {
         // Each flow of the channel states its servers; a name must pick out one of them.
@@ -111,10 +138,24 @@ pub fn served(
             });
         let stated = channels.iter().any(|meta| meta.channel == *channel);
         if !(stated && one) {
-            return Err(NotServed {
+            return Err(NotServed::Channel {
                 channel: channel.clone(),
                 host: host.clone(),
             });
+        }
+    }
+    for (origin, names) in hosts {
+        for host in names {
+            let serves = channels
+                .iter()
+                .filter(|meta| meta.origin.as_deref() == Some(origin.as_str()))
+                .any(|meta| meta.servers.iter().any(|server| is_named(server, host)));
+            if !serves {
+                return Err(NotServed::Origin {
+                    origin: origin.clone(),
+                    host: host.clone(),
+                });
+            }
         }
     }
     let mut at: BTreeMap<(String, String), Endpoint> = BTreeMap::new();
@@ -123,12 +164,35 @@ pub fn served(
             continue;
         };
         let server = match (meta.servers.as_slice(), named.get(&meta.channel)) {
-            ([], _) | ([_, _, ..], None) => continue,
+            ([], _) => continue,
             ([only], _) => only,
             (several, Some(host)) => match several.iter().find(|server| is_named(server, host)) {
                 Some(server) => server,
                 None => continue,
             },
+            (several, None) => {
+                let picks: Vec<(&String, &Server)> = hosts
+                    .get(origin)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|host| {
+                        several
+                            .iter()
+                            .find(|server| is_named(server, host))
+                            .map(|server| (host, server))
+                    })
+                    .collect();
+                match picks.as_slice() {
+                    [] => continue,
+                    [(_, server)] => *server,
+                    [(first, _), (second, _), ..] => {
+                        return Err(NotServed::Ambiguous {
+                            channel: meta.channel.clone(),
+                            hosts: ((*first).clone(), (*second).clone()),
+                        })
+                    }
+                }
+            }
         };
         if let Some(endpoint) = endpoint(server) {
             at.insert((origin.clone(), meta.channel.clone()), endpoint);

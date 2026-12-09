@@ -26,6 +26,7 @@ use intake::statement;
 use tape::directory::{Delivery, Reader};
 use tape::receipt::{self, Clock, Held, Settings, HELD};
 use tape::record::{Digest, Run, Stamp};
+use tape::source::Source;
 use tape::submission::Submitter;
 
 /// A directory of this test's own, empty.
@@ -58,6 +59,19 @@ fn run() -> Run {
         host: "host".to_owned(),
         boot: "boot".to_owned(),
         binary: Digest::of(b"a test"),
+    }
+}
+
+/// What a run of this test states of itself.
+fn source() -> Source {
+    Source {
+        program: "a test".to_owned(),
+        process: u64::from(std::process::id()),
+        commit: "0".repeat(40),
+        clean: true,
+        sources: Digest::of(b"a test's sources"),
+        binary: Digest::of(b"a test"),
+        inputs: Vec::new(),
     }
 }
 
@@ -205,12 +219,20 @@ fn a_run_reads_the_tape_before_it_through_the_reader_and_its_own_records_from_it
     tape.receipt().state(HELD, a_hold(&clock), clock()).unwrap();
     tape.close().unwrap();
 
-    let mut custodian =
-        Custodian::open(&directory, &settings(), run(), clock.clone(), &catalog).unwrap();
+    let mut custodian = Custodian::open(
+        &directory,
+        &settings(),
+        run(),
+        clock.clone(),
+        &catalog,
+        &source(),
+    )
+    .unwrap();
     let beginning = custodian.receipt().run().0 .0;
     assert!(*custodian.view().next() == Mag::from_u64(beginning));
     assert!(admitted(custodian.view(), &first));
-    // Its own records, from its feed: its beginning, and the desk's next instruction, admitted.
+    // Its own records, from its feed: its beginning, its statement of its source, and the desk's
+    // next instruction, admitted.
     let second = a_fetch(2_000_000_000);
     custodian
         .receipt()
@@ -220,14 +242,14 @@ fn a_run_reads_the_tape_before_it_through_the_reader_and_its_own_records_from_it
     while let Some(next) = custodian.take_waiting() {
         taken.push(next.unwrap());
     }
-    assert_eq!(taken.len(), 2);
-    assert!(an_admission(&taken[1].1));
-    assert!(*custodian.view().next() == Mag::from_u64(beginning + 2));
+    assert_eq!(taken.len(), 3);
+    assert!(an_admission(&taken[2].1));
+    assert!(*custodian.view().next() == Mag::from_u64(beginning + 3));
     let closed = custodian.close().unwrap();
 
     // A reader of the whole tape: one record on, the run's stop, with the same acts admitted.
     let whole = read_whole(&directory, &catalog);
-    assert_eq!(closed.next.0, beginning + 3);
+    assert_eq!(closed.next.0, beginning + 4);
     assert!(*whole.view().next() == Mag::from_u64(closed.next.0));
     assert!(admitted(whole.view(), &first));
     assert!(admitted(whole.view(), &second));
@@ -244,7 +266,8 @@ fn a_statement_the_desk_submits_reaches_the_run_s_fold_before_any_mark_covers_it
         mark_every: Duration::from_secs(3_600),
         ..settings()
     };
-    let mut custodian = Custodian::open(&directory, &slow, run(), clock(), &catalog()).unwrap();
+    let mut custodian =
+        Custodian::open(&directory, &slow, run(), clock(), &catalog(), &source()).unwrap();
     let instruction = a_fetch(1_000_000_000);
     let mut desk = Submitter::connect(&directory).unwrap();
     let place = desk.submit(INSTRUCTS_ON, &instruction).unwrap();
@@ -271,8 +294,15 @@ fn a_statement_the_desk_submits_reaches_the_run_s_fold_before_any_mark_covers_it
 fn a_watch_ends_a_run_whose_fold_stops_taking_records_that_wait() {
     let directory = scratch("watch");
     let clock = clock();
-    let mut custodian =
-        Custodian::open(&directory, &settings(), run(), clock.clone(), &catalog()).unwrap();
+    let mut custodian = Custodian::open(
+        &directory,
+        &settings(),
+        run(),
+        clock.clone(),
+        &catalog(),
+        &source(),
+    )
+    .unwrap();
     while let Some(next) = custodian.take_waiting() {
         next.unwrap();
     }
@@ -315,8 +345,15 @@ fn a_watch_ends_a_run_whose_fold_stops_taking_records_that_wait() {
 fn a_watch_ends_a_run_whose_fold_takes_records_more_slowly_than_they_are_handed_over() {
     let directory = scratch("behind");
     let clock = clock();
-    let mut custodian =
-        Custodian::open(&directory, &settings(), run(), clock.clone(), &catalog()).unwrap();
+    let mut custodian = Custodian::open(
+        &directory,
+        &settings(),
+        run(),
+        clock.clone(),
+        &catalog(),
+        &source(),
+    )
+    .unwrap();
     while let Some(next) = custodian.take_waiting() {
         next.unwrap();
     }

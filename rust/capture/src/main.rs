@@ -13,6 +13,9 @@
 //!   only to the socket; the program prints, and the tape holds, its public identifier.
 //! - `--server CHANNEL=HOST[:PORT]`: the server a channel the catalog serves at several is
 //!   connected to, by its host, or by its host and port where its servers share a host.
+//! - `--host ORIGIN=HOST`: the host every channel of ORIGIN the catalog serves at several goes to,
+//!   where it is among the channel's servers and the run names no server for the channel itself.
+//!   An origin names one host for each transport it serves at different hosts.
 //! - `--tws VERSIONS,MINIMUM,CLIENT_ID`: how the run opens a TWS API session with IBKR's gateway:
 //!   the API versions it offers (`v100..N +PACEAPI`), the least server version the gateway's reply
 //!   must state, and the client identifier its start names.
@@ -36,7 +39,8 @@ use capture::endpoints::served;
 use capture::{Carrying, Custodian, Stop, TwsStart};
 use codec::rows_description::LoadedCatalog;
 use tape::receipt::{Clock, Settings};
-use tape::record::Cut;
+use tape::record::{Cut, Digest};
+use tape::source::{digest_of_hex, Input, Read, Source};
 use tape::this_run;
 use wire::ring::Ring;
 use wire::sign::KeyText;
@@ -44,7 +48,7 @@ use wire::tls::TrustStore;
 
 const USAGE: &str = "capture DIRECTORY CATALOG [--public ORIGIN]... \
                      [--key ORIGIN=ID_VAR:KEY_VAR]... [--server CHANNEL=HOST]... \
-                     [--stop-file PATH] [--floor BYTES]";
+                     [--host ORIGIN=HOST]... [--stop-file PATH] [--floor BYTES]";
 
 /// The free space under which a run stops, where the operator names none.
 const FLOOR: u64 = 1_000_000_000;
@@ -57,6 +61,8 @@ struct Arguments {
     /// Each key: its origin, and the environment variables of its identifier and of the key.
     keys: Vec<(String, String, String)>,
     servers: BTreeMap<String, String>,
+    /// The hosts each origin's channels served at several go to, by the origin.
+    hosts: BTreeMap<String, Vec<String>>,
     stop_file: Option<PathBuf>,
     floor: u64,
     tws: Option<TwsStart>,
@@ -73,6 +79,7 @@ fn arguments() -> Result<Arguments, String> {
         public: Vec::new(),
         keys: Vec::new(),
         servers: BTreeMap::new(),
+        hosts: BTreeMap::new(),
         stop_file: None,
         floor: FLOOR,
         tws: None,
@@ -101,6 +108,16 @@ fn arguments() -> Result<Arguments, String> {
                 arguments
                     .servers
                     .insert(channel.to_owned(), host.to_owned());
+            }
+            "--host" => {
+                let Some((origin, host)) = value.split_once('=') else {
+                    return Err(format!("--host {value} is not ORIGIN=HOST"));
+                };
+                arguments
+                    .hosts
+                    .entry(origin.to_owned())
+                    .or_default()
+                    .push(host.to_owned());
             }
             "--stop-file" => arguments.stop_file = Some(PathBuf::from(value)),
             "--tws" => {
@@ -180,10 +197,10 @@ impl KeyForm {
     }
 }
 
-/// Ask the run to stop, and end the process as a crash ends it where the stop has not finished
-/// within thirty seconds.
-fn stopping(stop: &Stop) {
-    stop.request();
+/// Ask the run to stop, for this cause, and end the process as a crash ends it where the stop has
+/// not finished within thirty seconds.
+fn stopping(stop: &Stop, why: &str) {
+    stop.request(why);
     thread::spawn(|| {
         thread::sleep(Duration::from_secs(30));
         eprintln!("capture: the stop did not finish within thirty seconds; ending as a crash");
@@ -198,7 +215,8 @@ fn carry() -> Result<Cut, String> {
     let channels = LoadedCatalog::from_json_bytes(&catalog)
         .map_err(|error| error.to_string())?
         .channels;
-    let endpoint = served(&channels, &arguments.servers).map_err(|error| error.to_string())?;
+    let endpoint = served(&channels, &arguments.servers, &arguments.hosts)
+        .map_err(|error| error.to_string())?;
     let mut ring = Ring::new();
     for (origin, id_variable, key_variable) in &arguments.keys {
         let id = env::var(id_variable).map_err(|_| format!("{id_variable} is not set"))?;
@@ -218,17 +236,46 @@ fn carry() -> Result<Cut, String> {
         feeds: 1,
     };
     let clock: Clock = Arc::new(this_run::now);
-    let custodian = Custodian::open(&arguments.directory, &settings, run, clock, &catalog)
-        .map_err(|error| error.to_string())?;
+    // What the run states of itself: the source this binary was built from, as its build script
+    // embedded it, and the catalog it reads by, by the digest of the bytes read.
+    let source = Source {
+        program: "capture".to_owned(),
+        process: run.process,
+        commit: env!("SEMARB_COMMIT").to_owned(),
+        clean: env!("SEMARB_CLEAN") == "true",
+        sources: digest_of_hex(env!("SEMARB_SOURCES"))
+            .ok_or_else(|| "the build stated no digest of its sources".to_owned())?,
+        binary: run.binary,
+        inputs: vec![Input {
+            name: format!("catalog {}", arguments.catalog.display()),
+            read: Read::Bytes(Digest::of(&catalog)),
+        }],
+    };
+    let custodian = Custodian::open(
+        &arguments.directory,
+        &settings,
+        run,
+        clock,
+        &catalog,
+        &source,
+    )
+    .map_err(|error| error.to_string())?;
     println!(
-        "run {} on {}",
+        "run {} on {}, built from {}{}",
         custodian.receipt().run().0 .0,
-        arguments.directory.display()
+        arguments.directory.display(),
+        source.commit,
+        if source.clean { "" } else { " with changes" }
     );
     let stop = custodian.stop();
     let watch = {
         let stop = stop.clone();
-        custodian.watch(Duration::from_secs(5), move || stopping(&stop))
+        custodian.watch(Duration::from_secs(5), move || {
+            stopping(
+                &stop,
+                "the watch: a record handed over waited five seconds without the fold taking it",
+            );
+        })
     };
     {
         // The floor: the free space of the tape's volume, looked at every five seconds.
@@ -245,8 +292,9 @@ fn carry() -> Result<Cut, String> {
                 Err(_) => false,
             };
             if under {
-                eprintln!("capture: the tape's volume is under its floor of {floor} bytes");
-                stopping(&stop);
+                let why = format!("the floor: the tape's volume has under {floor} bytes free");
+                eprintln!("capture: {why}");
+                stopping(&stop, &why);
                 return;
             }
             thread::sleep(Duration::from_secs(5));
@@ -258,7 +306,7 @@ fn carry() -> Result<Cut, String> {
             while !matches!(path.try_exists(), Ok(true)) {
                 thread::sleep(Duration::from_millis(250));
             }
-            stopping(&stop);
+            stopping(&stop, &format!("the stop file {} exists", path.display()));
         });
     }
     let carrying = Carrying {

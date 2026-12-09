@@ -247,12 +247,15 @@ impl Sockets {
 
 /// A way for another thread (a signal's handler, the watch, the floor, a test) to stop a run. The
 /// stop begins at the request, whatever the run's own thread is doing: no write is entered on the
-/// run's streams once the request returns, every connection's socket is shut, and the fold's thread
-/// is woken to carry the stop through.
+/// run's streams once the request returns, the stop's cause is on the tape, every connection's
+/// socket is shut, and the fold's thread is woken to carry the stop through.
 #[derive(Clone)]
 pub struct Stop {
     stopping: Arc<AtomicBool>,
     tape: Stopper,
+    receipt: Receipt,
+    /// The stop's cause has been stated.
+    said: Arc<AtomicBool>,
     sockets: Arc<Sockets>,
     waker: Waker,
 }
@@ -261,24 +264,40 @@ impl Stop {
     pub(crate) fn new(
         stopping: Arc<AtomicBool>,
         tape: Stopper,
+        receipt: Receipt,
+        said: Arc<AtomicBool>,
         sockets: Arc<Sockets>,
         waker: Waker,
     ) -> Stop {
         Stop {
             stopping,
             tape,
+            receipt,
+            said,
             sockets,
             waker,
         }
     }
 
-    /// Stop the run: mark it stopping, so every owner withholds what it is handed and no act is
-    /// tied; begin the tape's stop, so no write is entered from here; shut every connection's
-    /// socket, so nothing in progress waits on a peer; and wake the fold's thread. Asking again
-    /// changes nothing.
-    pub fn request(&self) {
+    /// Stop the run, for this cause: mark it stopping, so every owner withholds what it is handed
+    /// and no act is tied; begin the tape's stop, so no write is entered from here; state the cause
+    /// on the tape's own channel, the first request's cause being the stop's; shut every
+    /// connection's socket, so nothing in progress waits on a peer; and wake the fold's thread.
+    /// Asking again changes nothing.
+    pub fn request(&self, why: &str) {
         self.stopping.store(true, Ordering::SeqCst);
         self.tape.begin();
+        if !self.said.swap(true, Ordering::SeqCst) {
+            // A tape that takes nothing more does not take the cause: the run then ends as a crash
+            // ends it, and the next writer states its stop.
+            let now = (self.receipt.clock())();
+            match self
+                .receipt
+                .state(tape::receipt::STOPPING, why.as_bytes().to_vec(), now)
+            {
+                Ok(_) | Err(_) => {}
+            }
+        }
         self.sockets.shut_all();
         self.waker.wake();
     }
@@ -1054,8 +1073,12 @@ pub(crate) fn carry(mut custodian: Custodian, carrying: Carrying) -> Result<Cut,
         }
     };
     // The stop began at its request; a loop that ended because the tape closed or the fold failed
-    // begins it here, as a request would.
-    custodian.stop().request();
+    // begins it here, as a request would, for that cause.
+    let why = match &carried {
+        Ok(()) => "the run's tape takes nothing more".to_owned(),
+        Err(stopped) => stopped.to_string(),
+    };
+    custodian.stop().request(&why);
     let mut unattested: Vec<String> = Vec::new();
     // 1: every owner withholds what it still holds, unsent, ends its connection, and is joined,
     // having stated the use of every right it was given.

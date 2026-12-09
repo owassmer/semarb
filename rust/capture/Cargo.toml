@@ -16,6 +16,10 @@ rustix = { version = "1", features = ["fs"] }
 tape = { path = "../tape" }
 wire = { path = "../wire" }
 
+[build-dependencies]
+# The build script states the SHA-256 of the files the build takes in (`build_source.rs`).
+sha2 = "0.11"
+
 [dev-dependencies]
 # A test stands up a TLS peer on loopback under a certificate authority of its own, as wire's
 # tests do.

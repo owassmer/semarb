@@ -12,10 +12,10 @@
 //!   act the run does not carry, each to be committed within two minutes on the run's own clock,
 //!   and asks again for any whose instruction lapsed or whose subscription's stream ended, until
 //!   that run stops. It waits for a live run that has stated its scopes.
-//! - `desk streams <tape> [origin]...` tallies every stream of the tape without the fold: for each
-//!   origin and channel, its streams, the frames received and sent and their bytes, and how its
-//!   streams ended; the statements on each channel; and every frame of the streams of each origin
-//!   named, as bytes.
+//! - `desk streams [origin or channel]... <tape>` tallies every stream of the tape without the
+//!   fold: for each origin and channel, its streams, the frames received and sent and their bytes,
+//!   and how its streams ended; the statements on each channel; and the first frames of every
+//!   stream of each origin or channel named, as bytes.
 //!
 //! The catalog it reads by is the one the desk reads, `rows/compiled/full.json`, as it stood when
 //! the program was built: a count is made under the catalog of the commit that built it. The
@@ -37,13 +37,14 @@ use exact::terms::Terms;
 use exact::text::Text;
 use exact::view::{Desk as Channels, Gave, View, Writers};
 use intake::count::{Count, Uses};
-use intake::door::{INSTRUCTS_ON, SENDS_ON};
+use intake::door::{DESK_SOURCE, INSTRUCTS_ON, SENDS_ON};
 use intake::fold::{Fold, Took};
 use intake::recording;
 use intake::statement;
 use latent::Latent;
 use tape::directory::{Delivery, End, Next, Reader};
-use tape::record::{Run, StreamId, What, Why};
+use tape::record::{Digest, Run, StreamId, What, Why};
+use tape::source::{digest_of_hex, Input, Read, Source};
 use tape::submission::Submitter;
 use tape::this_run;
 
@@ -360,8 +361,28 @@ fn deadline_of(run: &Run) -> Deadline {
     }
 }
 
+/// What this desk process states of itself (`tape::source`): the program, the source it was built
+/// from, as its build script embedded it, and the catalog it reads by, which it took in when it was
+/// built.
+fn source_of(program: &str) -> Result<Source, String> {
+    let run = this_run::run().map_err(|error| format!("this process: {error}"))?;
+    Ok(Source {
+        program: program.to_owned(),
+        process: run.process,
+        commit: env!("SEMARB_COMMIT").to_owned(),
+        clean: env!("SEMARB_CLEAN") == "true",
+        sources: digest_of_hex(env!("SEMARB_SOURCES"))
+            .ok_or_else(|| "the build stated no digest of its sources".to_owned())?,
+        binary: run.binary,
+        inputs: vec![Input {
+            name: "rows/compiled/full.json, taken in by the build".to_owned(),
+            read: Read::Bytes(Digest::of(CATALOG)),
+        }],
+    })
+}
+
 /// Keep the custodian's live run carrying what the desk records by, until that run stops: how many
-/// instructions it gave.
+/// instructions it gave. Before its first instruction it states its source on the run's tape.
 fn kept(tape: &Path) -> Result<u64, String> {
     let mut following = Following::of(tape)?;
     let mut submitter: Option<Submitter> = None;
@@ -390,7 +411,16 @@ fn kept(tape: &Path) -> Result<u64, String> {
                 .cloned()
                 .collect();
             if !owed.is_empty() && submitter.is_none() {
-                submitter = Some(Submitter::connect(tape).map_err(|error| error.to_string())?);
+                let mut desk = Submitter::connect(tape).map_err(|error| error.to_string())?;
+                let source = source_of("desk record")?;
+                desk.submit(DESK_SOURCE, &source.bytes())
+                    .map_err(|error| format!("{error:?}"))?;
+                println!(
+                    "stated desk record's source: {}{}",
+                    source.commit,
+                    if source.clean { "" } else { " with changes" }
+                );
+                submitter = Some(desk);
             }
             let deadline = deadline_of(&live.run);
             for wanted in owed {
@@ -515,7 +545,7 @@ fn tallied(tape: &Path, origins: &[String]) -> Result<(), String> {
                 let key = (stream.origin.clone(), stream.channel.clone());
                 by_channel.entry(key.clone()).or_default().streams += 1;
                 opened.insert(StreamId(record.seq), key);
-                if origins.contains(&stream.origin) {
+                if origins.contains(&stream.origin) || origins.contains(&stream.channel) {
                     shown.insert(
                         StreamId(record.seq),
                         vec![format!(
@@ -648,7 +678,7 @@ fn run() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: desk count <tape> | desk follow <tape> | desk record <tape> | desk streams [origin]... <tape>"
+                "usage: desk count <tape> | desk follow <tape> | desk record <tape> | desk streams [origin or channel]... <tape>"
             );
             ExitCode::from(2)
         }

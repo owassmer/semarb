@@ -14,6 +14,8 @@
 //! - `gate`: the right to put an act's bytes on the wire, which the transport that writes spends
 //!   in one of its two uses, an attempt or a withhold.
 //! - `submission`: the statements other processes on the host hand the tape's one appender.
+//! - `source`: what a process states of itself, the program it is, the source it was built from
+//!   and every input it reads by at run time, so a read computed at a cut can be recomputed.
 //! - `this_run`: what the process that writes the tape states of itself, and its clocks: the
 //!   wall clock, and the host's continuous clock, which is never set and counts through sleep.
 
@@ -24,5 +26,6 @@ pub mod gate;
 pub mod receipt;
 pub mod record;
 pub mod segment;
+pub mod source;
 pub mod submission;
 pub mod this_run;

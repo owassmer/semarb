@@ -222,6 +222,10 @@ pub struct OfCustody {
     /// Hand-overs that waited for room, and the nanoseconds they waited on the monotonic clock.
     pub held: u64,
     pub held_ns: u64,
+    /// Statements a process made of its source.
+    pub sources: u64,
+    /// Statements a writer made of why it stops.
+    pub stopping: u64,
 }
 
 /// Every record of a tape, filed under what it is.
@@ -390,7 +394,13 @@ impl Count {
         let malformed: u64 = self.malformed.values().map(|of| of.frames).sum();
         let custody = &self.custody;
         let ended = custody.ended.desk + custody.ended.origin + custody.ended.failed;
-        let custody = custody.began + custody.stopped + custody.opened + ended + custody.held;
+        let custody = custody.began
+            + custody.stopped
+            + custody.opened
+            + ended
+            + custody.held
+            + custody.sources
+            + custody.stopping;
         flows + self.not_after + parts + transport + malformed + custody
     }
 
@@ -469,6 +479,8 @@ impl Count {
                 self.custody.held += 1;
                 self.custody.held_ns += held.waited_ns();
             }
+            Custody::Source { .. } => self.custody.sources += 1,
+            Custody::Stopping { .. } => self.custody.stopping += 1,
         }
     }
 }

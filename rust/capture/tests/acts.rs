@@ -31,8 +31,9 @@ use rustls::crypto::aws_lc_rs;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tape::directory::{Delivery, Reader};
-use tape::receipt::{Clock, Settings};
+use tape::receipt::{Clock, Settings, STOPPING};
 use tape::record::{Digest, Record, Run, Stamp, What};
+use tape::source::{Source, SOURCE};
 use tape::submission::Submitter;
 use wire::ring::Ring;
 use wire::tls::TrustStore;
@@ -68,6 +69,19 @@ fn run() -> Run {
         host: "host".to_owned(),
         boot: "boot".to_owned(),
         binary: Digest::of(b"a test"),
+    }
+}
+
+/// What a run of this test states of itself.
+fn source() -> Source {
+    Source {
+        program: "a test".to_owned(),
+        process: u64::from(std::process::id()),
+        commit: "0".repeat(40),
+        clean: true,
+        sources: Digest::of(b"a test's sources"),
+        binary: Digest::of(b"a test"),
+        inputs: Vec::new(),
     }
 }
 
@@ -277,8 +291,15 @@ fn a_read_the_catalog_describes_goes_through_its_sent_unit_and_its_reply() {
         peer.send_to(&reply, from).unwrap();
         answered.send((count, request[0])).unwrap();
     });
-    let custodian =
-        Custodian::open(&directory, &settings(64 << 20), run(), clock(), &catalog).unwrap();
+    let custodian = Custodian::open(
+        &directory,
+        &settings(64 << 20),
+        run(),
+        clock(),
+        &catalog,
+        &source(),
+    )
+    .unwrap();
     let stop = custodian.stop();
     let carried = {
         let carrying = carrying(peer_addr, Duration::from_secs(5));
@@ -300,7 +321,7 @@ fn a_read_the_catalog_describes_goes_through_its_sent_unit_and_its_reply() {
         &Came::Attempted { permitted: true },
         1,
     );
-    stop.request();
+    stop.request("the test asks it to stop");
     carried.join().unwrap().unwrap();
 
     let (records, fold) = read_whole(&directory, &catalog);
@@ -381,7 +402,15 @@ fn a_stop_withholds_every_right_still_held_and_returns_with_its_fold_behind_by_t
             }
         }
     });
-    let custodian = Custodian::open(&directory, &settings(512), run(), clock(), &catalog).unwrap();
+    let custodian = Custodian::open(
+        &directory,
+        &settings(512),
+        run(),
+        clock(),
+        &catalog,
+        &source(),
+    )
+    .unwrap();
     let stop = custodian.stop();
     // The owner waits on its first exchange far longer than the test takes to ask for the stop.
     let carried = {
@@ -400,7 +429,7 @@ fn a_stop_withholds_every_right_still_held_and_returns_with_its_fold_behind_by_t
             .unwrap();
     }
     wait_for(&directory, &catalog, &Came::TiedEligible, 1 + queued);
-    stop.request();
+    stop.request("the test asks it to stop");
     answer_now.send(()).unwrap();
     let asked = Instant::now();
     let (stopped, stops) = mpsc::channel();
@@ -425,6 +454,32 @@ fn a_stop_withholds_every_right_still_held_and_returns_with_its_fold_behind_by_t
     fs::remove_dir_all(&directory).unwrap();
 }
 
+/// A run states its source right after its beginning, before anything else of its own: the program,
+/// the source it was built from and what it reads by, so a read made of its tape can be recomputed
+/// under the code that made it.
+#[test]
+fn a_run_states_its_source_right_after_it_begins() {
+    let directory = scratch("source");
+    let catalog = catalog();
+    let custodian = Custodian::open(
+        &directory,
+        &settings(64 << 20),
+        run(),
+        clock(),
+        &catalog,
+        &source(),
+    )
+    .unwrap();
+    custodian.close().unwrap();
+    let (records, _) = read_whole(&directory, &catalog);
+    assert!(matches!(records[0].0.what, What::Began(_)));
+    assert!(matches!(
+        &records[1].0.what,
+        What::Stated { channel, bytes, .. } if channel == SOURCE && Source::of(bytes) == Ok(source())
+    ));
+    fs::remove_dir_all(&directory).unwrap();
+}
+
 /// A stop begins at its request, whatever the run's own thread is doing: here no thread carries the
 /// run at all, and still, once the request returns, no write is entered on the run's streams.
 /// Control: a request that only marks the run stopping and wakes its thread lets the write in.
@@ -432,22 +487,48 @@ fn a_stop_withholds_every_right_still_held_and_returns_with_its_fold_behind_by_t
 fn a_stop_begins_at_its_request_whatever_the_fold_s_thread_is_doing() {
     let directory = scratch("request");
     let catalog = catalog();
-    let custodian =
-        Custodian::open(&directory, &settings(64 << 20), run(), clock(), &catalog).unwrap();
+    let custodian = Custodian::open(
+        &directory,
+        &settings(64 << 20),
+        run(),
+        clock(),
+        &catalog,
+        &source(),
+    )
+    .unwrap();
     let stop = custodian.stop();
     let receipt = custodian.receipt();
     let at = (receipt.clock())();
     let stream = receipt
-        .open(NTP, NTP_CHANNEL, "a test's transport", "loopback", at)
+        .open(
+            NTP,
+            NTP_CHANNEL,
+            codec::transport::ntp::TRANSPORT,
+            "loopback",
+            at,
+        )
         .unwrap();
     drop(stream.enter().expect("a write is entered before the stop"));
-    stop.request();
+    stop.request("the test asks it to stop");
     assert!(
         stream.enter().is_err(),
         "a write was entered after the stop was requested"
     );
     drop(stream);
     custodian.close().unwrap();
+    // The stop's cause is on the tape, before the run says it stopped.
+    let (records, _) = read_whole(&directory, &catalog);
+    let said = first(&records, |record, _| {
+        matches!(
+            &record.what,
+            What::Stated { channel, bytes, .. }
+                if channel == STOPPING && bytes.as_slice() == b"the test asks it to stop"
+        )
+    });
+    let stopped = first(&records, |record, _| {
+        matches!(record.what, What::Stopped { .. })
+    });
+    assert!(said < stopped);
     fs::remove_dir_all(&directory).unwrap();
 }
 
@@ -480,6 +561,7 @@ fn a_run_whose_connection_s_owner_fails_does_not_say_it_stopped() {
         run(),
         failing_on(NTP_OWNER, failed.clone()),
         &catalog,
+        &source(),
     )
     .unwrap();
     let stop = custodian.stop();
@@ -499,7 +581,7 @@ fn a_run_whose_connection_s_owner_fails_does_not_say_it_stopped() {
         );
         thread::sleep(Duration::from_millis(10));
     }
-    stop.request();
+    stop.request("the test asks it to stop");
     let ended = carried.join().unwrap();
     assert!(
         matches!(ended, Err(Stopped::Abandoned { .. })),
@@ -608,6 +690,7 @@ fn a_tie_made_durable_while_the_run_stops_has_its_use_before_the_stop() {
         run(),
         gated(gate.clone()),
         &catalog,
+        &source(),
     )
     .unwrap();
     let stop = custodian.stop();
@@ -622,7 +705,7 @@ fn a_tie_made_durable_while_the_run_stops_has_its_use_before_the_stop() {
         .submit(INSTRUCTS_ON, &an_ntp_read(1_000_000_000_000))
         .unwrap();
     gate.until_writer_held();
-    stop.request();
+    stop.request("the test asks it to stop");
     // The fold's thread ends its loop and comes to wait on the custody thread, which waits on the
     // drive for the tie.
     thread::sleep(Duration::from_millis(200));
@@ -730,8 +813,15 @@ fn a_stop_shuts_a_connection_whose_peer_keeps_sending() {
             chunks
         })
     };
-    let custodian =
-        Custodian::open(&directory, &settings(64 << 20), run(), clock(), &catalog).unwrap();
+    let custodian = Custodian::open(
+        &directory,
+        &settings(64 << 20),
+        run(),
+        clock(),
+        &catalog,
+        &source(),
+    )
+    .unwrap();
     let stop = custodian.stop();
     let carried = {
         let channel = read.channel.clone();
@@ -772,7 +862,7 @@ fn a_stop_shuts_a_connection_whose_peer_keeps_sending() {
     );
     // The peer goes on sending past the read timeout several times over.
     thread::sleep(Duration::from_millis(1_000));
-    stop.request();
+    stop.request("the test asks it to stop");
     let asked = Instant::now();
     let (stopped, stops) = mpsc::channel();
     let joining = thread::spawn(move || stopped.send(carried.join().unwrap()).unwrap());

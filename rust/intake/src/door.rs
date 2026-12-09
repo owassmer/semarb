@@ -11,7 +11,9 @@
 //!   a backlog of reads, a session's own exchange;
 //! - **the fault a transport recorded**, at the extent it observed;
 //! - **the tape's own custody**: a writer's beginning and its stop, a stream's opening and its
-//!   end, and the tape's statement that a hand-over waited for room.
+//!   end, the tape's statement that a hand-over waited for room, a writer's statement of why it
+//!   stops, and a process's statement of its source (`tape::source`), the writer's own or a desk
+//!   process's.
 //!
 //! Each of the last four is made into the kernel's input for a record that is no frame
 //! (`exact::evidence::Unframed`): it establishes nothing of the world, and the view's cut and the
@@ -40,8 +42,9 @@ use exact::text::Text;
 use exact::tree::Node;
 use tape::directory::Delivered;
 use tape::encoding::Fault;
-use tape::receipt::{Held, HELD};
+use tape::receipt::{Held, HELD, STOPPING};
 use tape::record::{Opened, Run, RunId, StreamId, What, Why};
+use tape::source::{Source, SOURCE};
 
 use crate::statement;
 
@@ -51,6 +54,10 @@ pub const INSTRUCTS_ON: &str = "desk/instructs";
 /// The channel the custodian states what it sends on (its tie of a hand-off before the bytes
 /// leave, and what came of the write), each read by the kernel's own form.
 pub const SENDS_ON: &str = "custodian/sends";
+
+/// The channel a desk process states its source on (`tape::source`), through the writer's
+/// submissions: the program it is, the source it was built from, and every input it reads by.
+pub const DESK_SOURCE: &str = "desk/source";
 
 /// Which way a frame on a stream went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -123,6 +130,11 @@ pub enum Custody {
     Ended { stream: StreamId, why: Why },
     /// A hand-over waited for room.
     Held(Held),
+    /// A process's statement of its source, on the channel it was stated on: the writer's own
+    /// ([`SOURCE`]) or a desk process's ([`DESK_SOURCE`]).
+    Source { channel: String, source: Source },
+    /// A writer's statement of why it stops, stated as its stop began.
+    Stopping { why: String },
 }
 
 /// Why the door refuses a record: the tape holds what no reader reads.
@@ -137,6 +149,10 @@ pub enum Refused {
     Unopened { stream: StreamId },
     /// The tape's own statement of a hold, not of its form.
     Hold { fault: Fault },
+    /// A process's statement of its source, not of its form.
+    Source { channel: String, fault: Fault },
+    /// A writer's statement of why it stops that is not text.
+    Stopping { fault: Fault },
 }
 
 /// A stream being read: whose it is, its flow's names, and its reader.
@@ -415,7 +431,8 @@ impl Door {
 }
 
 /// What a statement is: a frame of the desk's or the custodian's channel, read by the kernel's
-/// own form; the tape's own statement of a hold; or on no channel anything reads. An instruction
+/// own form; the tape's own statement of a hold; a writer's statement of why it stops; a process's
+/// statement of its source; or on no channel anything reads. An instruction
 /// is called by the SHA-256 of its bytes, which the door gives beside it, since the kernel reads
 /// trees and not bytes.
 fn stated(channel: &str, bytes: &[u8], at: At) -> Result<Passed, Refused> {
@@ -449,6 +466,30 @@ fn stated(channel: &str, bytes: &[u8], at: At) -> Result<Passed, Refused> {
                 unframed: at.unframed(false, Ends::Nothing),
             }),
             Err(fault) => Err(Refused::Hold { fault }),
+        }
+    } else if channel == STOPPING {
+        match std::str::from_utf8(bytes) {
+            Ok(why) => Ok(Passed::Custody {
+                custody: Custody::Stopping {
+                    why: why.to_owned(),
+                },
+                unframed: at.unframed(false, Ends::Nothing),
+            }),
+            Err(_) => Err(Refused::Stopping { fault: Fault::Utf8 }),
+        }
+    } else if channel == SOURCE || channel == DESK_SOURCE {
+        match Source::of(bytes) {
+            Ok(source) => Ok(Passed::Custody {
+                custody: Custody::Source {
+                    channel: channel.to_owned(),
+                    source,
+                },
+                unframed: at.unframed(false, Ends::Nothing),
+            }),
+            Err(fault) => Err(Refused::Source {
+                channel: channel.to_owned(),
+                fault,
+            }),
         }
     } else {
         Err(Refused::Statement {

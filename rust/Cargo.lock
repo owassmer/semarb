@@ -1148,6 +1148,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "serde_json",
+ "sha2 0.11.3",
  "tape",
  "wire",
 ]
@@ -2348,6 +2349,7 @@ dependencies = [
  "intake",
  "latent",
  "serde_json",
+ "sha2 0.11.3",
  "tape",
 ]
 

@@ -29,12 +29,15 @@ use exact::text::Text;
 use exact::tree::{Member, Node};
 use exact::view::{writers, View};
 use intake::count::{Against, Count, FlowName, Going, NotCounted};
-use intake::door::{Custody, Door, NotOfItsGrammar, Passed, Refused, INSTRUCTS_ON, SENDS_ON};
+use intake::door::{
+    Custody, Door, NotOfItsGrammar, Passed, Refused, DESK_SOURCE, INSTRUCTS_ON, SENDS_ON,
+};
 use intake::fold::{Fold, NotTaken};
 use intake::statement;
 use tape::encoding::Fault;
 use tape::receipt::{self, Held, HELD};
-use tape::record::{Frame, Stamp, What, Why};
+use tape::record::{Digest, Frame, Stamp, What, Why};
+use tape::source::{Input, Read, Source, SOURCE};
 
 /// The writer of a tape's first run as the kernel names it: the run that began at the tape's
 /// first place, stamping on the run's clock.
@@ -738,4 +741,86 @@ fn a_hold_out_of_its_order_is_refused() {
         Ok(_) => panic!("a tape with a hold out of its order was counted"),
     }
     fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A process's statement of its source is the tape's own custody, the writer's on the tape's
+/// channel and a desk process's on the desk's, each given whole and counted once; one not of its
+/// form is refused by name, and the tape is not counted.
+#[test]
+fn a_source_is_custody_and_one_not_of_its_form_is_refused() {
+    let directory = scratch("source");
+    let clock = clock();
+    let (tape, _) = receipt::open(&directory, &settings(), run(), clock.clone()).unwrap();
+    let custodian = Source {
+        program: "capture".to_owned(),
+        process: 7,
+        commit: "0".repeat(40),
+        clean: true,
+        sources: Digest::of(b"the build's files"),
+        binary: Digest::of(b"the binary"),
+        inputs: vec![Input {
+            name: "catalog".to_owned(),
+            read: Read::Bytes(Digest::of(b"a catalog")),
+        }],
+    };
+    let desk = Source {
+        program: "desk record".to_owned(),
+        process: 8,
+        ..custodian.clone()
+    };
+    tape.receipt()
+        .state(SOURCE, custodian.bytes(), clock())
+        .unwrap();
+    tape.receipt()
+        .state(DESK_SOURCE, desk.bytes(), clock())
+        .unwrap();
+    tape.close().unwrap();
+    let full = full();
+    let count = Count::of(&directory, catalog(&full), view(&full)).unwrap();
+    assert_eq!(count.filed(), count.records);
+    assert_eq!(count.custody.sources, 2);
+    let mut door = Door::new(catalog(&full));
+    let stated: Vec<(String, Source)> = deliveries(&directory)
+        .iter()
+        .filter_map(|delivered| {
+            if let Ok(Passed::Custody {
+                custody: Custody::Source { channel, source },
+                ..
+            }) = door.take(delivered)
+            {
+                Some((channel, source))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        stated,
+        vec![
+            (SOURCE.to_owned(), custodian.clone()),
+            (DESK_SOURCE.to_owned(), desk)
+        ]
+    );
+
+    let broken = scratch("source-broken");
+    let (tape, _) = receipt::open(&broken, &settings(), run(), clock.clone()).unwrap();
+    let mut long = custodian.bytes();
+    long.push(0);
+    tape.receipt().state(DESK_SOURCE, long, clock()).unwrap();
+    tape.close().unwrap();
+    match Count::of(&broken, catalog(&full), view(&full)) {
+        Err(NotCounted::SetUp(refused)) => assert_eq!(
+            refused,
+            [Refused::Source {
+                channel: DESK_SOURCE.to_owned(),
+                fault: Fault::Long
+            }]
+        ),
+        Err(NotCounted::Tape(error)) => panic!("the tape could not be read: {error}"),
+        Err(NotCounted::Fold(not_taken)) => panic!("{not_taken}"),
+        Ok(_) => panic!("a tape with a source not of its form was counted"),
+    }
+    for directory in [directory, broken] {
+        fs::remove_dir_all(directory).unwrap();
+    }
 }

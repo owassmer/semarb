@@ -58,11 +58,12 @@ use exact::evidence::Descriptions;
 use exact::terms::Terms;
 use exact::text::Text;
 use exact::view::{Desk, View, Writers};
-use intake::door::{INSTRUCTS_ON, SENDS_ON};
+use intake::door::{DESK_SOURCE, INSTRUCTS_ON, SENDS_ON};
 use intake::fold::{Fold, NotACatalog, NotOwn, NotTaken, Own, Took};
 use tape::directory::Delivered;
 use tape::receipt::{self, Clock, Receipt, Settings, Shut, Tape};
 use tape::record::{Cut, Run};
+use tape::source::{Source, SOURCE};
 use tape::submission::Submissions;
 
 /// The view of the empty prefix of the desk the custodian serves, under the catalog's
@@ -122,21 +123,27 @@ pub struct Custodian {
     taken: Arc<AtomicU64>,
     /// The run has begun to stop ([`Stop`]).
     stopping: Arc<AtomicBool>,
+    /// The stop's cause has been stated.
+    said: Arc<AtomicBool>,
     /// The sockets of the run's connections, which its stop shuts.
     sockets: Arc<acts::Sockets>,
 }
 
 impl Custodian {
     /// Take the tape of a directory for a run: open it, so the run's beginning takes the next
-    /// place; read every record before that place through the reader into the fold, which reads
-    /// the tape by a compiled catalog; and take the desk's statements on its channel. The fold
-    /// then stands at the run's beginning, and takes the run's own records from its feed.
+    /// place, and state the run's source right after it (`tape::source`: the program, the source
+    /// it was built from, and the catalog it reads by, as read); read every record before the
+    /// run's beginning through the reader into the fold, which reads the tape by the compiled
+    /// catalog; and take the desk's statements on its channels, its instructions and the source
+    /// each desk process states of itself. The fold then stands at the run's beginning, and takes
+    /// the run's own records from its feed.
     pub fn open(
         directory: &Path,
         settings: &Settings,
         run: Run,
         clock: Clock,
         catalog: &[u8],
+        source: &Source,
     ) -> Result<Custodian, Stopped> {
         let fold = Fold::of_catalog(catalog, view).map_err(Stopped::Catalog)?;
         let fed = Settings {
@@ -145,11 +152,15 @@ impl Custodian {
         };
         let (tape, mut feeds) =
             receipt::open(directory, &fed, run, clock).map_err(Stopped::Tape)?;
+        let receipt = tape.receipt();
+        receipt
+            .state(SOURCE, source.bytes(), (receipt.clock())())
+            .map_err(Stopped::Tape)?;
         let feed = feeds.pop().expect("a tape opened with one feed gives one");
         let own = Own::open(&tape, feed, fold).map_err(Stopped::Own)?;
         let beginning = own.receipt().run().0 .0;
         let submissions = tape
-            .take_submissions(vec![INSTRUCTS_ON.to_owned()])
+            .take_submissions(vec![INSTRUCTS_ON.to_owned(), DESK_SOURCE.to_owned()])
             .map_err(Stopped::Submissions)?;
         Ok(Custodian {
             tape,
@@ -157,6 +168,7 @@ impl Custodian {
             submissions,
             taken: Arc::new(AtomicU64::new(beginning)),
             stopping: Arc::new(AtomicBool::new(false)),
+            said: Arc::new(AtomicBool::new(false)),
             sockets: Arc::new(acts::Sockets::default()),
         })
     }
@@ -166,6 +178,8 @@ impl Custodian {
         Stop::new(
             self.stopping.clone(),
             self.tape.stopper(),
+            self.receipt(),
+            self.said.clone(),
             self.sockets.clone(),
             self.own.waker(),
         )

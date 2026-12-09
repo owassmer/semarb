@@ -16,6 +16,10 @@ intake = { path = "../intake" }
 latent = { path = "../latent" }
 tape = { path = "../tape" }
 
+[build-dependencies]
+# The build script states the SHA-256 of the files the build takes in (`build_source.rs`).
+sha2 = "0.11"
+
 [dev-dependencies]
 # A test writes a tape's frames as the transports write them, and edits the compiled catalog as
 # the JSON it is.

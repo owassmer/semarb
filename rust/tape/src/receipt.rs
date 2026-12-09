@@ -67,6 +67,11 @@ use crate::submission::Submissions;
 /// The channel of a hold, the tape's own: each statement on it is a [`Held`].
 pub const HELD: &str = "tape/held";
 
+/// The channel a writer states why it stops on, the tape's own: each statement on it is the cause,
+/// as UTF-8 text, of the stop that follows it, stated when the stop begins (the watch's bound, the
+/// volume's floor, an operator's request), so a gap the stop leaves has its cause on the tape.
+pub const STOPPING: &str = "tape/stopping";
+
 /// A hold: the instant the hand-over began to wait for room, and the instant it went on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Held {
