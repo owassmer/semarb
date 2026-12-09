@@ -940,22 +940,37 @@ fn and_element(so_far: Elements, element: &Group, item: &Node, position: usize) 
     }
 }
 
-/// The elements of a list from `from` on, each fitted after those before it.
-fn elements_from(element: &Group, items: &[Node], from: usize, so_far: Elements) -> Elements {
-    if from < items.len() {
-        elements_from(
-            element,
-            items,
-            from + 1,
-            and_element(so_far, element, &items[from], from),
-        )
+/// The elements of a list from `from` up to `to`, each fitted after those before it: the one
+/// where there is one, and otherwise each half in turn, so how far this recurses is the logarithm
+/// of how many there are, and a list may be as long as its writer makes it.
+fn elements_from(
+    element: &Group,
+    items: &[Node],
+    from: usize,
+    to: usize,
+    so_far: Elements,
+) -> Elements {
+    if from < to {
+        if to - from == 1 {
+            and_element(so_far, element, &items[from], from)
+        } else {
+            let middle = from + (to - from) / 2;
+            let before = elements_from(element, items, from, middle, so_far);
+            elements_from(element, items, middle, to, before)
+        }
     } else {
         so_far
     }
 }
 
 fn fit_elements(element: &Group, items: &[Node], walking: Walking) -> Walked {
-    match elements_from(element, items, 0, Elements::As { groups: Vec::new() }) {
+    match elements_from(
+        element,
+        items,
+        0,
+        items.len(),
+        Elements::As { groups: Vec::new() },
+    ) {
         Elements::As { groups } => bound(with_list(walking, element, Opt::Some { value: groups })),
         Elements::Not { place } => Walked::Not { place },
     }
@@ -1018,22 +1033,25 @@ fn and_member(
     }
 }
 
-/// The members of a map from `from` on, each fitted after those before it.
+/// The members of a map from `from` up to `to`, each fitted after those before it: the one where
+/// there is one, and otherwise each half in turn, so how far this recurses is the logarithm of how
+/// many there are.
 fn members_from(
     key: &Binding,
     element: &Group,
     members: &[Member],
     from: usize,
+    to: usize,
     so_far: Elements,
 ) -> Elements {
-    if from < members.len() {
-        members_from(
-            key,
-            element,
-            members,
-            from + 1,
-            and_member(so_far, key, element, members, &members[from]),
-        )
+    if from < to {
+        if to - from == 1 {
+            and_member(so_far, key, element, members, &members[from])
+        } else {
+            let middle = from + (to - from) / 2;
+            let before = members_from(key, element, members, from, middle, so_far);
+            members_from(key, element, members, middle, to, before)
+        }
     } else {
         so_far
     }
@@ -1045,6 +1063,7 @@ fn fit_map(key: &Binding, element: &Group, members: &[Member], walking: Walking)
         element,
         members,
         0,
+        members.len(),
         Elements::As { groups: Vec::new() },
     ) {
         Elements::As { groups } => bound(with_list(walking, element, Opt::Some { value: groups })),
@@ -1412,30 +1431,52 @@ fn and_made(
     }
 }
 
+/// A list's elements in two, in order: the first half, and the rest.
+struct Halves {
+    first: Vec<Walking>,
+    rest: Vec<Walking>,
+}
+
+/// A list's elements in two. It calls nothing that makes a group, so it is no part of what
+/// recurses, and goes over the elements once.
+fn halves(elements: Vec<Walking>) -> Halves {
+    let count = elements.len();
+    let mut first: Vec<Walking> = Vec::new();
+    let mut rest: Vec<Walking> = Vec::new();
+    let mut taken: usize = 0;
+    let mut left = elements.into_iter();
+    while taken < count {
+        if let Some(element) = left.next() {
+            if taken < count / 2 {
+                first.push(element);
+            } else {
+                rest.push(element);
+            }
+        }
+        taken += 1;
+    }
+    Halves { first, rest }
+}
+
+/// The elements, each made after those before it: the one where there is one, and otherwise each
+/// half in turn, so how far this recurses is the logarithm of how many there are, and a list may
+/// be as long as its writer makes it.
 fn elements_made(
     elements: Vec<Walking>,
     instants: &[Instant],
     around: &[Values],
-) -> Option<Vec<Scope>> {
-    rest_made(elements.into_iter(), instants, around, Some(Vec::new()))
-}
-
-/// The elements still to come, each made after those before it.
-fn rest_made(
-    elements: IntoIter<Walking>,
-    instants: &[Instant],
-    around: &[Values],
     so_far: Option<Vec<Scope>>,
 ) -> Option<Vec<Scope>> {
-    let mut elements = elements;
-    match elements.next() {
-        None => so_far,
-        Some(element) => rest_made(
-            elements,
-            instants,
-            around,
-            and_made(so_far, element, instants, around),
-        ),
+    if elements.len() < 2 {
+        let mut left = elements.into_iter();
+        match left.next() {
+            None => so_far,
+            Some(element) => and_made(so_far, element, instants, around),
+        }
+    } else {
+        let Halves { first, rest } = halves(elements);
+        let before = elements_made(first, instants, around, so_far);
+        elements_made(rest, instants, around, before)
     }
 }
 
@@ -1455,14 +1496,16 @@ fn and_list(
                     lists.push(Opt::None);
                     Some(lists)
                 }
-                Opt::Some { value } => match elements_made(value, &instants, around) {
-                    None => None,
-                    Some(scopes) => {
-                        let mut lists = lists;
-                        lists.push(Opt::Some { value: scopes });
-                        Some(lists)
+                Opt::Some { value } => {
+                    match elements_made(value, &instants, around, Some(Vec::new())) {
+                        None => None,
+                        Some(scopes) => {
+                            let mut lists = lists;
+                            lists.push(Opt::Some { value: scopes });
+                            Some(lists)
+                        }
                     }
-                },
+                }
             }
         }
     }

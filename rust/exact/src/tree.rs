@@ -48,7 +48,9 @@ pub struct Member {
 
 // A tree copied whole, and two trees compared whole. A derived copy or comparison would go over an
 // object's members and an array's items through the vector's own, which calls back into the
-// node's; these go over each by calling themselves on the rest (see `fit`).
+// node's. These call themselves instead, on one member or item, or on each half of a run of them in
+// turn, so how far they recurse is how deep a tree nests and the logarithm of how wide it is: a
+// frame's list may be as long as its writer makes it.
 
 impl Clone for Node {
     fn clone(&self) -> Node {
@@ -68,10 +70,10 @@ impl Eq for Node {}
 fn copied(node: &Node) -> Node {
     match node {
         Node::Object { members } => Node::Object {
-            members: members_copied(members, 0, Vec::new()),
+            members: members_copied(members, 0, members.len(), Vec::new()),
         },
         Node::Array { items } => Node::Array {
-            items: items_copied(items, 0, Vec::new()),
+            items: items_copied(items, 0, items.len(), Vec::new()),
         },
         Node::Text { bytes } => Node::Text {
             bytes: bytes.clone(),
@@ -84,24 +86,40 @@ fn copied(node: &Node) -> Node {
     }
 }
 
-fn members_copied(members: &[Member], from: usize, so_far: Vec<Member>) -> Vec<Member> {
-    if from < members.len() {
-        let mut out = so_far;
-        out.push(Member {
-            key: members[from].key.clone(),
-            value: copied(&members[from].value),
-        });
-        members_copied(members, from + 1, out)
+/// The members from `from` up to `to`, copied after `so_far`: the one where there is one, and
+/// otherwise each half in turn.
+fn members_copied(members: &[Member], from: usize, to: usize, so_far: Vec<Member>) -> Vec<Member> {
+    if from < to {
+        if to - from == 1 {
+            let mut out = so_far;
+            out.push(Member {
+                key: members[from].key.clone(),
+                value: copied(&members[from].value),
+            });
+            out
+        } else {
+            let middle = from + (to - from) / 2;
+            let before = members_copied(members, from, middle, so_far);
+            members_copied(members, middle, to, before)
+        }
     } else {
         so_far
     }
 }
 
-fn items_copied(items: &[Node], from: usize, so_far: Vec<Node>) -> Vec<Node> {
-    if from < items.len() {
-        let mut out = so_far;
-        out.push(copied(&items[from]));
-        items_copied(items, from + 1, out)
+/// The items from `from` up to `to`, copied after `so_far`: the one where there is one, and
+/// otherwise each half in turn.
+fn items_copied(items: &[Node], from: usize, to: usize, so_far: Vec<Node>) -> Vec<Node> {
+    if from < to {
+        if to - from == 1 {
+            let mut out = so_far;
+            out.push(copied(&items[from]));
+            out
+        } else {
+            let middle = from + (to - from) / 2;
+            let before = items_copied(items, from, middle, so_far);
+            items_copied(items, middle, to, before)
+        }
     } else {
         so_far
     }
@@ -122,7 +140,7 @@ fn same(left: &Node, right: &Node) -> bool {
         Node::Object { members } => match right {
             Node::Object { members: others } => both(
                 members.len() == others.len(),
-                members_same(members, others, 0),
+                members_same(members, others, 0, members.len()),
             ),
             Node::Array { items: _ }
             | Node::Text { bytes: _ }
@@ -131,9 +149,10 @@ fn same(left: &Node, right: &Node) -> bool {
             | Node::Null => false,
         },
         Node::Array { items } => match right {
-            Node::Array { items: others } => {
-                both(items.len() == others.len(), items_same(items, others, 0))
-            }
+            Node::Array { items: others } => both(
+                items.len() == others.len(),
+                items_same(items, others, 0, items.len()),
+            ),
             Node::Object { members: _ }
             | Node::Text { bytes: _ }
             | Node::Number { bytes: _ }
@@ -175,31 +194,44 @@ fn same(left: &Node, right: &Node) -> bool {
     }
 }
 
-/// Whether the members from `from` on are the same, key and node, where there are as many.
-fn members_same(left: &[Member], right: &[Member], from: usize) -> bool {
-    if from < left.len() {
-        if from < right.len() {
-            let key = left[from].key.is(right[from].key.bytes());
-            let value = same(&left[from].value, &right[from].value);
-            both(both(key, value), members_same(left, right, from + 1))
+/// Whether the members from `from` up to `to` are the same, key and node, where the right has
+/// them: the one where there is one, and otherwise each half.
+fn members_same(left: &[Member], right: &[Member], from: usize, to: usize) -> bool {
+    if from < to {
+        if to - from == 1 {
+            if from < right.len() {
+                let key = left[from].key.is(right[from].key.bytes());
+                let value = same(&left[from].value, &right[from].value);
+                both(key, value)
+            } else {
+                false
+            }
         } else {
-            false
+            let middle = from + (to - from) / 2;
+            let before = members_same(left, right, from, middle);
+            let after = members_same(left, right, middle, to);
+            both(before, after)
         }
     } else {
         true
     }
 }
 
-/// Whether the items from `from` on are the same, where there are as many.
-fn items_same(left: &[Node], right: &[Node], from: usize) -> bool {
-    if from < left.len() {
-        if from < right.len() {
-            both(
-                same(&left[from], &right[from]),
-                items_same(left, right, from + 1),
-            )
+/// Whether the items from `from` up to `to` are the same, where the right has them: the one where
+/// there is one, and otherwise each half.
+fn items_same(left: &[Node], right: &[Node], from: usize, to: usize) -> bool {
+    if from < to {
+        if to - from == 1 {
+            if from < right.len() {
+                same(&left[from], &right[from])
+            } else {
+                false
+            }
         } else {
-            false
+            let middle = from + (to - from) / 2;
+            let before = items_same(left, right, from, middle);
+            let after = items_same(left, right, middle, to);
+            both(before, after)
         }
     } else {
         true
@@ -300,5 +332,86 @@ impl Node {
             | Node::Flag { value: _ }
             | Node::Null => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! A tree as wide as its writer makes it, copied and compared on a small stack.
+
+    use super::{Member, Node};
+    use crate::text::Text;
+
+    /// As wide as a venue's page of listings, and wider.
+    const WIDE: usize = 100_000;
+
+    /// A small thread's stack: a walk that recursed once an item would overflow it many times over.
+    const SMALL_STACK: usize = 2 * 1024 * 1024;
+
+    /// A number's decimal digits, as bytes.
+    fn digits(number: usize) -> Vec<u8> {
+        let mut reversed = Vec::new();
+        let mut rest = number;
+        loop {
+            reversed.push(b'0' + u8::try_from(rest % 10).expect("a digit is a byte"));
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        reversed.reverse();
+        reversed
+    }
+
+    /// An array of `WIDE` numbers, the last of them `last`.
+    fn wide_array(last: &[u8]) -> Node {
+        let mut items = Vec::with_capacity(WIDE);
+        for _ in 1..WIDE {
+            items.push(Node::Number {
+                bytes: Text::from_bytes(b"1"),
+            });
+        }
+        items.push(Node::Number {
+            bytes: Text::from_bytes(last),
+        });
+        Node::Array { items }
+    }
+
+    /// An object of `WIDE` members, each under its own key, the last holding `last`.
+    fn wide_object(last: &[u8]) -> Node {
+        let mut members = Vec::with_capacity(WIDE);
+        for at in 0..WIDE {
+            let held: &[u8] = if at + 1 == WIDE { last } else { b"v" };
+            members.push(Member {
+                key: Text::of(digits(at)),
+                value: Node::Text {
+                    bytes: Text::from_bytes(held),
+                },
+            });
+        }
+        Node::Object { members }
+    }
+
+    #[test]
+    fn a_tree_as_wide_as_its_writer_makes_it_is_copied_and_compared_on_a_small_stack() {
+        let ran = std::thread::Builder::new()
+            .stack_size(SMALL_STACK)
+            .spawn(|| {
+                let array = wide_array(b"1");
+                assert!(array.clone() == array, "a copy is the tree it copies");
+                assert!(
+                    wide_array(b"2") != array,
+                    "a different last item makes another tree"
+                );
+                let object = wide_object(b"v");
+                assert!(object.clone() == object, "a copy is the tree it copies");
+                assert!(
+                    wide_object(b"w") != object,
+                    "a different last member makes another tree"
+                );
+            })
+            .expect("a thread starts")
+            .join();
+        assert!(ran.is_ok(), "the walks failed on a small stack");
     }
 }

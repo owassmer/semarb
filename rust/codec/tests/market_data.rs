@@ -755,3 +755,29 @@ fn a_kalshi_delta_turns_on_its_own_fields() {
         "a change sent without its time was given one"
     );
 }
+
+/// A book as wide as its writer makes it is read whole on a small stack. Every walk across a
+/// frame's lists recurses by halves, so a snapshot of 100,000 levels a side is read on a 2 MB
+/// thread, where a walk that recursed once a level would overflow it many times over.
+#[test]
+fn a_book_as_wide_as_its_writer_makes_it_is_read_on_a_small_stack() {
+    const WIDE: usize = 100_000;
+    let catalog = full_catalog();
+    let mut captured = fixture("kalshi/orderbook_snapshot_populated");
+    for side in ["yes_dollars_fp", "no_dollars_fp"] {
+        let level = captured["payload"]["msg"][side][0].clone();
+        captured["payload"]["msg"][side] = Value::Array(vec![level; WIDE]);
+    }
+    let read = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let result = establishes(&catalog, &captured, &captured["payload"]);
+            let found = occurrences(&result);
+            let book = the_book(&found);
+            (book.bids.len(), book.asks.len())
+        })
+        .expect("a thread starts")
+        .join()
+        .expect("the snapshot is read on a 2 MB stack");
+    assert_eq!(read, (WIDE, WIDE));
+}

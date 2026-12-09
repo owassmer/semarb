@@ -989,3 +989,59 @@ fn coinbase_s_product_list_departs_from_its_published_schema() {
         );
     }
 }
+
+/// A page of PMUS's activities written with `count` copies of one activity.
+fn activities_page(
+    page: &serde_json::Value,
+    activity: &serde_json::Value,
+    count: usize,
+) -> Vec<u8> {
+    let mut written = page.clone();
+    written["activities"] = serde_json::Value::Array(vec![activity.clone(); count]);
+    serde_json::to_vec(&written).expect("a page is written")
+}
+
+/// A page as wide as its writer makes it is read whole on a small stack: PMUS's first page of
+/// activities with its first activity, a balance change, written 20,000 times. Every walk across
+/// the list recurses by halves, fitting each activity and giving each its entries in turn, so the
+/// page is read on a 2 MB thread, where a walk that recursed once an activity would overflow it,
+/// and gives 20,000 times what the one activity gives alone.
+#[test]
+fn a_page_as_wide_as_its_writer_makes_it_is_read_on_a_small_stack() {
+    const WIDE: usize = 20_000;
+    let catalog = full_catalog();
+    let first = pmus_capture()
+        .into_iter()
+        .find(|captured| captured.file == "pmus/portfolio_activities_p001.json")
+        .expect("the capture's first page of activities");
+    let page: serde_json::Value = serde_json::from_slice(&first.bytes).expect("a page is JSON");
+    let activity = page["activities"][0].clone();
+    let one = activities_page(&page, &activity, 1);
+    let wide = activities_page(&page, &activity, WIDE);
+    let given = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let read = |bytes: &[u8]| {
+                let body = body_of(&catalog, "polymarket-us", &first.channel, bytes);
+                let got = received(
+                    &catalog,
+                    "polymarket-us",
+                    &first.channel,
+                    exchange(&first.target, &[], body),
+                    Opt::Some {
+                        value: Text::from_bytes(PMUS_KEY.as_bytes()),
+                    },
+                );
+                match got {
+                    Establishes::What { assertions } => assertions.len(),
+                    Establishes::NotAsDescribed { .. } => panic!("{}", said(&got)),
+                }
+            };
+            (read(&one), read(&wide))
+        })
+        .expect("a thread starts")
+        .join()
+        .expect("the page is read on a 2 MB stack");
+    assert!(given.0 > 0, "the balance change gives an entry");
+    assert_eq!(given.1, WIDE * given.0);
+}

@@ -1048,30 +1048,34 @@ fn given_under(
     if depth < output.scope.len() {
         match &here.lists[output.scope[depth]] {
             Opt::None => so_far,
-            Opt::Some { value } => given_in(output, depth + 1, &env, value, 0, so_far),
+            Opt::Some { value } => given_in(output, depth + 1, &env, value, 0, value.len(), so_far),
         }
     } else {
         given_at(output, &env, here, so_far)
     }
 }
 
+/// What an output gives under the elements of a list from `from` up to `to`, each after those
+/// before it: the one where there is one, and otherwise each half in turn, so how far this
+/// recurses is the logarithm of how many there are, and a list may be as long as its writer makes
+/// it.
 fn given_in(
     output: &Output,
     depth: usize,
     around: &[Values],
     elements: &[Scope],
     from: usize,
+    to: usize,
     so_far: Vec<Given>,
 ) -> Vec<Given> {
-    if from < elements.len() {
-        given_in(
-            output,
-            depth,
-            around,
-            elements,
-            from + 1,
-            given_under(output, depth, around, &elements[from], so_far),
-        )
+    if from < to {
+        if to - from == 1 {
+            given_under(output, depth, around, &elements[from], so_far)
+        } else {
+            let middle = from + (to - from) / 2;
+            let before = given_in(output, depth, around, elements, from, middle, so_far);
+            given_in(output, depth, around, elements, middle, to, before)
+        }
     } else {
         so_far
     }
