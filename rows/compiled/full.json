@@ -110167,10 +110167,15 @@
                               "key": "ticker",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "text"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "series",
+                                  "kind": "key",
+                                  "registry": "kalshi series",
+                                  "written": "text"
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -110335,7 +110340,7 @@
                                 "read": {
                                   "label": "fee_type",
                                   "kind": "keyOf",
-                                  "registry": "kalshi.fee_type",
+                                  "registry": "kalshi fee type",
                                   "table": [
                                     {
                                       "token": {
@@ -110376,15 +110381,32 @@
                               "key": "fee_multiplier",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "numeral",
+                                "kind": "token",
+                                "read": {
+                                  "label": "fee_multiplier",
+                                  "kind": "number",
                                   "written": "number",
                                   "exponents": {
                                     "kind": "upTo",
                                     "greatest": 308
+                                  },
+                                  "scale": {
+                                    "num": "1",
+                                    "den": "1"
+                                  },
+                                  "measure": {
+                                    "kind": "subjectNamed",
+                                    "quantity": {
+                                      "kind": "stated",
+                                      "code": {
+                                        "registry": "term",
+                                        "code": "fee multiplier"
+                                      }
+                                    }
                                   }
-                                }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -110658,7 +110680,33 @@
                             }
                           }
                         },
-                        "instants": []
+                        "instants": [
+                          {
+                            "label": "series_updated",
+                            "clock": {
+                              "registry": "clock",
+                              "code": "kalshi"
+                            },
+                            "precision": {
+                              "stepNs": 1000
+                            },
+                            "made": {
+                              "kind": "dateTime",
+                              "year": "last_updated_ts_year",
+                              "month": "last_updated_ts_month",
+                              "day": "last_updated_ts_day",
+                              "hour": "last_updated_ts_hour",
+                              "minute": "last_updated_ts_minute",
+                              "second": "last_updated_ts_second",
+                              "offset": {
+                                "kind": "message",
+                                "direction": "last_updated_ts_offset_dir",
+                                "hours": "last_updated_ts_offset_hours",
+                                "minutes": "last_updated_ts_offset_minutes"
+                              }
+                            }
+                          }
+                        ]
                       }
                     }
                   }
@@ -110686,7 +110734,83 @@
         },
         "instants": []
       },
-      "outputs": []
+      "outputs": [
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 521509,
+                "stop": 525316
+              }
+            }
+          ],
+          "scope": [
+            0
+          ],
+          "condition": {
+            "kind": "always"
+          },
+          "key": {
+            "registry": "kalshi series terms",
+            "first": "series",
+            "more": [],
+            "at": "series_updated",
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "series"
+            },
+            "entry": {
+              "kind": "listingTerms",
+              "params": [
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "fee formula"
+                    }
+                  },
+                  "value": {
+                    "kind": "quantity",
+                    "quantity": {
+                      "kind": "at",
+                      "key": "fee_type"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "fee multiplier"
+                    }
+                  },
+                  "value": {
+                    "kind": "number",
+                    "value": {
+                      "kind": "input",
+                      "binding": "fee_multiplier"
+                    }
+                  }
+                }
+              ],
+              "legs": null,
+              "tradingState": null
+            }
+          }
+        }
+      ]
     },
     {
       "rowId": {
@@ -119290,10 +119414,30 @@
                               "key": "is_taker",
                               "presence": "always",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "flag"
-                                }
+                                "kind": "token",
+                                "read": {
+                                  "label": "role",
+                                  "kind": "keyOf",
+                                  "registry": "role",
+                                  "table": [
+                                    {
+                                      "token": {
+                                        "kind": "flag",
+                                        "value": true
+                                      },
+                                      "symbol": "taker"
+                                    },
+                                    {
+                                      "token": {
+                                        "kind": "flag",
+                                        "value": false
+                                      },
+                                      "symbol": "maker"
+                                    }
+                                  ]
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             },
                             {
@@ -119990,6 +120134,17 @@
                 "start": 9721,
                 "stop": 9967
               }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "kalshi_openapi"
+              },
+              "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+              "span": {
+                "start": 375592,
+                "stop": 375662
+              }
             }
           ],
           "scope": [
@@ -120032,7 +120187,10 @@
                   }
                 ]
               },
-              "liquidityRole": null,
+              "liquidityRole": {
+                "kind": "at",
+                "key": "role"
+              },
               "tradeId": {
                 "kind": "at",
                 "key": "fill"

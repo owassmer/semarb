@@ -17,9 +17,11 @@ use codec::rows_description::{Asked, LoadedCatalog};
 use exact::cumulative::{cumulative, Cumulative};
 use exact::evidence::{Arrived, BootClock, Establishes, Flow, Projected, Reading, Stamp, Writer};
 use exact::history::{DeskEntry, KeeperEntry, Side, VenueEntry, Written};
+use exact::name::{Protocol, Role};
 use exact::num::{Mag, PosMag, Sign, Q};
 use exact::opt::Opt;
 use exact::schema::{Param, ParamValue, PostingTarget};
+use exact::terms::Terms;
 use exact::text::Text;
 use exact::tree::{Member, Node, Segment};
 
@@ -2394,4 +2396,327 @@ fn kalshi_s_lists_page_by_the_cursor_their_replies_return() {
     assert!(catalog
         .takes("kalshi_rest_get_series.GetSeriesList.request")
         .is_empty());
+}
+
+/// Dollars or contracts as Kalshi writes them, a decimal string.
+fn decimal(written: &str) -> Q {
+    let (whole, fraction) = match written.split_once('.') {
+        Some(parts) => parts,
+        None => (written, ""),
+    };
+    let places = u32::try_from(fraction.len()).expect("a few places");
+    let scale = 10u64.pow(places);
+    let whole: u64 = whole.parse().expect("whole units");
+    let fraction: u64 = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse().expect("a fraction")
+    };
+    Q::from_ratio(
+        Sign::Pos,
+        Mag::from_u64(whole * scale + fraction),
+        PosMag::from_u64(scale).expect("not zero"),
+    )
+}
+
+/// A fill's created_time as a key that orders as the instants do: Kalshi trims trailing zeros
+/// from the fraction of a second, so the fraction is written out to nanoseconds.
+fn instant_key(created: &str) -> String {
+    let (seconds, fraction) = match created.split_once('.') {
+        Some((seconds, rest)) => match rest.split_once('Z') {
+            Some((digits, _)) => (seconds.to_owned(), digits.to_owned()),
+            None => panic!("a created_time ends at its zone: {created}"),
+        },
+        None => match created.split_once('Z') {
+            Some((seconds, _)) => (seconds.to_owned(), String::new()),
+            None => panic!("a created_time ends at its zone: {created}"),
+        },
+    };
+    format!("{seconds}.{fraction:0<9}")
+}
+
+/// What the fee test reads of one fill: its role, quantity and price as the catalog establishes
+/// them, and from its own reply the revenue of the side it bought, the fee charged and its time.
+#[derive(Clone)]
+struct FillSeen {
+    role: Role,
+    qty: Q,
+    price: Q,
+    revenue: Q,
+    charged: Q,
+    at: String,
+}
+
+/// Every order of these, each once.
+fn orderings(items: &[FillSeen]) -> Vec<Vec<FillSeen>> {
+    if items.len() < 2 {
+        return vec![items.to_vec()];
+    }
+    let mut out = Vec::new();
+    for i in 0..items.len() {
+        let mut rest = items.to_vec();
+        let first = rest.remove(i);
+        for mut tail in orderings(&rest) {
+            tail.insert(0, first.clone());
+            out.push(tail);
+        }
+    }
+    out
+}
+
+/// Every sequence of an order's fills its timestamps allow: fills that share one are taken in
+/// every order among themselves, since Kalshi's reply does not state theirs.
+fn sequences(fills: &[FillSeen]) -> Vec<Vec<FillSeen>> {
+    let mut sorted = fills.to_vec();
+    sorted.sort_by(|a, b| a.at.cmp(&b.at));
+    let mut groups: Vec<Vec<FillSeen>> = Vec::new();
+    for fill in sorted {
+        let joins = match groups.last() {
+            Some(group) => group[0].at == fill.at,
+            None => false,
+        };
+        if joins {
+            groups.last_mut().expect("a group").push(fill);
+        } else {
+            groups.push(vec![fill]);
+        }
+    }
+    let mut out: Vec<Vec<FillSeen>> = vec![Vec::new()];
+    for group in groups {
+        let mut next = Vec::new();
+        for done in &out {
+            for ordering in orderings(&group) {
+                let mut sequence = done.clone();
+                sequence.extend(ordering);
+                next.push(sequence);
+            }
+        }
+        out = next;
+    }
+    out
+}
+
+/// The charge on each fill of one sequence of an order's fills under the catalog's terms: its
+/// trade charge on a listing of these terms, through the order protocol's fold on this grid.
+fn charged_through(
+    terms: &Terms,
+    protocol: &Protocol,
+    sequence: &[FillSeen],
+    listing: &[Param],
+    grid: &Q,
+) -> Vec<Q> {
+    let mut state = terms.fold_start(protocol);
+    let mut charges = Vec::new();
+    for fill in sequence {
+        let pay = match terms.fill_charge(protocol, &fill.role, &fill.qty, &fill.price, listing) {
+            Opt::Some { value } => value,
+            Opt::None => panic!("the terms fix a charge on the fill"),
+        };
+        match terms.fold_fill(protocol, &pay, &fill.revenue, grid, &state) {
+            Opt::Some { value } => {
+                charges.push(value.charge);
+                state = value.state;
+            }
+            Opt::None => panic!("the amounts carried are the fold's"),
+        }
+    }
+    charges
+}
+
+/// How many fills are charged what Kalshi charged them: each order's, where some sequence its
+/// timestamps allow gives every fill of it the fee Kalshi stated.
+fn fills_reproduced(
+    terms: &Terms,
+    protocol: &Protocol,
+    orders: &BTreeMap<String, Vec<FillSeen>>,
+    listing: &[Param],
+    grid: &Q,
+) -> usize {
+    let mut count = 0;
+    for fills in orders.values() {
+        let reproduces = sequences(fills).iter().any(|sequence| {
+            let stated: Vec<Q> = sequence.iter().map(|fill| fill.charged.clone()).collect();
+            charged_through(terms, protocol, sequence, listing, grid) == stated
+        });
+        if reproduces {
+            count += fills.len();
+        }
+    }
+    count
+}
+
+/// Every fee Kalshi charged the account in the retained capture of 3 December 2026 is what the
+/// catalog's own Kalshi order terms charge, read through the catalog the desk reads: each fill's
+/// trade charge by its series' fee formula and multiplier (the fee schedule's taker formula,
+/// M x 0.07 x C x P x (1 - P), rounded up to $0.000001; nothing for a maker on a quadratic
+/// series), through the order's fee accumulator on a direct member's $0.0001 grid (Kalshi's Fee
+/// Rounding page). Every name comes from an entry the catalog establishes: the series' terms from
+/// Kalshi's own series list (a series of fee formula quadratic at multiplier 1), the order
+/// protocol from the capture's orders reply, each fill's role from its own reply. All 208 fills of
+/// 179 orders, 120 taker and 88 maker, are charged to the micro-dollar what Kalshi charged them,
+/// each order in a sequence its timestamps allow: 13 orders have fills sharing a timestamp, whose
+/// sequence Kalshi's reply does not state. That their series were of fee formula quadratic at
+/// multiplier 1 that day is what the fills' own charges show. The control: on a non-direct
+/// member's $0.01 grid, 67 of the 208 are.
+#[test]
+fn kalshi_s_fills_are_charged_by_their_series_fee_through_the_order_s_fold() {
+    let catalog = full_catalog();
+    let terms = catalog.terms();
+
+    let channel = "external-api.kalshi.com/trade-api/v2/series";
+    let fixture: serde_json::Value = serde_json::from_slice(
+        &fs::read(root().join("rows/evidence/fixtures/kalshi/catalog/rest_series_list.json"))
+            .expect("the series list"),
+    )
+    .expect("JSON");
+    let bytes = serde_json::to_vec(&fixture["payload"]).expect("a payload");
+    let body = body_of(&catalog, "kalshi", channel, &bytes);
+    let got = received(
+        &catalog,
+        "kalshi",
+        channel,
+        exchange("/trade-api/v2/series", &[], body),
+        Opt::None,
+    );
+    let Establishes::What { assertions } = got else {
+        panic!("{}", said(&got));
+    };
+    let mut series: Vec<Param> = Vec::new();
+    for assertion in &assertions {
+        if let Written::Venue {
+            listing,
+            entry: VenueEntry::ListingTerms { params, .. },
+        } = &assertion.occurrence().written
+        {
+            if listing.id().code() == b"KXACMAGOTY" {
+                series = params.clone();
+            }
+        }
+    }
+    assert!(names(
+        term(&series, "fee formula"),
+        "kalshi fee type",
+        "quadratic"
+    ));
+    assert!(
+        term(&series, "fee multiplier")
+            == Some(&ParamValue::Scalar {
+                value: Q::from_u64(1)
+            })
+    );
+
+    let signed = || Opt::Some {
+        value: Text::from_bytes(KALSHI_KEY.as_bytes()),
+    };
+    let dir = root().join("rows/evidence/captures/20261205T0700Z");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("manifest.json")).expect("manifest"))
+            .expect("the manifest is JSON");
+    let mut protocol: Option<Protocol> = None;
+    for entry in manifest["entries"].as_array().expect("entries") {
+        if entry["file"].as_str() != Some("kalshi/portfolio_orders_executed_p1.json") {
+            continue;
+        }
+        let path = entry["path"].as_str().expect("path");
+        let channel = format!("external-api.kalshi.com{path}");
+        let bytes = fs::read(dir.join("kalshi/portfolio_orders_executed_p1.json")).expect("orders");
+        let target = captured_target(path, entry["params"].as_object().expect("params"));
+        let body = body_of(&catalog, "kalshi", &channel, &bytes);
+        let got = received(
+            &catalog,
+            "kalshi",
+            &channel,
+            exchange(&target, &[], body),
+            signed(),
+        );
+        let Establishes::What { assertions } = got else {
+            panic!("{}", said(&got));
+        };
+        for assertion in &assertions {
+            if let Written::Venue {
+                entry: VenueEntry::InterestState { protocol: of, .. },
+                ..
+            } = &assertion.occurrence().written
+            {
+                protocol = Some(of.clone());
+            }
+        }
+    }
+    let protocol = protocol.expect("the orders reply states its orders' protocol");
+
+    let mut replies: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for page in ["portfolio_fills_p1.json", "portfolio_fills_p2.json"] {
+        let reply: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("kalshi").join(page)).expect("fills"))
+                .expect("a page is JSON");
+        for fill in reply["fills"].as_array().expect("fills") {
+            let id = fill["fill_id"].as_str().expect("a fill id").to_owned();
+            replies.insert(id, fill.clone());
+        }
+    }
+    let mut seen: BTreeMap<String, (String, FillSeen)> = BTreeMap::new();
+    for captured in &kalshi_capture() {
+        let body = body_of(&catalog, "kalshi", &captured.channel, &captured.bytes);
+        let node = exchange(&captured.target, &[], body);
+        let got = received(&catalog, "kalshi", &captured.channel, node, signed());
+        let Establishes::What { assertions } = got else {
+            panic!("{}: {}", captured.file, said(&got));
+        };
+        for assertion in &assertions {
+            if let Written::Venue {
+                entry:
+                    VenueEntry::Fill {
+                        interest,
+                        liquidity_role,
+                        trade_id,
+                        price,
+                        qty,
+                        ..
+                    },
+                ..
+            } = &assertion.occurrence().written
+            {
+                let id = utf8(trade_id.code());
+                let reply = &replies[&id];
+                let role = match liquidity_role {
+                    Opt::Some { value } => value.clone(),
+                    Opt::None => panic!("the fill {id} states its role"),
+                };
+                let text = |name: &str| reply[name].as_str().expect("a string").to_owned();
+                let bought_at = match text("outcome_side").as_str() {
+                    "yes" => price.clone(),
+                    "no" => decimal(&text("no_price_dollars")),
+                    other => panic!("an outcome side is yes or no, not {other}"),
+                };
+                let fill = FillSeen {
+                    role,
+                    qty: qty.clone(),
+                    price: price.clone(),
+                    revenue: qty.mul(&bought_at).neg(),
+                    charged: decimal(&text("fee_cost")),
+                    at: instant_key(&text("created_time")),
+                };
+                seen.insert(id, (utf8(interest.id().code()), fill));
+            }
+        }
+    }
+    let mut orders: BTreeMap<String, Vec<FillSeen>> = BTreeMap::new();
+    let mut takers = 0;
+    for (order, fill) in seen.values() {
+        if fill.role.id().code() == b"taker" {
+            takers += 1;
+        }
+        orders.entry(order.clone()).or_default().push(fill.clone());
+    }
+    assert_eq!((seen.len(), takers, orders.len()), (208, 120, 179));
+    let direct = decimal("0.0001");
+    assert_eq!(
+        fills_reproduced(terms, &protocol, &orders, &series, &direct),
+        208
+    );
+    let non_direct = decimal("0.01");
+    assert_eq!(
+        fills_reproduced(terms, &protocol, &orders, &series, &non_direct),
+        67
+    );
 }
