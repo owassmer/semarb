@@ -1471,8 +1471,21 @@ fn ended(sequences: Map<Sequence>, ends: &Ends) -> Map<Sequence> {
     out
 }
 
+/// The stream that carries what a record states of a book whole: the stream it came on, where its
+/// channel's origin sends on its streams unasked and so would state the book's next change; none
+/// where each frame of the channel answers a request the desk sent. A read states the book at its
+/// instant and states no change after it, however long its connection stays open, so it is no
+/// statement of the book now.
+fn carrier_of(stream: &Opt<Mag>, answers: bool) -> Opt<Mag> {
+    if answers {
+        Opt::None
+    } else {
+        stream.clone()
+    }
+}
+
 /// The whole statements after what one record gave: a frame of the world that came on a stream
-/// states its books.
+/// that carries it states its books.
 fn with_gave_whole(
     stated: Map<Stated>,
     gave: &Gave,
@@ -3783,7 +3796,8 @@ fn extended(before: View, arrived: Arrived) -> Extended {
         Opt::None => {
             let OfWorld { kept, gave, page } = of_world(&descriptions, &known, kept, &arrived);
             let sequences = with_gave(sequences, &gave, &arrived.writer().run);
-            let stated = with_gave_whole(stated, &gave, arrived.stream(), &arrived.writer().run);
+            let carrier = carrier_of(arrived.stream(), descriptions.answers(arrived.flow()));
+            let stated = with_gave_whole(stated, &gave, &carrier, &arrived.writer().run);
             Extended {
                 now: View {
                     descriptions,
@@ -3868,7 +3882,8 @@ fn extended(before: View, arrived: Arrived) -> Extended {
             };
             let scope = scope_after(scope, &gave);
             let sequences = with_gave(sequences, &gave, &arrived.writer().run);
-            let stated = with_gave_whole(stated, &gave, arrived.stream(), &arrived.writer().run);
+            let carrier = carrier_of(arrived.stream(), descriptions.answers(arrived.flow()));
+            let stated = with_gave_whole(stated, &gave, &carrier, &arrived.writer().run);
             Extended {
                 now: View {
                     descriptions,
@@ -4263,9 +4278,9 @@ mod tests {
     use crate::decimal::Exponents;
     use crate::description::{
         Additional, Binding, Citation, Code, CodeSlot, Condition, Coordinate, CountAt, Description,
-        ExtentSlot, Form, Group, Key, KeyAt, LevelSlots, Levels, Measure, NameSlot, NumberAt,
-        NumberSlot, Output, Part, Presence, Request, SequenceSlot, Shape, SideSlot, Telling,
-        Template, TextAt, TextSlot, VenueTemplate, Written,
+        ExtentSlot, Form, Group, Instant, InstantAt, Key, KeyAt, LevelSlots, Levels, Made, Measure,
+        NameSlot, NumberAt, NumberSlot, Output, Part, Presence, Request, SequenceSlot, Shape,
+        SideSlot, StatedDimension, Telling, Template, TextAt, TextSlot, VenueTemplate, Written,
     };
     use crate::evidence::{
         in_force, Arrived, BootClock, Channel, Descriptions, Ends, Flow, Projected, Reading, Stamp,
@@ -4274,6 +4289,7 @@ mod tests {
     use crate::history::{
         BookExtent, EntryKey, Mechanism, Occurrence, Side, VenueEntry, Written as Entry,
     };
+    use crate::instant::Precision;
     use crate::instruct::{
         custody_to, instruction_to, Attempt, Bound, Claim, Connection, Custody, Deadline, Holding,
         Instruction, Intent, Opening, Returned, Standing, Tie, Why, Withhold, Word,
@@ -4571,6 +4587,7 @@ mod tests {
             flow: received(name),
             party: code("party", party),
             telling: Telling::Row { row },
+            answers: false,
         };
         let sent = |name: &str, row: usize| Channel {
             flow: Flow::Sent {
@@ -4579,6 +4596,7 @@ mod tests {
             },
             party: code("party", "the desk"),
             telling: Telling::Row { row },
+            answers: false,
         };
         in_force(
             vec![
@@ -5315,6 +5333,7 @@ mod tests {
             flow: received(name),
             party: code("party", "the venue"),
             telling: Telling::Row { row },
+            answers: false,
         };
         let protocol = || NameSlot::Stated {
             code: code("protocol", "a book"),
@@ -5533,6 +5552,142 @@ mod tests {
                 Some(VenueEntry::BookSnapshot { .. })
             ),
             "the book the venue stated again was not read"
+        );
+    }
+
+    /// A millisecond, as a step a source reports instants in.
+    fn a_millisecond() -> Precision {
+        Precision::of(PosMag::from_u64(1_000_000).expect("a millisecond is not zero"))
+    }
+
+    /// A venue's statements of the top of a listing's book, each at the instant it names in
+    /// milliseconds and numbered in no sequence: on a channel each of whose frames answers a request
+    /// the desk sent, or on one whose origin sends unasked.
+    fn tops(answers: bool) -> Descriptions {
+        in_force(
+            vec![Channel {
+                flow: received("the venue's tops"),
+                party: code("party", "the venue"),
+                telling: Telling::Row { row: 0 },
+                answers,
+            }],
+            vec![Description {
+                message: Group {
+                    shape: Shape::Object {
+                        members: vec![
+                            always("id", key_of("listing")),
+                            always(
+                                "at",
+                                number(Measure::Stated {
+                                    numerator: StatedDimension::Count,
+                                    denominator: Opt::None,
+                                }),
+                            ),
+                            always("bids", levels_list()),
+                            always("asks", levels_list()),
+                        ],
+                        additional: Additional::Absent,
+                    },
+                    instants: vec![Instant {
+                        clock: code("clock", "the venue"),
+                        precision: a_millisecond(),
+                        made: Made::Count {
+                            count: NumberAt { out: 0, at: 0 },
+                            step: a_millisecond(),
+                        },
+                    }],
+                },
+                outputs: vec![Output {
+                    sequence: Opt::None,
+                    by: vec![passage()],
+                    scope: Vec::new(),
+                    condition: Condition::Always,
+                    key: Key {
+                        registry: held("tops"),
+                        first: KeyAt { out: 0, at: 0 },
+                        more: Vec::new(),
+                        at: Opt::Some {
+                            value: InstantAt { out: 0, at: 0 },
+                        },
+                        seq: Opt::None,
+                    },
+                    valid: Opt::None,
+                    written: Template::Venue {
+                        listing: NameSlot::At {
+                            key: KeyAt { out: 0, at: 0 },
+                        },
+                        entry: VenueTemplate::BookSnapshot {
+                            protocol: NameSlot::Stated {
+                                code: code("protocol", "a book"),
+                            },
+                            bids: side_from(0),
+                            asks: side_from(1),
+                            extent: ExtentSlot::Stated {
+                                extent: BookExtent::Top,
+                            },
+                        },
+                    },
+                }],
+                request: Opt::None,
+            }],
+        )
+        .expect("the descriptions are in force")
+    }
+
+    /// The top of KXBTC's book at a millisecond: 5 bid at 0.40, 7 offered at 0.45.
+    fn a_top(at: &str) -> Projected {
+        Projected::Tree {
+            root: Node::Object {
+                members: vec![
+                    Member {
+                        key: held("id"),
+                        value: text("KXBTC"),
+                    },
+                    Member {
+                        key: held("at"),
+                        value: text(at),
+                    },
+                    Member {
+                        key: held("bids"),
+                        value: Node::Array {
+                            items: vec![a_level_pair("0.40", "5")],
+                        },
+                    },
+                    Member {
+                        key: held("asks"),
+                        value: Node::Array {
+                            items: vec![a_level_pair("0.45", "7")],
+                        },
+                    },
+                ],
+            },
+        }
+    }
+
+    /// A book a read states, by a frame that answers a request the desk sent, is the book at the
+    /// instant the frame names and no later: its stream states no change after it, however long its
+    /// connection stays open, so it fixes no read of the book now. The same frame on a channel whose
+    /// origin sends unasked fixes the book while its stream is open.
+    #[test]
+    fn a_book_a_read_states_is_not_the_book_now() {
+        let read = |answers: bool| {
+            let seen = View::under(tops(answers), the_venue_writes_its_books(), Terms::none());
+            let seen = after(seen, arrived(0, "the venue's tops", a_top("1796608977309")));
+            seen.reply(&the_book("KXBTC"))
+        };
+        assert!(
+            wants_coverage(&read(true)),
+            "a book a read stated was read as the book now"
+        );
+        assert!(
+            matches!(
+                shown(&read(false)),
+                Some(VenueEntry::BookSnapshot {
+                    extent: BookExtent::Top,
+                    ..
+                })
+            ),
+            "a book its origin stated unasked was not read"
         );
     }
 
@@ -6433,6 +6588,7 @@ mod tests {
                     },
                     party: code("party", "the desk"),
                     telling: Telling::Row { row: 0 },
+                    answers: false,
                 }],
                 vec![level()],
             )

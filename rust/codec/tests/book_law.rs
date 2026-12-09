@@ -7,8 +7,10 @@
 //! book it folded unknown; a change that would rest less than nothing is no book; and a relay's statement of a book folds nothing. A book Kalshi states whole in every
 //! message (its ticker, each market's best level on each side) is the latest statement by Kalshi's
 //! instant, while a stream that stated it is open, and two statements at one instant that differ
-//! want the read-back; a run that covers a book is read before any statement of its top. Each law
-//! stands beside the same frames changed where it turns.
+//! want the read-back; a run that covers a book is read before any statement of its top. A reply
+//! to a read states its book at its instant and no later, so only a stream whose origin sends on
+//! it unasked carries what it states, and the catalog says which those are of every channel it
+//! receives on. Each law stands beside the same frames changed where it turns.
 //!
 //! (This file makes an `Arrived` outside `intake`, as `catalog.rs` does, because the frames and
 //! the catalog that reads them are both here.)
@@ -17,7 +19,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use codec::rows_description::LoadedCatalog;
-use exact::evidence::{Arrived, BootClock, Ends, Flow, Projected, Stamp, Unframed, Writer};
+use exact::evidence::{
+    Arrived, BootClock, Descriptions, Ends, Flow, Projected, Stamp, Unframed, Writer,
+};
 use exact::history::{BookExtent, BookLevel, Occurrence, VenueEntry, Written};
 use exact::name::{Agreement, Protocol};
 use exact::num::{Int, Mag, PosMag, Sign, Q};
@@ -749,6 +753,61 @@ fn statements_at_one_instant_that_differ_want_the_venue_s_read_back() {
     assert!(
         is_fixed(&control.book()),
         "two statements at one instant that agree did not fix the book"
+    );
+}
+
+/// Whether the descriptions in force say each frame of a channel received on answers a request
+/// the desk sent.
+fn answers(descriptions: &Descriptions, origin: &str, channel: &str) -> bool {
+    descriptions.answers(&Flow::Received {
+        origin: Text::from_bytes(origin.as_bytes()),
+        channel: Text::from_bytes(channel.as_bytes()),
+    })
+}
+
+/// A stream carries the books its frames state only where its channel's origin sends on it
+/// unasked, since only such a stream would state a book's next change. Of every channel the
+/// catalog receives on, the descriptions the desk reads say its frames answer a request exactly
+/// where it is an exchange: a reply to a read, never a socket's message. Kalshi's socket is no
+/// exchange.
+#[test]
+fn a_channel_s_frames_answer_requests_exactly_where_it_is_an_exchange() {
+    let catalog = full_catalog();
+    let received: Vec<(String, String, bool)> = catalog
+        .channels
+        .iter()
+        .filter(|meta| meta.flow_kind == "received")
+        .map(|meta| {
+            let origin = meta
+                .origin
+                .clone()
+                .expect("a channel received on names its origin");
+            (origin, meta.channel.clone(), meta.http_exchange)
+        })
+        .collect();
+    let (descriptions, _, _) = catalog.into_view_parts();
+    let mut exchanges: usize = 0;
+    let mut streams: usize = 0;
+    for (origin, channel, exchange) in &received {
+        assert_eq!(
+            answers(&descriptions, origin, channel),
+            *exchange,
+            "{origin} | {channel}: its frames were read as answering requests where it is no \
+             exchange, or as sent unasked where it is one"
+        );
+        if *exchange {
+            exchanges += 1;
+        } else {
+            streams += 1;
+        }
+    }
+    assert!(
+        exchanges > 0 && streams > 0,
+        "the catalog receives on {exchanges} exchanges and {streams} streams sent unasked"
+    );
+    assert!(
+        !answers(&descriptions, ORIGIN, CHANNEL),
+        "Kalshi's socket was read as answering requests"
     );
 }
 

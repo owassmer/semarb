@@ -104,6 +104,7 @@ fn descriptions() -> Descriptions {
         },
         party: code("party", "the desk"),
         telling: Telling::Row { row },
+        answers: false,
     };
     in_force(
         vec![sent("balances", 0), sent("buys", 1), sent("sells", 2)],

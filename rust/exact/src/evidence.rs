@@ -77,12 +77,14 @@ pub enum Flow {
     Stated { channel: Text },
 }
 
-/// A channel as it is described: the frames it is of, the party who speaks in them, and how
-/// its kinds of message are told apart.
+/// A channel as it is described: the frames it is of, the party who speaks in them, how its kinds
+/// of message are told apart, and whether each frame answers a request the desk sent (an
+/// exchange's reply) or its origin sends on its streams unasked (a subscription's messages).
 pub struct Channel {
     pub flow: Flow,
     pub party: Code,
     pub telling: Telling,
+    pub answers: bool,
 }
 
 /// The descriptions in force: rows, the channels whose tellings lead to them, and how the lists
@@ -1180,6 +1182,15 @@ impl Descriptions {
             },
         }
     }
+
+    /// Whether each frame of these answers a request the desk sent, as its channel is described:
+    /// a stream of such a channel states nothing its origin was not asked for.
+    pub fn answers(&self, flow: &Flow) -> bool {
+        match channel_of(&self.channels, flow) {
+            Found::At { place } => channel_answers(&self.channels, place),
+            Found::NotYet => false,
+        }
+    }
 }
 
 /// The page a reply of a paged row states, where the object holding its asked cursor is an
@@ -1383,6 +1394,10 @@ pub fn selection_of(holder: &[Member], cursor: &Text) -> Node {
     Node::Object {
         members: sorted_without(holder, cursor),
     }
+}
+
+fn channel_answers(channels: &[Channel], place: usize) -> bool {
+    channels[place].answers
 }
 
 // An act's frame leaves out every place that carries one of the act's coordinates. These call one
@@ -1742,6 +1757,7 @@ mod tests {
             flow: received(name),
             party: code("party", "a venue"),
             telling,
+            answers: false,
         }
     }
 
@@ -1957,6 +1973,7 @@ mod tests {
             flow,
             party: code("party", "the desk"),
             telling: by_type(0),
+            answers: false,
         };
         let each = in_force(
             vec![

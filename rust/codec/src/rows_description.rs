@@ -338,6 +338,7 @@ impl LoadedCatalog {
                 flow,
                 party,
                 telling,
+                answers: http_exchange,
             });
             channel_metas.push(ChannelMeta {
                 flow_kind,
