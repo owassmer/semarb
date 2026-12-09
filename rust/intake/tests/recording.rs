@@ -170,6 +170,34 @@ fn each_scope_records_what_the_catalog_states_every_value_of() {
     assert!(!public.acts.iter().any(|act| act.channel == BALANCES));
 }
 
+#[test]
+fn coinbase_s_public_schedule_carries_anonymous_reads_only() {
+    let catalog = catalog();
+    let anonymous = recording::of(&catalog, "coinbase", false).unwrap();
+    assert!(anonymous.acts.iter().any(|act| {
+        act.channel == "api.coinbase.com/api/v3/brokerage/market/products"
+            && act.opens == Opens::Exchange
+    }));
+    assert!(anonymous.acts.iter().any(|act| {
+        act.row == "coinbase.ws.command.subscribe.heartbeats" && act.opens == Opens::Subscription
+    }));
+    assert!(anonymous
+        .left_out
+        .iter()
+        .all(|row| !row.why.contains("terms close no charge")));
+
+    let keyed = recording::of(&catalog, "coinbase", true).unwrap();
+    assert!(keyed.acts.is_empty());
+    for channel in [
+        "api.coinbase.com/api/v3/brokerage/accounts",
+        "coinbase/advanced-trade/ws/user",
+    ] {
+        assert!(keyed.left_out.iter().any(|row| {
+            row.channel == channel && row.why == "its origin's terms close no charge for it"
+        }));
+    }
+}
+
 /// IBKR's gateway names its subscribing steps for what they ask, its account's summary and its
 /// positions, and its protocol states them as beginning from no state: so under no key (the gateway
 /// holds the login) the desk asks for both, each a subscription, and never cancels either.

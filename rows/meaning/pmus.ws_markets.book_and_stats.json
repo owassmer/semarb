@@ -71,6 +71,11 @@
           "doc_key": "pmus_ws_markets",
           "from": "## Order Book Depth",
           "through": "(highest bid first, lowest ask first)."
+        },
+        {
+          "doc_key": "pmus_stream_mktdata",
+          "from": "Both streaming methods deliver book and statistics updates using `MarketDataUpdate`.",
+          "through": "| `transact_time` | `Timestamp` | Server timestamp of update |"
         }
       ],
       "scope": [],

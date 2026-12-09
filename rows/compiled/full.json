@@ -435,7 +435,43 @@
           }
         ]
       },
-      "servers": []
+      "servers": [
+        {
+          "transport": "The WebSocket Protocol (RFC 6455), over TLS",
+          "scheme": "wss",
+          "host": "advanced-trade-ws-user.coinbase.com",
+          "port": {
+            "number": 443,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ietf_rfc6455_websocket"
+                },
+                "version": "765775326aee0ecca9b04bde3fd1f52932d498e33e34e428bd61b8a24da0fa3b",
+                "span": {
+                  "start": 33519,
+                  "stop": 33627
+                }
+              }
+            ]
+          },
+          "basePath": "",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "coinbase_ws_overview"
+              },
+              "version": "6afbd2e6a912f69a2186539ed7cbc2cc1649bd1e88abf72145243d4bf2472dea",
+              "span": {
+                "start": 673,
+                "stop": 746
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "flow": {
@@ -1767,8 +1803,74 @@
               "value": "subscribe"
             },
             "telling": {
-              "kind": "row",
-              "row": "coinbase.ws.command.subscribe"
+              "kind": "byToken",
+              "path": [
+                {
+                  "key": "channel"
+                }
+              ],
+              "kinds": [
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "heartbeats"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.subscribe.heartbeats"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "status"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.subscribe.status"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "ticker"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.subscribe.ticker"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "ticker_batch"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.subscribe.ticker_batch"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "level2"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.subscribe.level2"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "market_trades"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.subscribe.market_trades"
+                  }
+                }
+              ]
             }
           },
           {
@@ -1777,8 +1879,74 @@
               "value": "unsubscribe"
             },
             "telling": {
-              "kind": "row",
-              "row": "coinbase.ws.command.unsubscribe"
+              "kind": "byToken",
+              "path": [
+                {
+                  "key": "channel"
+                }
+              ],
+              "kinds": [
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "heartbeats"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.unsubscribe.heartbeats"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "status"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.unsubscribe.status"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "ticker"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.unsubscribe.ticker"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "ticker_batch"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.unsubscribe.ticker_batch"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "level2"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.unsubscribe.level2"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "market_trades"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws.command.unsubscribe.market_trades"
+                  }
+                }
+              ]
             }
           }
         ]
@@ -1847,8 +2015,34 @@
               "value": "subscribe"
             },
             "telling": {
-              "kind": "row",
-              "row": "coinbase.ws_user.command.subscribe"
+              "kind": "byToken",
+              "path": [
+                {
+                  "key": "channel"
+                }
+              ],
+              "kinds": [
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "user"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws_user.command.subscribe.user"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "futures_balance_summary"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws_user.command.subscribe.futures_balance_summary"
+                  }
+                }
+              ]
             }
           },
           {
@@ -1857,13 +2051,75 @@
               "value": "unsubscribe"
             },
             "telling": {
-              "kind": "row",
-              "row": "coinbase.ws_user.command.unsubscribe"
+              "kind": "byToken",
+              "path": [
+                {
+                  "key": "channel"
+                }
+              ],
+              "kinds": [
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "user"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws_user.command.unsubscribe.user"
+                  }
+                },
+                {
+                  "token": {
+                    "kind": "text",
+                    "value": "futures_balance_summary"
+                  },
+                  "telling": {
+                    "kind": "row",
+                    "row": "coinbase.ws_user.command.unsubscribe.futures_balance_summary"
+                  }
+                }
+              ]
             }
           }
         ]
       },
-      "servers": []
+      "servers": [
+        {
+          "transport": "The WebSocket Protocol (RFC 6455), over TLS",
+          "scheme": "wss",
+          "host": "advanced-trade-ws-user.coinbase.com",
+          "port": {
+            "number": 443,
+            "by": [
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "ietf_rfc6455_websocket"
+                },
+                "version": "765775326aee0ecca9b04bde3fd1f52932d498e33e34e428bd61b8a24da0fa3b",
+                "span": {
+                  "start": 33519,
+                  "stop": 33627
+                }
+              }
+            ]
+          },
+          "basePath": "",
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "coinbase_ws_overview"
+              },
+              "version": "6afbd2e6a912f69a2186539ed7cbc2cc1649bd1e88abf72145243d4bf2472dea",
+              "span": {
+                "start": 673,
+                "stop": 746
+              }
+            }
+          ]
+        }
+      ]
     },
     {
       "flow": {
@@ -66053,6 +66309,17 @@
                 "start": 5008,
                 "stop": 5357
               }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_stream_mktdata"
+              },
+              "version": "e44cc8582b29f8bc18ac34b7ac3c3a905cf988a4d4f49ceee684d276dda98c09",
+              "span": {
+                "start": 24660,
+                "stop": 25360
+              }
             }
           ],
           "scope": [],
@@ -74947,7 +75214,7 @@
     {
       "rowId": {
         "registry": "semarb.rows",
-        "code": "coinbase.ws.command.subscribe"
+        "code": "coinbase.ws.command.subscribe.heartbeats"
       },
       "origin": "coinbase",
       "channels": [
@@ -74988,10 +75255,7 @@
               "key": "channel",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "text"
-                }
+                "kind": "telling"
               }
             },
             {
@@ -75002,23 +75266,6 @@
                 "kind": "notHeld",
                 "form": {
                   "kind": "text"
-                }
-              }
-            },
-            {
-              "kind": "of",
-              "key": "product_ids",
-              "presence": "mayBeLeftOut",
-              "shape": {
-                "kind": "list",
-                "element": {
-                  "shape": {
-                    "kind": "notHeld",
-                    "form": {
-                      "kind": "text"
-                    }
-                  },
-                  "instants": []
                 }
               }
             }
@@ -75051,7 +75298,7 @@
     {
       "rowId": {
         "registry": "semarb.rows",
-        "code": "coinbase.ws.command.unsubscribe"
+        "code": "coinbase.ws.command.unsubscribe.heartbeats"
       },
       "origin": "coinbase",
       "channels": [
@@ -75092,10 +75339,7 @@
               "key": "channel",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "text"
-                }
+                "kind": "telling"
               }
             },
             {
@@ -75106,23 +75350,6 @@
                 "kind": "notHeld",
                 "form": {
                   "kind": "text"
-                }
-              }
-            },
-            {
-              "kind": "of",
-              "key": "product_ids",
-              "presence": "mayBeLeftOut",
-              "shape": {
-                "kind": "list",
-                "element": {
-                  "shape": {
-                    "kind": "notHeld",
-                    "form": {
-                      "kind": "text"
-                    }
-                  },
-                  "instants": []
                 }
               }
             }
@@ -75155,7 +75382,1017 @@
     {
       "rowId": {
         "registry": "semarb.rows",
-        "code": "coinbase.ws_user.command.subscribe"
+        "code": "coinbase.ws.command.subscribe.status"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_status"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_status"
+          },
+          "version": "4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103",
+          "span": {
+            "start": 400,
+            "stop": 9644
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "subscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.unsubscribe.status"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_status"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_status"
+          },
+          "version": "4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103",
+          "span": {
+            "start": 400,
+            "stop": 9644
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "unsubscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.subscribe.ticker"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_ticker"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_ticker"
+          },
+          "version": "380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64",
+          "span": {
+            "start": 405,
+            "stop": 10548
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "subscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.unsubscribe.ticker"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_ticker"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_ticker"
+          },
+          "version": "380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64",
+          "span": {
+            "start": 405,
+            "stop": 10548
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "unsubscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.subscribe.ticker_batch"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_ticker_batch"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_ticker_batch"
+          },
+          "version": "84ad1262fbe00baac74bead159d9d3233a000223d7b34e412020db78fbe1445c",
+          "span": {
+            "start": 515,
+            "stop": 9643
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "subscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.unsubscribe.ticker_batch"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_ticker_batch"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_ticker_batch"
+          },
+          "version": "84ad1262fbe00baac74bead159d9d3233a000223d7b34e412020db78fbe1445c",
+          "span": {
+            "start": 515,
+            "stop": 9643
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "unsubscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.subscribe.level2"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_level2"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_level2"
+          },
+          "version": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213",
+          "span": {
+            "start": 585,
+            "stop": 9584
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "subscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.unsubscribe.level2"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_level2"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_level2"
+          },
+          "version": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213",
+          "span": {
+            "start": 585,
+            "stop": 9584
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "unsubscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.subscribe.market_trades"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_market_trades"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_market_trades"
+          },
+          "version": "c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771",
+          "span": {
+            "start": 458,
+            "stop": 9708
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "subscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws.command.unsubscribe.market_trades"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/public"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_market_trades"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_market_trades"
+          },
+          "version": "c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771",
+          "span": {
+            "start": 458,
+            "stop": 9708
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "product_ids",
+              "presence": "always",
+              "shape": {
+                "kind": "list",
+                "element": {
+                  "shape": {
+                    "kind": "notHeld",
+                    "form": {
+                      "kind": "text"
+                    }
+                  },
+                  "instants": []
+                }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "mayBeLeftOut",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "unsubscribe"
+        },
+        "account": null,
+        "authenticated": false,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws_user.command.subscribe.user"
       },
       "origin": "coinbase",
       "channels": [
@@ -75196,10 +76433,7 @@
               "key": "channel",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "text"
-                }
+                "kind": "telling"
               }
             },
             {
@@ -75259,7 +76493,7 @@
     {
       "rowId": {
         "registry": "semarb.rows",
-        "code": "coinbase.ws_user.command.unsubscribe"
+        "code": "coinbase.ws_user.command.unsubscribe.user"
       },
       "origin": "coinbase",
       "channels": [
@@ -75300,10 +76534,7 @@
               "key": "channel",
               "presence": "always",
               "shape": {
-                "kind": "notHeld",
-                "form": {
-                  "kind": "text"
-                }
+                "kind": "telling"
               }
             },
             {
@@ -75321,6 +76552,174 @@
                   },
                   "instants": []
                 }
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "unsubscribe"
+        },
+        "account": null,
+        "authenticated": true,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws_user.command.subscribe.futures_balance_summary"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/user"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_futures_balance"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_futures_balance"
+          },
+          "version": "dde29380ac1f05bd82eeb00f45075a5fbc5cb0314b4c26f791b8de0580ae0925",
+          "span": {
+            "start": 446,
+            "stop": 21988
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "jwt",
+              "presence": "always",
+              "shape": {
+                "kind": "notHeld",
+                "form": {
+                  "kind": "text"
+                }
+              }
+            }
+          ],
+          "additional": {
+            "kind": "absent"
+          }
+        },
+        "instants": []
+      },
+      "outputs": [],
+      "request": {
+        "protocol": {
+          "registry": "protocol",
+          "code": "coinbase subscription"
+        },
+        "step": {
+          "registry": "coinbase subscription",
+          "code": "subscribe"
+        },
+        "account": null,
+        "authenticated": true,
+        "listing": null,
+        "interest": null,
+        "side": null,
+        "fields": [],
+        "terms": []
+      }
+    },
+    {
+      "rowId": {
+        "registry": "semarb.rows",
+        "code": "coinbase.ws_user.command.unsubscribe.futures_balance_summary"
+      },
+      "origin": "coinbase",
+      "channels": [
+        "coinbase/advanced-trade/ws/user"
+      ],
+      "schemaSource": {
+        "kind": "asyncapi_send",
+        "docKey": "coinbase_ws_futures_balance"
+      },
+      "passages": [
+        {
+          "source": {
+            "registry": "source",
+            "code": "coinbase_ws_futures_balance"
+          },
+          "version": "dde29380ac1f05bd82eeb00f45075a5fbc5cb0314b4c26f791b8de0580ae0925",
+          "span": {
+            "start": 446,
+            "stop": 21988
+          }
+        }
+      ],
+      "fixtures": [],
+      "group": {
+        "shape": {
+          "kind": "object",
+          "members": [
+            {
+              "kind": "of",
+              "key": "type",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
+              }
+            },
+            {
+              "kind": "of",
+              "key": "channel",
+              "presence": "always",
+              "shape": {
+                "kind": "telling"
               }
             },
             {
@@ -75455,10 +76854,15 @@
                       "kind": "list",
                       "element": {
                         "shape": {
-                          "kind": "notHeld",
-                          "form": {
-                            "kind": "text"
-                          }
+                          "kind": "token",
+                          "read": {
+                            "label": "market",
+                            "kind": "key",
+                            "registry": "polymarket-us market",
+                            "written": "text"
+                          },
+                          "also": [],
+                          "unsaid": null
                         },
                         "instants": []
                       }
@@ -75467,12 +76871,24 @@
                   {
                     "kind": "of",
                     "key": "responsesDebounced",
-                    "presence": "mayBeLeftOut",
+                    "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "flag"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "responses_debounced",
+                        "kind": "flagOf",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "flag",
+                              "value": false
+                            },
+                            "symbol": false
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   }
                 ],
@@ -141171,7 +142587,7 @@
               "key": "series"
             },
             "entry": {
-              "kind": "listingTerms",
+              "kind": "agreementTerms",
               "params": [
                 {
                   "quantity": {
@@ -141205,9 +142621,7 @@
                     }
                   }
                 }
-              ],
-              "legs": null,
-              "tradingState": null
+              ]
             }
           }
         }
@@ -143037,7 +144451,7 @@
               "key": "series"
             },
             "entry": {
-              "kind": "listingTerms",
+              "kind": "agreementTerms",
               "params": [
                 {
                   "quantity": {
@@ -143071,9 +144485,7 @@
                     }
                   }
                 }
-              ],
-              "legs": null,
-              "tradingState": null
+              ]
             }
           }
         }
@@ -164168,7 +165580,7 @@
               "key": "event"
             },
             "entry": {
-              "kind": "listingTerms",
+              "kind": "agreementTerms",
               "params": [
                 {
                   "quantity": {
@@ -164250,9 +165662,7 @@
                     }
                   }
                 }
-              ],
-              "legs": null,
-              "tradingState": null
+              ]
             }
           }
         },
@@ -170505,7 +171915,7 @@
               "key": "event"
             },
             "entry": {
-              "kind": "listingTerms",
+              "kind": "agreementTerms",
               "params": [
                 {
                   "quantity": {
@@ -170587,9 +171997,7 @@
                     }
                   }
                 }
-              ],
-              "legs": null,
-              "tradingState": null
+              ]
             }
           }
         },
@@ -181064,7 +182472,7 @@
               "key": "event"
             },
             "entry": {
-              "kind": "listingTerms",
+              "kind": "agreementTerms",
               "params": [
                 {
                   "quantity": {
@@ -181146,9 +182554,7 @@
                     }
                   }
                 }
-              ],
-              "legs": null,
-              "tradingState": null
+              ]
             }
           }
         },
@@ -263811,7 +265217,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "settled",
           "written": {
             "kind": "keeper",
             "account": {
@@ -263923,7 +265329,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "settled",
           "written": {
             "kind": "keeper",
             "account": {
@@ -264014,7 +265420,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "settled",
           "written": {
             "kind": "keeper",
             "account": {
@@ -264133,7 +265539,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "settled",
           "written": {
             "kind": "keeper",
             "account": {
@@ -268342,14 +269748,28 @@
                               "key": "finalized_ts",
                               "presence": "mayBeLeftOutOrNull",
                               "shape": {
-                                "kind": "notHeld",
-                                "form": {
-                                  "kind": "numeral",
+                                "kind": "token",
+                                "read": {
+                                  "label": "finalized_ts",
+                                  "kind": "number",
                                   "written": "number",
                                   "exponents": {
                                     "kind": "none"
+                                  },
+                                  "scale": {
+                                    "num": "1",
+                                    "den": "1"
+                                  },
+                                  "measure": {
+                                    "kind": "stated",
+                                    "numerator": {
+                                      "kind": "count"
+                                    },
+                                    "denominator": null
                                   }
-                                }
+                                },
+                                "also": [],
+                                "unsaid": null
                               }
                             }
                           ],
@@ -268368,7 +269788,25 @@
                             }
                           }
                         },
-                        "instants": []
+                        "instants": [
+                          {
+                            "label": "deposit_finalized",
+                            "clock": {
+                              "registry": "clock",
+                              "code": "kalshi"
+                            },
+                            "precision": {
+                              "stepNs": 1000000000
+                            },
+                            "made": {
+                              "kind": "count",
+                              "count": "finalized_ts",
+                              "step": {
+                                "stepNs": 1000000000
+                              }
+                            }
+                          }
+                        ]
                       }
                     }
                   },
@@ -268459,7 +269897,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "deposit_finalized",
           "written": {
             "kind": "keeper",
             "account": {
@@ -273527,7 +274965,33 @@
                             }
                           }
                         },
-                        "instants": []
+                        "instants": [
+                          {
+                            "label": "filled_at",
+                            "clock": {
+                              "registry": "clock",
+                              "code": "kalshi"
+                            },
+                            "precision": {
+                              "stepNs": 1000
+                            },
+                            "made": {
+                              "kind": "dateTime",
+                              "year": "created_time_year",
+                              "month": "created_time_month",
+                              "day": "created_time_day",
+                              "hour": "created_time_hour",
+                              "minute": "created_time_minute",
+                              "second": "created_time_second",
+                              "offset": {
+                                "kind": "message",
+                                "direction": "created_time_offset_dir",
+                                "hours": "created_time_offset_hours",
+                                "minutes": "created_time_offset_minutes"
+                              }
+                            }
+                          }
+                        ]
                       }
                     }
                   },
@@ -273618,7 +275082,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "filled_at",
           "written": {
             "kind": "keeper",
             "account": {
@@ -273733,7 +275197,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "filled_at",
           "written": {
             "kind": "keeper",
             "account": {
@@ -273835,7 +275299,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "filled_at",
           "written": {
             "kind": "keeper",
             "account": {
@@ -273930,7 +275394,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "filled_at",
           "written": {
             "kind": "venue",
             "listing": {
@@ -474297,7 +475761,33 @@
                             }
                           }
                         },
-                        "instants": []
+                        "instants": [
+                          {
+                            "label": "filled_at",
+                            "clock": {
+                              "registry": "clock",
+                              "code": "kalshi"
+                            },
+                            "precision": {
+                              "stepNs": 1000
+                            },
+                            "made": {
+                              "kind": "dateTime",
+                              "year": "created_time_year",
+                              "month": "created_time_month",
+                              "day": "created_time_day",
+                              "hour": "created_time_hour",
+                              "minute": "created_time_minute",
+                              "second": "created_time_second",
+                              "offset": {
+                                "kind": "message",
+                                "direction": "created_time_offset_dir",
+                                "hours": "created_time_offset_hours",
+                                "minutes": "created_time_offset_minutes"
+                              }
+                            }
+                          }
+                        ]
                       }
                     }
                   },
@@ -474388,7 +475878,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "filled_at",
           "written": {
             "kind": "keeper",
             "account": {
@@ -474503,7 +475993,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "filled_at",
           "written": {
             "kind": "keeper",
             "account": {
@@ -474605,7 +476095,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "filled_at",
           "written": {
             "kind": "keeper",
             "account": {
@@ -474700,7 +476190,7 @@
             "at": null,
             "seq": null
           },
-          "valid": null,
+          "valid": "filled_at",
           "written": {
             "kind": "venue",
             "listing": {
@@ -567033,6 +568523,13 @@
                                     "value": "SPORTS_MARKET_TYPE_DRAWABLE_OUTCOME"
                                   },
                                   "symbol": "SPORTS_MARKET_TYPE_DRAWABLE_OUTCOME"
+                                },
+                                {
+                                  "token": {
+                                    "kind": "text",
+                                    "value": "SPORTS_MARKET_TYPE_UNSPECIFIED"
+                                  },
+                                  "symbol": "SPORTS_MARKET_TYPE_UNSPECIFIED"
                                 }
                               ]
                             },
@@ -575674,10 +577171,15 @@
                           "key": "marketSlug",
                           "presence": "mayBeLeftOut",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
-                            }
+                            "kind": "token",
+                            "read": {
+                              "label": "market",
+                              "kind": "key",
+                              "registry": "polymarket-us market",
+                              "written": "text"
+                            },
+                            "also": [],
+                            "unsaid": null
                           }
                         },
                         {
@@ -575702,10 +577204,24 @@
                                           "key": "value",
                                           "presence": "always",
                                           "shape": {
-                                            "kind": "notHeld",
-                                            "form": {
-                                              "kind": "text"
-                                            }
+                                            "kind": "token",
+                                            "read": {
+                                              "label": "bid_price",
+                                              "kind": "number",
+                                              "written": "text",
+                                              "exponents": {
+                                                "kind": "none"
+                                              },
+                                              "scale": {
+                                                "num": 1,
+                                                "den": 1
+                                              },
+                                              "measure": {
+                                                "kind": "subjectPrice"
+                                              }
+                                            },
+                                            "also": [],
+                                            "unsaid": null
                                           }
                                         },
                                         {
@@ -575741,10 +577257,24 @@
                                     "key": "qty",
                                     "presence": "mayBeLeftOut",
                                     "shape": {
-                                      "kind": "notHeld",
-                                      "form": {
-                                        "kind": "text"
-                                      }
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "bid_qty",
+                                        "kind": "number",
+                                        "written": "text",
+                                        "exponents": {
+                                          "kind": "none"
+                                        },
+                                        "scale": {
+                                          "num": 1,
+                                          "den": 1
+                                        },
+                                        "measure": {
+                                          "kind": "subjectQuantity"
+                                        }
+                                      },
+                                      "also": [],
+                                      "unsaid": null
                                     }
                                   }
                                 ],
@@ -575789,10 +577319,24 @@
                                           "key": "value",
                                           "presence": "always",
                                           "shape": {
-                                            "kind": "notHeld",
-                                            "form": {
-                                              "kind": "text"
-                                            }
+                                            "kind": "token",
+                                            "read": {
+                                              "label": "ask_price",
+                                              "kind": "number",
+                                              "written": "text",
+                                              "exponents": {
+                                                "kind": "none"
+                                              },
+                                              "scale": {
+                                                "num": 1,
+                                                "den": 1
+                                              },
+                                              "measure": {
+                                                "kind": "subjectPrice"
+                                              }
+                                            },
+                                            "also": [],
+                                            "unsaid": null
                                           }
                                         },
                                         {
@@ -575828,10 +577372,24 @@
                                     "key": "qty",
                                     "presence": "mayBeLeftOut",
                                     "shape": {
-                                      "kind": "notHeld",
-                                      "form": {
-                                        "kind": "text"
-                                      }
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "ask_qty",
+                                        "kind": "number",
+                                        "written": "text",
+                                        "exponents": {
+                                          "kind": "none"
+                                        },
+                                        "scale": {
+                                          "num": 1,
+                                          "den": 1
+                                        },
+                                        "measure": {
+                                          "kind": "subjectQuantity"
+                                        }
+                                      },
+                                      "also": [],
+                                      "unsaid": null
                                     }
                                   }
                                 ],
@@ -576805,9 +578363,210 @@
                           "key": "transactTime",
                           "presence": "mayBeLeftOut",
                           "shape": {
-                            "kind": "notHeld",
-                            "form": {
-                              "kind": "text"
+                            "kind": "object",
+                            "members": [
+                              {
+                                "kind": "of",
+                                "key": "year",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_year",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "month",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_month",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "day",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_day",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "hour",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_hour",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "minute",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_minute",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "second",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_second",
+                                    "kind": "number",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    },
+                                    "scale": {
+                                      "num": 1,
+                                      "den": 1
+                                    },
+                                    "measure": {
+                                      "kind": "stated",
+                                      "numerator": {
+                                        "kind": "count"
+                                      },
+                                      "denominator": null
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "offsetDirection",
+                                "presence": "always",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_offset_dir",
+                                    "kind": "directionOf",
+                                    "table": [
+                                      {
+                                        "token": {
+                                          "kind": "text",
+                                          "value": "Z"
+                                        },
+                                        "symbol": "universal"
+                                      },
+                                      {
+                                        "token": {
+                                          "kind": "text",
+                                          "value": "z"
+                                        },
+                                        "symbol": "universal"
+                                      },
+                                      {
+                                        "token": {
+                                          "kind": "text",
+                                          "value": "+"
+                                        },
+                                        "symbol": "ahead"
+                                      },
+                                      {
+                                        "token": {
+                                          "kind": "text",
+                                          "value": "-"
+                                        },
+                                        "symbol": "behind"
+                                      }
+                                    ]
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "offsetHours",
+                                "presence": "mayBeLeftOut",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_offset_hours",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              },
+                              {
+                                "kind": "of",
+                                "key": "offsetMinutes",
+                                "presence": "mayBeLeftOut",
+                                "shape": {
+                                  "kind": "token",
+                                  "read": {
+                                    "label": "transactTime_offset_minutes",
+                                    "kind": "count",
+                                    "written": "text",
+                                    "exponents": {
+                                      "kind": "none"
+                                    }
+                                  },
+                                  "also": [],
+                                  "unsaid": null
+                                }
+                              }
+                            ],
+                            "additional": {
+                              "kind": "absent"
                             }
                           }
                         }
@@ -576850,9 +578609,138 @@
             "kind": "absent"
           }
         },
-        "instants": []
+        "instants": [
+          {
+            "label": "transacted",
+            "clock": {
+              "registry": "clock",
+              "code": "polymarket-us"
+            },
+            "precision": {
+              "stepNs": 1
+            },
+            "made": {
+              "kind": "dateTime",
+              "year": "transactTime_year",
+              "month": "transactTime_month",
+              "day": "transactTime_day",
+              "hour": "transactTime_hour",
+              "minute": "transactTime_minute",
+              "second": "transactTime_second",
+              "offset": {
+                "kind": "message",
+                "direction": "transactTime_offset_dir",
+                "hours": "transactTime_offset_hours",
+                "minutes": "transactTime_offset_minutes"
+              }
+            }
+          }
+        ]
       },
-      "outputs": []
+      "outputs": [
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_markets_api_overview"
+              },
+              "version": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c",
+              "span": {
+                "start": 575,
+                "stop": 651
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_markets_api_overview"
+              },
+              "version": "e0028f0b24438e2f64c782da1efc8eb605aabbb71029bb42ef301d236d93c17c",
+              "span": {
+                "start": 22956,
+                "stop": 23047
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_stream_mktdata"
+              },
+              "version": "e44cc8582b29f8bc18ac34b7ac3c3a905cf988a4d4f49ceee684d276dda98c09",
+              "span": {
+                "start": 24660,
+                "stop": 25360
+              }
+            }
+          ],
+          "scope": [],
+          "condition": {
+            "kind": "always"
+          },
+          "key": {
+            "registry": "polymarket-us book read",
+            "first": "market",
+            "more": [],
+            "at": "transacted",
+            "seq": null
+          },
+          "valid": "transacted",
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "market"
+            },
+            "entry": {
+              "kind": "bookSnapshot",
+              "protocol": {
+                "kind": "stated",
+                "code": {
+                  "registry": "protocol",
+                  "code": "polymarket-us order"
+                }
+              },
+              "bids": {
+                "list": 0,
+                "when": {
+                  "kind": "always"
+                },
+                "each": {
+                  "price": {
+                    "kind": "input",
+                    "binding": "bid_price"
+                  },
+                  "qty": {
+                    "kind": "input",
+                    "binding": "bid_qty"
+                  }
+                }
+              },
+              "asks": {
+                "list": 1,
+                "when": {
+                  "kind": "always"
+                },
+                "each": {
+                  "price": {
+                    "kind": "input",
+                    "binding": "ask_price"
+                  },
+                  "qty": {
+                    "kind": "input",
+                    "binding": "ask_qty"
+                  }
+                }
+              },
+              "extent": {
+                "kind": "stated",
+                "extent": "whole"
+              }
+            }
+          }
+        }
+      ]
     },
     {
       "rowId": {
@@ -590708,7 +592596,7 @@
               "key": "event"
             },
             "entry": {
-              "kind": "listingTerms",
+              "kind": "agreementTerms",
               "params": [
                 {
                   "quantity": {
@@ -590742,9 +592630,7 @@
                     }
                   }
                 }
-              ],
-              "legs": null,
-              "tradingState": null
+              ]
             }
           }
         },
@@ -590832,7 +592718,7 @@
               "key": "event"
             },
             "entry": {
-              "kind": "listingTerms",
+              "kind": "agreementTerms",
               "params": [
                 {
                   "quantity": {
@@ -590850,9 +592736,7 @@
                     }
                   }
                 }
-              ],
-              "legs": null,
-              "tradingState": null
+              ]
             }
           }
         },
@@ -590912,6 +592796,28 @@
                 "start": 78920,
                 "stop": 79042
               }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_changelog"
+              },
+              "version": "528a393cbe0ae7a42e4299dc34a70d01086f4b5b853b75acc798746a6cff595f",
+              "span": {
+                "start": 16891,
+                "stop": 16985
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_fees"
+              },
+              "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+              "span": {
+                "start": 355,
+                "stop": 430
+              }
             }
           ],
           "scope": [
@@ -590951,6 +592857,25 @@
                     "agreement": {
                       "kind": "at",
                       "key": "event"
+                    }
+                  }
+                },
+                {
+                  "quantity": {
+                    "kind": "stated",
+                    "code": {
+                      "registry": "term",
+                      "code": "product kind"
+                    }
+                  },
+                  "value": {
+                    "kind": "quantity",
+                    "quantity": {
+                      "kind": "stated",
+                      "code": {
+                        "registry": "polymarket-us product kind",
+                        "code": "straight"
+                      }
                     }
                   }
                 },
@@ -624918,10 +626843,15 @@
                                     "key": "marketSlug",
                                     "presence": "mayBeLeftOut",
                                     "shape": {
-                                      "kind": "notHeld",
-                                      "form": {
-                                        "kind": "text"
-                                      }
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "traded_market",
+                                        "kind": "key",
+                                        "registry": "polymarket-us market",
+                                        "written": "text"
+                                      },
+                                      "also": [],
+                                      "unsaid": null
                                     }
                                   },
                                   {
@@ -625024,10 +626954,24 @@
                                           "key": "value",
                                           "presence": "always",
                                           "shape": {
-                                            "kind": "notHeld",
-                                            "form": {
-                                              "kind": "text"
-                                            }
+                                            "kind": "token",
+                                            "read": {
+                                              "label": "fill_price",
+                                              "kind": "number",
+                                              "written": "text",
+                                              "exponents": {
+                                                "kind": "none"
+                                              },
+                                              "scale": {
+                                                "num": "1",
+                                                "den": "1"
+                                              },
+                                              "measure": {
+                                                "kind": "subjectPrice"
+                                              }
+                                            },
+                                            "also": [],
+                                            "unsaid": null
                                           }
                                         },
                                         {
@@ -625079,7 +627023,29 @@
                                         "label": "is_aggressor",
                                         "kind": "flag"
                                       },
-                                      "also": [],
+                                      "also": [
+                                        {
+                                          "label": "role",
+                                          "kind": "keyOf",
+                                          "registry": "role",
+                                          "table": [
+                                            {
+                                              "token": {
+                                                "kind": "flag",
+                                                "value": true
+                                              },
+                                              "symbol": "taker"
+                                            },
+                                            {
+                                              "token": {
+                                                "kind": "flag",
+                                                "value": false
+                                              },
+                                              "symbol": "maker"
+                                            }
+                                          ]
+                                        }
+                                      ],
                                       "unsaid": null
                                     }
                                   },
@@ -625180,10 +627146,24 @@
                                     "key": "qtyDecimal",
                                     "presence": "mayBeLeftOut",
                                     "shape": {
-                                      "kind": "notHeld",
-                                      "form": {
-                                        "kind": "text"
-                                      }
+                                      "kind": "token",
+                                      "read": {
+                                        "label": "fill_qty",
+                                        "kind": "number",
+                                        "written": "text",
+                                        "exponents": {
+                                          "kind": "none"
+                                        },
+                                        "scale": {
+                                          "num": "1",
+                                          "den": "1"
+                                        },
+                                        "measure": {
+                                          "kind": "subjectQuantity"
+                                        }
+                                      },
+                                      "also": [],
+                                      "unsaid": null
                                     }
                                   },
                                   {
@@ -625528,6 +627508,46 @@
                                               }
                                             }
                                           }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "order",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "object",
+                                            "members": [
+                                              {
+                                                "kind": "of",
+                                                "key": "id",
+                                                "presence": "mayBeLeftOut",
+                                                "shape": {
+                                                  "kind": "token",
+                                                  "read": {
+                                                    "label": "aggressor_order",
+                                                    "kind": "key",
+                                                    "registry": "polymarket-us order",
+                                                    "written": "text"
+                                                  },
+                                                  "also": [],
+                                                  "unsaid": null
+                                                }
+                                              }
+                                            ],
+                                            "additional": {
+                                              "kind": "unread",
+                                              "by": {
+                                                "source": {
+                                                  "registry": "source",
+                                                  "code": "oas_3_0_3"
+                                                },
+                                                "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                                                "span": {
+                                                  "start": 92433,
+                                                  "stop": 92666
+                                                }
+                                              }
+                                            }
+                                          }
                                         }
                                       ],
                                       "additional": {
@@ -625631,6 +627651,46 @@
                                                         "symbol": "USD"
                                                       }
                                                     ]
+                                                  },
+                                                  "also": [],
+                                                  "unsaid": null
+                                                }
+                                              }
+                                            ],
+                                            "additional": {
+                                              "kind": "unread",
+                                              "by": {
+                                                "source": {
+                                                  "registry": "source",
+                                                  "code": "oas_3_0_3"
+                                                },
+                                                "version": "8ccccaab5172a41ac1270fd0f0b40940e783134e0685ef3d41c63b62571feb29",
+                                                "span": {
+                                                  "start": 92433,
+                                                  "stop": 92666
+                                                }
+                                              }
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "of",
+                                          "key": "order",
+                                          "presence": "mayBeLeftOut",
+                                          "shape": {
+                                            "kind": "object",
+                                            "members": [
+                                              {
+                                                "kind": "of",
+                                                "key": "id",
+                                                "presence": "mayBeLeftOut",
+                                                "shape": {
+                                                  "kind": "token",
+                                                  "read": {
+                                                    "label": "passive_order",
+                                                    "kind": "key",
+                                                    "registry": "polymarket-us order",
+                                                    "written": "text"
                                                   },
                                                   "also": [],
                                                   "unsaid": null
@@ -628416,6 +630476,178 @@
               "resultingBalance": null
             }
           }
+        },
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_portfolio_openapi"
+              },
+              "version": "b4589054a412dfd634a31b3ba2a6f347c5eef8b18ec28787735f795e1de50baa",
+              "span": {
+                "start": 2615,
+                "stop": 2708
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_orders_data_model"
+              },
+              "version": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+              "span": {
+                "start": 4968,
+                "stop": 5121
+              }
+            }
+          ],
+          "scope": [
+            1
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "type",
+              "is": "ACTIVITY_TYPE_TRADE"
+            },
+            "right": {
+              "kind": "isFlag",
+              "flag": "is_aggressor",
+              "is": true
+            }
+          },
+          "key": {
+            "registry": "polymarket-us fill",
+            "first": "aggressor_execution",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "traded_market"
+            },
+            "entry": {
+              "kind": "fill",
+              "interest": {
+                "kind": "at",
+                "key": "aggressor_order"
+              },
+              "account": {
+                "kind": "credential",
+                "registry": "polymarket-us credential"
+              },
+              "liquidityRole": {
+                "kind": "at",
+                "key": "role"
+              },
+              "tradeId": {
+                "kind": "at",
+                "key": "aggressor_execution"
+              },
+              "price": {
+                "kind": "input",
+                "binding": "fill_price"
+              },
+              "qty": {
+                "kind": "input",
+                "binding": "fill_qty"
+              },
+              "deliveredLegs": null,
+              "spawnedInterest": null
+            }
+          }
+        },
+        {
+          "by": [
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_portfolio_openapi"
+              },
+              "version": "b4589054a412dfd634a31b3ba2a6f347c5eef8b18ec28787735f795e1de50baa",
+              "span": {
+                "start": 2615,
+                "stop": 2708
+              }
+            },
+            {
+              "source": {
+                "registry": "source",
+                "code": "pmus_orders_data_model"
+              },
+              "version": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+              "span": {
+                "start": 4968,
+                "stop": 5121
+              }
+            }
+          ],
+          "scope": [
+            1
+          ],
+          "condition": {
+            "kind": "both",
+            "left": {
+              "kind": "isCode",
+              "key": "type",
+              "is": "ACTIVITY_TYPE_TRADE"
+            },
+            "right": {
+              "kind": "isFlag",
+              "flag": "is_aggressor",
+              "is": false
+            }
+          },
+          "key": {
+            "registry": "polymarket-us fill",
+            "first": "passive_execution",
+            "more": [],
+            "at": null,
+            "seq": null
+          },
+          "valid": null,
+          "written": {
+            "kind": "venue",
+            "listing": {
+              "kind": "at",
+              "key": "traded_market"
+            },
+            "entry": {
+              "kind": "fill",
+              "interest": {
+                "kind": "at",
+                "key": "passive_order"
+              },
+              "account": {
+                "kind": "credential",
+                "registry": "polymarket-us credential"
+              },
+              "liquidityRole": {
+                "kind": "at",
+                "key": "role"
+              },
+              "tradeId": {
+                "kind": "at",
+                "key": "passive_execution"
+              },
+              "price": {
+                "kind": "input",
+                "binding": "fill_price"
+              },
+              "qty": {
+                "kind": "input",
+                "binding": "fill_qty"
+              },
+              "deliveredLegs": null,
+              "spawnedInterest": null
+            }
+          }
         }
       ]
     },
@@ -630712,13 +632944,13 @@
                   {
                     "kind": "of",
                     "key": "type",
-                    "presence": "mayBeLeftOut",
+                    "presence": "always",
                     "shape": {
                       "kind": "token",
                       "read": {
-                        "label": "type",
+                        "label": "order_type",
                         "kind": "keyOf",
-                        "registry": "polymarket-us.type",
+                        "registry": "polymarket-us order type",
                         "table": [
                           {
                             "token": {
@@ -630726,13 +632958,6 @@
                               "value": "ORDER_TYPE_LIMIT"
                             },
                             "symbol": "ORDER_TYPE_LIMIT"
-                          },
-                          {
-                            "token": {
-                              "kind": "text",
-                              "value": "ORDER_TYPE_MARKET"
-                            },
-                            "symbol": "ORDER_TYPE_MARKET"
                           }
                         ]
                       },
@@ -630832,13 +633057,13 @@
                   {
                     "kind": "of",
                     "key": "tif",
-                    "presence": "mayBeLeftOut",
+                    "presence": "always",
                     "shape": {
                       "kind": "token",
                       "read": {
-                        "label": "tif",
+                        "label": "time_in_force",
                         "kind": "keyOf",
-                        "registry": "polymarket-us.tif",
+                        "registry": "polymarket-us time in force",
                         "table": [
                           {
                             "token": {
@@ -630853,13 +633078,6 @@
                               "value": "TIME_IN_FORCE_GOOD_TILL_CANCEL"
                             },
                             "symbol": "TIME_IN_FORCE_GOOD_TILL_CANCEL"
-                          },
-                          {
-                            "token": {
-                              "kind": "text",
-                              "value": "TIME_IN_FORCE_GOOD_TILL_DATE"
-                            },
-                            "symbol": "TIME_IN_FORCE_GOOD_TILL_DATE"
                           },
                           {
                             "token": {
@@ -630884,12 +633102,31 @@
                   {
                     "kind": "of",
                     "key": "participateDontInitiate",
-                    "presence": "mayBeLeftOut",
+                    "presence": "always",
                     "shape": {
-                      "kind": "notHeld",
-                      "form": {
-                        "kind": "flag"
-                      }
+                      "kind": "token",
+                      "read": {
+                        "label": "post_only",
+                        "kind": "flagOf",
+                        "table": [
+                          {
+                            "token": {
+                              "kind": "flag",
+                              "value": true
+                            },
+                            "symbol": true
+                          },
+                          {
+                            "token": {
+                              "kind": "flag",
+                              "value": false
+                            },
+                            "symbol": false
+                          }
+                        ]
+                      },
+                      "also": [],
+                      "unsaid": null
                     }
                   },
                   {
@@ -631047,21 +633284,14 @@
                   {
                     "kind": "of",
                     "key": "manualOrderIndicator",
-                    "presence": "mayBeLeftOut",
+                    "presence": "always",
                     "shape": {
                       "kind": "token",
                       "read": {
-                        "label": "manualOrderIndicator",
+                        "label": "manual_order_indicator",
                         "kind": "keyOf",
-                        "registry": "polymarket-us.manualOrderIndicator",
+                        "registry": "polymarket-us manual order indicator",
                         "table": [
-                          {
-                            "token": {
-                              "kind": "text",
-                              "value": "MANUAL_ORDER_INDICATOR_MANUAL"
-                            },
-                            "symbol": "MANUAL_ORDER_INDICATOR_MANUAL"
-                          },
                           {
                             "token": {
                               "kind": "text",
@@ -631240,7 +633470,91 @@
             }
           }
         ],
-        "terms": []
+        "terms": [
+          {
+            "quantity": {
+              "kind": "stated",
+              "code": {
+                "registry": "term",
+                "code": "order entry"
+              }
+            },
+            "value": {
+              "kind": "quantity",
+              "quantity": {
+                "kind": "stated",
+                "code": {
+                  "registry": "polymarket-us order entry",
+                  "code": "api"
+                }
+              }
+            }
+          },
+          {
+            "quantity": {
+              "kind": "stated",
+              "code": {
+                "registry": "term",
+                "code": "order type"
+              }
+            },
+            "value": {
+              "kind": "quantity",
+              "quantity": {
+                "kind": "at",
+                "key": "order_type"
+              }
+            }
+          },
+          {
+            "quantity": {
+              "kind": "stated",
+              "code": {
+                "registry": "term",
+                "code": "time in force"
+              }
+            },
+            "value": {
+              "kind": "quantity",
+              "quantity": {
+                "kind": "at",
+                "key": "time_in_force"
+              }
+            }
+          },
+          {
+            "quantity": {
+              "kind": "stated",
+              "code": {
+                "registry": "term",
+                "code": "post only"
+              }
+            },
+            "value": {
+              "kind": "flag",
+              "flag": {
+                "kind": "at",
+                "flag": "post_only"
+              }
+            }
+          },
+          {
+            "quantity": {
+              "kind": "stated",
+              "code": {
+                "registry": "term",
+                "code": "manual order indicator"
+              }
+            },
+            "value": {
+              "kind": "quantity",
+              "quantity": {
+                "kind": "at",
+                "key": "manual_order_indicator"
+              }
+            }
+          }
+        ]
       }
     },
     {
@@ -710485,6 +712799,61 @@
               {
                 "source": {
                   "registry": "source",
+                  "code": "coinbase_ws_status"
+                },
+                "version": "4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103",
+                "span": {
+                  "start": 400,
+                  "stop": 9644
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_ticker"
+                },
+                "version": "380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64",
+                "span": {
+                  "start": 405,
+                  "stop": 10548
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_ticker_batch"
+                },
+                "version": "84ad1262fbe00baac74bead159d9d3233a000223d7b34e412020db78fbe1445c",
+                "span": {
+                  "start": 515,
+                  "stop": 9643
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_level2"
+                },
+                "version": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213",
+                "span": {
+                  "start": 585,
+                  "stop": 9584
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_market_trades"
+                },
+                "version": "c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771",
+                "span": {
+                  "start": 458,
+                  "stop": 9708
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
                   "code": "coinbase_ws_user"
                 },
                 "version": "c3b147524c524353c7550fcfaefe4e3008835ed4ae86262a479164bf72be8864",
@@ -710502,6 +712871,17 @@
                 "span": {
                   "start": 1646,
                   "stop": 1664
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_futures_balance"
+                },
+                "version": "dde29380ac1f05bd82eeb00f45075a5fbc5cb0314b4c26f791b8de0580ae0925",
+                "span": {
+                  "start": 446,
+                  "stop": 21988
                 }
               }
             ]
@@ -710601,6 +712981,61 @@
               {
                 "source": {
                   "registry": "source",
+                  "code": "coinbase_ws_status"
+                },
+                "version": "4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103",
+                "span": {
+                  "start": 400,
+                  "stop": 9644
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_ticker"
+                },
+                "version": "380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64",
+                "span": {
+                  "start": 405,
+                  "stop": 10548
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_ticker_batch"
+                },
+                "version": "84ad1262fbe00baac74bead159d9d3233a000223d7b34e412020db78fbe1445c",
+                "span": {
+                  "start": 515,
+                  "stop": 9643
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_level2"
+                },
+                "version": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213",
+                "span": {
+                  "start": 585,
+                  "stop": 9584
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_market_trades"
+                },
+                "version": "c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771",
+                "span": {
+                  "start": 458,
+                  "stop": 9708
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
                   "code": "coinbase_ws_user"
                 },
                 "version": "c3b147524c524353c7550fcfaefe4e3008835ed4ae86262a479164bf72be8864",
@@ -710618,6 +713053,17 @@
                 "span": {
                   "start": 1646,
                   "stop": 1664
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "coinbase_ws_futures_balance"
+                },
+                "version": "dde29380ac1f05bd82eeb00f45075a5fbc5cb0314b4c26f791b8de0580ae0925",
+                "span": {
+                  "start": 446,
+                  "stop": 21988
                 }
               }
             ]
@@ -710704,6 +713150,61 @@
           {
             "source": {
               "registry": "source",
+              "code": "coinbase_ws_status"
+            },
+            "version": "4c4897d128d10fb0ad1ffb72aabab1faae48cd979eb1af85eb77da50d5546103",
+            "span": {
+              "start": 400,
+              "stop": 9644
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_ticker"
+            },
+            "version": "380ecdddc723b186f4e3f0253c328bcc8a9dc571279b512c360e2c52feb7ea64",
+            "span": {
+              "start": 405,
+              "stop": 10548
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_ticker_batch"
+            },
+            "version": "84ad1262fbe00baac74bead159d9d3233a000223d7b34e412020db78fbe1445c",
+            "span": {
+              "start": 515,
+              "stop": 9643
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_level2"
+            },
+            "version": "922d778d79c1e4a2338678abb2358c15bb8499aa0368b8ac4bbcf8d95a843213",
+            "span": {
+              "start": 585,
+              "stop": 9584
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_market_trades"
+            },
+            "version": "c041c23184dfe2c3309985a65a0a9515c570c58600b7f9eee75e9ce01f221771",
+            "span": {
+              "start": 458,
+              "stop": 9708
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
               "code": "coinbase_ws_user"
             },
             "version": "c3b147524c524353c7550fcfaefe4e3008835ed4ae86262a479164bf72be8864",
@@ -710721,6 +713222,17 @@
             "span": {
               "start": 1646,
               "stop": 1664
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_futures_balance"
+            },
+            "version": "dde29380ac1f05bd82eeb00f45075a5fbc5cb0314b4c26f791b8de0580ae0925",
+            "span": {
+              "start": 446,
+              "stop": 21988
             }
           }
         ]
@@ -716805,6 +719317,28 @@
                   "start": 4465,
                   "stop": 4577
                 }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_fees"
+                },
+                "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+                "span": {
+                  "start": 355,
+                  "stop": 430
+                }
+              },
+              {
+                "source": {
+                  "registry": "source",
+                  "code": "pmus_orders_openapi"
+                },
+                "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+                "span": {
+                  "start": 20993,
+                  "stop": 21087
+                }
               }
             ]
           },
@@ -717151,6 +719685,28 @@
             "span": {
               "start": 4465,
               "stop": 4577
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 355,
+              "stop": 430
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_orders_openapi"
+            },
+            "version": "66b71aa5f22e4eb02f9ff17889a6c9125128812a265f010242ddfb56a9890007",
+            "span": {
+              "start": 20993,
+              "stop": 21087
             }
           },
           {
@@ -717855,45 +720411,58 @@
           "registry": "asset",
           "code": "USD"
         },
-        "when": [],
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "order entry"
+            },
+            "is": {
+              "registry": "polymarket-us order entry",
+              "code": "api"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "straight"
+            }
+          }
+        ],
         "reads": [],
         "amount": {
-          "kind": "round",
-          "mode": "halfEven",
-          "quantum": {
-            "num": "1",
-            "den": "100"
-          },
+          "kind": "mul",
           "a": {
+            "kind": "const",
+            "value": "0.0695"
+          },
+          "b": {
             "kind": "mul",
             "a": {
-              "kind": "const",
-              "value": "0.0695"
+              "kind": "input",
+              "input": 0
             },
             "b": {
               "kind": "mul",
               "a": {
                 "kind": "input",
-                "input": 0
+                "input": 1
               },
               "b": {
-                "kind": "mul",
+                "kind": "add",
                 "a": {
-                  "kind": "input",
-                  "input": 1
+                  "kind": "const",
+                  "value": "1"
                 },
                 "b": {
-                  "kind": "add",
+                  "kind": "neg",
                   "a": {
-                    "kind": "const",
-                    "value": "1"
-                  },
-                  "b": {
-                    "kind": "neg",
-                    "a": {
-                      "kind": "input",
-                      "input": 1
-                    }
+                    "kind": "input",
+                    "input": 1
                   }
                 }
               }
@@ -717901,6 +720470,17 @@
           }
         },
         "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 355,
+              "stop": 430
+            }
+          },
           {
             "source": {
               "registry": "source",
@@ -717922,6 +720502,166 @@
               "start": 3582,
               "stop": 3863
             }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "taker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "order entry"
+            },
+            "is": {
+              "registry": "polymarket-us order entry",
+              "code": "api"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "combo"
+            }
+          }
+        ],
+        "reads": [],
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "input",
+            "input": 0
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 1
+            },
+            "b": {
+              "kind": "add",
+              "a": {
+                "kind": "mul",
+                "a": {
+                  "kind": "const",
+                  "value": "0.0695"
+                },
+                "b": {
+                  "kind": "add",
+                  "a": {
+                    "kind": "const",
+                    "value": "1"
+                  },
+                  "b": {
+                    "kind": "neg",
+                    "a": {
+                      "kind": "input",
+                      "input": 1
+                    }
+                  }
+                }
+              },
+              "b": {
+                "kind": "mul",
+                "a": {
+                  "kind": "const",
+                  "value": "0.06"
+                },
+                "b": {
+                  "kind": "mul",
+                  "a": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "const",
+                      "value": "1"
+                    },
+                    "b": {
+                      "kind": "neg",
+                      "a": {
+                        "kind": "input",
+                        "input": 1
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "mul",
+                    "a": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "const",
+                        "value": "1"
+                      },
+                      "b": {
+                        "kind": "neg",
+                        "a": {
+                          "kind": "input",
+                          "input": 1
+                        }
+                      }
+                    },
+                    "b": {
+                      "kind": "mul",
+                      "a": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "const",
+                          "value": "1"
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "const",
+                          "value": "1"
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 355,
+              "stop": 430
+            }
           },
           {
             "source": {
@@ -717930,8 +720670,1443 @@
             },
             "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
             "span": {
-              "start": 12113,
-              "stop": 12695
+              "start": 14704,
+              "stop": 15034
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "taker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "order entry"
+            },
+            "is": {
+              "registry": "polymarket-us order entry",
+              "code": "app"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "straight"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "taker fee tier"
+            },
+            "is": {
+              "registry": "polymarket-us taker fee tier",
+              "code": "onboarding"
+            }
+          }
+        ],
+        "reads": [],
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "const",
+            "value": "0.0695"
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 0
+            },
+            "b": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 1
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "const",
+                  "value": "1"
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 2604,
+              "stop": 2657
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 3582,
+              "stop": 3863
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "taker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "order entry"
+            },
+            "is": {
+              "registry": "polymarket-us order entry",
+              "code": "app"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "straight"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "taker fee tier"
+            },
+            "is": {
+              "registry": "polymarket-us taker fee tier",
+              "code": "1"
+            }
+          }
+        ],
+        "reads": [],
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "const",
+            "value": "0.11"
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 0
+            },
+            "b": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 1
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "const",
+                  "value": "1"
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 1337,
+              "stop": 2310
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 3582,
+              "stop": 3863
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "taker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "order entry"
+            },
+            "is": {
+              "registry": "polymarket-us order entry",
+              "code": "app"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "straight"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "taker fee tier"
+            },
+            "is": {
+              "registry": "polymarket-us taker fee tier",
+              "code": "2"
+            }
+          }
+        ],
+        "reads": [],
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "const",
+            "value": "0.10"
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 0
+            },
+            "b": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 1
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "const",
+                  "value": "1"
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 1337,
+              "stop": 2310
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 3582,
+              "stop": 3863
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "taker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "order entry"
+            },
+            "is": {
+              "registry": "polymarket-us order entry",
+              "code": "app"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "straight"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "taker fee tier"
+            },
+            "is": {
+              "registry": "polymarket-us taker fee tier",
+              "code": "3"
+            }
+          }
+        ],
+        "reads": [],
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "const",
+            "value": "0.09"
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 0
+            },
+            "b": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 1
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "const",
+                  "value": "1"
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 1337,
+              "stop": 2310
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 3582,
+              "stop": 3863
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "taker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "order entry"
+            },
+            "is": {
+              "registry": "polymarket-us order entry",
+              "code": "app"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "straight"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "taker fee tier"
+            },
+            "is": {
+              "registry": "polymarket-us taker fee tier",
+              "code": "4"
+            }
+          }
+        ],
+        "reads": [],
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "const",
+            "value": "0.0695"
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 0
+            },
+            "b": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 1
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "const",
+                  "value": "1"
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 1337,
+              "stop": 2310
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 3582,
+              "stop": 3863
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "taker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "order entry"
+            },
+            "is": {
+              "registry": "polymarket-us order entry",
+              "code": "app"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "combo"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "taker fee tier"
+            },
+            "is": {
+              "registry": "polymarket-us taker fee tier",
+              "code": "onboarding"
+            }
+          }
+        ],
+        "reads": [],
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "input",
+            "input": 0
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 1
+            },
+            "b": {
+              "kind": "add",
+              "a": {
+                "kind": "mul",
+                "a": {
+                  "kind": "const",
+                  "value": "0.0695"
+                },
+                "b": {
+                  "kind": "add",
+                  "a": {
+                    "kind": "const",
+                    "value": "1"
+                  },
+                  "b": {
+                    "kind": "neg",
+                    "a": {
+                      "kind": "input",
+                      "input": 1
+                    }
+                  }
+                }
+              },
+              "b": {
+                "kind": "mul",
+                "a": {
+                  "kind": "const",
+                  "value": "0.06"
+                },
+                "b": {
+                  "kind": "mul",
+                  "a": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "const",
+                      "value": "1"
+                    },
+                    "b": {
+                      "kind": "neg",
+                      "a": {
+                        "kind": "input",
+                        "input": 1
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "mul",
+                    "a": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "const",
+                        "value": "1"
+                      },
+                      "b": {
+                        "kind": "neg",
+                        "a": {
+                          "kind": "input",
+                          "input": 1
+                        }
+                      }
+                    },
+                    "b": {
+                      "kind": "mul",
+                      "a": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "const",
+                          "value": "1"
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "const",
+                          "value": "1"
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 2604,
+              "stop": 2657
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 14704,
+              "stop": 15034
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "taker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "order entry"
+            },
+            "is": {
+              "registry": "polymarket-us order entry",
+              "code": "app"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "combo"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "taker fee tier"
+            },
+            "is": {
+              "registry": "polymarket-us taker fee tier",
+              "code": "1"
+            }
+          }
+        ],
+        "reads": [],
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "input",
+            "input": 0
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 1
+            },
+            "b": {
+              "kind": "add",
+              "a": {
+                "kind": "mul",
+                "a": {
+                  "kind": "const",
+                  "value": "0.11"
+                },
+                "b": {
+                  "kind": "add",
+                  "a": {
+                    "kind": "const",
+                    "value": "1"
+                  },
+                  "b": {
+                    "kind": "neg",
+                    "a": {
+                      "kind": "input",
+                      "input": 1
+                    }
+                  }
+                }
+              },
+              "b": {
+                "kind": "mul",
+                "a": {
+                  "kind": "const",
+                  "value": "0.06"
+                },
+                "b": {
+                  "kind": "mul",
+                  "a": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "const",
+                      "value": "1"
+                    },
+                    "b": {
+                      "kind": "neg",
+                      "a": {
+                        "kind": "input",
+                        "input": 1
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "mul",
+                    "a": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "const",
+                        "value": "1"
+                      },
+                      "b": {
+                        "kind": "neg",
+                        "a": {
+                          "kind": "input",
+                          "input": 1
+                        }
+                      }
+                    },
+                    "b": {
+                      "kind": "mul",
+                      "a": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "const",
+                          "value": "1"
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "const",
+                          "value": "1"
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 1337,
+              "stop": 2310
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 14704,
+              "stop": 15034
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "taker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "order entry"
+            },
+            "is": {
+              "registry": "polymarket-us order entry",
+              "code": "app"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "combo"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "taker fee tier"
+            },
+            "is": {
+              "registry": "polymarket-us taker fee tier",
+              "code": "2"
+            }
+          }
+        ],
+        "reads": [],
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "input",
+            "input": 0
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 1
+            },
+            "b": {
+              "kind": "add",
+              "a": {
+                "kind": "mul",
+                "a": {
+                  "kind": "const",
+                  "value": "0.10"
+                },
+                "b": {
+                  "kind": "add",
+                  "a": {
+                    "kind": "const",
+                    "value": "1"
+                  },
+                  "b": {
+                    "kind": "neg",
+                    "a": {
+                      "kind": "input",
+                      "input": 1
+                    }
+                  }
+                }
+              },
+              "b": {
+                "kind": "mul",
+                "a": {
+                  "kind": "const",
+                  "value": "0.06"
+                },
+                "b": {
+                  "kind": "mul",
+                  "a": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "const",
+                      "value": "1"
+                    },
+                    "b": {
+                      "kind": "neg",
+                      "a": {
+                        "kind": "input",
+                        "input": 1
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "mul",
+                    "a": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "const",
+                        "value": "1"
+                      },
+                      "b": {
+                        "kind": "neg",
+                        "a": {
+                          "kind": "input",
+                          "input": 1
+                        }
+                      }
+                    },
+                    "b": {
+                      "kind": "mul",
+                      "a": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "const",
+                          "value": "1"
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "const",
+                          "value": "1"
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 1337,
+              "stop": 2310
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 14704,
+              "stop": 15034
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "taker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "order entry"
+            },
+            "is": {
+              "registry": "polymarket-us order entry",
+              "code": "app"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "combo"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "taker fee tier"
+            },
+            "is": {
+              "registry": "polymarket-us taker fee tier",
+              "code": "3"
+            }
+          }
+        ],
+        "reads": [],
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "input",
+            "input": 0
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 1
+            },
+            "b": {
+              "kind": "add",
+              "a": {
+                "kind": "mul",
+                "a": {
+                  "kind": "const",
+                  "value": "0.09"
+                },
+                "b": {
+                  "kind": "add",
+                  "a": {
+                    "kind": "const",
+                    "value": "1"
+                  },
+                  "b": {
+                    "kind": "neg",
+                    "a": {
+                      "kind": "input",
+                      "input": 1
+                    }
+                  }
+                }
+              },
+              "b": {
+                "kind": "mul",
+                "a": {
+                  "kind": "const",
+                  "value": "0.06"
+                },
+                "b": {
+                  "kind": "mul",
+                  "a": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "const",
+                      "value": "1"
+                    },
+                    "b": {
+                      "kind": "neg",
+                      "a": {
+                        "kind": "input",
+                        "input": 1
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "mul",
+                    "a": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "const",
+                        "value": "1"
+                      },
+                      "b": {
+                        "kind": "neg",
+                        "a": {
+                          "kind": "input",
+                          "input": 1
+                        }
+                      }
+                    },
+                    "b": {
+                      "kind": "mul",
+                      "a": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "const",
+                          "value": "1"
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "const",
+                          "value": "1"
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 1337,
+              "stop": 2310
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 14704,
+              "stop": 15034
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "taker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "order entry"
+            },
+            "is": {
+              "registry": "polymarket-us order entry",
+              "code": "app"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "combo"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "taker fee tier"
+            },
+            "is": {
+              "registry": "polymarket-us taker fee tier",
+              "code": "4"
+            }
+          }
+        ],
+        "reads": [],
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "input",
+            "input": 0
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 1
+            },
+            "b": {
+              "kind": "add",
+              "a": {
+                "kind": "mul",
+                "a": {
+                  "kind": "const",
+                  "value": "0.0695"
+                },
+                "b": {
+                  "kind": "add",
+                  "a": {
+                    "kind": "const",
+                    "value": "1"
+                  },
+                  "b": {
+                    "kind": "neg",
+                    "a": {
+                      "kind": "input",
+                      "input": 1
+                    }
+                  }
+                }
+              },
+              "b": {
+                "kind": "mul",
+                "a": {
+                  "kind": "const",
+                  "value": "0.06"
+                },
+                "b": {
+                  "kind": "mul",
+                  "a": {
+                    "kind": "add",
+                    "a": {
+                      "kind": "const",
+                      "value": "1"
+                    },
+                    "b": {
+                      "kind": "neg",
+                      "a": {
+                        "kind": "input",
+                        "input": 1
+                      }
+                    }
+                  },
+                  "b": {
+                    "kind": "mul",
+                    "a": {
+                      "kind": "add",
+                      "a": {
+                        "kind": "const",
+                        "value": "1"
+                      },
+                      "b": {
+                        "kind": "neg",
+                        "a": {
+                          "kind": "input",
+                          "input": 1
+                        }
+                      }
+                    },
+                    "b": {
+                      "kind": "mul",
+                      "a": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "const",
+                          "value": "1"
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          }
+                        }
+                      },
+                      "b": {
+                        "kind": "add",
+                        "a": {
+                          "kind": "const",
+                          "value": "1"
+                        },
+                        "b": {
+                          "kind": "neg",
+                          "a": {
+                            "kind": "input",
+                            "input": 1
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 1337,
+              "stop": 2310
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 14704,
+              "stop": 15034
             }
           }
         ]
@@ -717949,7 +722124,28 @@
           "registry": "asset",
           "code": "USD"
         },
-        "when": [],
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "straight"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "maker rebate tier"
+            },
+            "is": {
+              "registry": "polymarket-us maker rebate tier",
+              "code": "1"
+            }
+          }
+        ],
         "reads": [],
         "amount": {
           "kind": "const",
@@ -717964,7 +722160,381 @@
             "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
             "span": {
               "start": 4382,
-              "stop": 4794
+              "stop": 4977
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "maker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "straight"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "maker rebate tier"
+            },
+            "is": {
+              "registry": "polymarket-us maker rebate tier",
+              "code": "2"
+            }
+          }
+        ],
+        "reads": [],
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "const",
+            "value": "-0.0035"
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 0
+            },
+            "b": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 1
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "const",
+                  "value": "1"
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 4382,
+              "stop": 4977
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 3582,
+              "stop": 3863
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "maker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "straight"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "maker rebate tier"
+            },
+            "is": {
+              "registry": "polymarket-us maker rebate tier",
+              "code": "3"
+            }
+          }
+        ],
+        "reads": [],
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "const",
+            "value": "-0.0070"
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 0
+            },
+            "b": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 1
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "const",
+                  "value": "1"
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 4382,
+              "stop": 4977
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 3582,
+              "stop": 3863
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "maker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "straight"
+            }
+          },
+          {
+            "term": {
+              "registry": "term",
+              "code": "maker rebate tier"
+            },
+            "is": {
+              "registry": "polymarket-us maker rebate tier",
+              "code": "4"
+            }
+          }
+        ],
+        "reads": [],
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "const",
+            "value": "-0.0104"
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 0
+            },
+            "b": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 1
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "const",
+                  "value": "1"
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 4382,
+              "stop": 4977
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 3582,
+              "stop": 3863
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "role": {
+          "registry": "role",
+          "code": "maker"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "when": [
+          {
+            "term": {
+              "registry": "term",
+              "code": "product kind"
+            },
+            "is": {
+              "registry": "polymarket-us product kind",
+              "code": "combo"
+            }
+          }
+        ],
+        "reads": [],
+        "amount": {
+          "kind": "mul",
+          "a": {
+            "kind": "const",
+            "value": "0.03"
+          },
+          "b": {
+            "kind": "mul",
+            "a": {
+              "kind": "input",
+              "input": 0
+            },
+            "b": {
+              "kind": "mul",
+              "a": {
+                "kind": "input",
+                "input": 1
+              },
+              "b": {
+                "kind": "add",
+                "a": {
+                  "kind": "const",
+                  "value": "1"
+                },
+                "b": {
+                  "kind": "neg",
+                  "a": {
+                    "kind": "input",
+                    "input": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 14422,
+              "stop": 14576
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 15036,
+              "stop": 15110
             }
           }
         ]
@@ -718240,6 +722810,8 @@
             "code": "rounding carried"
           }
         ],
+        "perPrice": [],
+        "cap": null,
         "charge": {
           "kind": "add",
           "a": {
@@ -718714,6 +723286,7 @@
             }
           }
         ],
+        "nextPerPrice": [],
         "passages": [
           {
             "source": {
@@ -718735,6 +723308,144 @@
             "span": {
               "start": 0,
               "stop": 281129
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "polymarket-us order"
+        },
+        "asset": {
+          "registry": "asset",
+          "code": "USD"
+        },
+        "state": [],
+        "perPrice": [
+          {
+            "registry": "term",
+            "code": "exact fee at the price"
+          }
+        ],
+        "cap": {
+          "kind": "round",
+          "mode": "halfEven",
+          "quantum": {
+            "num": "1",
+            "den": "100"
+          },
+          "a": {
+            "kind": "input",
+            "input": 0
+          }
+        },
+        "charge": {
+          "kind": "ifLe",
+          "a": {
+            "kind": "input",
+            "input": 1
+          },
+          "b": {
+            "kind": "const",
+            "value": "0"
+          },
+          "whenLe": {
+            "kind": "add",
+            "a": {
+              "kind": "round",
+              "mode": "halfEven",
+              "quantum": {
+                "num": "1",
+                "den": "100"
+              },
+              "a": {
+                "kind": "add",
+                "a": {
+                  "kind": "input",
+                  "input": 3
+                },
+                "b": {
+                  "kind": "input",
+                  "input": 0
+                }
+              }
+            },
+            "b": {
+              "kind": "neg",
+              "a": {
+                "kind": "round",
+                "mode": "halfEven",
+                "quantum": {
+                  "num": "1",
+                  "den": "100"
+                },
+                "a": {
+                  "kind": "input",
+                  "input": 3
+                }
+              }
+            }
+          },
+          "otherwise": {
+            "kind": "round",
+            "mode": "halfEven",
+            "quantum": {
+              "num": "1",
+              "den": "100"
+            },
+            "a": {
+              "kind": "input",
+              "input": 0
+            }
+          }
+        },
+        "next": [],
+        "nextPerPrice": [
+          {
+            "kind": "add",
+            "a": {
+              "kind": "input",
+              "input": 3
+            },
+            "b": {
+              "kind": "input",
+              "input": 0
+            }
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 12223,
+              "stop": 12695
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_changelog"
+            },
+            "version": "528a393cbe0ae7a42e4299dc34a70d01086f4b5b853b75acc798746a6cff595f",
+            "span": {
+              "start": 87826,
+              "stop": 88022
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_orders_data_model"
+            },
+            "version": "199c041efa03adaeea32854844d0bc808631ae4ce08d6e2fb2927019d2d6b5c9",
+            "span": {
+              "start": 9246,
+              "stop": 9489
             }
           }
         ]
@@ -719037,8 +723748,180 @@
         ]
       }
     ],
+    "termValues": [
+      {
+        "term": {
+          "registry": "term",
+          "code": "order entry"
+        },
+        "values": [
+          {
+            "registry": "polymarket-us order entry",
+            "code": "api"
+          },
+          {
+            "registry": "polymarket-us order entry",
+            "code": "app"
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 1294,
+              "stop": 1569
+            }
+          }
+        ]
+      },
+      {
+        "term": {
+          "registry": "term",
+          "code": "taker fee tier"
+        },
+        "values": [
+          {
+            "registry": "polymarket-us taker fee tier",
+            "code": "onboarding"
+          },
+          {
+            "registry": "polymarket-us taker fee tier",
+            "code": "1"
+          },
+          {
+            "registry": "polymarket-us taker fee tier",
+            "code": "2"
+          },
+          {
+            "registry": "polymarket-us taker fee tier",
+            "code": "3"
+          },
+          {
+            "registry": "polymarket-us taker fee tier",
+            "code": "4"
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 1337,
+              "stop": 2310
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 2604,
+              "stop": 2657
+            }
+          }
+        ]
+      },
+      {
+        "term": {
+          "registry": "term",
+          "code": "maker rebate tier"
+        },
+        "values": [
+          {
+            "registry": "polymarket-us maker rebate tier",
+            "code": "1"
+          },
+          {
+            "registry": "polymarket-us maker rebate tier",
+            "code": "2"
+          },
+          {
+            "registry": "polymarket-us maker rebate tier",
+            "code": "3"
+          },
+          {
+            "registry": "polymarket-us maker rebate tier",
+            "code": "4"
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 4382,
+              "stop": 4977
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 5911,
+              "stop": 5975
+            }
+          }
+        ]
+      },
+      {
+        "term": {
+          "registry": "term",
+          "code": "product kind"
+        },
+        "values": [
+          {
+            "registry": "polymarket-us product kind",
+            "code": "straight"
+          },
+          {
+            "registry": "polymarket-us product kind",
+            "code": "combo"
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 3528,
+              "stop": 3580
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "pmus_fees"
+            },
+            "version": "22d3a860283f380ea19e05c18ffacf7b86c16de828280138f355d01abc92010c",
+            "span": {
+              "start": 355,
+              "stop": 430
+            }
+          }
+        ]
+      }
+    ],
     "schedules": [
       {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",
@@ -719082,6 +723965,7 @@
         ]
       },
       {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",
@@ -719103,6 +723987,44 @@
         ]
       },
       {
+        "access": "public",
+        "protocols": [
+          {
+            "registry": "protocol",
+            "code": "coinbase request"
+          },
+          {
+            "registry": "protocol",
+            "code": "coinbase subscription"
+          }
+        ],
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_advanced_api_faq"
+            },
+            "version": "2ea040f601e623ceaa04edfe4d1ca08098d0d97d599c090fb4ed709d35115d2b",
+            "span": {
+              "start": 210,
+              "stop": 823
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "coinbase_ws_overview"
+            },
+            "version": "6afbd2e6a912f69a2186539ed7cbc2cc1649bd1e88abf72145243d4bf2472dea",
+            "span": {
+              "start": 221,
+              "stop": 586
+            }
+          }
+        ]
+      },
+      {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",
@@ -719135,6 +724057,7 @@
         ]
       },
       {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",
@@ -719171,6 +724094,7 @@
         ]
       },
       {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",
@@ -719214,6 +724138,7 @@
         ]
       },
       {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",
@@ -719235,6 +724160,7 @@
         ]
       },
       {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",
@@ -719278,6 +724204,7 @@
         ]
       },
       {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",
@@ -719336,6 +724263,7 @@
         ]
       },
       {
+        "access": "all",
         "protocols": [
           {
             "registry": "protocol",

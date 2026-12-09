@@ -175,7 +175,7 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
     collect_json_files(&root, &root, &mut files);
     files.sort();
     // The count is of the tree as committed, so that a walk that finds fewer is seen.
-    assert_eq!(files.len(), 121, "expected all 121 archived fixtures");
+    assert_eq!(files.len(), 122, "expected all 122 archived fixtures");
 
     let mut binary_checked = 0usize;
     let mut json_checked = 0usize;
@@ -302,8 +302,8 @@ fn every_fixture_projects_cleanly_into_exact_tree() {
 
     assert_eq!(
         (binary_checked, json_checked),
-        (27, 94),
-        "the 121 fixtures are 27 of raw bytes and 94 of JSON"
+        (27, 95),
+        "the 122 fixtures are 27 of raw bytes and 95 of JSON"
     );
 
     // What a fixture establishes under the descriptions in force is the count's question, and

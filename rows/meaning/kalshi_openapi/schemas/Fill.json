@@ -18,6 +18,11 @@
     "no_price_dollars": {"kind": "token", "read": {"label": "no_price", "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": {"kind": "count"}}}},
     "fee_cost": {"kind": "token", "read": {"label": "fee", "measure": {"kind": "stated", "numerator": {"kind": "asset", "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}}, "denominator": null}}}
   },
+  "instants": {
+    "": [
+      {"label": "filled_at", "clock": {"registry": "clock", "code": "kalshi"}, "precision": {"stepNs": 1000}, "made": {"kind": "slicedDateTime", "path": "created_time"}}
+    ]
+  },
   "outputs": [
     {
       "by": [
@@ -28,7 +33,7 @@
       "at": "",
       "condition": {"kind": "isCode", "key": "outcome_side", "is": "yes"},
       "key": {"registry": "kalshi fill", "first": "fill", "more": [], "at": null, "seq": null},
-      "valid": null,
+      "valid": "filled_at",
       "written": {"kind": "keeper", "account": {"kind": "parts", "registry": "kalshi subaccount", "parts": [{"kind": "credential", "registry": "kalshi credential"}, {"kind": "at", "key": "fill_subaccount"}]}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "kalshi_rulebook_v1_32_pdf"}}, "locator": {"kind": "stated", "stated": "RULE 5.10 FILLING ORDERS TO TRADE CONTRACTS"}}, "cause": {"kind": "at", "key": "fill"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "neg", "a": {"kind": "mul", "a": {"kind": "input", "binding": "count"}, "b": {"kind": "input", "binding": "yes_price"}}}, "resultingBalance": null}}
     },
     {
@@ -40,7 +45,7 @@
       "at": "",
       "condition": {"kind": "isCode", "key": "outcome_side", "is": "no"},
       "key": {"registry": "kalshi fill", "first": "fill", "more": [], "at": null, "seq": null},
-      "valid": null,
+      "valid": "filled_at",
       "written": {"kind": "keeper", "account": {"kind": "parts", "registry": "kalshi subaccount", "parts": [{"kind": "credential", "registry": "kalshi credential"}, {"kind": "at", "key": "fill_subaccount"}]}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "kalshi_rulebook_v1_32_pdf"}}, "locator": {"kind": "stated", "stated": "RULE 5.10 FILLING ORDERS TO TRADE CONTRACTS"}}, "cause": {"kind": "at", "key": "fill"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "neg", "a": {"kind": "mul", "a": {"kind": "input", "binding": "count"}, "b": {"kind": "input", "binding": "no_price"}}}, "resultingBalance": null}}
     },
     {
@@ -51,7 +56,7 @@
       "at": "",
       "condition": {"kind": "always"},
       "key": {"registry": "kalshi fill fee", "first": "fill", "more": [], "at": null, "seq": null},
-      "valid": null,
+      "valid": "filled_at",
       "written": {"kind": "keeper", "account": {"kind": "parts", "registry": "kalshi subaccount", "parts": [{"kind": "credential", "registry": "kalshi credential"}, {"kind": "at", "key": "fill_subaccount"}]}, "entry": {"kind": "posting", "term": {"source": {"kind": "stated", "code": {"registry": "source", "code": "kalshi_fee_schedule_pdf"}}, "locator": {"kind": "stated", "stated": "Trading Fees"}}, "cause": {"kind": "at", "key": "fill"}, "asset": {"kind": "stated", "code": {"registry": "asset", "code": "USD"}}, "target": {"kind": "balance"}, "posted": {"kind": "neg", "a": {"kind": "input", "binding": "fee"}}, "resultingBalance": null}}
     },
     {
@@ -62,7 +67,7 @@
       "at": "",
       "condition": {"kind": "always"},
       "key": {"registry": "kalshi order fill", "first": "fill", "more": [], "at": null, "seq": null},
-      "valid": null,
+      "valid": "filled_at",
       "written": {"kind": "venue", "listing": {"kind": "at", "key": "market"}, "entry": {"kind": "fill", "interest": {"kind": "at", "key": "order"}, "account": {"kind": "parts", "registry": "kalshi subaccount", "parts": [{"kind": "credential", "registry": "kalshi credential"}, {"kind": "at", "key": "fill_subaccount"}]}, "liquidityRole": {"kind": "at", "key": "role"}, "tradeId": {"kind": "at", "key": "fill"}, "price": {"kind": "input", "binding": "fill_price"}, "qty": {"kind": "input", "binding": "fill_qty"}, "deliveredLegs": null, "spawnedInterest": null}}
     }
   ]

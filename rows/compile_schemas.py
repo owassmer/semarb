@@ -80,6 +80,7 @@ ORIGIN_LISTS = (
     "orders",
     "precedences",
     "payouts",
+    "termValues",
 )
 ORIGIN_MAPS = ("asked", "channelServers", "takes")
 SHARED_SECTIONS = ("schemaVersion", "dialects", "queryListsAsked")
@@ -1908,10 +1909,12 @@ def generated_sent(sources_cfg: dict[str, Any], store: SchemaStore) -> tuple[lis
     rows: list[dict[str, Any]] = []
     for entry in sources_cfg.get("sent", []):
         prefix = entry["rowPrefix"]
-        kinds: list[tuple[str | None, str, dict[str, Any]]] = []
+        kinds: list[tuple[str | None, str, dict[str, Any], str, str | None]] = []
+        selector = None
         if "asyncapi" in entry:
             spec = entry["asyncapi"]
-            groups: dict[str | None, list[dict[str, str]]] = {}
+            selector = spec.get("channelSelector")
+            groups: dict[tuple[str | None, str | None], list[dict[str, str]]] = {}
             for dk in spec["documents"]:
                 doc, _ = store.load_doc(dk)
                 for m in doc.get("sendMessages") or []:
@@ -1919,18 +1922,25 @@ def generated_sent(sources_cfg: dict[str, Any], store: SchemaStore) -> tuple[lis
                     # A message is of each kind its documents state at the telling place: one
                     # message whose place admits several values is a variant of each of them.
                     values: list[str | None] = values_at(payload, spec["tellBy"]) if spec["tellBy"] else [None]
+                    selected = None
+                    if selector is not None:
+                        place = schema_at(payload, selector)
+                        selected = place.get("const", place.get("default")) if isinstance(place, dict) else None
+                        if not isinstance(selected, str) or not selected:
+                            raise ValueError(f"{dk}: the message {m['id']} states no channel at {selector}")
                     for value in values:
-                        groups.setdefault(value, []).append({"doc_key": dk, "message_id": m["id"]})
-            for value, messages in groups.items():
+                        groups.setdefault((value, selected), []).append({"doc_key": dk, "message_id": m["id"]})
+            for (value, selected), messages in groups.items():
                 name = value if value is not None else "message"
-                kinds.append((value, f"{prefix}.{name}", {"source": "asyncapi_send", "messages": messages}, name))
+                row_id = f"{prefix}.{name}.{selected}" if selected is not None else f"{prefix}.{name}"
+                kinds.append((value, row_id, {"source": "asyncapi_send", "messages": messages}, name, selected))
             tell_by = spec["tellBy"]
         else:
             tell_by = entry["wire"]["tellBy"]
             for wkey in entry["wire"]["keys"]:
                 value = const_at(store.expand_schema(store.wire_schemas[wkey]["schema"], store.wire_schemas[wkey]), tell_by) if tell_by else None
                 kinds.append(
-                    (value, f"{prefix}.{wkey}", {"source": "wire_schema", "wire_key": wkey}, value if value is not None else wkey)
+                    (value, f"{prefix}.{wkey}", {"source": "wire_schema", "wire_key": wkey}, value if value is not None else wkey, None)
                 )
         if tell_by:
             telling: dict[str, Any] = {
@@ -1938,16 +1948,30 @@ def generated_sent(sources_cfg: dict[str, Any], store: SchemaStore) -> tuple[lis
                 "path": [{"key": k} for k in tell_by],
                 "kinds": [
                     {"token": {"kind": "text", "value": value}, "telling": {"kind": "row", "row": row_id}}
-                    for value, row_id, _, _ in kinds
+                    for value, row_id, _, _, _ in kinds
                 ],
             }
+            if selector is not None:
+                commands: dict[str, list[dict[str, Any]]] = {}
+                for value, row_id, _, _, selected in kinds:
+                    if value is None or selected is None:
+                        raise ValueError(f"{prefix}: a channel selector needs a command and a channel")
+                    commands.setdefault(value, []).append({
+                        "token": {"kind": "text", "value": selected},
+                        "telling": {"kind": "row", "row": row_id},
+                    })
+                telling["kinds"] = [
+                    {"token": {"kind": "text", "value": value}, "telling": {
+                        "kind": "byToken", "path": [{"key": k} for k in selector], "kinds": variants,
+                    }} for value, variants in commands.items()
+                ]
         else:
             if len(kinds) != 1:
                 raise ValueError(f"{prefix}: {len(kinds)} kinds of message told apart by nothing")
             telling = {"kind": "row", "row": kinds[0][1]}
         for channel in entry["channels"]:
             channels.append(sent_flow(entry["origin"], channel, entry["grammar"], copy.deepcopy(telling)))
-        for _, row_id, schema, name in kinds:
+        for _, row_id, schema, name, _ in kinds:
             rows.append(
                 {
                     "rowId": row_id,
@@ -2938,22 +2962,27 @@ def requests_and_terms(
                 raise ValueError(f"{name}: the step {code!r} leaves a terminal state")
 
     schedules: list[dict[str, Any]] = []
-    closed: set[str] = set()
+    closed: set[tuple[str, bool]] = set()
+    access_modes = {"all": (False, True), "public": (False,), "account": (True,)}
     for schedule in sources_cfg.get("schedules", []):
+        access = schedule["access"]
+        if access not in access_modes:
+            raise ValueError(f"{schedule['origin']}: no charge scope {access!r}")
         codes = []
         for kind in schedule["protocols"]:
             name = f"{schedule['origin']} {kind}"
             if name not in protocols:
                 raise ValueError(f"a schedule of {name!r}, which has no step")
-            if name in closed:
-                raise ValueError(f"{name!r} is closed by two schedules")
-            closed.add(name)
+            under_access = {(name, keyed) for keyed in access_modes[access]}
+            if closed & under_access:
+                raise ValueError(f"{name!r} is closed by two schedules for the same access")
+            closed.update(under_access)
             codes.append(code_of("protocol", name))
         schedules.append(
-            {"protocols": codes, "passages": [resolve_citation_spec(manifest, p) for p in schedule["passages"]]}
+            {"access": access, "protocols": codes, "passages": [resolve_citation_spec(manifest, p) for p in schedule["passages"]]}
         )
     for name in protocols:
-        if name not in closed:
+        if (name, False) not in closed and (name, True) not in closed:
             notes.append(f"unadmitted: {name}: no schedule closes what its steps are charged")
 
     def stated_by(found: dict[str, Any]) -> list[dict[str, Any]]:
@@ -3005,13 +3034,19 @@ def requests_and_terms(
 
     # What an interest carries from one fill to the next: a protocol's fold over its interests'
     # fills, the amounts it carries by name, each fill's charge and each amount's next value, over
-    # the fill's trade charge (input 0), its revenue (input 1), the account's balance grid (input 2)
-    # and the amounts carried into it (inputs 3, 4, ...), cited.
+    # the fill's trade charge (input 0), its revenue (input 1), the account's balance grid (input 2),
+    # the interest's amounts carried into it (inputs 3, 4, ...) and then those its price carries
+    # (`perPrice`, each price the interest fills at carrying its own, with `nextPerPrice`), cited.
     folds: list[dict[str, Any]] = []
+    # A fold states its cap, or null where its venue states none: an expression over the interest's
+    # cumulative trade charge (input 0) the terms hold its charges to, its charge then the uncapped
+    # rule.
+    fold_members = {
+        "origin", "kind", "asset", "state", "perPrice", "cap", "charge", "next", "nextPerPrice",
+        "why", "by",
+    }
     for fold in sources_cfg.get("folds", []):
-        unread = sorted(
-            set(fold) - {"origin", "kind", "asset", "state", "charge", "next", "why", "by"}
-        )
+        unread = sorted(set(fold) - fold_members)
         if unread:
             raise ValueError(f"a fold stated with members no reader reads: {unread}")
         name = f"{fold['origin']} {fold['kind']}"
@@ -3019,6 +3054,14 @@ def requests_and_terms(
             raise ValueError(f"a fold of the fills of {name!r}, which is no protocol")
         if len(fold["next"]) != len(fold["state"]):
             raise ValueError(f"{name}: a fold's next values are not one for each amount it carries")
+        if "perPrice" not in fold or "nextPerPrice" not in fold:
+            raise ValueError(f"{name}: a fold states no perPrice and nextPerPrice")
+        if "cap" not in fold:
+            raise ValueError(f"{name}: a fold states no cap, or null where its venue states none")
+        if len(fold["nextPerPrice"]) != len(fold["perPrice"]):
+            raise ValueError(
+                f"{name}: a fold's next values at a price are not one for each amount a price carries"
+            )
         if not fold.get("by"):
             raise ValueError(f"{name}: a fold cites no passage")
         folds.append(
@@ -3026,8 +3069,11 @@ def requests_and_terms(
                 "protocol": code_of("protocol", name),
                 "asset": code_of("asset", fold["asset"]),
                 "state": [code_of("term", amount) for amount in fold["state"]],
+                "perPrice": [code_of("term", amount) for amount in fold["perPrice"]],
+                "cap": copy.deepcopy(fold["cap"]),
                 "charge": copy.deepcopy(fold["charge"]),
                 "next": copy.deepcopy(fold["next"]),
+                "nextPerPrice": copy.deepcopy(fold["nextPerPrice"]),
                 "passages": [resolve_citation_spec(manifest, spec) for spec in fold["by"]],
             }
         )
@@ -3219,6 +3265,28 @@ def requests_and_terms(
             }
         )
 
+    # The values a term a charge's conditions name can hold, as the venue states them: the term, in
+    # the registry of terms; each value, a code of the registry stated; cited. Where every term a
+    # protocol's charges in one role are conditioned on has its values stated, the charges must hold
+    # each assignment of them exactly once, which exact::terms checks.
+    term_values: list[dict[str, Any]] = []
+    for stated in sources_cfg.get("termValues", []):
+        unread = sorted(set(stated) - {"origin", "term", "registry", "values", "why", "by"})
+        if unread:
+            raise ValueError(f"a term's values stated with members no reader reads: {unread}")
+        what = f"{stated['origin']}: the values of {stated['term']!r}"
+        if not stated.get("by"):
+            raise ValueError(f"{what} cite no passage")
+        if not stated.get("values"):
+            raise ValueError(f"{what} state no value")
+        term_values.append(
+            {
+                "term": code_of("term", stated["term"]),
+                "values": [code_of(stated["registry"], value) for value in stated["values"]],
+                "passages": [resolve_citation_spec(manifest, spec) for spec in stated["by"]],
+            }
+        )
+
     terms = {
         "protocols": [
             {
@@ -3238,6 +3306,7 @@ def requests_and_terms(
         "orders": orders,
         "precedences": precedences,
         "payouts": payouts,
+        "termValues": term_values,
         "schedules": schedules,
     }
     return requests, terms, notes

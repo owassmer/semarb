@@ -33,6 +33,7 @@
   "schedules": [
     {
       "origin": "nws",
+      "access": "all",
       "protocols": [
         "request"
       ],
