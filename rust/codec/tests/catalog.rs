@@ -3336,6 +3336,132 @@ fn kalshi_s_fills_are_charged_by_their_series_fee_through_the_order_s_fold() {
     );
 }
 
+/// What a unit held is paid when Kalshi settles a market, read through the catalog's terms: a
+/// contract bought, YES, is paid the value Kalshi fixes as the payout of a single yes contract,
+/// and one sold, which holds NO, the market's notional value less it; both under the market's own
+/// provision "settlement". On the captured KXBTC15M market, its notional value $1: fixed at $1, a
+/// buy is paid $1 and a sale nothing; fixed at $0.25, a buy $0.25 and a sale $0.75. The control:
+/// without the market's terms, a sale's payout is not shown, since its notional value is unsaid.
+#[test]
+fn kalshi_pays_each_side_of_a_market_from_its_fixed_payout() {
+    use exact::terms::FixedUnder;
+    let catalog = full_catalog();
+    let terms = catalog.terms();
+
+    let dir = root().join("rows/evidence/captures/20261205T0700Z");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("manifest.json")).expect("manifest"))
+            .expect("the manifest is JSON");
+    let mut protocol: Option<Protocol> = None;
+    for entry in manifest["entries"].as_array().expect("entries") {
+        if entry["file"].as_str() != Some("kalshi/portfolio_orders_executed_p1.json") {
+            continue;
+        }
+        let path = entry["path"].as_str().expect("path");
+        let channel = format!("external-api.kalshi.com{path}");
+        let bytes = fs::read(dir.join("kalshi/portfolio_orders_executed_p1.json")).expect("orders");
+        let target = captured_target(path, entry["params"].as_object().expect("params"));
+        let body = body_of(&catalog, "kalshi", &channel, &bytes);
+        let got = received(
+            &catalog,
+            "kalshi",
+            &channel,
+            exchange(&target, &[], body),
+            Opt::Some {
+                value: Text::from_bytes(KALSHI_KEY.as_bytes()),
+            },
+        );
+        let Establishes::What { assertions } = got else {
+            panic!("{}", said(&got));
+        };
+        for assertion in &assertions {
+            if let Written::Venue {
+                entry: VenueEntry::InterestState { protocol: of, .. },
+                ..
+            } = &assertion.occurrence().written
+            {
+                protocol = Some(of.clone());
+            }
+        }
+    }
+    let protocol = protocol.expect("the orders reply states its orders' protocol");
+
+    let fixture = |name: &str| -> serde_json::Value {
+        let path = root()
+            .join("rows/evidence/fixtures/kalshi/catalog")
+            .join(name);
+        serde_json::from_slice(&fs::read(path).expect("a fixture")).expect("JSON")
+    };
+    let channel = "external-api.kalshi.com/trade-api/v2/events";
+    let market = fixture("rest_market_binary_strike.json")["payload"]["markets"][0].clone();
+    let mut nested = fixture("rest_events_list.json")["payload"].clone();
+    let event = nested["events"][1].clone();
+    nested["events"] = serde_json::json!([event]);
+    nested["events"][0]["markets"] = serde_json::json!([market]);
+    let bytes = serde_json::to_vec(&nested).expect("a payload");
+    let body = body_of(&catalog, "kalshi", channel, &bytes);
+    let got = received(
+        &catalog,
+        "kalshi",
+        channel,
+        exchange(
+            "/trade-api/v2/events?limit=1&status=open&with_nested_markets=true",
+            &[],
+            body,
+        ),
+        Opt::None,
+    );
+    let Establishes::What { assertions } = got else {
+        panic!("{}", said(&got));
+    };
+    let mut market_terms: Option<Vec<Param>> = None;
+    for assertion in &assertions {
+        let occurrence = assertion.occurrence();
+        if let Written::Venue {
+            entry: VenueEntry::ListingTerms { params, .. },
+            ..
+        } = &occurrence.written
+        {
+            if occurrence.key.id.registry() == b"kalshi market terms" {
+                market_terms = Some(params.clone());
+            }
+        }
+    }
+    let params = market_terms.expect("the nested market's terms are stated");
+
+    let settlement = Opt::Some {
+        value: FixedUnder {
+            source: Text::from_bytes(b"kalshi market"),
+            locator: Text::from_bytes(b"settlement"),
+        },
+    };
+    assert!(terms.fixed_under(&protocol, Side::Buy) == settlement);
+    assert!(terms.fixed_under(&protocol, Side::Sell) == settlement);
+    let quarter = Q::from_u64(1).over(Sign::Pos, &PosQ::whole(PosMag::from_u64(4).expect("4")));
+    let three_quarters = Q::from_u64(1).sub(&quarter);
+    let paid =
+        |side: Side, fixed: &Q, listing: &[Param]| terms.paid(&protocol, side, fixed, listing);
+    assert!(paid(Side::Buy, &Q::one(), &params) == Opt::Some { value: Q::one() });
+    assert!(paid(Side::Sell, &Q::one(), &params) == Opt::Some { value: Q::zero() });
+    assert!(
+        paid(Side::Buy, &quarter, &params)
+            == Opt::Some {
+                value: quarter.clone()
+            }
+    );
+    assert!(
+        paid(Side::Sell, &quarter, &params)
+            == Opt::Some {
+                value: three_quarters
+            },
+        "a sale holds NO, paid the notional value less the payout of YES"
+    );
+    assert!(
+        paid(Side::Sell, &quarter, &[]) == Opt::None,
+        "without the market's notional value, a sale's payout is not shown"
+    );
+}
+
 /// A page of Kalshi's markets, as its reply states it: the selection its request asked (its query
 /// with the cursor left out, ordered by key, so the same selection asked in two orders is one),
 /// the cursor it asked and the cursor it returned, and that the list ended where the returned

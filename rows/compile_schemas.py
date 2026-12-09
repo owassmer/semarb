@@ -79,6 +79,7 @@ ORIGIN_LISTS = (
     "balancePrecisions",
     "orders",
     "precedences",
+    "payouts",
 )
 ORIGIN_MAPS = ("asked", "channelServers", "takes")
 SHARED_SECTIONS = ("schemaVersion", "dialects", "queryListsAsked")
@@ -3144,6 +3145,38 @@ def requests_and_terms(
             }
         )
 
+    # What a unit held from a fill on one side of a listing's book is paid when the venue settles
+    # the listing: the provision the venue's power fixes the listing's payout under, by the registry
+    # of its source (`source`) and the issuer's locator for it (`locator`); the listing's numbers it
+    # reads, each a term's name in the registry of terms (`reads`); and what a unit is paid, an
+    # expression over the value fixed (input 0) and each number read (inputs 1, 2, ...), cited.
+    # Kalshi fixes what a contract's YES side is paid, which a buy holds; a sale holds NO.
+    payouts: list[dict[str, Any]] = []
+    for payout in sources_cfg.get("payouts", []):
+        unread = sorted(
+            set(payout) - {"origin", "kind", "side", "source", "locator", "reads", "paid", "why", "by"}
+        )
+        if unread:
+            raise ValueError(f"a payout stated with members no reader reads: {unread}")
+        name = f"{payout['origin']} {payout['kind']}"
+        if name not in protocols:
+            raise ValueError(f"a payout to the fills of {name!r}, which is no protocol")
+        if payout["side"] not in ("buy", "sell"):
+            raise ValueError(f"{name}: a payout's side is buy or sell, not {payout['side']!r}")
+        if not payout.get("by"):
+            raise ValueError(f"{name}: a payout to {payout['side']} fills cites no passage")
+        payouts.append(
+            {
+                "protocol": code_of("protocol", name),
+                "side": payout["side"],
+                "source": payout["source"],
+                "locator": payout["locator"],
+                "reads": [code_of("term", read) for read in payout["reads"]],
+                "paid": copy.deepcopy(payout["paid"]),
+                "passages": [resolve_citation_spec(manifest, spec) for spec in payout["by"]],
+            }
+        )
+
     terms = {
         "protocols": [
             {
@@ -3162,6 +3195,7 @@ def requests_and_terms(
         "balancePrecisions": balance_precisions,
         "orders": orders,
         "precedences": precedences,
+        "payouts": payouts,
         "schedules": schedules,
     }
     return requests, terms, notes

@@ -132,8 +132,9 @@
 //!   settled by its use; while it is eligible it is kept for the run that tied it, so that run's
 //!   statement of its use finds it however late it is placed, and it goes once its deadline is
 //!   over and a later run's beginning proves the tying run over. An eligible or attempted act
-//!   whose effect outlives its sending is open, and the log keeps it until the venue settles it,
-//!   which the protocol terms say how to read.
+//!   whose effect outlives its sending is open, and the log keeps it: what it did at the venue is
+//!   part of the word's cash outcome, which the venue's fix of its listing's payout makes final
+//!   and does not end.
 
 use alloc::vec::Vec;
 
@@ -144,8 +145,8 @@ use crate::evidence::{
 };
 use crate::funding::{funded, order_debit, Funded};
 use crate::history::{
-    BookExtent, BookLevel, DeskEntry, EntryKey, KeeperEntry, Mechanism, NamedNumber, Occurrence,
-    Side, VenueEntry, Written,
+    BookExtent, BookLevel, DeskEntry, EntryKey, ExerciseEntry, KeeperEntry, Mechanism, NamedNumber,
+    Occurrence, Side, VenueEntry, Written,
 };
 use crate::instant::{civil, Date, Offset, Precision, Time, TimeOfDay, UtcInstant};
 use crate::instruct::{
@@ -157,10 +158,11 @@ use crate::name::{Agreement, Asset, Clock, Interest, Party, Protocol, Quantity, 
 use crate::num::{Cmp, Int, Mag, PosMag, Sign, Q};
 use crate::opt::Opt;
 use crate::ordered::{first, get, put, take, take_first, Map, Taken};
-use crate::schema::{Digest, Param, ParamValue};
-use crate::terms::{DrawnOn, Ordered, Terms};
+use crate::schema::{Digest, Param, ParamValue, ProvisionId};
+use crate::terms::{DrawnOn, FixedUnder, Ordered, Terms};
 use crate::text::Text;
 use crate::tree::{held_under, Held as Holds, Member, Node, Segment};
+use crate::unit::{Denominator, Dimension, UnitSpec};
 
 /// A kind of log that a counterparty writes for a subject it names.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4831,8 +4833,13 @@ fn asked_for(asked: &Opt<DeskEntry>, account: &Agreement) -> bool {
 // quantity can take. Against the account's buying power, even that is held only until the keeper
 // attests the account at a later record, since a later read of the keeper's current state is the
 // state as it served it, every fill before it in. Against the word's bound, a filled order's worst
-// case stays what it can have cost until its position is settled. A status of the reply alone
-// releases nothing: it is about the request, and what the venue changed only its statements say.
+// case stays what it can have cost, since a unit held may be paid nothing, until the venue's power
+// fixes its listing's payout finally: from then it holds what it can have cost less what its fills
+// are paid, the word's cash outcome of it, below zero where the position made money. Each act's
+// fills stand alone against the word: a venue that may void one fill and not another (Kalshi's
+// trade cancellations) leaves no world in which two acts' fills on one listing must net. A status
+// of the reply alone releases nothing: it is about the request, and what the venue changed only
+// its statements say.
 
 /// What an open act holds back: against the buying power of its account, and against the word's
 /// bound.
@@ -5188,14 +5195,16 @@ fn attested_after(kept: &Map<Entered>, account: &Agreement, on: &DrawnOn, record
 
 /// What an order that ended still holds, from the most its filled quantity can take: against its
 /// account until the keeper attests the account at a later record than the statement that ended it,
-/// and against the word's bound until its position is settled. Where the venue states more filled
-/// than the order asked, or what the filled quantity can take is not shown, the whole reserve.
+/// and against the word's bound until the venue fixes its listing's payout finally, then that less
+/// what the filled quantity is paid (`against_word`). Where the venue states more filled than the
+/// order asked, or what the filled quantity can take is not shown, the whole reserve.
 fn ended_holds(
     order: &OrderAsked,
     ended: &Ended,
     reserve: &Opt<Q>,
     kept: &Map<Entered>,
     stated: &Terms,
+    listing: &Agreement,
 ) -> HeldBack {
     let beyond = order.ordered.quantity.sub(&ended.filled).is_negative();
     let below = ended.filled.is_negative();
@@ -5223,7 +5232,9 @@ fn ended_holds(
                     Opt::None => whole(reserve),
                     Opt::Some { value: debit } => {
                         let covered = attested_after(kept, &order.account, &on, &ended.record);
-                        holding(held_against_account(covered, &debit), debit)
+                        let word =
+                            against_word(kept, stated, order, listing, &on, &ended.filled, &debit);
+                        holding(held_against_account(covered, &debit), word)
                     }
                 },
             }
@@ -5241,6 +5252,310 @@ fn held_against_account(covered: bool, debit: &Q) -> Q {
     }
 }
 
+/// The latest fix found so far of a listing's payout under a provision: none, or the value at the
+/// latest instant, its unit, whether the fix says it is preliminary, and whether every fix at that
+/// instant agrees.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one of these is made while one listing's fixes are read and taken apart at once"
+)]
+enum LatestFix {
+    Unstated,
+    At {
+        at: Opt<UtcInstant>,
+        value: Q,
+        unit: UnitSpec,
+        preliminary: Opt<bool>,
+        agreed: bool,
+    },
+}
+
+fn fix_at(at: &Opt<UtcInstant>, value: &Q, unit: &UnitSpec, preliminary: &Opt<bool>) -> LatestFix {
+    LatestFix::At {
+        at: at.clone(),
+        value: value.clone(),
+        unit: unit.clone(),
+        preliminary: preliminary.clone(),
+        agreed: true,
+    }
+}
+
+fn latest_fix_with(
+    so_far: LatestFix,
+    at: &Opt<UtcInstant>,
+    value: &Q,
+    unit: &UnitSpec,
+    preliminary: &Opt<bool>,
+) -> LatestFix {
+    match so_far {
+        LatestFix::Unstated => fix_at(at, value, unit, preliminary),
+        LatestFix::At {
+            at: held,
+            value: held_value,
+            unit: held_unit,
+            preliminary: held_preliminary,
+            agreed,
+        } => match placed(&held, at) {
+            Placed::Later => fix_at(at, value, unit, preliminary),
+            Placed::Earlier => LatestFix::At {
+                at: held,
+                value: held_value,
+                unit: held_unit,
+                preliminary: held_preliminary,
+                agreed,
+            },
+            Placed::Same => {
+                let same_value = held_value == *value;
+                let same_unit = held_unit == *unit;
+                let same_preliminary = held_preliminary == *preliminary;
+                let same = both(same_value, both(same_unit, same_preliminary));
+                LatestFix::At {
+                    at: held,
+                    value: held_value,
+                    unit: held_unit,
+                    preliminary: held_preliminary,
+                    agreed: both(agreed, same),
+                }
+            }
+        },
+    }
+}
+
+/// What the final fixes found so far say, whatever their instants: none, one value in one unit, or
+/// values that differ. A payout made final is one payout, so two final fixes of it that differ fix
+/// nothing, though they are filed under two keys at two instants (Kalshi's market at its
+/// `settlement_ts` and its settlement record at its `settled_time`).
+enum FinalSaid {
+    Unsaid,
+    One { value: Q, unit: UnitSpec },
+    Differ,
+}
+
+/// What the final fixes say, with one value held, where it is the same value in the same unit.
+fn final_kept(value: Q, unit: UnitSpec, same: bool) -> FinalSaid {
+    if same {
+        FinalSaid::One { value, unit }
+    } else {
+        FinalSaid::Differ
+    }
+}
+
+/// What the final fixes say so far, with one more fix, where it says it is not preliminary.
+fn final_said_with(
+    so_far: FinalSaid,
+    value: &Q,
+    unit: &UnitSpec,
+    preliminary: &Opt<bool>,
+) -> FinalSaid {
+    let is_final = *preliminary == Opt::Some { value: false };
+    if is_final {
+        match so_far {
+            FinalSaid::Unsaid => FinalSaid::One {
+                value: value.clone(),
+                unit: unit.clone(),
+            },
+            FinalSaid::One {
+                value: held,
+                unit: held_unit,
+            } => {
+                let same = both(held == *value, held_unit == *unit);
+                final_kept(held, held_unit, same)
+            }
+            FinalSaid::Differ => FinalSaid::Differ,
+        }
+    } else {
+        so_far
+    }
+}
+
+/// The fixes of a listing's payout under a provision found so far: the latest, and what every
+/// final one says.
+struct Fixes {
+    latest: LatestFix,
+    finals: FinalSaid,
+}
+
+/// Whether a provision is the one a payout term names: its source of the registry named, and the
+/// issuer's locator as named.
+fn is_fixed_under(provision: &ProvisionId, under: &FixedUnder) -> bool {
+    let of_source = under.source.is(provision.source.id().registry());
+    let of_locator = under.locator.is(provision.locator.bytes());
+    both(of_source, of_locator)
+}
+
+/// The fixes found so far, with one more exercise of a power, where it is a fix.
+fn fix_entry_with(so_far: Fixes, at: &Opt<UtcInstant>, entry: &ExerciseEntry) -> Fixes {
+    match entry {
+        ExerciseEntry::Fix {
+            value,
+            unit,
+            basis: _,
+            preliminary,
+            revises: _,
+            result_label: _,
+        } => Fixes {
+            latest: latest_fix_with(so_far.latest, at, value, unit, preliminary),
+            finals: final_said_with(so_far.finals, value, unit, preliminary),
+        },
+        ExerciseEntry::Convert { .. }
+        | ExerciseEntry::Halt { .. }
+        | ExerciseEntry::Bust { .. }
+        | ExerciseEntry::Liquidate { .. }
+        | ExerciseEntry::Amend { .. }
+        | ExerciseEntry::Terminate { .. } => so_far,
+    }
+}
+
+/// The fixes found so far, with one more entry of a power's log on the listing, where the power
+/// writes it under the provision named.
+fn fix_with(so_far: Fixes, occurrence: &Occurrence, under: &FixedUnder) -> Fixes {
+    match &occurrence.written {
+        Written::Power {
+            agreement: _,
+            provision,
+            entry,
+        } => {
+            if is_fixed_under(provision, under) {
+                fix_entry_with(so_far, &occurrence.key.at_utc, entry)
+            } else {
+                so_far
+            }
+        }
+        Written::Publisher { .. }
+        | Written::Venue { .. }
+        | Written::Rail { .. }
+        | Written::Keeper { .. }
+        | Written::Issuer { .. }
+        | Written::Parties { .. } => so_far,
+    }
+}
+
+/// Whether a unit is an amount of this asset per contract counted, as an order's quantity counts
+/// its contracts.
+fn per_contract_of(unit: &UnitSpec, asset: &Code) -> bool {
+    let of_asset = match unit.numerator() {
+        Dimension::Asset { asset: named } => *named == asset_named(asset),
+        Dimension::Nanoseconds | Dimension::Ratio | Dimension::Probability | Dimension::Count => {
+            false
+        }
+    };
+    let per_count = match unit.denominator() {
+        Denominator::One => false,
+        Denominator::Of { dimension } => match dimension {
+            Dimension::Count => true,
+            Dimension::Asset { asset: _ }
+            | Dimension::Nanoseconds
+            | Dimension::Ratio
+            | Dimension::Probability => false,
+        },
+    };
+    both(of_asset, per_count)
+}
+
+/// Whether the latest fix found says it is not preliminary, and every fix at its instant agrees.
+fn latest_is_final(latest: &LatestFix) -> bool {
+    match latest {
+        LatestFix::Unstated => false,
+        LatestFix::At {
+            at: _,
+            value: _,
+            unit: _,
+            preliminary,
+            agreed,
+        } => {
+            let not_preliminary = *preliminary == Opt::Some { value: false };
+            both(*agreed, not_preliminary)
+        }
+    }
+}
+
+/// The payout the fixes found make final: where the latest says it is not preliminary and every
+/// fix at its instant agrees, every final fix says one value in one unit, no two statements under
+/// one key of the logs disagree, and the unit is an amount of this asset per contract; the value
+/// at its unit's scale. None otherwise: a fix still preliminary, or not said to be final, may yet
+/// change, and final fixes that differ fix nothing.
+fn final_value(fixes: Fixes, disagree: bool, asset: &Code) -> Opt<Q> {
+    let latest_final = latest_is_final(&fixes.latest);
+    match fixes.finals {
+        FinalSaid::One { value, unit } => {
+            let consistent = both(latest_final, !disagree);
+            let per_contract = per_contract_of(&unit, asset);
+            if both(consistent, per_contract) {
+                Opt::Some {
+                    value: unit.quantity(&value),
+                }
+            } else {
+                Opt::None
+            }
+        }
+        FinalSaid::Unsaid | FinalSaid::Differ => Opt::None,
+    }
+}
+
+/// The prefix of the places of every log of a power on an agreement, whatever its provision.
+fn powers_on(agreement: &Agreement) -> Vec<u8> {
+    with_scoped(pushed(Vec::new(), 1), agreement.id())
+}
+
+/// A listing's payout as a power on it fixed it under the provision named, finally, in this asset
+/// per contract (`final_value`).
+fn final_fix(kept: &Map<Entered>, listing: &Agreement, under: &FixedUnder, asset: &Code) -> Opt<Q> {
+    let logged = logged_in(
+        kept,
+        &powers_on(listing),
+        Logged {
+            entries: Vec::new(),
+            records: Vec::new(),
+            disagree: false,
+        },
+    );
+    let mut found = Fixes {
+        latest: LatestFix::Unstated,
+        finals: FinalSaid::Unsaid,
+    };
+    let mut i: usize = 0;
+    while i < logged.entries.len() {
+        found = fix_with(found, &logged.entries[i], under);
+        i += 1;
+    }
+    final_value(found, logged.disagree, asset)
+}
+
+/// What a debit holds once its filled quantity is paid this much a unit: the debit less the filled
+/// quantity's payout; the debit where no payout is stated.
+fn paid_against(per_unit: Opt<Q>, filled: &Q, debit: &Q) -> Q {
+    match per_unit {
+        Opt::None => debit.clone(),
+        Opt::Some { value } => debit.sub(&filled.mul(&value)),
+    }
+}
+
+/// What an ended order holds against the word: what its filled quantity can take, less what the
+/// filled quantity is paid where the venue's power has fixed the listing's payout finally under the
+/// provision the terms name for the order's side, in the asset of the pool it drew on per contract;
+/// what its filled quantity can take otherwise, since until then a unit held may be paid nothing.
+/// Below zero, it is cash the word has made, and it offsets what the word's other acts hold.
+fn against_word(
+    kept: &Map<Entered>,
+    stated: &Terms,
+    order: &OrderAsked,
+    listing: &Agreement,
+    on: &DrawnOn,
+    filled: &Q,
+    debit: &Q,
+) -> Q {
+    match stated.fixed_under(&order.protocol, order.side) {
+        Opt::None => debit.clone(),
+        Opt::Some { value: under } => match final_fix(kept, listing, &under, &on.asset) {
+            Opt::None => debit.clone(),
+            Opt::Some { value: fixed } => {
+                let per_unit = stated.paid(&order.protocol, order.side, &fixed, &order.params);
+                paid_against(per_unit, filled, debit)
+            }
+        },
+    }
+}
+
 /// What an open act holds back now, by the venue's own statements of its order.
 fn holds_of(entry: &Instructed, kept: &Map<Entered>, stated: &Terms) -> HeldBack {
     match entry.asks() {
@@ -5252,9 +5567,14 @@ fn holds_of(entry: &Instructed, kept: &Map<Entered>, stated: &Terms) -> HeldBack
                 Opt::Some { value: opened } => {
                     match ended_of(kept, stated, &order.protocol, &opened) {
                         Opt::None => whole(entry.reserve()),
-                        Opt::Some { value: ended } => {
-                            ended_holds(&order, &ended, entry.reserve(), kept, stated)
-                        }
+                        Opt::Some { value: ended } => ended_holds(
+                            &order,
+                            &ended,
+                            entry.reserve(),
+                            kept,
+                            stated,
+                            &opened.listing,
+                        ),
                     }
                 }
             },
@@ -10409,10 +10729,29 @@ mod tests {
     /// The venue's terms with what its orders' fills draw and how they fill: a fill that opens a
     /// long position draws its count times its price from the balance its keeper attests, in
     /// dollars; a create states its order's count and price; orders fill in hundredths of a
-    /// contract; and the account's dollars are held to a ten-thousandth.
+    /// contract; the account's dollars are held to a ten-thousandth; and when the venue fixes a
+    /// listing's payout under the listing's own provision "settlement", a contract bought is paid
+    /// the value fixed and one sold the rest of the listing's notional value.
     fn funded_terms() -> Terms {
         use crate::terms::{
             BalancePrecisionWritten, DrawWritten, LeastFill, LeastFillWritten, OrderWritten,
+            PayoutWritten,
+        };
+        let payout = |side: Side, reads: Vec<Code>, paid: ScalarExpr<usize>| PayoutWritten {
+            protocol: code("protocol", "a venue order"),
+            side,
+            source: held("listing"),
+            locator: held("settlement"),
+            reads,
+            paid,
+            passages: vec![passage()],
+        };
+        let value = || ScalarExpr::Input { name: 0 };
+        let rest_of_the_notional = ScalarExpr::Add {
+            a: Box::new(ScalarExpr::Input { name: 1 }),
+            b: Box::new(ScalarExpr::Neg {
+                a: Box::new(value()),
+            }),
         };
         let quantum = |denom: u64| PosQ::unit_fraction(PosMag::from_u64(denom).expect("not zero"));
         the_terms()
@@ -10454,6 +10793,16 @@ mod tests {
                     filled: code("quantity", "filled"),
                     passages: vec![passage()],
                 }])
+            })
+            .and_then(|terms| {
+                terms.with_payouts(vec![
+                    payout(Side::Buy, Vec::new(), value()),
+                    payout(
+                        Side::Sell,
+                        vec![code("term", "notional value")],
+                        rest_of_the_notional,
+                    ),
+                ])
             })
             .expect("the terms are a set")
     }
@@ -11014,6 +11363,270 @@ mod tests {
         assert!(
             refused_why(&next_buy(settled_not(), "123")) == over(tenths(4)),
             "a filled order's worst case stays against the word until its position settles"
+        );
+    }
+
+    /// The venue fixes the payout of the listing "KXT" under its own provision `locator`: what a
+    /// contract of its YES side is paid, in dollars `per` the unit given, final where
+    /// `preliminary` says it is not, filed under `part` at no instant.
+    fn payout_fixed(
+        value: Q,
+        preliminary: Opt<bool>,
+        locator: &str,
+        part: &str,
+        per: crate::unit::Denominator,
+    ) -> Occurrence {
+        use crate::history::ExerciseEntry;
+        use crate::name::{Asset, Source};
+        use crate::schema::ProvisionId;
+        use crate::unit::{Dimension, UnitSpec};
+        let usd = Asset::of(Scoped::of(b"asset", b"USD"));
+        Occurrence {
+            key: filed("fixes", part),
+            written: Entry::Power {
+                agreement: Agreement::of(Scoped::of(b"listing", b"KXT")),
+                provision: ProvisionId {
+                    source: Source::of(Scoped::of(b"listing", b"KXT")),
+                    locator: Text::from_bytes(locator.as_bytes()),
+                },
+                entry: ExerciseEntry::Fix {
+                    value,
+                    unit: UnitSpec::of(Dimension::Asset { asset: usd }, per, PosQ::one()),
+                    basis: Opt::None,
+                    preliminary,
+                    revises: Opt::None,
+                    result_label: Opt::None,
+                },
+            },
+        }
+    }
+
+    /// The same fix, final, in dollars per contract under "settlement", keyed at `secs` seconds on
+    /// the venue's clock, to the second.
+    fn payout_fixed_at(value: Q, part: &str, secs: u64) -> Occurrence {
+        use crate::instant::{Precision, UtcInstant};
+        use crate::name::Clock;
+        use crate::num::Int;
+        use crate::unit::{Denominator, Dimension};
+        let second = PosMag::from_u64(1_000_000_000).expect("not zero");
+        let mut fixed = payout_fixed(
+            value,
+            Opt::Some { value: false },
+            "settlement",
+            part,
+            Denominator::Of {
+                dimension: Dimension::Count,
+            },
+        );
+        fixed.key.at_utc = Opt::Some {
+            value: UtcInstant::on(
+                Clock::of(Scoped::of(b"clock", b"the venue")),
+                Int::of(crate::num::Sign::Pos, Mag::from_u64(secs * 1_000_000_000)),
+                Precision::of(second),
+            ),
+        };
+        fixed
+    }
+
+    /// The venue's fix of a listing's payout makes the word's outcome of an act final. A buy of 10
+    /// at $0.40 ended with 3 filled holds $1.20 against the word. Once the venue fixes the YES
+    /// side's payout at $1 a contract, finally, the 3 are paid $3.00, so the act holds $1.20 less
+    /// $3.00: the $1.80 it made offsets what the next act holds, and 129 at $0.40 ($51.60) fits in
+    /// the $50 where 130 ($52.00) is over by $0.20. Fixed at $0, the 3 are paid nothing and $1.20
+    /// stays. Two final fixes at two instants (Kalshi's market and its settlement record) fix the
+    /// payout where they agree. The controls: a fix still preliminary, one that does not say
+    /// whether it is, two that disagree at one instant, two final ones at two instants that differ,
+    /// one in dollars rather than dollars per contract, and one under another provision each leave
+    /// the $1.20 held, so 123 ($49.20) is over by $0.40.
+    #[test]
+    fn the_venue_s_fix_of_a_payout_makes_the_word_s_outcome_final() {
+        use super::Refusal;
+        use crate::unit::{Denominator, Dimension};
+        let over = |by: Q| Some(Refusal::OverBound { by });
+        let tenths = |n: u64| {
+            Q::from_u64(n).over(
+                crate::num::Sign::Pos,
+                &PosQ::whole(PosMag::from_u64(10).expect("ten")),
+            )
+        };
+        let per_contract = || Denominator::Of {
+            dimension: Dimension::Count,
+        };
+        let not_preliminary = || Opt::Some { value: false };
+        let with = |fixes: Vec<Occurrence>| {
+            let mut then = vec![
+                (order_stands("10@0.40", "canceled", 3), 10),
+                (balance(Q::from_u64(999)), 20),
+            ];
+            for (record, fix) in (30..).zip(fixes) {
+                then.push((fix, record));
+            }
+            after_a_buy(1_000, then)
+        };
+        let won = || {
+            with(vec![payout_fixed(
+                Q::one(),
+                not_preliminary(),
+                "settlement",
+                "won",
+                per_contract(),
+            )])
+        };
+        assert!(
+            matches!(judged(&next_buy(won(), "129")), Judged::Admitted),
+            "the $1.80 the act made offsets what the next holds"
+        );
+        assert!(
+            refused_why(&next_buy(won(), "130")) == over(tenths(2)),
+            "$52.00 less the $1.80 made is $0.20 over the $50"
+        );
+        let lost = with(vec![payout_fixed(
+            Q::zero(),
+            not_preliminary(),
+            "settlement",
+            "lost",
+            per_contract(),
+        )]);
+        assert!(
+            refused_why(&next_buy(lost, "123")) == over(tenths(4)),
+            "paid nothing, the act holds what it cost"
+        );
+        let both_say = with(vec![
+            payout_fixed_at(Q::one(), "market", 100),
+            payout_fixed_at(Q::one(), "record", 101),
+        ]);
+        assert!(
+            refused_why(&next_buy(both_say, "130")) == over(tenths(2)),
+            "two final fixes at two instants that agree fix the payout"
+        );
+        let still_held = |fixes: Vec<Occurrence>, why: &str| {
+            assert!(
+                refused_why(&next_buy(with(fixes), "123")) == over(tenths(4)),
+                "{}",
+                why
+            );
+        };
+        still_held(
+            vec![payout_fixed(
+                Q::one(),
+                Opt::Some { value: true },
+                "settlement",
+                "won",
+                per_contract(),
+            )],
+            "a preliminary fix may yet change",
+        );
+        still_held(
+            vec![payout_fixed(
+                Q::one(),
+                Opt::None,
+                "settlement",
+                "won",
+                per_contract(),
+            )],
+            "a fix that does not say it is final may yet change",
+        );
+        still_held(
+            vec![
+                payout_fixed(
+                    Q::one(),
+                    not_preliminary(),
+                    "settlement",
+                    "one",
+                    per_contract(),
+                ),
+                payout_fixed(
+                    Q::zero(),
+                    not_preliminary(),
+                    "settlement",
+                    "another",
+                    per_contract(),
+                ),
+            ],
+            "two fixes at one instant that disagree fix nothing",
+        );
+        still_held(
+            vec![
+                payout_fixed_at(Q::one(), "market", 100),
+                payout_fixed_at(Q::zero(), "record", 101),
+            ],
+            "two final fixes at two instants that differ fix nothing",
+        );
+        still_held(
+            vec![payout_fixed(
+                Q::one(),
+                not_preliminary(),
+                "settlement",
+                "won",
+                Denominator::One,
+            )],
+            "a fix in dollars is not a payout per contract",
+        );
+        still_held(
+            vec![payout_fixed(
+                Q::one(),
+                not_preliminary(),
+                "review",
+                "won",
+                per_contract(),
+            )],
+            "a fix under another provision is not the payout the terms name",
+        );
+    }
+
+    /// Payout terms are a set only where each names a protocol the terms state, each protocol and
+    /// side once, pays from the value fixed alone, and cites a passage.
+    #[test]
+    fn payout_terms_are_a_set() {
+        use crate::terms::PayoutWritten;
+        let payout =
+            |protocol: &str, side: Side, paid: ScalarExpr<usize>, cited: bool| PayoutWritten {
+                protocol: code("protocol", protocol),
+                side,
+                source: held("listing"),
+                locator: held("settlement"),
+                reads: vec![code("term", "notional value")],
+                paid,
+                passages: if cited { vec![passage()] } else { Vec::new() },
+            };
+        let value = || ScalarExpr::Input { name: 0 };
+        let set = |payouts: Vec<PayoutWritten>| the_terms().with_payouts(payouts).is_some();
+        assert!(set(vec![
+            payout("a venue order", Side::Buy, value(), true),
+            payout("a venue order", Side::Sell, value(), true),
+        ]));
+        assert!(
+            !set(vec![
+                payout("a venue order", Side::Buy, value(), true),
+                payout("a venue order", Side::Buy, value(), true),
+            ]),
+            "one side said twice"
+        );
+        assert!(
+            set(vec![payout(
+                "a venue order",
+                Side::Buy,
+                ScalarExpr::Input { name: 1 },
+                true
+            )]),
+            "a payout reads the number of the listing it names"
+        );
+        assert!(
+            !set(vec![payout(
+                "a venue order",
+                Side::Buy,
+                ScalarExpr::Input { name: 2 },
+                true
+            )]),
+            "a payout reads only the value fixed and the numbers it names"
+        );
+        assert!(
+            !set(vec![payout("a venue order", Side::Buy, value(), false)]),
+            "a payout cites a passage"
+        );
+        assert!(
+            !set(vec![payout("no such order", Side::Buy, value(), true)]),
+            "a payout is of a protocol the terms state"
         );
     }
 }

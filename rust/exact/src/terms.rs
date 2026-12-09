@@ -82,6 +82,13 @@
 //! the charge on fills, the least fill and the balance's precision, that is what bounds the most an
 //! order can take however it fills (`funding::order_debit`).
 //!
+//! What a unit held from a fill is **paid** when the venue settles its listing is the venue's own
+//! statement too: the provision under which the venue's power fixes the listing's payout (a fix the
+//! power writes on the listing), and what a unit held from a fill on each side of the book is paid
+//! from the value fixed. Kalshi fixes what a contract's YES side is paid, which a buy holds; a sale
+//! of YES is a purchase of NO, paid the rest of the dollar. With the fills, that is what makes a
+//! position's outcome cash.
+//!
 //! Where these differ from `Schema.lean`: a step holds only what the laws here read, its states
 //! and what it asks. Its sender's role, its fields' specifications, its validity and what it
 //! spawns come with the laws that read them.
@@ -302,6 +309,34 @@ pub struct PrecedenceWritten {
     pub passages: Vec<Citation>,
 }
 
+/// What one unit held from a fill on one side of a listing's book is paid when the venue settles
+/// the listing, as the venue states it: the order protocol; the side of the book (a buy holds the
+/// book's own instrument, a sale what selling it holds, which where a sale of YES is a purchase of
+/// NO is the other side); the provision under which the venue's power fixes the listing's payout
+/// (`ExerciseEntry::Fix`, which the power writes on the listing), by the registry of its source and
+/// the issuer's locator for it; the listing's numbers it reads, by name; what a unit is paid, an
+/// expression over the value the fix states (input 0, in the fix's own unit) and each number it
+/// reads in order (inputs 1, 2, …); and the passages that state it. Kalshi fixes what a
+/// contract's YES side is paid, which a buy holds, and a sale holds NO, paid the rest of the
+/// contract's notional value, a number of the market's terms.
+pub struct PayoutWritten {
+    pub protocol: Code,
+    pub side: Side,
+    pub source: Text,
+    pub locator: Text,
+    pub reads: Vec<Code>,
+    pub paid: ScalarExpr<usize>,
+    pub passages: Vec<Citation>,
+}
+
+/// The provision a listing's payout is fixed under, as a payout term names it: the registry of its
+/// source, and the issuer's locator for it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FixedUnder {
+    pub source: Text,
+    pub locator: Text,
+}
+
 /// The terms in force: protocols, schedules and pay terms of which none is said twice, each
 /// schedule of protocols there are, and each pay term of a step there is.
 pub struct Terms {
@@ -315,6 +350,7 @@ pub struct Terms {
     balance_precisions: Vec<BalancePrecisionWritten>,
     orders: Vec<OrderWritten>,
     precedences: Vec<PrecedenceWritten>,
+    payouts: Vec<PayoutWritten>,
 }
 
 /// A rule of what makes written terms a set.
@@ -390,6 +426,8 @@ pub enum Fault {
     Order { at: usize, rule: Rule },
     /// Whose statement of a term stands, the precedence at this place.
     Precedence { at: usize, rule: Rule },
+    /// What a unit held is paid at settlement, the payout term at this place.
+    Payout { at: usize, rule: Rule },
 }
 
 fn both(left: bool, right: bool) -> bool {
@@ -1221,6 +1259,159 @@ pub fn first_draw_fault(protocols: &[ProtocolWritten], draws: &[DrawWritten]) ->
     while d < draws.len() {
         found = or_first(found, draw_fault(protocols, draws, d));
         d += 1;
+    }
+    found
+}
+
+/// Whether a payout term is of this protocol and side.
+fn payout_is_of(term: &PayoutWritten, protocol: &Code, side: Side) -> bool {
+    let of_protocol = same_code(&term.protocol, protocol);
+    both(of_protocol, same_side(term.side, side))
+}
+
+/// Whether a payout term before this place is of this protocol and side.
+fn payout_before(payouts: &[PayoutWritten], before: usize, protocol: &Code, side: Side) -> bool {
+    let mut found = false;
+    let mut j: usize = 0;
+    while j < before {
+        let same = payout_is_of(&payouts[j], protocol, side);
+        found = either(found, same);
+        j += 1;
+    }
+    found
+}
+
+/// The fault of the payout term at `at`, where it breaks a rule: its protocol is none the terms
+/// state; a payout of the same protocol and side came before it; what it pays reads past the value
+/// fixed and the numbers it names; or it cites no passage. The rules are a charge on fills' rules.
+fn payout_fault(
+    protocols: &[ProtocolWritten],
+    payouts: &[PayoutWritten],
+    at: usize,
+) -> Option<Fault> {
+    let term = &payouts[at];
+    let stated = protocol_before(protocols, protocols.len(), &term.protocol);
+    let twice = payout_before(payouts, at, &term.protocol, term.side);
+    let within = reads_within(&term.paid, 1 + term.reads.len());
+    let cited = !term.passages.is_empty();
+    match fill_pay_rule(stated, twice, within, cited) {
+        Some(rule) => Some(Fault::Payout { at, rule }),
+        None => None,
+    }
+}
+
+/// The first payout term that breaks a rule over these protocols, in their order. None where they
+/// are a set.
+pub fn first_payout_fault(
+    protocols: &[ProtocolWritten],
+    payouts: &[PayoutWritten],
+) -> Option<Fault> {
+    let mut found: Option<Fault> = None;
+    let mut p: usize = 0;
+    while p < payouts.len() {
+        found = or_first(found, payout_fault(protocols, payouts, p));
+        p += 1;
+    }
+    found
+}
+
+/// Whether a payout term is of this protocol and side, by the protocol's name.
+fn payout_names(term: &PayoutWritten, protocol: &Protocol, side: Side) -> bool {
+    let of_protocol = names(
+        &term.protocol,
+        protocol.id().registry(),
+        protocol.id().code(),
+    );
+    both(of_protocol, same_side(term.side, side))
+}
+
+/// The provision this payout term names, where it is of the protocol and side; or what was found
+/// so far.
+fn fixed_under_if(
+    term: &PayoutWritten,
+    protocol: &Protocol,
+    side: Side,
+    so_far: Opt<FixedUnder>,
+) -> Opt<FixedUnder> {
+    if payout_names(term, protocol, side) {
+        Opt::Some {
+            value: FixedUnder {
+                source: term.source.clone(),
+                locator: term.locator.clone(),
+            },
+        }
+    } else {
+        so_far
+    }
+}
+
+/// What a payout term pays a unit held where the payout is fixed at this value, on a listing with
+/// these terms, where every number of the listing it reads is said.
+fn payout_amount(term: &PayoutWritten, fixed: &Q, listing: &[Param]) -> Opt<Q> {
+    let mut reading = Reading {
+        values: and_value(Vec::new(), fixed.clone()),
+        said: true,
+    };
+    let mut i: usize = 0;
+    while i < term.reads.len() {
+        reading = with_number(reading, &term.reads[i], listing);
+        i += 1;
+    }
+    if reading.said {
+        Opt::Some {
+            value: term.paid.eval(&Read {
+                values: reading.values,
+            }),
+        }
+    } else {
+        Opt::None
+    }
+}
+
+/// What this payout term pays a unit held where the payout is fixed at this value, on a listing
+/// with these terms, where it is of the protocol and side; or what was found so far.
+fn paid_if(
+    term: &PayoutWritten,
+    protocol: &Protocol,
+    side: Side,
+    fixed: &Q,
+    listing: &[Param],
+    so_far: Opt<Q>,
+) -> Opt<Q> {
+    if payout_names(term, protocol, side) {
+        payout_amount(term, fixed, listing)
+    } else {
+        so_far
+    }
+}
+
+/// The provision a listing's payout to a unit held from a fill of this protocol on this side is
+/// fixed under, by these payout terms. Outside `impl Terms`, as `terms_with_draws_unless` is.
+fn fixed_under_in(payouts: &[PayoutWritten], protocol: &Protocol, side: Side) -> Opt<FixedUnder> {
+    let mut found: Opt<FixedUnder> = Opt::None;
+    let mut i: usize = 0;
+    while i < payouts.len() {
+        found = fixed_under_if(&payouts[i], protocol, side, found);
+        i += 1;
+    }
+    found
+}
+
+/// What a unit held from a fill of this protocol on this side is paid where its listing's payout
+/// is fixed at this value, on a listing with these terms, by these payout terms. Outside `impl
+/// Terms`, as `terms_with_draws_unless` is.
+fn paid_in(
+    payouts: &[PayoutWritten],
+    protocol: &Protocol,
+    side: Side,
+    fixed: &Q,
+    listing: &[Param],
+) -> Opt<Q> {
+    let mut found: Opt<Q> = Opt::None;
+    let mut i: usize = 0;
+    while i < payouts.len() {
+        found = paid_if(&payouts[i], protocol, side, fixed, listing, found);
+        i += 1;
     }
     found
 }
@@ -2115,6 +2306,7 @@ pub fn in_force(
             balance_precisions: Vec::new(),
             orders: Vec::new(),
             precedences: Vec::new(),
+            payouts: Vec::new(),
         }),
     }
 }
@@ -2416,6 +2608,7 @@ fn terms_with_draws_unless(
             balance_precisions: stated.balance_precisions,
             orders: stated.orders,
             precedences: stated.precedences,
+            payouts: stated.payouts,
         }),
     }
 }
@@ -2441,6 +2634,7 @@ fn terms_with_folds_unless(
             balance_precisions: stated.balance_precisions,
             orders: stated.orders,
             precedences: stated.precedences,
+            payouts: stated.payouts,
         }),
     }
 }
@@ -2465,6 +2659,7 @@ fn terms_with_least_fills_unless(
             balance_precisions: stated.balance_precisions,
             orders: stated.orders,
             precedences: stated.precedences,
+            payouts: stated.payouts,
         }),
     }
 }
@@ -2490,6 +2685,7 @@ fn terms_with_balance_precisions_unless(
             balance_precisions,
             orders: stated.orders,
             precedences: stated.precedences,
+            payouts: stated.payouts,
         }),
     }
 }
@@ -2515,6 +2711,7 @@ fn terms_with_orders_unless(
             balance_precisions: stated.balance_precisions,
             orders,
             precedences: stated.precedences,
+            payouts: stated.payouts,
         }),
     }
 }
@@ -2539,6 +2736,32 @@ fn terms_with_precedences_unless(
             balance_precisions: stated.balance_precisions,
             orders: stated.orders,
             precedences,
+            payouts: stated.payouts,
+        }),
+    }
+}
+
+/// Terms with these payout terms, where no fault was found in them; none where one was. Outside
+/// `impl Terms`, and naming its terms `stated`, for the reasons `terms_with_draws_unless` gives.
+fn terms_with_payouts_unless(
+    fault: Option<Fault>,
+    stated: Terms,
+    payouts: Vec<PayoutWritten>,
+) -> Option<Terms> {
+    match fault {
+        Some(_) => None,
+        None => Some(Terms {
+            protocols: stated.protocols,
+            schedules: stated.schedules,
+            pay: stated.pay,
+            fill_pay: stated.fill_pay,
+            draws: stated.draws,
+            folds: stated.folds,
+            least_fills: stated.least_fills,
+            balance_precisions: stated.balance_precisions,
+            orders: stated.orders,
+            precedences: stated.precedences,
+            payouts,
         }),
     }
 }
@@ -2610,6 +2833,7 @@ impl Terms {
             balance_precisions: Vec::new(),
             orders: Vec::new(),
             precedences: Vec::new(),
+            payouts: Vec::new(),
         }
     }
 
@@ -2652,6 +2876,26 @@ impl Terms {
     /// `over` stands over that of an agreement of the registry `under`.
     pub fn stands_over(&self, term: &Quantity, over: &[u8], under: &[u8]) -> bool {
         stands_over_in(&self.precedences, term, over, under)
+    }
+
+    /// These terms with what units held are paid at settlement, where the payout terms are a set
+    /// over these terms' protocols (`first_payout_fault`).
+    pub fn with_payouts(self, payouts: Vec<PayoutWritten>) -> Option<Terms> {
+        let fault = first_payout_fault(&self.protocols, &payouts);
+        terms_with_payouts_unless(fault, self, payouts)
+    }
+
+    /// The provision under which the venue's power fixes what a unit held from a fill of this
+    /// protocol on this side is paid, where the terms state it.
+    pub fn fixed_under(&self, protocol: &Protocol, side: Side) -> Opt<FixedUnder> {
+        fixed_under_in(&self.payouts, protocol, side)
+    }
+
+    /// What a unit held from a fill of this protocol on this side is paid where its listing's
+    /// payout is fixed at this value, in the fix's own unit, on a listing with these terms, where
+    /// the terms state it and every number of the listing it reads is said.
+    pub fn paid(&self, protocol: &Protocol, side: Side, fixed: &Q, listing: &[Param]) -> Opt<Q> {
+        paid_in(&self.payouts, protocol, side, fixed, listing)
     }
 
     /// What a draw of a fill of this protocol, on this side, opening a position or closing one, is

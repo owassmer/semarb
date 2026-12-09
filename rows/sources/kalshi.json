@@ -2043,5 +2043,61 @@
         }
       ]
     }
+  ],
+  "payouts": [
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "side": "buy",
+      "source": "kalshi market",
+      "locator": "settlement",
+      "reads": [],
+      "paid": {"kind": "input", "input": 0},
+      "why": "A bid buys YES, the side every price on the book is quoted from, and a YES contract is paid at settlement what Kalshi fixes as the payout of a single yes contract.",
+      "by": [
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "Side of the book for an order or trade.",
+          "through": "endpoint quotes everything from the YES side.)"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "Exact payout of a single yes contract in fixed-point dollars.",
+          "through": "Exact payout of a single yes contract in fixed-point dollars."
+        }
+      ]
+    },
+    {
+      "origin": "kalshi",
+      "kind": "order",
+      "side": "sell",
+      "source": "kalshi market",
+      "locator": "settlement",
+      "reads": ["notional value"],
+      "paid": {"kind": "add", "a": {"kind": "input", "input": 1}, "b": {"kind": "neg", "a": {"kind": "input", "input": 0}}},
+      "why": "An ask sells YES, which holds NO; a contract's two sides together are paid its total value at settlement, so NO is paid the market's notional value less what Kalshi fixes as the payout of a single yes contract.",
+      "by": [
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "Side of the book for an order or trade.",
+          "through": "endpoint quotes everything from the YES side.)"
+        },
+        {
+          "doc_key": "kalshi_order_direction",
+          "from": "Buy-yes and sell-no produce the same directional exposure (long yes);",
+          "through": "buy-no and sell-yes both produce long no."
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "The total value of a single contract at settlement in dollars",
+          "through": "The total value of a single contract at settlement in dollars"
+        },
+        {
+          "doc_key": "kalshi_openapi",
+          "from": "Exact payout of a single yes contract in fixed-point dollars.",
+          "through": "Exact payout of a single yes contract in fixed-point dollars."
+        }
+      ]
+    }
   ]
 }

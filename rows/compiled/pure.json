@@ -693799,6 +693799,121 @@
         ]
       }
     ],
+    "payouts": [
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "side": "buy",
+        "source": "kalshi market",
+        "locator": "settlement",
+        "reads": [],
+        "paid": {
+          "kind": "input",
+          "input": 0
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 282333,
+              "stop": 282592
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 341471,
+              "stop": 341532
+            }
+          }
+        ]
+      },
+      {
+        "protocol": {
+          "registry": "protocol",
+          "code": "kalshi order"
+        },
+        "side": "sell",
+        "source": "kalshi market",
+        "locator": "settlement",
+        "reads": [
+          {
+            "registry": "term",
+            "code": "notional value"
+          }
+        ],
+        "paid": {
+          "kind": "add",
+          "a": {
+            "kind": "input",
+            "input": 1
+          },
+          "b": {
+            "kind": "neg",
+            "a": {
+              "kind": "input",
+              "input": 0
+            }
+          }
+        },
+        "passages": [
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 282333,
+              "stop": 282592
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_order_direction"
+            },
+            "version": "596c8beb4eb6ccf67199762ea92cd6d471bb7b593ebcf427810e9b70cc66ba63",
+            "span": {
+              "start": 1454,
+              "stop": 1565
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 533783,
+              "stop": 533844
+            }
+          },
+          {
+            "source": {
+              "registry": "source",
+              "code": "kalshi_openapi"
+            },
+            "version": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
+            "span": {
+              "start": 341471,
+              "stop": 341532
+            }
+          }
+        ]
+      }
+    ],
     "schedules": [
       {
         "protocols": [

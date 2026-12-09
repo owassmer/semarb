@@ -41,8 +41,8 @@ use exact::opt::Opt;
 use exact::schema::{ByteSpan, Digest};
 use exact::terms::{
     BalancePrecisionWritten, DrawWritten, Fault, FillPayWritten, FoldWritten, LeastFill,
-    LeastFillWritten, OrderWritten, PayWritten, PrecedenceWritten, ProtocolWritten, Rule,
-    ScheduleWritten, StateWritten, StepEffect, StepWritten, TermIs, Terms,
+    LeastFillWritten, OrderWritten, PayWritten, PayoutWritten, PrecedenceWritten, ProtocolWritten,
+    Rule, ScheduleWritten, StateWritten, StepEffect, StepWritten, TermIs, Terms,
 };
 use exact::text::Text;
 use exact::tree::{held_under, Held, Member, Node, Segment};
@@ -3982,13 +3982,19 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
     for (i, term) in precedences_arr.iter().enumerate() {
         precedences.push(parse_precedence(term, &format!("{path}.precedences[{i}]"))?);
     }
+    let payouts_arr = req_array(m, "payouts", path)?;
+    let mut payouts = Vec::with_capacity(payouts_arr.len());
+    for (i, term) in payouts_arr.iter().enumerate() {
+        payouts.push(parse_payout(term, &format!("{path}.payouts[{i}]"))?);
+    }
     let fault = exact::terms::first_fault(&protocols, &schedules, &pay, &fill_pay)
         .or_else(|| exact::terms::first_draw_fault(&protocols, &draws))
         .or_else(|| exact::terms::first_fold_fault(&protocols, &folds))
         .or_else(|| exact::terms::first_least_fill_fault(&protocols, &least_fills))
         .or_else(|| exact::terms::first_balance_precision_fault(&protocols, &balance_precisions))
         .or_else(|| exact::terms::first_order_fault(&protocols, &orders))
-        .or_else(|| exact::terms::first_precedence_fault(&precedences));
+        .or_else(|| exact::terms::first_precedence_fault(&precedences))
+        .or_else(|| exact::terms::first_payout_fault(&protocols, &payouts));
     if let Some(fault) = fault {
         let written = TermsWritten {
             protocols: &protocols,
@@ -4001,6 +4007,7 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
             balance_precisions: &balance_precisions,
             orders: &orders,
             precedences: &precedences,
+            payouts: &payouts,
         };
         return Err(terms_fault(path, fault, &written));
     }
@@ -4011,6 +4018,7 @@ fn parse_terms(node: &Node, path: &str) -> Result<Terms, DescriptionError> {
         .and_then(|terms| terms.with_balance_precisions(balance_precisions))
         .and_then(|terms| terms.with_orders(orders))
         .and_then(|terms| terms.with_precedences(precedences))
+        .and_then(|terms| terms.with_payouts(payouts))
         .ok_or_else(|| {
             DescriptionError::new(
                 path,
@@ -4066,6 +4074,49 @@ fn parse_precedence(node: &Node, path: &str) -> Result<PrecedenceWritten, Descri
         term: parse_code(req_member(m, "term", path)?, &format!("{path}.term"))?,
         over: Text::from_bytes(req_str(m, "over", path)?.as_bytes()),
         under: Text::from_bytes(req_str(m, "under", path)?.as_bytes()),
+        passages: parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?,
+    })
+}
+
+/// What a unit held from a fill on one side of a listing's book is paid when the venue settles
+/// the listing: the order protocol; the side, `buy` or `sell`; the provision the venue's power
+/// fixes the listing's payout under, by its source's registry (`source`) and the issuer's locator
+/// for it (`locator`); the listing's numbers it reads, by name (`reads`); what a unit is paid
+/// (`paid`), an expression over the value fixed (input 0) and each number read (inputs 1, 2, …);
+/// and the passages that state it.
+fn parse_payout(node: &Node, path: &str) -> Result<PayoutWritten, DescriptionError> {
+    let m = expect_object(node, path)?;
+    let protocol = parse_code(
+        req_member(m, "protocol", path)?,
+        &format!("{path}.protocol"),
+    )?;
+    let side = match req_str(m, "side", path)? {
+        "buy" => Side::Buy,
+        "sell" => Side::Sell,
+        other => {
+            return Err(DescriptionError::new(
+                format!("{path}.side"),
+                format!("a side is buy or sell, not {other:?}"),
+            ));
+        }
+    };
+    let reads_arr = req_array(m, "reads", path)?;
+    let mut reads = Vec::with_capacity(reads_arr.len());
+    for (i, name) in reads_arr.iter().enumerate() {
+        reads.push(parse_code(name, &format!("{path}.reads[{i}]"))?);
+    }
+    let paid = parse_scalar_expr(
+        req_member(m, "paid", path)?,
+        &mut |at_m: &[Member], at: &str| req_usize(at_m, "input", at),
+        &format!("{path}.paid"),
+    )?;
+    Ok(PayoutWritten {
+        protocol,
+        side,
+        source: Text::from_bytes(req_str(m, "source", path)?.as_bytes()),
+        locator: Text::from_bytes(req_str(m, "locator", path)?.as_bytes()),
+        reads,
+        paid,
         passages: parse_citations(req_array(m, "passages", path)?, &format!("{path}.passages"))?,
     })
 }
@@ -4169,6 +4220,7 @@ struct TermsWritten<'a> {
     balance_precisions: &'a [BalancePrecisionWritten],
     orders: &'a [OrderWritten],
     precedences: &'a [PrecedenceWritten],
+    payouts: &'a [PayoutWritten],
 }
 
 /// What a fill draws on buying power: the protocol of its order, the side of its listing's book,
@@ -4228,6 +4280,7 @@ fn terms_fault(path: &str, fault: Fault, written: &TermsWritten) -> DescriptionE
         balance_precisions,
         orders,
         precedences,
+        payouts,
     } = written;
     let named = |code: &Code| String::from_utf8_lossy(code.code.bytes()).into_owned();
     let (at, term, rule) = match fault {
@@ -4339,6 +4392,18 @@ fn terms_fault(path: &str, fault: Fault, written: &TermsWritten) -> DescriptionE
                 String::from_utf8_lossy(precedences[at].over.bytes()),
                 String::from_utf8_lossy(precedences[at].under.bytes()),
                 named(&precedences[at].term)
+            ),
+            rule,
+        ),
+        Fault::Payout { at, rule } => (
+            format!("{path}.payouts[{at}]"),
+            format!(
+                "payout to a unit {} under protocol `{}`",
+                match payouts[at].side {
+                    Side::Buy => "bought",
+                    Side::Sell => "sold",
+                },
+                named(&payouts[at].protocol)
             ),
             rule,
         ),
@@ -4603,7 +4668,7 @@ mod tests {
                     "steps": [{}], "passages": {protocol_passages}}}],
                   "schedules": [], "pay": [], "fillPay": [], "draws": [], "folds": [],
                   "leastFills": [], "balancePrecisions": [], "orders": [],
-                  "precedences": []}}"#,
+                  "precedences": [], "payouts": []}}"#,
                 step(step_passages)
             );
             let node = parse_json_node(written.as_bytes()).expect("the terms are JSON");
