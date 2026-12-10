@@ -1,0 +1,283 @@
+{
+  "branch": "work/fee-accumulator-proof",
+  "checked_parent_commit": "d4fbd6615b093e5c27c9385cb7eae26af717cf9c",
+  "integrated_main_commit": "b6f605e06e26aca52eb39b79d3282e1eb12216f1",
+  "previous_proof_branch_commit": "297be4d999b02dba8ddfab028c724a9bd1ff6272",
+  "scope": {
+    "existing_foundations_imported": [
+      "SemArb.CapacityComboVoI",
+      "SemArb.CombinatorialDealership",
+      "S1.CorpusClosure",
+      "S1.CanonicalRealization"
+    ],
+    "foundation_modules_including_existing_fee_proofs": 12,
+    "method": "Original repository Lean sources, linked into a separate Lake project with the same pinned Lean and Mathlib. The dedicated FoundationsAudit target builds and audits its mathematical dependency graph.",
+    "new_proof_modules": 10,
+    "not_executed": "The complete Rust extraction and production release gate. The repository Aeneas package points to the maintainer's macOS installation; that installation is not present in this environment.",
+    "production_and_locked_outcomes": "No Rust sources, extracted Exact modules, main Funding bridge, or locked acceptance outcomes were modified.",
+    "refinement_boundary": "These proofs establish mathematical specifications and certificate composition. Actual extracted checker/posting refinements, complete governing support, calibrated law coverage and measured operational outcomes remain their stated obligations."
+  },
+  "source_hashes": {
+    "docs/MATHEMATICAL_FOUNDATIONS.md": {
+      "bytes": 24970,
+      "sha256": "eb9e3a077ada7dac00af0fcccc4515d5c524ab69622d413786823473186f48f4"
+    },
+    "docs/ROADMAP.md": {
+      "bytes": 32726,
+      "sha256": "86beba9f1b3dcbe280b1d782d97b40352a319aa3ef6b7eaf69adc5b8fbfeb7fa"
+    },
+    "docs/mathematics.md": {
+      "bytes": 86690,
+      "sha256": "b669f00c2e4bc16ffdc9a375bfc1b38b4bb93e251edca9e780a01935d59f310a"
+    },
+    "lean/FoundationsAudit.lean": {
+      "bytes": 3137,
+      "sha256": "255f7212c3e4123663e972f0d1940bf69c86d207e7766cf6ff631c8fdfa59ee2"
+    },
+    "lean/SemArb.lean": {
+      "bytes": 1247,
+      "sha256": "baef51b2cfeedb22080a34b56dd05a1d47bc7fa1d40cdc5fecbccc31a402e8ad"
+    },
+    "lean/SemArb/World/BinaryFeeBounds.lean": {
+      "bytes": 11938,
+      "named_theorems_and_lemmas": 14,
+      "sha256": "e6387893fd4d769a8a29e2c7383162ccfb04fb30ddc833a8179f441c76456093"
+    },
+    "lean/SemArb/World/ContinuationReserve.lean": {
+      "bytes": 27521,
+      "named_theorems_and_lemmas": 42,
+      "sha256": "1c047c97afddd30859ae73893d33faead63b78d856e57dee4ec2375b0f1ac3ca"
+    },
+    "lean/SemArb/World/CredalConditioning.lean": {
+      "bytes": 9171,
+      "named_theorems_and_lemmas": 12,
+      "sha256": "7e143347cd0db5d49019526424a182790da260404cdc5bde1b10239a3061cfae"
+    },
+    "lean/SemArb/World/FeeAccumulator.lean": {
+      "bytes": 21219,
+      "named_theorems_and_lemmas": 33,
+      "sha256": "6042af2a26641aa78daa86e035e573f6318d69163acc39aeb95249cd40719bd8"
+    },
+    "lean/SemArb/World/LinearCertificates.lean": {
+      "bytes": 9554,
+      "named_theorems_and_lemmas": 15,
+      "sha256": "e4e55926fdccb2e733824260580300df3b74f2ce3d227d8a22ada981f73047d1"
+    },
+    "lean/SemArb/World/LogGrowthBounds.lean": {
+      "bytes": 22851,
+      "named_theorems_and_lemmas": 26,
+      "sha256": "a64d59f18541bf7ea265c130f471ec1912820f9b1a0645dfb5323d654b01e726"
+    },
+    "lean/SemArb/World/NumeraireBounds.lean": {
+      "bytes": 15312,
+      "named_theorems_and_lemmas": 28,
+      "sha256": "7e6abda603aafe735becf76bd9f213d05cc946355c1986bf2233d1dd40ce163a"
+    },
+    "lean/SemArb/World/PayoffCertificates.lean": {
+      "bytes": 26467,
+      "named_theorems_and_lemmas": 34,
+      "sha256": "a93081aa35df546771214cd30719f033b582f96107644b30ea6c4bdf834e26a4"
+    },
+    "lean/SemArb/World/PiecewisePayoff.lean": {
+      "bytes": 12340,
+      "named_theorems_and_lemmas": 19,
+      "sha256": "edafa3f83c10889b391c5efdb8501c08f7a30a4a845a926f5d7848fe14f12ff3"
+    },
+    "lean/SemArb/World/PortfolioCertificateControl.lean": {
+      "bytes": 4007,
+      "named_theorems_and_lemmas": 6,
+      "sha256": "faaa9a16a85da5e9d8181bad6b672cba67280b1176ba719d615a3c37ba6a2c46"
+    },
+    "lean/SemArb/World/PortfolioCertificates.lean": {
+      "bytes": 14738,
+      "named_theorems_and_lemmas": 12,
+      "sha256": "b0d8fd11611448324f044fe47b27e93bebfc12e6274a9c96f05a37a5e8e2844c"
+    },
+    "lean/SemArb/World/RealGrowthCertificates.lean": {
+      "bytes": 11815,
+      "named_theorems_and_lemmas": 8,
+      "sha256": "6f870b7510d08d202741c6116a2c44187078e284e3c86bf0b47c9b82993f919d"
+    },
+    "lean/lakefile.lean": {
+      "bytes": 2262,
+      "sha256": "0f421a1be51e4e6f241c84486c97a53b7d2c1f8bd80a55f3a27844f072e5772e"
+    },
+    "tests/mathematics/verify_audit_controls.py": {
+      "bytes": 4064,
+      "sha256": "7cb121124973479fc5fbf9ff0f54ca45c14de38ea0c6c5550fce811b68cc8cbe"
+    },
+    "tests/mathematics/verify_foundations.py": {
+      "bytes": 31045,
+      "sha256": "051081f6d8676146b0487d032404105b54337ce52d156d82bfb441dfb2ffe4c7"
+    }
+  },
+  "status": "pass",
+  "toolchain": {
+    "lean": "Lean (version 4.36.0, x86_64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)",
+    "mathlib_commit": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+    "python": "Python 3.12.16"
+  },
+  "verification": {
+    "audit_negative_controls": {
+      "command": "lake env python3 ../tests/mathematics/verify_audit_controls.py",
+      "controls_rejected": {
+        "admitted_definition": {
+          "audit_exit_code": 1,
+          "fixture_compiled": true,
+          "rejection_evidence": "sorryAx"
+        },
+        "admitted_opaque": {
+          "audit_exit_code": 1,
+          "fixture_compiled": true,
+          "rejection_evidence": "sorryAx"
+        },
+        "admitted_theorem": {
+          "audit_exit_code": 1,
+          "fixture_compiled": true,
+          "rejection_evidence": "sorryAx"
+        },
+        "compiler_backed_proof": {
+          "audit_exit_code": 1,
+          "fixture_compiled": true,
+          "rejection_evidence": "native_decide.ax_"
+        },
+        "custom_axiom": {
+          "audit_exit_code": 1,
+          "fixture_compiled": true,
+          "rejection_evidence": "CUSTOM_AXIOM"
+        },
+        "missing_expected_module": {
+          "audit_exit_code": 1,
+          "rejection_evidence": "Missing modules: [SemArb.World.ExpectedButAbsent]"
+        }
+      },
+      "exit_code": 0,
+      "negative_control_count": 6,
+      "status": "pass"
+    },
+    "axiom_audit": {
+      "allowed_axioms": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "command": "lake env lean FoundationsAudit.lean",
+      "corpus_theorem_declarations": 421,
+      "count_convention": "Kernel declaration counts include compiler-generated helper theorems; named source statements are counted separately in source_hashes.",
+      "exit_code": 0,
+      "foundation_modules": 12,
+      "missing_modules": [],
+      "nonstandard_or_custom_axioms": [],
+      "output": "Foundation modules: 12; transitive local modules: 49\nCorpus theorems: 421; transitive theorems: 4478; definitions: 4025; opaques: 0\nMissing modules: []; nonstandard/custom axioms: []",
+      "transitive_definitions": 4025,
+      "transitive_local_modules": 49,
+      "transitive_opaques": 0,
+      "transitive_theorem_declarations": 4478
+    },
+    "independent_semantic_checks": {
+      "command": "python tests/mathematics/verify_foundations.py",
+      "continuation_reserves": {
+        "finite_graphs": 625,
+        "pool_bound_and_attainment_checks": 12500,
+        "state_horizon_cases": 6250
+      },
+      "credal_conditioning": {
+        "conditional_tv_cases": 42552,
+        "events": 6,
+        "laws": 91,
+        "posterior_radius_amplifications": 8868,
+        "sharp_nonzero_cases": 6408
+      },
+      "exit_code": 0,
+      "linear_certificates": {
+        "feasible_segment_points": 21,
+        "improving_ray_targets": 4,
+        "infeasible_systems": 1,
+        "new_column_feasibility_controls": 1
+      },
+      "log_enclosures": {
+        "Decimal_precision": 80,
+        "dyadic_range_reduction_cases": 68,
+        "log_interval_cases": 55,
+        "reference": "Decimal.ln; numerical cross-check, not a proof oracle"
+      },
+      "maintenance_reserves": {
+        "coordinate_comparisons": 4320,
+        "enumerated_prefixes": 31133,
+        "seed": 49382,
+        "seeded_graphs": 120
+      },
+      "negative_control_count": 27,
+      "negative_controls_rejected": [
+        "ticket_endpoint_only_minimum",
+        "continuous_infimum_is_discrete_minimum",
+        "coordinate_names_imply_product_support",
+        "knots_alone_cover_discontinuous_payoff",
+        "boundary_value_replaces_tail_slope_check",
+        "terminal_net_cash_covers_intermediate_debits",
+        "finite_horizon_covers_unlimited_postings",
+        "poolwise_maxima_share_one_path",
+        "positive_cash_alone_covers_maintenance",
+        "liability_uses_asset_lower_fx_endpoint",
+        "marginal_fx_endpoints_imply_joint_attainment",
+        "collateral_factor_discounts_debt",
+        "settlement_retains_transit_escrow",
+        "execution_rate_implies_arbitrary_valuation_conservation",
+        "converted_aggregate_wealth_funds_empty_source_pool",
+        "conditioning_never_amplifies_radius",
+        "positive_anchor_mass_alone_permits_conditioning",
+        "unconditional_value_survives_observed_event",
+        "reversing_dual_inequality_certifies_optimum",
+        "old_farkas_certificate_survives_unchecked_column",
+        "farkas_column_sign_can_be_omitted",
+        "improving_direction_without_nullness_is_feasible",
+        "lattice_gap_may_equal_one_quantum",
+        "discarding_log_remainder_keeps_upper_bound",
+        "positive_mean_implies_positive_log_growth",
+        "optimistic_information_gap_establishes_positive_net_value",
+        "negated_tangent_dual_uses_wrong_sign"
+      ],
+      "numeraire_bounds": {
+        "collateral_factor_cases": 300,
+        "conversion_and_escrow_cases": 144,
+        "coupled_endpoint_attainments": 24,
+        "coupled_strict_bound_portfolios": 8,
+        "coupled_support_portfolios": 25,
+        "portfolio_rate_outcomes": 5625,
+        "positive_rescaling_cases": 16875,
+        "signed_endpoint_cases": 75
+      },
+      "payoffs": {
+        "fractional_lower_bound_cases": 8585,
+        "integer_lot_outcomes": 42075
+      },
+      "piecewise_payoffs": {
+        "open_segment_values": 1140,
+        "tail_values": 216
+      },
+      "portfolio_certificate": {
+        "Decimal_objective": "0.05889151782819172726939705473526085253424035628236657055367431939740386026406689",
+        "candidate_quantity": "1/2",
+        "candidate_wealth": [
+          "3/2",
+          "3/4"
+        ],
+        "gap_decimal": "2.7394431020176152683798166110818820923849390236966671460111410669550163182930029E-12",
+        "gap_rational": "9525640598011/3477217902790283203125000",
+        "lower_rational": "125500052295765964509718451/2131037828995759277343750000",
+        "nonlinear_comparisons": 505,
+        "reference_portfolios": 5,
+        "upper_rational": "878500366111226749733496347/14917264802970314941406250000"
+      },
+      "scope": "Finite semantic checks; universal results are established by the Lean proofs.",
+      "status": "pass"
+    },
+    "lake_target": {
+      "command": "lake build FoundationsAudit",
+      "exit_code": 0,
+      "imported_legacy_warnings_present": true,
+      "new_module_warnings": []
+    }
+  },
+  "verification_date": "2026-12-10"
+}

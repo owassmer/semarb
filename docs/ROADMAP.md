@@ -80,6 +80,12 @@ By the meta-law of canonical realization ($Z^* = \mathcal{W}/{\sim_{\mathcal{Q},
 
 *Target outcomes locked in [`ACCEPTANCE.md`](ACCEPTANCE.md) §Track C (`C1`–`C3`).*
 
+The proof interfaces for this track are indexed in
+[`MATHEMATICAL_FOUNDATIONS.md`](MATHEMATICAL_FOUNDATIONS.md). They include exact continuation and
+maintenance reserves, attained and unattained payoff bounds, rational certificates for nonlinear
+joint log growth, and conditioning. Runtime refinement and real-data acceptance remain separate
+obligations; the index maps each theorem family to that boundary.
+
 - [ ] **C1. Complete `#![no_std]` `exact::certificate` & path-wise multi-pool/multi-currency solvency admission (closes Track 0 B6)**
   - Fix all open Stage-0→A→C audit defects in [`rust/exact/src/certificate.rs`](../rust/exact/src/certificate.rs) (exact flat/rounded/dynamic/gas/non-convex fees never evaded by wash fills, downside-to-payoff coupling, payout-cap checks, coupled post-cancel relief, zero-clamped funded VoI).
   - Generalize `exact::payout` beyond `PiecewiseAffinePayoff` on $\mathbb{Q}_{\ge 0}$ to arbitrary continuous, piecewise-affine, binary, scalar, option, future, perpetual, combination, barrier/path-dependent, and 3-valued/graded cash completions over each underlying's full domain ($\mathbb{Q}_{\ge 0}$ or all of $\mathbb{Q}$).

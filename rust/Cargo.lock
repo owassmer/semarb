@@ -2834,6 +2834,9 @@ dependencies = [
 [[package]]
 name = "exact"
 version = "0.0.0"
+dependencies = [
+ "rustix 1.1.6",
+]
 
 [[package]]
 name = "exr"
@@ -5120,6 +5123,7 @@ dependencies = [
 name = "proposer"
 version = "0.0.0"
 dependencies = [
+ "evidence",
  "exact",
 ]
 

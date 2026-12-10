@@ -48,3 +48,9 @@ lean_lib «PortChecks» where
 lean_lib «Audit» where
   roots := #[`Audit]
   defaultFacets := #[LeanLib.elabArtsFacet]
+
+-- Independently build and audit the mathematical foundations without elaborating the Rust
+-- extraction. The default Audit target above remains the complete repository gate.
+lean_lib «FoundationsAudit» where
+  roots := #[`FoundationsAudit]
+  defaultFacets := #[LeanLib.elabArtsFacet]

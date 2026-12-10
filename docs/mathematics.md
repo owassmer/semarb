@@ -1,5 +1,10 @@
 # Mathematical contracts
 
+The [mathematical foundation index](MATHEMATICAL_FOUNDATIONS.md) gives the proved certificate
+interfaces for stateful funding and maintenance, fees, payoff support, partial fills, exact
+optimization, joint log growth and conditioning, together with their verification commands and
+the remaining implementation hypotheses.
+
 ## The canonical realization \(Z^*\)
 
 The state every funded decision is read from has a definition and theorems of its own. They are

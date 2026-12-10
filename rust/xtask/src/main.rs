@@ -2127,6 +2127,7 @@ fn cmd_gate_inner(
 
             // 4. Workspace tests in --release --locked --offline (all 12 non-xtask crates run
             //    once, plus xtask's non-duplicate fast unit tests so no heavy control runs twice).
+            //    Every test binary runs (--no-fail-fast), so one red run names every failing test.
             let mut tests = Command::new(&paths.cargo_bin);
             tests
                 .current_dir(&paths.rust_dir)
@@ -2140,6 +2141,7 @@ fn cmd_gate_inner(
                     "--release",
                     "--locked",
                     "--offline",
+                    "--no-fail-fast",
                 ]);
             let test_stdout = run_checked(&mut tests, "workspace release tests")?;
 
@@ -2211,16 +2213,35 @@ fn cmd_gate_inner(
             Ok((audit, cached, t0.elapsed().as_millis()))
         });
 
+        // Every lane's verdict is reported: a failure in one lane does not hide another's.
         let rust_res = h_rust
             .join()
-            .map_err(|_| "rust clippy/test/build lane panicked".to_owned())??;
+            .map_err(|_| "rust clippy/test/build lane panicked".to_owned())
+            .and_then(|res| res);
         let checks_res = h_checks
             .join()
-            .map_err(|_| "checks/controls lane panicked".to_owned())??;
+            .map_err(|_| "checks/controls lane panicked".to_owned())
+            .and_then(|res| res);
         let extract_res = h_extract
             .join()
-            .map_err(|_| "charon/aeneas extraction lane panicked".to_owned())??;
-        Ok::<_, String>((rust_res, checks_res, extract_res))
+            .map_err(|_| "charon/aeneas extraction lane panicked".to_owned())
+            .and_then(|res| res);
+        match (rust_res, checks_res, extract_res) {
+            (Ok(rust), Ok(checks), Ok(extract)) => Ok::<_, String>((rust, checks, extract)),
+            (rust, checks, extract) => {
+                let mut failures: Vec<String> = Vec::new();
+                if let Err(err) = rust {
+                    failures.push(format!("[rust lane] {err}"));
+                }
+                if let Err(err) = checks {
+                    failures.push(format!("[checks lane] {err}"));
+                }
+                if let Err(err) = extract {
+                    failures.push(format!("[extraction lane] {err}"));
+                }
+                Err(failures.join("\n\n"))
+            }
+        }
     })?;
 
     verify_checked_acceptance_targets_ran(&roadmap_lock_json, &workspace_test_stdout)?;

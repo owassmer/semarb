@@ -1137,6 +1137,10 @@
    "bytes": 67,
    "sha256": "47590696d4266cf5088d38aaa810837fd0cb1219e6aca3100f2f09b71893763e"
   },
+  "20261205T2338Z-kalshi-buy-cohort/native_books.json": {
+   "bytes": 77182,
+   "sha256": "ff3fcec594aaf6a214fc9177a85e11691bd3d9ed9db2c0021474547890377357"
+  },
   "20261209T2100Z-kalshi-governing/event.json": {
    "bytes": 38527,
    "sha256": "ae99aee1d9e7fe5067812f8257bf486d0e67dff89d5a3c37d9066bca5f48b100"

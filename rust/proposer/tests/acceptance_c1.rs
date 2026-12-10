@@ -741,9 +741,11 @@ fn c1_real_recorded_148_kalshi_baskets_certify_dead_under_at_most_one_governing_
     // governing terms `Stated::AtMostOne` (verified verbatim on 148/148 rule bodies admitting
     // all-NO), EVERY SINGLE ONE of the 148 real baskets must certify `DEAD (L = 0, U = 0)`
     // through `#![no_std]` `exact::certificate::check_tier1_bracket`!
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../data/s1_kalshi_buy_cohort_native_books_20261205.json");
-    let raw = fs::read_to_string(&path).expect("read recorded Kalshi cohort");
+    // The cohort is read from the private evidence store, held to its pinned hash.
+    let raw = String::from_utf8(evidence::read(
+        "20261205T2338Z-kalshi-buy-cohort/native_books.json",
+    ))
+    .expect("the recorded Kalshi cohort is UTF-8");
     let rows = parse_recorded_kalshi_cohort(&raw);
     assert_eq!(rows.len(), 148);
 
