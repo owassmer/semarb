@@ -299,14 +299,9 @@ fn schedule_atomic_debit(
                 }
             }
         }
-        FeeSchedule::FlatTicket { fee } => {
-            if fee.is_negative() {
-                return Opt::None;
-            }
-            Opt::Some {
-                value: least_fill_debit(&drawn, fee, grid),
-            }
-        }
+        FeeSchedule::FlatTicket { .. }
+        | FeeSchedule::QuadraticCumulative { .. }
+        | FeeSchedule::QuadraticAccumulator { .. } => Opt::None,
         FeeSchedule::MinTicketPerContract {
             rate,
             min_fee,
@@ -383,9 +378,6 @@ fn schedule_atomic_debit(
                     }
                 }
             }
-        }
-        FeeSchedule::QuadraticCumulative { .. } | FeeSchedule::QuadraticAccumulator { .. } => {
-            Opt::None
         }
         FeeSchedule::CarryFinancing {
             rate_per_period,
@@ -715,12 +707,21 @@ fn accumulator_slack(
     }
 }
 
+fn flat_ticket_order_slack(all_on_grid: bool, n_fills: &Q, grid: &PosQ) -> Q {
+    if all_on_grid {
+        Q::zero()
+    } else {
+        n_fills.mul(&grid.to_q())
+    }
+}
+
 /// Exact worst-case order debit for ONE `FeeSchedule`:
-/// - For order-level cumulative/accumulator schedules (`QuadraticCumulative`,
-///   `QuadraticAccumulator`), computes the tight order-level upper bound directly across ALL
-///   fill partitions and ALL price improvements (with zero `on_fee_grid` or `whole_contracts`
-///   narrowing and zero `N_fills * 1c` blowup).
-/// - For per-fill schedules, multiplies one `least_fill` atomic debit by `n_fills`.
+/// - For order-level schedules (`FlatTicket`, `QuadraticCumulative`, `QuadraticAccumulator`),
+///   computes the tight order-level upper bound directly across ALL fill partitions and ALL price
+///   improvements (charging `FlatTicket` ONCE per non-empty order and `$0` for zero quantity, with
+///   zero `on_fee_grid` or `whole_contracts` narrowing and zero `N_fills * ticket` blowup).
+/// - For per-fill schedules (`Zero`, `PerContract`, `Notional`, `Quadratic`, `MinTicket*`,
+///   `TieredNotional`, `CarryFinancing`), multiplies one `least_fill` atomic debit by `n_fills`.
 fn schedule_order_debit(
     schedule: &FeeSchedule,
     order: &OrderSpec,
@@ -730,6 +731,28 @@ fn schedule_order_debit(
     grid: &PosQ,
 ) -> Opt<Q> {
     match schedule {
+        FeeSchedule::FlatTicket { fee } => {
+            if fee.is_negative() {
+                return Opt::None;
+            }
+            if order.quantity.is_zero() {
+                return Opt::Some { value: Q::zero() };
+            }
+            let principal = order.quantity.mul(unit_outlay);
+            let step = order.least_fill.to_q().mul(&order.price_tick.to_q());
+            let step_on_grid = on_whole(step.over(Sign::Pos, grid).floored().part);
+            let payout_step = order.least_fill.to_q().mul(full_payout);
+            let payout_on_grid = on_whole(payout_step.over(Sign::Pos, grid).floored().part);
+            let fee_on_grid = on_whole(fee.over(Sign::Pos, grid).floored().part);
+            let slack = flat_ticket_order_slack(
+                both(both(step_on_grid, payout_on_grid), fee_on_grid),
+                n_fills,
+                grid,
+            );
+            Opt::Some {
+                value: Rounding::Up.apply(grid, &principal.add(fee).add(&slack)),
+            }
+        }
         FeeSchedule::QuadraticCumulative {
             rate,
             rounding,
@@ -793,7 +816,6 @@ fn schedule_order_debit(
         | FeeSchedule::PerContract { .. }
         | FeeSchedule::Notional { .. }
         | FeeSchedule::Quadratic { .. }
-        | FeeSchedule::FlatTicket { .. }
         | FeeSchedule::MinTicketPerContract { .. }
         | FeeSchedule::MinTicketNotional { .. }
         | FeeSchedule::TieredNotional { .. }
@@ -1318,6 +1340,46 @@ mod tests {
         let actual = fill_debit(&Q::one(), &ratio(80, 100), &better_fee, &grid);
         assert!(actual == ratio(91, 100));
         assert!(matches!(bound.compare(&actual), Cmp::Greater | Cmp::Equal));
+    }
+
+    #[test]
+    fn flat_ticket_charges_once_per_nonempty_order_and_zero_on_empty() {
+        let grid = quantum(100);
+        let sched = [FeeSchedule::FlatTicket { fee: Q::one() }];
+        // 10 @ $0.50 with $1.00 per-order ticket -> exact $6.00 (NOT $15.00!).
+        let ten = OrderSpec {
+            side: Side::Buy,
+            quantity: Q::from_u64(10),
+            limit: ratio(50, 100),
+            least_fill: PosQ::one(),
+            price_tick: quantum(100),
+        };
+        assert!(binary_order_debit(&ten, &Q::one(), &sched, &grid) == some(Q::from_u64(6)));
+
+        // Zero quantity -> $0.00 (no positive fill can trigger the ticket).
+        let zero = OrderSpec {
+            quantity: Q::zero(),
+            ..ten.clone()
+        };
+        assert!(binary_order_debit(&zero, &Q::one(), &sched, &grid) == some(Q::zero()));
+
+        // Negative ticket fee -> refused (Opt::None).
+        let neg = [FeeSchedule::FlatTicket {
+            fee: Q::one().neg(),
+        }];
+        assert!(binary_order_debit(&ten, &Q::one(), &neg, &grid) == Opt::None);
+
+        // Off-grid step (`least_fill=0.01`, `price_tick=0.01`, `grid=0.01`): adds `n_fills * grid`
+        // to cover per-fill balance-grid rounding across up to `n_fills` fills.
+        let off = OrderSpec {
+            side: Side::Buy,
+            quantity: Q::from_u64(1),
+            limit: ratio(50, 100),
+            least_fill: quantum(100),
+            price_tick: quantum(100),
+        };
+        // principal = 0.50, fee = 1.00, n_fills = 100, slack = 100 * 0.01 = 1.00 -> 2.50
+        assert!(binary_order_debit(&off, &Q::one(), &sched, &grid) == some(ratio(250, 100)));
     }
 
     #[test]

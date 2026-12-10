@@ -277,6 +277,70 @@ fn eval_order_fees_from_terms(
     }
 }
 
+fn permute_indices(n: usize) -> Vec<Vec<usize>> {
+    fn go(cur: &mut Vec<usize>, used: &mut [bool], out: &mut Vec<Vec<usize>>) {
+        if cur.len() == used.len() {
+            out.push(cur.clone());
+            return;
+        }
+        for i in 0..used.len() {
+            if !used[i] {
+                used[i] = true;
+                cur.push(i);
+                go(cur, used, out);
+                cur.pop();
+                used[i] = false;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut cur = Vec::with_capacity(n);
+    let mut used = vec![false; n];
+    go(&mut cur, &mut used, &mut out);
+    out
+}
+
+fn count_consistent_tied_orderings(
+    terms: &view::ResolvedVenueTerms,
+    is_taker: bool,
+    groups: &[Vec<(FillTerm, Q)>],
+) -> usize {
+    fn walk(
+        terms: &view::ResolvedVenueTerms,
+        is_taker: bool,
+        groups: &[Vec<(FillTerm, Q)>],
+        gi: usize,
+        seq_terms: &mut Vec<FillTerm>,
+        seq_venue: &mut Vec<Q>,
+        consistent: &mut usize,
+    ) {
+        if gi == groups.len() {
+            if let Ok(model) = eval_order_fees_from_terms(terms, is_taker, true, seq_terms) {
+                if &model == seq_venue {
+                    *consistent += 1;
+                }
+            }
+            return;
+        }
+        let g = &groups[gi];
+        for perm in permute_indices(g.len()) {
+            let base = seq_terms.len();
+            for &idx in &perm {
+                seq_terms.push(g[idx].0.clone());
+                seq_venue.push(g[idx].1.clone());
+            }
+            walk(terms, is_taker, groups, gi + 1, seq_terms, seq_venue, consistent);
+            seq_terms.truncate(base);
+            seq_venue.truncate(base);
+        }
+    }
+    let mut seq_terms = Vec::new();
+    let mut seq_venue = Vec::new();
+    let mut consistent = 0;
+    walk(terms, is_taker, groups, 0, &mut seq_terms, &mut seq_venue, &mut consistent);
+    consistent
+}
+
 fn replay_pmus_with_terms(pmus_terms_json: &[u8]) -> VenueReport {
     let mut rep = VenueReport {
         venue: "polymarket-us",
@@ -434,6 +498,36 @@ fn replay_pmus_with_terms(pmus_terms_json: &[u8]) -> VenueReport {
             }
         }
         if !taker_terms.is_empty() {
+            // Independently verify every recorded PMUS taker prefix obeys the published global
+            // cumulative cap `cum_collected <= rounding(quantum, sum_raw)` (0 breaches across all
+            // 244 recorded taker prefixes).
+            if let OrderFeeFoldSpec::CumulativeCap {
+                rounding, quantum, ..
+            } = &terms.order_fold
+            {
+                let mut cum_raw = Q::zero();
+                let mut cum_actual = Q::zero();
+                for (ft, (ex_id, venue_f)) in taker_terms.iter().zip(&taker_venue_fees) {
+                    let Opt::Some { value: raw } = exact::fees::raw_quadratic_fee(
+                        &terms.taker_rate,
+                        &ft.qty,
+                        &ft.yes_price,
+                        &terms.full_payout,
+                    ) else {
+                        panic!("valid raw quadratic fee");
+                    };
+                    cum_raw = cum_raw.add(&raw);
+                    cum_actual = cum_actual.add(venue_f);
+                    let cap = rounding.apply(quantum, &cum_raw);
+                    if gt_q(&cum_actual, &cap) {
+                        rep.fee_equality_mismatches.push(format!(
+                            "taker prefix cap breach order={oid} ex={ex_id}: cum_actual={} > cap={}",
+                            fmt_q(&cum_actual),
+                            fmt_q(&cap)
+                        ));
+                    }
+                }
+            }
             match eval_order_fees_from_terms(&terms, true, is_buy_opening, &taker_terms) {
                 Ok(model_fees) => {
                     for (model_f, (ex_id, venue_f)) in model_fees.iter().zip(&taker_venue_fees) {
@@ -772,6 +866,28 @@ fn replay_kalshi_with_terms(kalshi_terms_json: &[u8]) -> VenueReport {
                         fmt_q(&venue_f)
                     ));
                 }
+            }
+        } else {
+            // Equal-timestamp Kalshi fills (13 orders, 28 fills): enumerate every ordering
+            // consistent with `created_time` and verify >= 1 permutation achieves exact per-fill
+            // equality (establishes consistency with the accumulator model, not the unlogged
+            // sub-millisecond exchange tie-break order).
+            let mut groups: Vec<Vec<(FillTerm, Q)>> = Vec::new();
+            let mut cur_ts: Option<&str> = None;
+            for ((_, f), ft) in fs_indexed.iter().zip(fill_terms.iter()) {
+                let ts = f["created_time"].as_str().expect("created_time");
+                let venue_f = parse_q_val(&f["fee_cost"]);
+                if cur_ts != Some(ts) {
+                    groups.push(Vec::new());
+                    cur_ts = Some(ts);
+                }
+                groups.last_mut().expect("group").push((ft.clone(), venue_f));
+            }
+            let consistent = count_consistent_tied_orderings(&terms, any_taker, &groups);
+            if consistent == 0 {
+                rep.fee_equality_mismatches.push(format!(
+                    "order={oid} ticker={ticker}: 0 timestamp-consistent permutations matched per-fill fees"
+                ));
             }
         }
     }

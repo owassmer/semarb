@@ -1,5 +1,7 @@
 import SemArb.World.Selection
 import SemArb.World.Amount
+import SemArb.World.BinaryFeeBounds
+import SemArb.World.FeeAccumulator
 import SemArb.World.Schema
 import SemArb.World.History
 import SemArb.World.Evidence
@@ -13,6 +15,7 @@ import SemArb.World.FundingReserves
 import SemArb.Realization.Desk
 import SemArb.Realization.Latent
 import SemArb.Realization.Numbers
+import SemArb.Realization.Funding
 import SemArb.SpecTests
 import SemArb.Epistemic
 import SemArb.NormativeClash

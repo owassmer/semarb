@@ -482,6 +482,8 @@ fn eval_cumulative_per_price_fees(
 ) -> Opt<Vec<Q>> {
     let mut out: Vec<Q> = Vec::new();
     let mut levels: Vec<PriceLevelAccum> = Vec::new();
+    let mut cum_raw = Q::zero();
+    let mut cum_collected = Q::zero();
     let mut i: usize = 0;
     while i < fills.len() {
         let f = &fills[i];
@@ -489,8 +491,14 @@ fn eval_cumulative_per_price_fees(
             Opt::None => return Opt::None,
             Opt::Some { value } => value,
         };
+        let next_cum = cum_raw.add(&raw);
         let delta = step_price_accum(&mut levels, &f.yes_price, raw, rounding, quantum);
-        out.push(delta);
+        let cap_total = rounding.apply(quantum, &next_cum);
+        let room = Q::zero().max(&cap_total.sub(&cum_collected));
+        let posted = delta.min(&room);
+        cum_raw = next_cum;
+        cum_collected = cum_collected.add(&posted);
+        out.push(posted);
         i += 1;
     }
     Opt::Some { value: out }
@@ -528,10 +536,13 @@ fn eval_cumulative_capped_fees(
 
 /// Exact per-fill quadratic fee evaluation under an order-level cumulative-cap fold parameterized
 /// strictly by venue-declared data (`rate`, `rounding`, `quantum`, `per_price_level_accum`):
-/// - When `per_price_level_accum == false` (published order-cap rule): each fill posts
+/// - When `per_price_level_accum == false` (literal per-fill cap): each fill posts
 ///   `min(rounding(quantum, raw_i), max(0, rounding(quantum, sum raw) - cum_collected))`.
-/// - When `per_price_level_accum == true` (explicitly declared per-price-level accumulation flag):
-///   fills at the same price accumulate `raw` and post `rounding(quantum, cum_raw_p) - prev_p`.
+/// - When `per_price_level_accum == true` (per-price accumulation under the global order cap):
+///   fills at the same price accumulate `raw` (preserving per-price `cum_raw`/`prev_rounded`)
+///   and post `min(delta_price, max(0, rounding(quantum, sum raw) - cum_collected))`, guaranteeing
+///   the published global cumulative prefix cap `cum_collected <= rounding(quantum, cum_raw)` at
+///   every prefix.
 pub fn eval_cumulative_cap_order_fees(
     rate: &Q,
     rounding: Rounding,
@@ -809,6 +820,98 @@ mod tests {
         let charges = [ratio(1, 30_000), ratio(1, 30_000), ratio(1, 30_000)];
         let got = accumulated_order_fee(&charges, &quantum(10_000));
         assert!(got == ratio(1, 10_000));
+    }
+
+    #[test]
+    fn pmus_per_price_evaluator_enforces_global_cumulative_cap_and_matches_archival_orders() {
+        use super::{eval_cumulative_cap_order_fees, FillTerm};
+        let rate = ratio(695, 10_000);
+        let cent = quantum(100);
+        // Constructed two-price control: 0.30 @ $0.45 + 0.30 @ $0.44
+        // Raw fees = 0.005160375 + 0.005137440 = 0.010297815 -> HalfEven($0.01) = $0.01.
+        // Uncapped per-price would post [$0.01, $0.01] ($0.2870 > $0.2854 bound);
+        // globally capped per-price MUST post [$0.01, $0.00] ($0.2770 <= $0.2854).
+        let two_price = [
+            FillTerm {
+                qty: ratio(30, 100),
+                yes_price: ratio(45, 100),
+                outlay_price: ratio(45, 100),
+            },
+            FillTerm {
+                qty: ratio(30, 100),
+                yes_price: ratio(44, 100),
+                outlay_price: ratio(44, 100),
+            },
+        ];
+        let Opt::Some { value: fees } = eval_cumulative_cap_order_fees(
+            &rate,
+            Rounding::HalfEven,
+            &cent,
+            true,
+            &two_price,
+            &Q::one(),
+        ) else {
+            panic!("expected fees");
+        };
+        assert!(fees.len() == 2);
+        assert!(fees[0] == ratio(1, 100));
+        assert!(fees[1] == Q::zero());
+
+        // Real PMUS archival multi-fill orders that distinguish per-price vs literal per-fill:
+        // E3KDFGY015P1: 5 @ 0.61 + 5 @ 0.61 -> [$0.08, $0.09] (total $0.17)
+        let e3kdf = [
+            FillTerm {
+                qty: Q::from_u64(5),
+                yes_price: ratio(61, 100),
+                outlay_price: ratio(61, 100),
+            },
+            FillTerm {
+                qty: Q::from_u64(5),
+                yes_price: ratio(61, 100),
+                outlay_price: ratio(61, 100),
+            },
+        ];
+        let Opt::Some { value: f_e3kdf } = eval_cumulative_cap_order_fees(
+            &rate,
+            Rounding::HalfEven,
+            &cent,
+            true,
+            &e3kdf,
+            &Q::one(),
+        ) else {
+            panic!("expected E3KDFGY015P1 fees");
+        };
+        assert!(f_e3kdf == alloc::vec![ratio(8, 100), ratio(9, 100)]);
+
+        // E3HJ6Z3G15P9: 13 @ 0.62, 2 @ 0.62, 7 @ 0.63 -> [$0.21, $0.04, $0.11] (total $0.36)
+        let e3hj6 = [
+            FillTerm {
+                qty: Q::from_u64(13),
+                yes_price: ratio(62, 100),
+                outlay_price: ratio(62, 100),
+            },
+            FillTerm {
+                qty: Q::from_u64(2),
+                yes_price: ratio(62, 100),
+                outlay_price: ratio(62, 100),
+            },
+            FillTerm {
+                qty: Q::from_u64(7),
+                yes_price: ratio(63, 100),
+                outlay_price: ratio(63, 100),
+            },
+        ];
+        let Opt::Some { value: f_e3hj6 } = eval_cumulative_cap_order_fees(
+            &rate,
+            Rounding::HalfEven,
+            &cent,
+            true,
+            &e3hj6,
+            &Q::one(),
+        ) else {
+            panic!("expected E3HJ6Z3G15P9 fees");
+        };
+        assert!(f_e3hj6 == alloc::vec![ratio(21, 100), ratio(4, 100), ratio(11, 100)]);
     }
 
     #[test]

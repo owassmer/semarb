@@ -809,7 +809,7 @@ structure fees.PriceLevelAccum where
   prev_rounded : num.Q
 
 /-- [exact::fees::CashCheck]
-    Source: 'exact/src/fees.rs', lines 617:0-631:1
+    Source: 'exact/src/fees.rs', lines 628:0-642:1
     Visibility: public -/
 @[discriminant isize]
 inductive fees.CashCheck where
@@ -881,7 +881,7 @@ inductive funding.LossRoom where
 | Invalid : funding.LossInvalid → funding.LossRoom
 
 /-- [exact::funding::Summed]
-    Source: 'exact/src/funding.rs', lines 847:0-850:1 -/
+    Source: 'exact/src/funding.rs', lines 869:0-872:1 -/
 structure funding.Summed where
   total : num.Q
   invalid : opt.Opt funding.FundingInvalid

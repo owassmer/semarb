@@ -13993,15 +13993,16 @@ def fees.step_price_accum
     ok (delta, levels2)
 
 /-- [exact::fees::eval_cumulative_per_price_fees]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 486:4-497:1 -/
+    Source: 'exact/src/fees.rs', lines 488:4-505:1 -/
 @[rust_loop_body]
 def fees.eval_cumulative_per_price_fees_loop.body
-  (rate : num.Q) (rounding : amount.Rounding) (quantum : num.PosQ)
-  (fills : Slice fees.FillTerm) (full_payout : num.Q)
+  (cum_raw : num.Q) (rate : num.Q) (rounding : amount.Rounding)
+  (quantum : num.PosQ) (fills : Slice fees.FillTerm) (full_payout : num.Q)
   (out : alloc.vec.Vec num.Q) (levels : alloc.vec.Vec fees.PriceLevelAccum)
-  (i : Std.Usize) :
+  (cum_raw1 : num.Q) (cum_collected : num.Q) (i : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec num.Q) × (alloc.vec.Vec
-    fees.PriceLevelAccum) × Std.Usize) (opt.Opt (alloc.vec.Vec num.Q)))
+    fees.PriceLevelAccum) × num.Q × num.Q × Std.Usize) (opt.Opt
+    (alloc.vec.Vec num.Q)))
   := do
   let i1 := Slice.len fills
   if i < i1
@@ -14011,42 +14012,49 @@ def fees.eval_cumulative_per_price_fees_loop.body
     match o with
     | opt.Opt.None => ok (done opt.Opt.None)
     | opt.Opt.Some value =>
+      let next_cum ← num.Q.add cum_raw1 value
       let (delta, levels1) ←
         fees.step_price_accum levels f.yes_price value rounding quantum
-      let out1 ← alloc.vec.Vec.push out delta
+      let cap_total ← amount.Rounding.apply rounding quantum next_cum
+      let q ← num.Q.sub cap_total cum_collected
+      let room ← num.Q.max cum_raw q
+      let posted ← num.Q.min delta room
+      let cum_collected1 ← num.Q.add cum_collected posted
+      let out1 ← alloc.vec.Vec.push out posted
       let i2 ← i + 1#usize
-      ok (cont (out1, levels1, i2))
+      ok (cont (out1, levels1, next_cum, cum_collected1, i2))
   else ok (done (opt.Opt.Some out))
 
 /-- [exact::fees::eval_cumulative_per_price_fees]: loop 0:
-    Source: 'exact/src/fees.rs', lines 486:4-497:1 -/
+    Source: 'exact/src/fees.rs', lines 488:4-505:1 -/
 @[rust_loop]
 def fees.eval_cumulative_per_price_fees_loop
-  (rate : num.Q) (rounding : amount.Rounding) (quantum : num.PosQ)
-  (fills : Slice fees.FillTerm) (full_payout : num.Q)
+  (cum_raw : num.Q) (rate : num.Q) (rounding : amount.Rounding)
+  (quantum : num.PosQ) (fills : Slice fees.FillTerm) (full_payout : num.Q)
   (out : alloc.vec.Vec num.Q) (levels : alloc.vec.Vec fees.PriceLevelAccum)
-  (i : Std.Usize) :
+  (cum_raw1 : num.Q) (cum_collected : num.Q) (i : Std.Usize) :
   Result (opt.Opt (alloc.vec.Vec num.Q))
   := do
   loop
-    (fun (out1, levels1, i1) => fees.eval_cumulative_per_price_fees_loop.body
-      rate rounding quantum fills full_payout out1 levels1 i1)
-    (out, levels, i)
+    (fun (out1, levels1, cum_raw2, cum_collected1, i1) =>
+      fees.eval_cumulative_per_price_fees_loop.body cum_raw rate rounding
+      quantum fills full_payout out1 levels1 cum_raw2 cum_collected1 i1)
+    (out, levels, cum_raw1, cum_collected, i)
 
 /-- [exact::fees::eval_cumulative_per_price_fees]:
-    Source: 'exact/src/fees.rs', lines 476:0-497:1 -/
-@[reducible]
+    Source: 'exact/src/fees.rs', lines 476:0-505:1 -/
 def fees.eval_cumulative_per_price_fees
   (rate : num.Q) (rounding : amount.Rounding) (quantum : num.PosQ)
   (fills : Slice fees.FillTerm) (full_payout : num.Q) :
   Result (opt.Opt (alloc.vec.Vec num.Q))
   := do
-  fees.eval_cumulative_per_price_fees_loop rate rounding quantum fills
+  let cum_raw ← num.Q.zero
+  fees.eval_cumulative_per_price_fees_loop cum_raw rate rounding quantum fills
     full_payout (alloc.vec.Vec.new num.Q) (alloc.vec.Vec.new
-    fees.PriceLevelAccum) 0#usize
+    fees.PriceLevelAccum) cum_raw cum_raw 0#usize
 
 /-- [exact::fees::eval_cumulative_capped_fees]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 510:4-527:1 -/
+    Source: 'exact/src/fees.rs', lines 518:4-535:1 -/
 @[rust_loop_body]
 def fees.eval_cumulative_capped_fees_loop.body
   (cum_raw : num.Q) (rate : num.Q) (rounding : amount.Rounding)
@@ -14077,7 +14085,7 @@ def fees.eval_cumulative_capped_fees_loop.body
   else ok (done (opt.Opt.Some out))
 
 /-- [exact::fees::eval_cumulative_capped_fees]: loop 0:
-    Source: 'exact/src/fees.rs', lines 510:4-527:1 -/
+    Source: 'exact/src/fees.rs', lines 518:4-535:1 -/
 @[rust_loop]
 def fees.eval_cumulative_capped_fees_loop
   (cum_raw : num.Q) (rate : num.Q) (rounding : amount.Rounding)
@@ -14093,7 +14101,7 @@ def fees.eval_cumulative_capped_fees_loop
     (out, cum_raw1, cum_collected, i)
 
 /-- [exact::fees::eval_cumulative_capped_fees]:
-    Source: 'exact/src/fees.rs', lines 499:0-527:1 -/
+    Source: 'exact/src/fees.rs', lines 507:0-535:1 -/
 def fees.eval_cumulative_capped_fees
   (rate : num.Q) (rounding : amount.Rounding) (quantum : num.PosQ)
   (fills : Slice fees.FillTerm) (full_payout : num.Q) :
@@ -14104,7 +14112,7 @@ def fees.eval_cumulative_capped_fees
     full_payout (alloc.vec.Vec.new num.Q) cum_raw cum_raw 0#usize
 
 /-- [exact::fees::eval_cumulative_cap_order_fees]:
-    Source: 'exact/src/fees.rs', lines 535:0-551:1
+    Source: 'exact/src/fees.rs', lines 546:0-562:1
     Visibility: public -/
 def fees.eval_cumulative_cap_order_fees
   (rate : num.Q) (rounding : amount.Rounding) (quantum : num.PosQ)
@@ -14134,7 +14142,7 @@ def fees.eval_cumulative_cap_order_fees
     else ok opt.Opt.None
 
 /-- [exact::fees::eval_accumulator_order_fees]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 576:4-599:1
+    Source: 'exact/src/fees.rs', lines 587:4-610:1
     Visibility: public -/
 @[rust_loop_body]
 def fees.eval_accumulator_order_fees_loop.body
@@ -14182,7 +14190,7 @@ def fees.eval_accumulator_order_fees_loop.body
   else ok (done (opt.Opt.Some out))
 
 /-- [exact::fees::eval_accumulator_order_fees]: loop 0:
-    Source: 'exact/src/fees.rs', lines 576:4-599:1
+    Source: 'exact/src/fees.rs', lines 587:4-610:1
     Visibility: public -/
 @[rust_loop]
 def fees.eval_accumulator_order_fees_loop
@@ -14199,7 +14207,7 @@ def fees.eval_accumulator_order_fees_loop
     (out, accum, i)
 
 /-- [exact::fees::eval_accumulator_order_fees]:
-    Source: 'exact/src/fees.rs', lines 562:0-599:1
+    Source: 'exact/src/fees.rs', lines 573:0-610:1
     Visibility: public -/
 def fees.eval_accumulator_order_fees
   (rate : num.Q) (trade_rounding : amount.Rounding) (trade_quantum : num.PosQ)
@@ -14226,7 +14234,7 @@ def fees.eval_accumulator_order_fees
     else ok opt.Opt.None
 
 /-- [exact::fees::accumulated_order_fee]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 607:4-610:5
+    Source: 'exact/src/fees.rs', lines 618:4-621:5
     Visibility: public -/
 @[rust_loop_body]
 def fees.accumulated_order_fee_loop.body
@@ -14243,7 +14251,7 @@ def fees.accumulated_order_fee_loop.body
   else ok (done running_raw)
 
 /-- [exact::fees::accumulated_order_fee]: loop 0:
-    Source: 'exact/src/fees.rs', lines 607:4-610:5
+    Source: 'exact/src/fees.rs', lines 618:4-621:5
     Visibility: public -/
 @[rust_loop]
 def fees.accumulated_order_fee_loop
@@ -14256,7 +14264,7 @@ def fees.accumulated_order_fee_loop
     (running_raw, i)
 
 /-- [exact::fees::accumulated_order_fee]:
-    Source: 'exact/src/fees.rs', lines 604:0-612:1
+    Source: 'exact/src/fees.rs', lines 615:0-623:1
     Visibility: public -/
 def fees.accumulated_order_fee
   (raw_charges : Slice num.Q) (quantum : num.PosQ) : Result num.Q := do
@@ -14266,7 +14274,7 @@ def fees.accumulated_order_fee
   amount.Rounding.apply amount.Rounding.Up quantum running_raw1
 
 /-- [exact::fees::{impl core::clone::Clone for exact::fees::CashCheck}::clone]:
-    Source: 'exact/src/fees.rs', lines 616:9-616:14
+    Source: 'exact/src/fees.rs', lines 627:9-627:14
     Visibility: public -/
 def fees.CashCheck.Insts.CoreCloneClone.clone
   (self : fees.CashCheck) : Result fees.CashCheck := do
@@ -14288,14 +14296,14 @@ def fees.CashCheck.Insts.CoreCloneClone.clone
     ok (fees.CashCheck.Residual q q1 q2 i)
 
 /-- Trait implementation: [exact::fees::{impl core::clone::Clone for exact::fees::CashCheck}]
-    Source: 'exact/src/fees.rs', lines 616:9-616:14 -/
+    Source: 'exact/src/fees.rs', lines 627:9-627:14 -/
 @[reducible]
 def fees.CashCheck.Insts.CoreCloneClone : core.clone.Clone fees.CashCheck := {
   clone := fees.CashCheck.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::fees::{impl core::cmp::PartialEq<exact::fees::CashCheck> for exact::fees::CashCheck}::eq]:
-    Source: 'exact/src/fees.rs', lines 616:16-616:25
+    Source: 'exact/src/fees.rs', lines 627:16-627:25
     Visibility: public -/
 def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck.eq
   (self : fees.CashCheck) (other : fees.CashCheck) : Result Bool := do
@@ -14344,7 +14352,7 @@ def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck.eq
   else ok false
 
 /-- Trait implementation: [exact::fees::{impl core::cmp::PartialEq<exact::fees::CashCheck> for exact::fees::CashCheck}]
-    Source: 'exact/src/fees.rs', lines 616:16-616:25 -/
+    Source: 'exact/src/fees.rs', lines 627:16-627:25 -/
 @[reducible]
 def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck : core.cmp.PartialEq
   fees.CashCheck fees.CashCheck := {
@@ -14352,21 +14360,21 @@ def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::fees::{impl core::marker::StructuralPartialEq for exact::fees::CashCheck}]
-    Source: 'exact/src/fees.rs', lines 616:16-616:25 -/
+    Source: 'exact/src/fees.rs', lines 627:16-627:25 -/
 @[reducible]
 def fees.CashCheck.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq fees.CashCheck := {
 }
 
 /-- [exact::fees::{impl core::cmp::Eq for exact::fees::CashCheck}::assert_fields_are_eq]:
-    Source: 'exact/src/fees.rs', lines 616:27-616:29
+    Source: 'exact/src/fees.rs', lines 627:27-627:29
     Visibility: public -/
 def fees.CashCheck.Insts.CoreCmpEq.assert_fields_are_eq
   (self : fees.CashCheck) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::fees::{impl core::cmp::Eq for exact::fees::CashCheck}]
-    Source: 'exact/src/fees.rs', lines 616:27-616:29 -/
+    Source: 'exact/src/fees.rs', lines 627:27-627:29 -/
 @[reducible]
 def fees.CashCheck.Insts.CoreCmpEq : core.cmp.Eq fees.CashCheck := {
   partialEqInst := fees.CashCheck.Insts.CoreCmpPartialEqCashCheck
@@ -14374,7 +14382,7 @@ def fees.CashCheck.Insts.CoreCmpEq : core.cmp.Eq fees.CashCheck := {
 }
 
 /-- [exact::fees::reconcile_cash]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 649:16-652:17
+    Source: 'exact/src/fees.rs', lines 660:16-663:17
     Visibility: public -/
 @[rust_loop_body]
 def fees.reconcile_cash_loop.body
@@ -14391,7 +14399,7 @@ def fees.reconcile_cash_loop.body
   else ok (done computed)
 
 /-- [exact::fees::reconcile_cash]: loop 0:
-    Source: 'exact/src/fees.rs', lines 649:16-652:17
+    Source: 'exact/src/fees.rs', lines 660:16-663:17
     Visibility: public -/
 @[rust_loop]
 def fees.reconcile_cash_loop
@@ -14404,7 +14412,7 @@ def fees.reconcile_cash_loop
     (computed, i)
 
 /-- [exact::fees::reconcile_cash]:
-    Source: 'exact/src/fees.rs', lines 635:0-670:1
+    Source: 'exact/src/fees.rs', lines 646:0-681:1
     Visibility: public -/
 def fees.reconcile_cash
   (opening : opt.Opt num.Q) (postings : Slice num.Q) (attested : opt.Opt num.Q)
@@ -14437,7 +14445,7 @@ def fees.reconcile_cash
         ok (fees.CashCheck.Residual computed1 q residual i)
 
 /-- [exact::fees::merge_worst]:
-    Source: 'exact/src/fees.rs', lines 672:0-688:1 -/
+    Source: 'exact/src/fees.rs', lines 683:0-699:1 -/
 def fees.merge_worst
   (acc : opt.Opt num.Q) (next : opt.Opt num.Q) (first : Bool) :
   Result (opt.Opt num.Q)
@@ -14454,7 +14462,7 @@ def fees.merge_worst
                             ok (opt.Opt.Some q)
 
 /-- [exact::fees::worst_fill_fee]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 704:4-708:5
+    Source: 'exact/src/fees.rs', lines 715:4-719:5
     Visibility: public -/
 @[rust_loop_body]
 def fees.worst_fill_fee_loop.body
@@ -14473,7 +14481,7 @@ def fees.worst_fill_fee_loop.body
   else ok (done worst)
 
 /-- [exact::fees::worst_fill_fee]: loop 0:
-    Source: 'exact/src/fees.rs', lines 704:4-708:5
+    Source: 'exact/src/fees.rs', lines 715:4-719:5
     Visibility: public -/
 @[rust_loop]
 def fees.worst_fill_fee_loop
@@ -14487,7 +14495,7 @@ def fees.worst_fill_fee_loop
     (worst, i)
 
 /-- [exact::fees::worst_fill_fee]:
-    Source: 'exact/src/fees.rs', lines 693:0-710:1
+    Source: 'exact/src/fees.rs', lines 704:0-721:1
     Visibility: public -/
 def fees.worst_fill_fee
   (schedules : Slice fees.FeeSchedule) (qty : num.Q) (price : num.Q)
@@ -15118,7 +15126,7 @@ def funding.merge_debit
                             ok (opt.Opt.Some q)
 
 /-- [exact::funding::schedule_atomic_debit]:
-    Source: 'exact/src/funding.rs', lines 221:0-421:1 -/
+    Source: 'exact/src/funding.rs', lines 221:0-413:1 -/
 def funding.schedule_atomic_debit
   (schedule : fees.FeeSchedule) (order : funding.OrderSpec)
   (unit_outlay : num.Q) (full_payout : num.Q) (grid : num.PosQ) :
@@ -15186,12 +15194,7 @@ def funding.schedule_atomic_debit
     else ok opt.Opt.None
   | fees.FeeSchedule.QuadraticCumulative _ _ _ _ => ok opt.Opt.None
   | fees.FeeSchedule.QuadraticAccumulator _ _ _ => ok opt.Opt.None
-  | fees.FeeSchedule.FlatTicket fee =>
-    let b ← num.Q.is_negative fee
-    if b
-    then ok opt.Opt.None
-    else let q ← funding.least_fill_debit drawn fee grid
-         ok (opt.Opt.Some q)
+  | fees.FeeSchedule.FlatTicket _ => ok opt.Opt.None
   | fees.FeeSchedule.MinTicketPerContract rate min_fee rounding quantum =>
     let b ← num.Q.is_negative rate
     if b
@@ -15306,7 +15309,7 @@ def funding.schedule_atomic_debit
         else ok opt.Opt.None
 
 /-- [exact::funding::spot_schedule_fee]:
-    Source: 'exact/src/funding.rs', lines 425:0-542:1 -/
+    Source: 'exact/src/funding.rs', lines 417:0-534:1 -/
 def funding.spot_schedule_fee
   (schedule : fees.FeeSchedule) (side : schema.Side) (qty : num.Q)
   (limit : num.Q) (max_fill_price : opt.Opt num.Q) :
@@ -15487,7 +15490,7 @@ def funding.spot_schedule_fee
       else ok opt.Opt.None
 
 /-- [exact::funding::linear_order_bounds]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 578:4-582:5
+    Source: 'exact/src/funding.rs', lines 570:4-574:5
     Visibility: public -/
 @[rust_loop_body]
 def funding.linear_order_bounds_loop.body
@@ -15507,7 +15510,7 @@ def funding.linear_order_bounds_loop.body
   else ok (done worst_fee_one)
 
 /-- [exact::funding::linear_order_bounds]: loop 0:
-    Source: 'exact/src/funding.rs', lines 578:4-582:5
+    Source: 'exact/src/funding.rs', lines 570:4-574:5
     Visibility: public -/
 @[rust_loop]
 def funding.linear_order_bounds_loop
@@ -15522,7 +15525,7 @@ def funding.linear_order_bounds_loop
     (worst_fee_one, i)
 
 /-- [exact::funding::linear_order_bounds]:
-    Source: 'exact/src/funding.rs', lines 557:0-629:1
+    Source: 'exact/src/funding.rs', lines 549:0-621:1
     Visibility: public -/
 def funding.linear_order_bounds
   (side : schema.Side) (qty : num.Q) (least_fill : num.PosQ) (limit : num.Q)
@@ -15586,7 +15589,7 @@ def funding.linear_order_bounds
   else ok opt.Opt.None
 
 /-- [exact::funding::quote_buy_order_bounds]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 653:4-657:5
+    Source: 'exact/src/funding.rs', lines 645:4-649:5
     Visibility: public -/
 @[rust_loop_body]
 def funding.quote_buy_order_bounds_loop.body
@@ -15608,7 +15611,7 @@ def funding.quote_buy_order_bounds_loop.body
   else ok (done worst_fee_one)
 
 /-- [exact::funding::quote_buy_order_bounds]: loop 0:
-    Source: 'exact/src/funding.rs', lines 653:4-657:5
+    Source: 'exact/src/funding.rs', lines 645:4-649:5
     Visibility: public -/
 @[rust_loop]
 def funding.quote_buy_order_bounds_loop
@@ -15622,7 +15625,7 @@ def funding.quote_buy_order_bounds_loop
     (worst_fee_one, i)
 
 /-- [exact::funding::quote_buy_order_bounds]:
-    Source: 'exact/src/funding.rs', lines 634:0-670:1
+    Source: 'exact/src/funding.rs', lines 626:0-662:1
     Visibility: public -/
 def funding.quote_buy_order_bounds
   (quote_size : num.Q) (least_quote_fill : num.PosQ)
@@ -15657,7 +15660,7 @@ def funding.quote_buy_order_bounds
   else ok opt.Opt.None
 
 /-- [exact::funding::half_quantum]:
-    Source: 'exact/src/funding.rs', lines 672:0-678:1 -/
+    Source: 'exact/src/funding.rs', lines 664:0-670:1 -/
 def funding.half_quantum (quantum : num.PosQ) : Result num.Q := do
   let two ← num.Q.from_u64 2#u64
   match two with
@@ -15667,7 +15670,7 @@ def funding.half_quantum (quantum : num.PosQ) : Result num.Q := do
     num.Q.over q num.Sign.Pos size
 
 /-- [exact::funding::cumulative_rounding_slack]:
-    Source: 'exact/src/funding.rs', lines 680:0-686:1 -/
+    Source: 'exact/src/funding.rs', lines 672:0-678:1 -/
 def funding.cumulative_rounding_slack
   (rounding : amount.Rounding) (quantum : num.PosQ) : Result num.Q := do
   match rounding with
@@ -15677,7 +15680,7 @@ def funding.cumulative_rounding_slack
   | amount.Rounding.HalfEven => funding.half_quantum quantum
 
 /-- [exact::funding::cumulative_order_slack]:
-    Source: 'exact/src/funding.rs', lines 688:0-701:1 -/
+    Source: 'exact/src/funding.rs', lines 680:0-693:1 -/
 def funding.cumulative_order_slack
   (all_on_grid : Bool) (n_fills : num.Q) (rounding : amount.Rounding)
   (quantum : num.PosQ) (grid : num.PosQ) :
@@ -15692,7 +15695,7 @@ def funding.cumulative_order_slack
     num.Q.add base q1
 
 /-- [exact::funding::accumulator_slack]:
-    Source: 'exact/src/funding.rs', lines 703:0-716:1 -/
+    Source: 'exact/src/funding.rs', lines 695:0-708:1 -/
 def funding.accumulator_slack
   (step_and_payout_on_prec : Bool) (n_fills : num.Q) (trade_quantum : num.PosQ)
   (balance_precision : num.PosQ) :
@@ -15710,8 +15713,17 @@ def funding.accumulator_slack
     let q2 ← num.Q.add q q1
     num.Q.mul n_fills q2
 
+/-- [exact::funding::flat_ticket_order_slack]:
+    Source: 'exact/src/funding.rs', lines 710:0-716:1 -/
+def funding.flat_ticket_order_slack
+  (all_on_grid : Bool) (n_fills : num.Q) (grid : num.PosQ) : Result num.Q := do
+  if all_on_grid
+  then num.Q.zero
+  else let q ← num.PosQ.to_q grid
+       num.Q.mul n_fills q
+
 /-- [exact::funding::schedule_order_debit]:
-    Source: 'exact/src/funding.rs', lines 724:0-807:1 -/
+    Source: 'exact/src/funding.rs', lines 725:0-829:1 -/
 def funding.schedule_order_debit
   (schedule : fees.FeeSchedule) (order : funding.OrderSpec) (n_fills : num.Q)
   (unit_outlay : num.Q) (full_payout : num.Q) (grid : num.PosQ) :
@@ -15810,13 +15822,37 @@ def funding.schedule_order_debit
       let q5 ← num.Q.add q4 slack
       let q6 ← amount.Rounding.apply amount.Rounding.Up grid q5
       ok (opt.Opt.Some q6)
-  | fees.FeeSchedule.FlatTicket _ =>
-    let o ←
-      funding.schedule_atomic_debit schedule order unit_outlay full_payout grid
-    match o with
-    | opt.Opt.None => ok opt.Opt.None
-    | opt.Opt.Some one =>
-      funding.worst_debit order.quantity order.least_fill one
+  | fees.FeeSchedule.FlatTicket fee =>
+    let b ← num.Q.is_negative fee
+    if b
+    then ok opt.Opt.None
+    else
+      let b1 ← num.Q.is_zero order.quantity
+      if b1
+      then let q ← num.Q.zero
+           ok (opt.Opt.Some q)
+      else
+        let principal ← num.Q.mul order.quantity unit_outlay
+        let q ← num.PosQ.to_q order.least_fill
+        let q1 ← num.PosQ.to_q order.price_tick
+        let step ← num.Q.mul q q1
+        let q2 ← num.Q.over step num.Sign.Pos grid
+        let f ← num.Q.floored q2
+        let step_on_grid ← funding.on_whole f.part
+        let payout_step ← num.Q.mul q full_payout
+        let q3 ← num.Q.over payout_step num.Sign.Pos grid
+        let f1 ← num.Q.floored q3
+        let payout_on_grid ← funding.on_whole f1.part
+        let q4 ← num.Q.over fee num.Sign.Pos grid
+        let f2 ← num.Q.floored q4
+        let fee_on_grid ← funding.on_whole f2.part
+        let b2 ← funding.both step_on_grid payout_on_grid
+        let b3 ← funding.both b2 fee_on_grid
+        let slack ← funding.flat_ticket_order_slack b3 n_fills grid
+        let q5 ← num.Q.add principal fee
+        let q6 ← num.Q.add q5 slack
+        let q7 ← amount.Rounding.apply amount.Rounding.Up grid q6
+        ok (opt.Opt.Some q7)
   | fees.FeeSchedule.MinTicketPerContract _ _ _ _ =>
     let o ←
       funding.schedule_atomic_debit schedule order unit_outlay full_payout grid
@@ -15847,7 +15883,7 @@ def funding.schedule_order_debit
       funding.worst_debit order.quantity order.least_fill one
 
 /-- [exact::funding::binary_order_debit]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 831:4-842:5
+    Source: 'exact/src/funding.rs', lines 853:4-864:5
     Visibility: public -/
 @[rust_loop_body]
 def funding.binary_order_debit_loop.body
@@ -15876,7 +15912,7 @@ def funding.binary_order_debit_loop.body
   else ok (done worst_total)
 
 /-- [exact::funding::binary_order_debit]: loop 0:
-    Source: 'exact/src/funding.rs', lines 831:4-842:5
+    Source: 'exact/src/funding.rs', lines 853:4-864:5
     Visibility: public -/
 @[rust_loop]
 def funding.binary_order_debit_loop
@@ -15892,7 +15928,7 @@ def funding.binary_order_debit_loop
     (worst_total, i)
 
 /-- [exact::funding::binary_order_debit]:
-    Source: 'exact/src/funding.rs', lines 812:0-844:1
+    Source: 'exact/src/funding.rs', lines 834:0-866:1
     Visibility: public -/
 def funding.binary_order_debit
   (order : funding.OrderSpec) (full_payout : num.Q)
@@ -15917,7 +15953,7 @@ def funding.binary_order_debit
           value1 (opt.Opt.Some q) 0#usize
 
 /-- [exact::funding::with_reserve]:
-    Source: 'exact/src/funding.rs', lines 852:0-882:1 -/
+    Source: 'exact/src/funding.rs', lines 874:0-904:1 -/
 def funding.with_reserve
   (so_far : funding.Summed) (reserve : opt.Opt num.Q) :
   Result funding.Summed
@@ -15948,7 +15984,7 @@ def funding.with_reserve
   | opt.Opt.Some _ => ok so_far
 
 /-- [exact::funding::summed]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 890:4-893:5 -/
+    Source: 'exact/src/funding.rs', lines 912:4-915:5 -/
 @[rust_loop_body]
 def funding.summed_loop.body
   (reserves : Slice (opt.Opt num.Q)) (so_far : funding.Summed) (i : Std.Usize)
@@ -15965,7 +16001,7 @@ def funding.summed_loop.body
   else ok (done so_far)
 
 /-- [exact::funding::summed]: loop 0:
-    Source: 'exact/src/funding.rs', lines 890:4-893:5 -/
+    Source: 'exact/src/funding.rs', lines 912:4-915:5 -/
 @[rust_loop]
 def funding.summed_loop
   (reserves : Slice (opt.Opt num.Q)) (so_far : funding.Summed) (i : Std.Usize)
@@ -15977,14 +16013,14 @@ def funding.summed_loop
     (so_far, i)
 
 /-- [exact::funding::summed]:
-    Source: 'exact/src/funding.rs', lines 884:0-895:1 -/
+    Source: 'exact/src/funding.rs', lines 906:0-917:1 -/
 def funding.summed
   (reserves : Slice (opt.Opt num.Q)) : Result funding.Summed := do
   let q ← num.Q.zero
   funding.summed_loop reserves { total := q, invalid := opt.Opt.None } 0#usize
 
 /-- [exact::funding::left_over]:
-    Source: 'exact/src/funding.rs', lines 898:0-906:1 -/
+    Source: 'exact/src/funding.rs', lines 920:0-928:1 -/
 def funding.left_over
   (balance : num.Q) (covered : num.Q) : Result funding.Funded := do
   let left ← num.Q.sub balance covered
@@ -15995,7 +16031,7 @@ def funding.left_over
   else ok (funding.Funded.Admits left)
 
 /-- [exact::funding::funded]:
-    Source: 'exact/src/funding.rs', lines 910:0-934:1
+    Source: 'exact/src/funding.rs', lines 932:0-956:1
     Visibility: public -/
 def funding.funded
   (attested : opt.Opt num.Q) (reserves : Slice (opt.Opt num.Q))
@@ -16022,7 +16058,7 @@ def funding.funded
         | opt.Opt.Some reason => ok (funding.Funded.Invalid reason)
 
 /-- [exact::funding::tighten_loss_bound]:
-    Source: 'exact/src/funding.rs', lines 939:0-946:1
+    Source: 'exact/src/funding.rs', lines 961:0-968:1
     Visibility: public -/
 def funding.tighten_loss_bound
   (existing_bound : num.Q) (requested_bound : num.Q) :
@@ -16039,7 +16075,7 @@ def funding.tighten_loss_bound
   else ok opt.Opt.None
 
 /-- [exact::funding::check_loss_room]:
-    Source: 'exact/src/funding.rs', lines 985:0-1014:1
+    Source: 'exact/src/funding.rs', lines 1007:0-1036:1
     Visibility: public -/
 def funding.check_loss_room
   (authorized_bound : num.Q) (committed_worst_loss : num.Q)
@@ -16067,7 +16103,7 @@ def funding.check_loss_room
         else ok (funding.LossRoom.Within remaining)
 
 /-- [exact::funding::check_cumulative_loss_admission]:
-    Source: 'exact/src/funding.rs', lines 950:0-982:1
+    Source: 'exact/src/funding.rs', lines 972:0-1004:1
     Visibility: public -/
 def funding.check_cumulative_loss_admission
   (authorized_bound : num.Q) (open_order_worst_loss : num.Q)
