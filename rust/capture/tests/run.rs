@@ -26,6 +26,49 @@ use wire::credentials::Credentials;
 use wire::http1::HttpConnection;
 use wire::tls::TrustStore;
 
+/// Read one HTTP/1.1 request (its head and its `Content-Length` body) from a loopback stream:
+/// `(method, target, body)`, or `None` where the peer sent no complete request. A request with no
+/// `Content-Length` has no body (RFC 9112 §6.3).
+fn read_request<S: Read>(stream: &mut S) -> Option<(String, String, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head = match std::str::from_utf8(&buf[..head_end]) {
+        Ok(head) => head.to_owned(),
+        Err(_) => return None,
+    };
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next()?.split(' ');
+    let method = request_line.next()?.to_owned();
+    let target = request_line.next()?.to_owned();
+    let mut length = 0usize;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                length = match value.trim().parse() {
+                    Ok(length) => length,
+                    Err(_) => return None,
+                };
+            }
+        }
+    }
+    while buf.len() < head_end + length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    Some((method, target, buf[head_end..head_end + length].to_vec()))
+}
+
 fn scratch(label: &str) -> PathBuf {
     PathBuf::from("/tmp").join(format!(
         "sa-cap-{label}-{}-{}",
@@ -485,7 +528,7 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
 ///    order exceeding the remaining `--word` bound, with zero cash reconciliation drift.
 #[test]
 fn loopback_order_boundary_fault_injection_drill() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let dir = scratch("loopback-drill");
     fs::create_dir_all(&dir).expect("mkdir");
@@ -566,69 +609,73 @@ fn loopback_order_boundary_fault_injection_drill() {
     let port = listener.local_addr().expect("addr").port();
     let http_requests_received = Arc::new(AtomicUsize::new(0));
     let req_counter = Arc::clone(&http_requests_received);
+    let server_done = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&server_done);
 
-    // Mock venue script across 5 TLS connections:
-    // Conn 0 (ord-accept): HTTP 201 Created
-    // Conn 1 (ord-reject): HTTP 400 Bad Request
-    // Conn 2 (ord-expire): slow handshake (250ms delay before completing TLS -> client deadline expires pre-write!)
-    // Conn 3 (ord-drop):   read HTTP request bytes, then drop TCP stream without reply -> WireUncertain!
-    // Conn 4 (ord-cancel): HTTP 200 OK risk-reducing DELETE cancel admitted even at tight room!
+    // Mock venue. It answers each request by what the request asks, never by the order of
+    // connections: whether `ord-expire` opens a connection at all depends on timing (its 100 ms
+    // budget can lapse before the custodian connects, or during the TLS handshake; both are
+    // pre-write refusals). Every handshake is held 250 ms, so `ord-expire` always lapses before
+    // writing, while every other request (5 s budget) completes:
+    // - POST `ord-accept`: HTTP 201 Created
+    // - POST `ord-reject`: HTTP 400 Bad Request
+    // - POST `ord-drop`:   request read, connection dropped without a reply -> WireUncertain
+    // - DELETE `ex-1`:     HTTP 200 OK, a risk-reducing cancel admitted even at tight room
+    // Any other request is dropped unanswered; the request count below catches it.
     let server = thread::spawn(move || {
-        for conn_idx in 0..5usize {
-            let Ok((stream, _)) = listener.accept() else {
-                break;
+        listener.set_nonblocking(true).expect("nonblocking listener");
+        let give_up = Instant::now() + Duration::from_secs(60);
+        while !server_stop.load(Ordering::SeqCst) && Instant::now() < give_up {
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(err) => panic!("loopback accept failed: {err}"),
             };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            if conn_idx == 2 {
-                // Delay before completing TLS so client's short deadline expires before socket write!
-                thread::sleep(Duration::from_millis(250));
-            }
+            stream.set_nonblocking(false).expect("blocking stream");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            thread::sleep(Duration::from_millis(250));
             let conn = ServerConnection::new(Arc::clone(&server_cfg)).expect("server conn");
             let mut tls = StreamOwned::new(conn, stream);
-            let mut buf = [0u8; 4096];
-            let Ok(n) = tls.read(&mut buf) else {
+            let Some((method, target, body)) = read_request(&mut tls) else {
                 continue;
             };
-            if n == 0 {
-                continue;
-            }
             req_counter.fetch_add(1, Ordering::SeqCst);
-            match conn_idx {
-                0 => {
-                    let body = br#"{"order_id":"ex-1","client_order_id":"ord-accept","fill_count":"5.00","remaining_count":"5.00","ts_ms":1796885233179}"#;
-                    let resp = format!(
-                        "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = tls.write_all(resp.as_bytes());
-                    let _ = tls.write_all(body);
-                    let _ = tls.flush();
+            let client_order_id = match serde_json::from_slice::<serde_json::Value>(&body) {
+                Ok(doc) => doc["client_order_id"].as_str().map(str::to_owned),
+                Err(_) => None,
+            };
+            let reply: Option<(&str, &[u8])> = match (method.as_str(), target.as_str()) {
+                ("DELETE", "/trade-api/v2/portfolio/events/orders/ex-1?market_ticker=KXDRILL") => {
+                    Some((
+                        "200 OK",
+                        br#"{"order_id":"ex-1","reduced_by":"5.00","ts_ms":1796885253069}"#,
+                    ))
                 }
-                1 => {
-                    let body = br#"{"error":"insufficient_price"}"#;
-                    let resp = format!(
-                        "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = tls.write_all(resp.as_bytes());
-                    let _ = tls.write_all(body);
-                    let _ = tls.flush();
+                ("POST", "/trade-api/v2/portfolio/events/orders") => {
+                    match client_order_id.as_deref() {
+                        Some("ord-accept") => Some((
+                            "201 Created",
+                            br#"{"order_id":"ex-1","client_order_id":"ord-accept","fill_count":"5.00","remaining_count":"5.00","ts_ms":1796885233179}"#,
+                        )),
+                        Some("ord-reject") => {
+                            Some(("400 Bad Request", br#"{"error":"insufficient_price"}"#))
+                        }
+                        Some(_) | None => None,
+                    }
                 }
-                3 => {
-                    // Drop immediately after reading request bytes -> WireUncertain!
-                    drop(tls);
-                }
-                4 => {
-                    let body = br#"{"order_id":"ex-1","reduced_by":"5.00","ts_ms":1796885253069}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = tls.write_all(resp.as_bytes());
-                    let _ = tls.write_all(body);
-                    let _ = tls.flush();
-                }
-                _ => {}
+                _ => None,
+            };
+            if let Some((status, payload)) = reply {
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = tls.write_all(resp.as_bytes());
+                let _ = tls.write_all(payload);
+                let _ = tls.flush();
             }
         }
     });
@@ -717,8 +764,36 @@ fn loopback_order_boundary_fault_injection_drill() {
         .expect_err("ord-reject must return error");
     assert_eq!(rej.to_string(), "submission refused: http 400 rejected");
 
-    // 3. Deadline expires during slow TLS handshake (100ms budget vs 250ms server delay) ->
-    //    MUST refuse pre-write AND release reserve!
+    // 3a. A deadline already past when the custodian takes the order -> refused before its intent
+    //     is written and before any connection, so the mock venue sees nothing of it.
+    let expired = submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": "ord-expired",
+                "origin": "kalshi",
+                "asset": "USD",
+                "method": "POST",
+                "target": "/trade-api/v2/portfolio/events/orders",
+                "worst_debit": "11.00",
+                "worst_loss": "11.00",
+                "deadline_monotonic_ns": now(),
+                "body": {
+                    "client_order_id": "ord-expired",
+                    "ticker": "KXDRILL",
+                    "side": "bid",
+                    "count": "10.00",
+                    "price": "0.5000",
+                    "time_in_force": "good_till_canceled",
+                    "self_trade_prevention_type": "taker_at_cross"
+                }
+            }))
+            .expect("json"),
+        )
+        .expect_err("ord-expired must be refused before the wire");
+    assert_eq!(expired.to_string(), "submission refused: deadline_expired");
+
+    // 3b. Deadline expires during slow TLS handshake (100ms budget vs 250ms server delay), or before
+    //     the custodian connects at all -> MUST refuse pre-write AND release reserve!
     let exp = submitter
         .send(
             &serde_json::to_vec(&json!({
@@ -872,14 +947,15 @@ fn loopback_order_boundary_fault_injection_drill() {
     assert_eq!(cancel_ok, "http 200");
 
     // Confirm server received ONLY 4 HTTP requests (ord-accept, ord-reject, ord-drop, ord-cancel),
-    // NEVER ord-expire!
+    // NEVER ord-expired or ord-expire!
     assert_eq!(http_requests_received.load(Ordering::SeqCst), 4);
 
     // Stop run 1 cleanly.
     fs::write(&stop_file, b"stop").expect("stop 1");
     assert_eq!(runner.join().expect("join 1").expect("run 1"), "stop_file");
     let _ = fs::remove_file(&stop_file);
-    let _ = server.join();
+    server_done.store(true, Ordering::SeqCst);
+    server.join().expect("mock venue thread");
 
     // 5. Append terminal partial-fill OrderState for `ord-accept` (filled=5, terminal=true) AND
     //    then a STALE out-of-order OrderState (filled=0, terminal=true) directly to the tape:
