@@ -257,5 +257,14 @@ mod tests {
         bad_ntp[44..48].copy_from_slice(&0x8000_0000u32.to_be_bytes()); // +0.5s
         let ntp = decode_frame("cloudflare_ntp", "udp/123", "", 0, &bad_ntp).expect("valid ntp");
         assert!(matches!(ntp.as_slice(), [Event::Report { valid_at: Some(_), .. }]));
+
+        // Live PMUS WS trade frame carries `quantity` as a `{value, currency}` object and `taker.side`
+        let pmus_tr = br#"{"requestId":"tr-sub-1","subscriptionType":"SUBSCRIPTION_TYPE_TRADE","trade":{"marketSlug":"tec-mls-winner-2026-11-07-stl","price":{"value":"0.1000","currency":"USD"},"quantity":{"value":"5.0000","currency":"USD"},"tradeTime":"2026-12-10T01:06:44.450587083Z","maker":{"side":"ORDER_SIDE_BUY"},"taker":{"side":"ORDER_SIDE_SELL"},"id":"E7S9RMRG7688","state":"TRADE_STATE_NEW"}}"#;
+        let pmus_ev = decode_frame("polymarket-us", "ws/markets", "", 1, pmus_tr).expect("pmus ws trade");
+        assert!(matches!(
+            pmus_ev.as_slice(),
+            [Event::TradePrint { side: Some(Side::Sell), price, qty, trade_id, .. }]
+            if *price == q("0.1000") && *qty == q("5.0000") && trade_id == "E7S9RMRG7688"
+        ));
     }
 }

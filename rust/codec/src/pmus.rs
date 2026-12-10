@@ -638,6 +638,8 @@ fn decode_ws_markets(
             .ok_or_else(|| DecodeError::new(ORIGIN, channel, "WS trade missing price"))?;
         let qty_v = tr
             .get("quantity")
+            .and_then(|q| q.get("value"))
+            .or_else(|| tr.get("quantity"))
             .or_else(|| tr.get("qtyDecimal"))
             .or_else(|| tr.get("qty"))
             .ok_or_else(|| DecodeError::new(ORIGIN, channel, "WS trade missing quantity"))?;
@@ -651,10 +653,14 @@ fn decode_ws_markets(
             Some(s) => s.to_owned(),
             None => String::new(),
         };
-        let side = match tr.get("side").and_then(Value::as_str) {
+        let side_str = tr
+            .get("side")
+            .or_else(|| tr.get("taker").and_then(|t| t.get("side")))
+            .and_then(Value::as_str);
+        let side = match side_str {
             Some("ORDER_SIDE_BUY") | Some("BUY") => Some(Side::Buy),
             Some("ORDER_SIDE_SELL") | Some("SELL") => Some(Side::Sell),
-            None => None,
+            Some("ORDER_SIDE_UNSPECIFIED") | None => None,
             Some(other) => {
                 return Err(DecodeError::new(
                     ORIGIN,
