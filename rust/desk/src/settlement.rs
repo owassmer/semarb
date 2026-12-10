@@ -1,13 +1,16 @@
 //! Prospective payout forecast issuance and post-determination supervision.
 //!
-//! Enforces strict temporal causality: every forecast is issued strictly before the listing's
-//! payout determination arrives on the tape, retains its pre-settlement prepared inputs, and is
-//! scored/trained only once an authoritative `Event::Determination` fixes the payout.
+//! Enforces strict temporal causality:
+//! - Every forecast is issued strictly before the listing's payout determination AND before its
+//!   declared `close time` (preventing post-close lookahead).
+//! - Each forecast records the model weights' `model_training_cut` (`<= issued_cut <
+//!   observed_cut`) so models trained on future outcomes can never score retroactively.
+//! - `fit()` marks consumed lessons idempotently so repeated calls never double-train.
 
-use exact::name::Agreement;
-use exact::num::{Mag, PosQ, Q};
-use exact::schema::FixBasis;
-use latent::{Fit, IssuedPayout, LatentError, Payout, PayoutLesson, Refused};
+use exact::name::{Agreement, Quantity, Scoped};
+use exact::num::{Cmp, Int, Mag, PosQ, Sign, Q};
+use exact::schema::{FixBasis, ParamValue};
+use latent::{Fit, IssuedPayout, LatentError, Paid, Payout, PayoutLesson, Refused};
 
 use crate::{Desk, DeskError};
 
@@ -15,8 +18,10 @@ use crate::{Desk, DeskError};
 pub struct Issued {
     pub listing: Agreement,
     pub issued_cut: Mag,
+    pub model_training_cut: Mag,
     pub forecast: IssuedPayout,
     pub resolution: Option<Resolution>,
+    pub consumed: bool,
 }
 
 /// Authoritative settlement observed after a forecast was issued.
@@ -28,8 +33,10 @@ pub struct Resolution {
 
 #[derive(Debug)]
 pub enum IssueFault {
+    NoLatent,
     NoListing,
     AlreadyFixed,
+    AfterClose,
     Read(Refused),
 }
 
@@ -64,30 +71,54 @@ impl Prospective {
         &self.issued
     }
 
-    /// Issue a prospective payout forecast strictly before settlement for `listing`.
+    /// Issue a prospective payout forecast strictly before settlement and declared close time.
     pub fn issue_payout(&mut self, listing: Agreement, whole: PosQ) -> Result<usize, IssueFault> {
-        if self.desk.view().listing(&listing).is_none() {
+        let Some(latent) = self.desk.latent() else {
+            return Err(IssueFault::NoLatent);
+        };
+        let Some(state) = self.desk.state() else {
+            return Err(IssueFault::NoLatent);
+        };
+        let Some(resolved) = self.desk.view().listing(&listing) else {
             return Err(IssueFault::NoListing);
-        }
+        };
         if self.desk.view().payout_fix(&listing).is_some() {
             return Err(IssueFault::AlreadyFixed);
+        }
+        // Reject post-close issuance when a `close time` instant is declared on the listing.
+        if let Some(last_stamp) = self.desk.view().last_stamp() {
+            let now_wall = Int::of(Sign::Pos, Mag::from_u64(last_stamp.wall_ns));
+            let close_q = Quantity::of(Scoped::of(b"term", b"close time"));
+            for param in &resolved.params {
+                if param.quantity == close_q {
+                    if let ParamValue::Instant { value } = &param.value {
+                        if !matches!(now_wall.compare(value.ticks_ns()), Cmp::Less) {
+                            return Err(IssueFault::AfterClose);
+                        }
+                    }
+                }
+            }
         }
         let question = Payout {
             listing: listing.clone(),
             whole,
             branch: None,
         };
-        let forecast = self
-            .desk
-            .latent()
-            .issue_payout(self.desk.state(), self.desk.view(), &question)
+        let forecast = latent
+            .issue_payout(state, self.desk.view(), &question)
             .map_err(IssueFault::Read)?;
+        let model_training_cut = match latent.fitted_through() {
+            Some(c) => c.clone(),
+            None => Mag::zero(),
+        };
         let idx = self.issued.len();
         self.issued.push(Issued {
             listing,
             issued_cut: self.desk.cut(),
+            model_training_cut,
             forecast,
             resolution: None,
+            consumed: false,
         });
         Ok(idx)
     }
@@ -100,7 +131,10 @@ impl Prospective {
             for item in &mut self.issued {
                 if item.resolution.is_none() {
                     if let Some(fix) = self.desk.view().payout_fix(&item.listing) {
-                        if !fix.preliminary {
+                        if !fix.preliminary
+                            && matches!(item.issued_cut.compare(&cut), Cmp::Less)
+                            && matches!(item.model_training_cut.compare(&cut), Cmp::Less)
+                        {
                             item.resolution = Some(Resolution {
                                 observed_cut: cut.clone(),
                                 amount: fix.value.clone(),
@@ -123,30 +157,50 @@ impl Prospective {
         Ok(n)
     }
 
-    /// Fit the payout head on all prospectively issued & subsequently resolved lessons.
-    pub fn fit(&self, rate: f64) -> Result<Option<Fitted>, LatentError> {
+    /// Fit the payout head idempotently on all newly resolved, strictly causal, in-range lessons.
+    pub fn fit(&mut self, rate: f64) -> Result<Option<Fitted>, LatentError> {
+        let Some(latent) = self.desk.latent() else {
+            return Ok(None);
+        };
         let mut through: Option<Mag> = None;
-        let mut lessons = Vec::new();
-        for item in &self.issued {
+        let mut eligible_indices: Vec<usize> = Vec::new();
+        for (idx, item) in self.issued.iter().enumerate() {
+            if item.consumed {
+                continue;
+            }
             if let Some(res) = &item.resolution {
+                if Paid::of(&res.amount, &item.forecast.reading.question.whole).is_none() {
+                    continue;
+                }
                 let newer = match &through {
                     None => true,
-                    Some(prev) => prev.compare(&res.observed_cut) == exact::num::Cmp::Less,
+                    Some(prev) => prev.compare(&res.observed_cut) == Cmp::Less,
                 };
                 if newer {
                     through = Some(res.observed_cut.clone());
                 }
-                lessons.push(PayoutLesson {
-                    issued: &item.forecast,
-                    amount: &res.amount,
-                    basis: res.basis,
-                });
+                eligible_indices.push(idx);
             }
         }
         let Some(through) = through else {
             return Ok(None);
         };
-        let fit = self.desk.latent().fit_payouts(&lessons, &through, rate)?;
+        let lessons: Vec<PayoutLesson<'_>> = eligible_indices
+            .iter()
+            .map(|&idx| {
+                let item = &self.issued[idx];
+                let res = item.resolution.as_ref().expect("eligible has resolution");
+                PayoutLesson {
+                    issued: &item.forecast,
+                    amount: &res.amount,
+                    basis: res.basis,
+                }
+            })
+            .collect();
+        let fit = latent.fit_payouts(&lessons, &through, rate)?;
+        for idx in eligible_indices {
+            self.issued[idx].consumed = true;
+        }
         Ok(Some(Fitted { through, fit }))
     }
 }

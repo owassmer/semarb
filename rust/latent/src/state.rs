@@ -179,6 +179,15 @@ impl LatentState {
             .iter()
             .map(|(k, members)| k.capacity() + members.iter().map(Vec::capacity).sum::<usize>())
             .sum();
-        subjects + flows + reporters + self.universe.capacity() * std::mem::size_of::<i64>()
+        let reports: usize = self
+            .reports
+            .keys()
+            .map(|k| k.capacity() + std::mem::size_of::<ReportSnapshot>())
+            .sum();
+        subjects
+            + flows
+            + reporters
+            + reports
+            + self.universe.capacity() * std::mem::size_of::<i64>()
     }
 }

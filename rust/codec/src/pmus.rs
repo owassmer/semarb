@@ -2,11 +2,14 @@
 //!
 //! Exact clearing rules verified directly against the 71-page 2026-12-05 account capture
 //! ($155.4499 across 2,676 postings, $0.000000 residual):
-//! - `ACTIVITY_TYPE_TRADE`: `trade.cost` is fee-inclusive; BUY intents post `-(cost - fee)` and
-//!   `-fee`; SELL intents post `+(cost + fee)` and `-fee`.
+//! - `ACTIVITY_TYPE_TRADE`: `trade.cost` is fee-inclusive; BUY intents (`BUY_LONG`, `BUY_SHORT`)
+//!   debit `-(cost - fee)` and `-fee`; SELL intents (`SELL_LONG`, `SELL_SHORT`) credit
+//!   `+(cost + fee)` and debit `-fee`. Order/fill YES-direction is `BUY_LONG | SELL_SHORT => Buy`
+//!   and `SELL_LONG | BUY_SHORT => Sell` (matching wire `order.side`).
 //! - `ACTIVITY_TYPE_POSITION_RESOLUTION`: signed `beforePosition.netPositionDecimal * long_side.price`.
-//! - `ACTIVITY_TYPE_ACCOUNT_DEPOSIT` / `TAKER_FEE_REBATE` / `REFERRAL_BONUS`: COMPLETED posts
-//!   `amount.value`, PENDING posts `transactions[*].advancedAmount.value`, REJECTED posts `0`.
+//! - `ACTIVITY_TYPE_ACCOUNT_DEPOSIT` / `WITHDRAWAL` / `TAKER_FEE_REBATE` / `REFERRAL_BONUS`:
+//!   COMPLETED posts signed `amount.value`, PENDING posts signed `advancedAmount.value`, REJECTED
+//!   posts `0`.
 
 use exact::name::{Agreement, Quantity, Scoped, Source};
 use exact::num::Q;
@@ -28,16 +31,21 @@ fn source(code: &str) -> Source {
     Source::of(Scoped::of(b"polymarket-us source", code.as_bytes()))
 }
 
-pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
+pub fn decode(
+    channel: &str,
+    account: &str,
+    stream_id: u64,
+    payload: &[u8],
+) -> Result<Vec<Event>, DecodeError> {
     let val: Value = serde_json::from_slice(payload)
         .map_err(|err| DecodeError::new(ORIGIN, channel, format!("json: {err}")))?;
     match channel {
         "rest/balances" => decode_balances(channel, account, &val),
         "rest/activities" => decode_activities(channel, account, &val),
         "rest/events" | "rest/markets" => decode_events_or_markets(channel, &val),
-        "rest/book" => decode_rest_book(channel, &val),
-        "rest/orders" => decode_orders(channel, account, &val),
-        "ws/markets" => decode_ws_markets(channel, &val),
+        "rest/book" => decode_rest_book(channel, stream_id, &val),
+        "rest/orders" | "rest/order" => decode_orders(channel, account, &val),
+        "ws/markets" => decode_ws_markets(channel, stream_id, &val),
         other => Err(DecodeError::new(
             ORIGIN,
             other,
@@ -63,18 +71,22 @@ fn decode_balances(channel: &str, account: &str, val: &Value) -> Result<Vec<Even
             b.get("currentBalance")
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing currentBalance"))?,
         )?;
-        let bp = match b.get("buyingPower") {
-            Some(v) => parse_q_value(ORIGIN, channel, "buyingPower", v)?,
-            None => current.clone(),
+        let (available, hold) = match b.get("buyingPower") {
+            Some(v) if !v.is_null() => {
+                let bp = parse_q_value(ORIGIN, channel, "buyingPower", v)?;
+                let h = current.sub(&bp);
+                (Some(bp), Some(h))
+            }
+            _ => (None, None),
         };
-        let hold = current.sub(&bp);
         events.push(Event::BalanceAttested {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
             asset: crate::num::asset(cur),
-            balance: current,
-            available: bp,
+            total_cash: Some(current),
+            available,
             hold,
+            net_liquidation: None,
         });
     }
     Ok(events)
@@ -160,13 +172,15 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     .get("transactTime")
                     .and_then(Value::as_str)
                     .and_then(|t| parse_rfc3339("polymarket-us", t));
+                // BUY_LONG -> long YES (Side::Buy), debits -(cost - fee);
+                // BUY_SHORT -> short YES / long NO (Side::Sell), debits -(cost - fee);
+                // SELL_LONG -> sell YES (Side::Sell), credits +(cost + fee);
+                // SELL_SHORT -> cover short YES (Side::Buy), credits +(cost + fee).
                 let (side, principal_post) = match intent {
-                    "ORDER_INTENT_BUY_LONG" | "ORDER_INTENT_BUY_SHORT" => {
-                        (Side::Buy, cost.sub(&fee).neg())
-                    }
-                    "ORDER_INTENT_SELL_LONG" | "ORDER_INTENT_SELL_SHORT" => {
-                        (Side::Sell, cost.add(&fee))
-                    }
+                    "ORDER_INTENT_BUY_LONG" => (Side::Buy, cost.sub(&fee).neg()),
+                    "ORDER_INTENT_BUY_SHORT" => (Side::Sell, cost.sub(&fee).neg()),
+                    "ORDER_INTENT_SELL_LONG" => (Side::Sell, cost.add(&fee)),
+                    "ORDER_INTENT_SELL_SHORT" => (Side::Buy, cost.add(&fee)),
                     other => {
                         return Err(DecodeError::new(
                             ORIGIN,
@@ -196,6 +210,7 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                 events.push(Event::Fill {
                     origin: ORIGIN.to_owned(),
                     account: account.to_owned(),
+                    asset: usd_asset(),
                     listing: listing(slug),
                     order_id: order_id.to_owned(),
                     trade_id: ex_id.to_owned(),
@@ -279,27 +294,22 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                     .get("updateTime")
                     .and_then(Value::as_str)
                     .and_then(|t| parse_rfc3339("polymarket-us", t));
-                let amount = match status {
-                    "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED" => {
-                        let raw = parse_q_value(
-                            ORIGIN,
-                            channel,
-                            "accountBalanceChange.amount.value",
-                            c.get("amount")
-                                .and_then(|v| v.get("value"))
-                                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing amount"))?,
-                        )?;
-                        if kind == "ACTIVITY_TYPE_ACCOUNT_WITHDRAWAL" {
-                            raw.neg()
-                        } else {
-                            raw
-                        }
-                    }
+                let raw_amount = match status {
+                    "ACCOUNT_BALANCE_CHANGE_STATUS_COMPLETED" => parse_q_value(
+                        ORIGIN,
+                        channel,
+                        "accountBalanceChange.amount.value",
+                        c.get("amount")
+                            .and_then(|v| v.get("value"))
+                            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing amount"))?,
+                    )?,
                     "ACCOUNT_BALANCE_CHANGE_STATUS_PENDING" => {
                         let mut adv_sum = Q::zero();
                         if let Some(txs) = c.get("transactions").and_then(Value::as_array) {
                             for tx in txs {
-                                if let Some(adv) = tx.get("advancedAmount").and_then(|v| v.get("value")) {
+                                if let Some(adv) =
+                                    tx.get("advancedAmount").and_then(|v| v.get("value"))
+                                {
                                     if !adv.is_null() {
                                         adv_sum = adv_sum.add(&parse_q_value(
                                             ORIGIN,
@@ -321,6 +331,11 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
                             format!("unsupported balance change status {other:?}"),
                         ))
                     }
+                };
+                let amount = if kind == "ACTIVITY_TYPE_ACCOUNT_WITHDRAWAL" {
+                    raw_amount.neg()
+                } else {
+                    raw_amount
                 };
                 events.push(Event::CashPosting {
                     origin: ORIGIN.to_owned(),
@@ -344,10 +359,11 @@ fn decode_activities(channel: &str, account: &str, val: &Value) -> Result<Vec<Ev
     Ok(events)
 }
 
-fn push_pmus_market(events: &mut Vec<Event>, m: &Value) {
-    let Some(slug) = m.get("slug").and_then(Value::as_str) else {
-        return;
-    };
+fn push_pmus_market(channel: &str, events: &mut Vec<Event>, m: &Value) -> Result<(), DecodeError> {
+    let slug = m
+        .get("slug")
+        .and_then(Value::as_str)
+        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "market missing slug"))?;
     let mut params = Vec::new();
     if let Some(desc) = m.get("description").and_then(Value::as_str) {
         if !desc.is_empty() {
@@ -376,28 +392,46 @@ fn push_pmus_market(events: &mut Vec<Event>, m: &Value) {
         params,
         legs: Vec::new(),
     });
+    Ok(())
 }
 
-fn decode_events_or_markets(_channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+fn decode_events_or_markets(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
     let mut events = Vec::new();
+    let mut recognized = false;
     if let Some(ev_list) = val.get("events").and_then(Value::as_array) {
+        recognized = true;
         for ev in ev_list {
             if let Some(markets) = ev.get("markets").and_then(Value::as_array) {
                 for m in markets {
-                    push_pmus_market(&mut events, m);
+                    push_pmus_market(channel, &mut events, m)?;
                 }
             }
         }
     }
     if let Some(markets) = val.get("markets").and_then(Value::as_array) {
+        recognized = true;
         for m in markets {
-            push_pmus_market(&mut events, m);
+            push_pmus_market(channel, &mut events, m)?;
         }
+    }
+    if let Some(single) = val.get("market") {
+        recognized = true;
+        push_pmus_market(channel, &mut events, single)?;
+    }
+    if !recognized {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "missing events/markets/market key",
+        ));
     }
     Ok(events)
 }
 
-fn parse_pmus_book_levels(channel: &str, arr: Option<&Vec<Value>>) -> Result<Vec<BookLevel>, DecodeError> {
+fn parse_pmus_book_levels(
+    channel: &str,
+    arr: Option<&Vec<Value>>,
+) -> Result<Vec<BookLevel>, DecodeError> {
     let mut out = Vec::new();
     let Some(items) = arr else {
         return Ok(out);
@@ -407,20 +441,29 @@ fn parse_pmus_book_levels(channel: &str, arr: Option<&Vec<Value>>) -> Result<Vec
             .get("px")
             .and_then(|p| p.get("value"))
             .or_else(|| lvl.get("price").and_then(|p| p.get("value")))
-            .or_else(|| lvl.get("price"));
-        let qty_v = lvl.get("qty").or_else(|| lvl.get("quantity"));
-        if let (Some(pv), Some(qv)) = (px_v, qty_v) {
-            out.push(BookLevel {
-                price: parse_q_value(ORIGIN, channel, "book.px", pv)?,
-                qty: parse_q_value(ORIGIN, channel, "book.qty", qv)?,
-            });
-        }
+            .or_else(|| lvl.get("price"))
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "PMUS book level missing price"))?;
+        let qty_v = lvl
+            .get("qty")
+            .or_else(|| lvl.get("quantity"))
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "PMUS book level missing qty"))?;
+        out.push(BookLevel {
+            price: parse_q_value(ORIGIN, channel, "book.px", px_v)?,
+            qty: parse_q_value(ORIGIN, channel, "book.qty", qty_v)?,
+        });
     }
     Ok(out)
 }
 
-fn decode_rest_book(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
-    let md = val.get("marketData").unwrap_or_ref(val);
+fn decode_rest_book(
+    channel: &str,
+    stream_id: u64,
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
+    let md = match val.get("marketData") {
+        Some(v) => v,
+        None => val,
+    };
     let slug = md
         .get("marketSlug")
         .and_then(Value::as_str)
@@ -429,6 +472,7 @@ fn decode_rest_book(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeErro
     let asks = parse_pmus_book_levels(channel, md.get("offers").and_then(Value::as_array))?;
     Ok(vec![Event::BookSnapshot {
         origin: ORIGIN.to_owned(),
+        stream_id,
         listing: listing(slug),
         extent: BookExtent::Full,
         bids,
@@ -438,48 +482,94 @@ fn decode_rest_book(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeErro
 }
 
 fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
-    let Some(orders) = val.get("orders").and_then(Value::as_array) else {
-        return Err(DecodeError::new(ORIGIN, channel, "missing orders array"));
-    };
+    let mut list: Vec<&Value> = Vec::new();
+    if let Some(arr) = val.get("orders").and_then(Value::as_array) {
+        for item in arr {
+            list.push(item);
+        }
+    } else if let Some(single) = val.get("order") {
+        list.push(single);
+    } else {
+        return Err(DecodeError::new(ORIGIN, channel, "missing order/orders"));
+    }
     let mut events = Vec::new();
-    for o in orders {
-        let Some(order_id) = o.get("id").and_then(Value::as_str) else {
-            continue;
+    for o in list {
+        let order_id = o
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "order missing id"))?;
+        let slug = o
+            .get("marketSlug")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "order missing marketSlug"))?;
+        let side = match o.get("intent").and_then(Value::as_str) {
+            Some("ORDER_INTENT_BUY_LONG") | Some("ORDER_INTENT_SELL_SHORT") => Side::Buy,
+            Some("ORDER_INTENT_SELL_LONG") | Some("ORDER_INTENT_BUY_SHORT") => Side::Sell,
+            Some(other) => {
+                return Err(DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    format!("unexpected PMUS order intent {other:?}"),
+                ))
+            }
+            None => match o.get("side").and_then(Value::as_str) {
+                Some("ORDER_SIDE_BUY") => Side::Buy,
+                Some("ORDER_SIDE_SELL") => Side::Sell,
+                other => {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        format!("unexpected PMUS order side {other:?}"),
+                    ))
+                }
+            },
         };
-        let Some(slug) = o.get("marketSlug").and_then(Value::as_str) else {
-            continue;
-        };
-        let side = match o.get("side").and_then(Value::as_str) {
-            Some("ORDER_SIDE_BUY") => Side::Buy,
-            Some("ORDER_SIDE_SELL") => Side::Sell,
-            _ => continue,
-        };
-        let limit = match o.get("price").and_then(|p| p.get("value")) {
-            Some(v) => parse_q_value(ORIGIN, channel, "price.value", v)?,
-            None => Q::zero(),
-        };
-        let qty = match o.get("quantity") {
-            Some(v) => parse_q_value(ORIGIN, channel, "quantity", v)?,
-            None => Q::zero(),
-        };
+        let limit = parse_q_value(
+            ORIGIN,
+            channel,
+            "price.value",
+            o.get("price")
+                .and_then(|p| p.get("value"))
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "order missing price.value"))?,
+        )?;
+        let qty = parse_q_value(
+            ORIGIN,
+            channel,
+            "quantity",
+            o.get("quantity")
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "order missing quantity"))?,
+        )?;
         let filled = match o.get("cumQuantity") {
-            Some(v) => parse_q_value(ORIGIN, channel, "cumQuantity", v)?,
-            None => Q::zero(),
+            Some(v) if !v.is_null() => Some(parse_q_value(ORIGIN, channel, "cumQuantity", v)?),
+            _ => None,
         };
-        let status = match o.get("state").and_then(Value::as_str) {
+        let client_order_id = match o
+            .get("clientOrderId")
+            .or_else(|| o.get("client_order_id"))
+            .and_then(Value::as_str)
+        {
             Some(s) => s.to_owned(),
             None => String::new(),
         };
+        let status = o
+            .get("state")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "order missing state"))?
+            .to_owned();
         let terminal = matches!(
             status.as_str(),
-            "ORDER_STATE_FILLED" | "ORDER_STATE_CANCELED" | "ORDER_STATE_REJECTED" | "ORDER_STATE_EXPIRED"
+            "ORDER_STATE_FILLED"
+                | "ORDER_STATE_CANCELED"
+                | "ORDER_STATE_REJECTED"
+                | "ORDER_STATE_EXPIRED"
         );
         events.push(Event::OrderState {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
+            asset: usd_asset(),
             listing: listing(slug),
             order_id: order_id.to_owned(),
-            client_order_id: String::new(),
+            client_order_id,
             side,
             limit,
             qty,
@@ -491,33 +581,114 @@ fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>
     Ok(events)
 }
 
-fn decode_ws_markets(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+fn decode_ws_markets(
+    channel: &str,
+    stream_id: u64,
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
     if let Some(md) = val.get("marketData") {
-        if let Some(slug) = md.get("marketSlug").and_then(Value::as_str) {
-            let bids = parse_pmus_book_levels(channel, md.get("bids").and_then(Value::as_array))?;
-            let asks = parse_pmus_book_levels(channel, md.get("offers").and_then(Value::as_array))?;
-            return Ok(vec![Event::BookSnapshot {
-                origin: ORIGIN.to_owned(),
-                listing: listing(slug),
-                extent: BookExtent::Full,
-                bids,
-                asks,
-                sequence: None,
-            }]);
-        }
+        let slug = md
+            .get("marketSlug")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "marketData missing marketSlug"))?;
+        let bids = parse_pmus_book_levels(channel, md.get("bids").and_then(Value::as_array))?;
+        let asks = parse_pmus_book_levels(channel, md.get("offers").and_then(Value::as_array))?;
+        let seq = md
+            .get("sequence")
+            .or_else(|| val.get("sequence"))
+            .and_then(Value::as_u64);
+        return Ok(vec![Event::BookSnapshot {
+            origin: ORIGIN.to_owned(),
+            stream_id,
+            listing: listing(slug),
+            extent: BookExtent::Full,
+            bids,
+            asks,
+            sequence: seq,
+        }]);
     }
-    Ok(Vec::new())
-}
-
-trait OptRef<'a, T> {
-    fn unwrap_or_ref(self, fallback: &'a T) -> &'a T;
-}
-
-impl<'a, T> OptRef<'a, T> for Option<&'a T> {
-    fn unwrap_or_ref(self, fallback: &'a T) -> &'a T {
-        match self {
-            Some(v) => v,
-            None => fallback,
-        }
+    if let Some(mdl) = val.get("marketDataLite") {
+        let slug = mdl
+            .get("marketSlug")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                DecodeError::new(ORIGIN, channel, "marketDataLite missing marketSlug")
+            })?;
+        let bids = parse_pmus_book_levels(channel, mdl.get("bids").and_then(Value::as_array))?;
+        let asks = parse_pmus_book_levels(channel, mdl.get("offers").and_then(Value::as_array))?;
+        return Ok(vec![Event::BookSnapshot {
+            origin: ORIGIN.to_owned(),
+            stream_id,
+            listing: listing(slug),
+            extent: BookExtent::Top,
+            bids,
+            asks,
+            sequence: None,
+        }]);
     }
+    if let Some(tr) = val.get("trade") {
+        let slug = tr
+            .get("marketSlug")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "WS trade missing marketSlug"))?;
+        let px_v = tr
+            .get("price")
+            .and_then(|p| p.get("value"))
+            .or_else(|| tr.get("price"))
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "WS trade missing price"))?;
+        let qty_v = tr
+            .get("quantity")
+            .or_else(|| tr.get("qtyDecimal"))
+            .or_else(|| tr.get("qty"))
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "WS trade missing quantity"))?;
+        let price = parse_q_value(ORIGIN, channel, "trade.price", px_v)?;
+        let qty = parse_q_value(ORIGIN, channel, "trade.quantity", qty_v)?;
+        let trade_id = match tr
+            .get("tradeId")
+            .or_else(|| tr.get("id"))
+            .and_then(Value::as_str)
+        {
+            Some(s) => s.to_owned(),
+            None => String::new(),
+        };
+        let side = match tr.get("side").and_then(Value::as_str) {
+            Some("ORDER_SIDE_BUY") | Some("BUY") => Some(Side::Buy),
+            Some("ORDER_SIDE_SELL") | Some("SELL") => Some(Side::Sell),
+            None => None,
+            Some(other) => {
+                return Err(DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    format!("unexpected PMUS WS trade side {other:?}"),
+                ))
+            }
+        };
+        return Ok(vec![Event::TradePrint {
+            origin: ORIGIN.to_owned(),
+            listing: listing(slug),
+            side,
+            price,
+            qty,
+            trade_id,
+        }]);
+    }
+    if let Some(err) = val.get("error") {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            format!("PMUS WS error frame: {err}"),
+        ));
+    }
+    if val.get("heartbeat").is_some()
+        || val.get("subscription").is_some()
+        || val.get("subscribed").is_some()
+        || val.get("requestId").is_some()
+    {
+        return Ok(Vec::new());
+    }
+    Err(DecodeError::new(
+        ORIGIN,
+        channel,
+        format!("unhandled PMUS WS message: {val}"),
+    ))
 }

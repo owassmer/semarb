@@ -5,11 +5,20 @@
 use std::fmt;
 use std::fmt::Write as _;
 
+use aws_lc_rs::digest::{digest as aws_digest, SHA256};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{
     EcdsaKeyPair, Ed25519KeyPair, RsaKeyPair, ECDSA_P256_SHA256_FIXED_SIGNING, RSA_PSS_SHA256,
 };
 use base64::Engine as _;
+
+/// Compute SHA-256 over `bytes` via `aws-lc-rs`.
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let d = aws_digest(&SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
 
 /// One HTTP header pair passed straight to the socket (never written to the tape if secret).
 #[derive(Clone, PartialEq, Eq)]

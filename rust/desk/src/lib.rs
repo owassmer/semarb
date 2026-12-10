@@ -1,8 +1,11 @@
-//! The desk: key-less tape follower, learned state stepper, rulebook reader, and decision engine.
+//! The desk: key-less tape follower, optional learned state stepper, rulebook reader, and decision
+//! engine.
 //!
 //! Security boundary: `desk` never links `wire` or `capture` and holds no venue keys or sockets.
 //! Live following and historical replay both execute `Desk::step_one`, running the identical
-//! `intake::Fold` + `latent::Latent::step` transition record by record.
+//! `intake::Fold` (+ optional `latent::Latent::step`) transition record by record. Inspection
+//! commands (`count`, `streams`, `books`, `reconcile`, `rulebooks`) open in view-only mode via
+//! [`Desk::open_view_only`] so zero neural steps are wasted when no latent read is requested.
 
 pub mod settlement;
 
@@ -48,28 +51,42 @@ pub struct DeskCounts {
     pub by_channel: BTreeMap<(String, String), u64>,
 }
 
-/// The desk following a tape through `intake::Fold` and `latent::Latent`.
+/// The desk following a tape through `intake::Fold` and optional `latent::Latent`.
 pub struct Desk {
     reader: TapeReader,
     fold: Fold,
-    latent: Latent,
-    state: LatentState,
+    latent: Option<(Latent, LatentState)>,
     counts: DeskCounts,
+    stopped_reason: Option<String>,
 }
 
 impl Desk {
+    /// Open a desk with both exact `View` folding and `Latent` stepping enabled.
     pub fn open(tape_dir: &Path, latent: Latent) -> Result<Self, DeskError> {
         let reader = TapeReader::open(tape_dir).map_err(DeskError::Tape)?;
         Ok(Self {
             reader,
             fold: Fold::new(),
-            latent,
-            state: LatentState::new(),
+            latent: Some((latent, LatentState::new())),
             counts: DeskCounts::default(),
+            stopped_reason: None,
         })
     }
 
-    /// Fold and step one tape record, returning `Ok(Some(seq))` or `Ok(None)` at current EOF.
+    /// Open a pure exact `View` desk without instantiating or stepping `Latent` weights.
+    pub fn open_view_only(tape_dir: &Path) -> Result<Self, DeskError> {
+        let reader = TapeReader::open(tape_dir).map_err(DeskError::Tape)?;
+        Ok(Self {
+            reader,
+            fold: Fold::new(),
+            latent: None,
+            counts: DeskCounts::default(),
+            stopped_reason: None,
+        })
+    }
+
+    /// Fold (and optionally step `Latent` on) one tape record, returning `Ok(Some(seq))` or
+    /// `Ok(None)` at current EOF.
     pub fn step_one(&mut self) -> Result<Option<u64>, DeskError> {
         let Some(env) = self.reader.read_next().map_err(DeskError::Tape)? else {
             return Ok(None);
@@ -91,12 +108,15 @@ impl Desk {
                     .or_insert(0) += 1;
                 Some(format!("{origin}:{channel}"))
             }
+            Record::Stopped { reason } => {
+                self.stopped_reason = Some(reason.clone());
+                None
+            }
             Record::Began { .. }
             | Record::OrderIntent { .. }
             | Record::OrderOutcome { .. }
             | Record::Forecast { .. }
-            | Record::Word { .. }
-            | Record::Stopped { .. } => None,
+            | Record::Word { .. } => None,
         };
 
         let out = self.fold.take(&env);
@@ -105,26 +125,30 @@ impl Desk {
 
         if out.decode_error.is_some() {
             self.counts.decode_errors += 1;
-            if let Some(ref f) = flow {
-                self.latent
-                    .step_owed(&mut self.state, self.fold.view(), f)
-                    .map_err(DeskError::Latent)?;
-            } else {
-                self.state.pass(self.fold.view());
+            if let Some((latent, state)) = &mut self.latent {
+                if let Some(ref f) = flow {
+                    latent
+                        .step_owed(state, self.fold.view(), f)
+                        .map_err(DeskError::Latent)?;
+                } else {
+                    state.pass(self.fold.view());
+                }
             }
         } else if !out.events.is_empty() {
-            self.latent
-                .step(
-                    &mut self.state,
-                    self.fold.view(),
-                    stamp,
-                    flow.as_deref(),
-                    &out.events,
-                )
-                .map_err(DeskError::Latent)?;
-            self.counts.stepped += 1;
-        } else {
-            self.state.pass(self.fold.view());
+            if let Some((latent, state)) = &mut self.latent {
+                latent
+                    .step(
+                        state,
+                        self.fold.view(),
+                        stamp,
+                        flow.as_deref(),
+                        &out.events,
+                    )
+                    .map_err(DeskError::Latent)?;
+                self.counts.stepped += 1;
+            }
+        } else if let Some((_, state)) = &mut self.latent {
+            state.pass(self.fold.view());
         }
         Ok(Some(seq))
     }
@@ -146,16 +170,20 @@ impl Desk {
         &mut self.fold
     }
 
-    pub fn state(&self) -> &LatentState {
-        &self.state
+    pub fn state(&self) -> Option<&LatentState> {
+        self.latent.as_ref().map(|(_, s)| s)
     }
 
-    pub fn latent(&self) -> &Latent {
-        &self.latent
+    pub fn latent(&self) -> Option<&Latent> {
+        self.latent.as_ref().map(|(l, _)| l)
     }
 
     pub fn counts(&self) -> &DeskCounts {
         &self.counts
+    }
+
+    pub fn stopped_reason(&self) -> Option<&str> {
+        self.stopped_reason.as_deref()
     }
 
     pub fn cut(&self) -> Mag {

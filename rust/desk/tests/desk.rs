@@ -141,6 +141,15 @@ fn desk_replays_kalshi_rulebook_and_runs_prospective_settlement_fit() {
         .expect("at least one resolved lesson");
     assert_eq!(fitted.fit.lessons, 1);
     assert!(fitted.fit.mean_log_loss.is_finite());
+    // Idempotence: second fit call consumes no already-trained lessons
+    assert!(prospective.fit(0.01).expect("second fit").is_none());
+
+    // View-only desk folds the identical view with zero latent steps and captures Stopped reason
+    let mut view_only = Desk::open_view_only(&dir).expect("view-only desk");
+    view_only.catch_up().expect("catch up view-only");
+    assert_eq!(view_only.counts().stepped, 0);
+    assert_eq!(view_only.stopped_reason(), Some("done"));
+    assert!(view_only.view().payout_fix(&Agreement::of(Scoped::of(b"kalshi market", b"KXTEST-100"))).is_some());
 
     let _ = fs::remove_dir_all(&dir);
 }

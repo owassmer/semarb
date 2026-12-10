@@ -1,16 +1,16 @@
 //! A wakeable `poll(2)` for a thread that holds a stream.
 //!
-//! The thread waits at once on its socket and on a wake pipe, so an act to send on its stream,
-//! or an orderly stop, wakes it in microseconds, with no timeout polling and no async runtime.
+//! The thread waits at once on its socket and on a wake pipe, so subscription readiness, an act
+//! to send on its stream, or an orderly stop wakes it in microseconds with zero timeout polling.
 
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
-use rustix::io::{read, write};
+use rustix::io::{fcntl_setfd, read, write, FdFlags};
 use rustix::pipe::pipe;
 
 /// Events reported when [`WakeablePoll::wait`] returns.
@@ -19,6 +19,7 @@ pub struct Ready {
     pub socket_readable: bool,
     pub socket_hangup_or_err: bool,
     pub woken: bool,
+    pub wake_closed: bool,
 }
 
 /// A handle that wakes a thread blocked on its stream, from any thread.
@@ -46,9 +47,11 @@ pub struct WakeablePoll {
 }
 
 impl WakeablePoll {
-    /// Create a non-blocking wake pipe pair `(stream_poll, supervisor_wake_handle)`.
+    /// Create a non-blocking, close-on-exec wake pipe pair `(stream_poll, wake_handle)`.
     pub fn new() -> io::Result<(Self, WakeHandle)> {
         let (read_end, write_end) = pipe().map_err(io::Error::from)?;
+        set_cloexec(&read_end)?;
+        set_cloexec(&write_end)?;
         set_nonblocking(&read_end)?;
         set_nonblocking(&write_end)?;
         Ok((
@@ -59,14 +62,24 @@ impl WakeablePoll {
         ))
     }
 
-    /// Block until `socket` is readable/errored, the supervisor wakes us, or `timeout` elapses.
-    /// Drains any pending wake bytes when woken.
+    /// Block until `socket` is readable/errored, the wake pipe signals, or `timeout` elapses.
+    /// Preserves total deadline across `EINTR` and drains pending wake bytes when woken.
     pub fn wait<Fd: AsFd>(&self, socket: Fd, timeout: Option<Duration>) -> io::Result<Ready> {
-        let ts = timeout.map(|dur| Timespec {
-            tv_sec: i64::try_from(dur.as_secs()).expect("timeout seconds fit i64"),
-            tv_nsec: i64::from(dur.subsec_nanos()),
-        });
+        let deadline = timeout.map(|d| Instant::now() + d);
         loop {
+            let ts = match deadline {
+                None => None,
+                Some(end) => {
+                    let rem = match end.checked_duration_since(Instant::now()) {
+                        Some(d) => d,
+                        None => Duration::ZERO,
+                    };
+                    Some(Timespec {
+                        tv_sec: i64::try_from(rem.as_secs()).expect("timeout seconds fit i64"),
+                        tv_nsec: i64::from(rem.subsec_nanos()),
+                    })
+                }
+            };
             let mut fds = [
                 PollFd::new(&socket, PollFlags::IN),
                 PollFd::new(&self.read_end, PollFlags::IN),
@@ -76,6 +89,7 @@ impl WakeablePoll {
                     let s_revents = fds[0].revents();
                     let w_revents = fds[1].revents();
                     let woken = w_revents.contains(PollFlags::IN);
+                    let wake_closed = w_revents.contains(PollFlags::HUP) && !woken;
                     if woken {
                         self.drain_wake();
                     }
@@ -85,6 +99,7 @@ impl WakeablePoll {
                             || s_revents.contains(PollFlags::ERR)
                             || s_revents.contains(PollFlags::NVAL),
                         woken,
+                        wake_closed,
                     });
                 }
                 Err(err) if err == rustix::io::Errno::INTR => continue,
@@ -93,17 +108,56 @@ impl WakeablePoll {
         }
     }
 
-    fn drain_wake(&self) {
+    /// Wait only on the wake pipe (used before a socket is open, e.g. waiting for initial slugs).
+    pub fn wait_wake_only(&self, timeout: Duration) -> io::Result<bool> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = match deadline.checked_duration_since(Instant::now()) {
+                Some(d) => d,
+                None => Duration::ZERO,
+            };
+            let ts = Timespec {
+                tv_sec: i64::try_from(rem.as_secs()).expect("timeout seconds fit i64"),
+                tv_nsec: i64::from(rem.subsec_nanos()),
+            };
+            let mut fds = [PollFd::new(&self.read_end, PollFlags::IN)];
+            match poll(&mut fds, Some(&ts)) {
+                Ok(_) => {
+                    let revents = fds[0].revents();
+                    if revents.contains(PollFlags::IN) {
+                        self.drain_wake();
+                        return Ok(true);
+                    }
+                    return Ok(revents.contains(PollFlags::HUP));
+                }
+                Err(err) if err == rustix::io::Errno::INTR => continue,
+                Err(err) => return Err(io::Error::from(err)),
+            }
+        }
+    }
+
+    /// Non-blocking drain of any queued wake bytes; returns `true` if woken.
+    pub fn take_wake(&self) -> bool {
         let mut buf = [0u8; 64];
+        let mut woke = false;
         loop {
             match read(&self.read_end, &mut buf) {
                 Ok(0) => break,
-                Ok(_) => continue,
+                Ok(_) => woke = true,
                 Err(err) if err == rustix::io::Errno::AGAIN => break,
                 Err(_) => break,
             }
         }
+        woke
     }
+
+    fn drain_wake(&self) {
+        let _ = self.take_wake();
+    }
+}
+
+fn set_cloexec(fd: &OwnedFd) -> io::Result<()> {
+    fcntl_setfd(fd, FdFlags::CLOEXEC).map_err(io::Error::from)
 }
 
 fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {

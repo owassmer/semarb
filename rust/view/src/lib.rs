@@ -1,15 +1,17 @@
-//! Canonical idiomatic `std` world state (`View`) and domain `Event`s.
+//! Canonical, idiomatic `std` world view for SemArb.
 //!
-//! `view` depends solely on `#![no_std]` `exact`, sitting cleanly underneath `reading`, `latent`,
-//! `codec`, `intake`, `desk`, and `capture`. Every financial calculation (cash conservation,
-//! cumulative order fills, funding admission, worst-case loss room, payout worlds) calls `exact`
-//! directly.
+//! Keeps `#![no_std]` `exact` small, pure, and 100% Lean-extracted while holding live order books,
+//! top-of-book quotes, listings, parent-agreement inheritance, multi-asset windowed account
+//! ledgers, determinations, external reports, and `--word` reserves in orthogonal `BTreeMap`s.
 
 pub mod event;
 pub mod state;
 
-pub use event::{Event, Stamp};
+pub use event::{
+    scoped_key, DispatchOutcome, Event, LevelOp, LevelUpdate, ReconciliationWindow, Stamp,
+};
 pub use state::{
-    AccountKey, AccountLedger, Book, FillRecord, ForecastRecord, Key, Listing, OrderRecord,
-    PayoutFix, ReportState, Reserve, Served, View, Wanted, WordState,
+    AccountKey, AccountLedger, Book, BookKey, FillRecord, ForecastRecord, Key, Listing,
+    OrderRecord, PayoutFix, PostingRecord, ReportKey, ReportState, Reserve, ReserveKey, Served,
+    TopQuote, View, Wanted, WordState,
 };

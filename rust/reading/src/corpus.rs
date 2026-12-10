@@ -163,6 +163,11 @@ pub struct Corpus {
     /// Dependence follows pulls and the reverse of pushes. Both relations retain their passage.
     reads: Index,
     readers: Index,
+    /// Persistent record of `(target -> governing_sources)` push-governance edges so a newly
+    /// received unfiled body, an awaited server update, or a `Served::Disputed` status on an
+    /// amendment never silently detaches the amendment from the target's closure. Only an explicit
+    /// `file(doc, new_refs)` that omits `Governs(target)` or `withdraw` removes a push edge.
+    governs_targets: BTreeMap<Name, BTreeSet<Name>>,
 }
 
 /// The least scope that contains its roots and is closed under reads and governance.
@@ -236,6 +241,7 @@ pub struct Rulebook<'view> {
     pub cut: Mag,
     roots: Vec<Source>,
     inline: BTreeMap<Name, Document>,
+    competing_inline: BTreeSet<Name>,
 }
 
 impl<'view> Rulebook<'view> {
@@ -252,7 +258,8 @@ impl<'view> Rulebook<'view> {
 
     fn of(view: &'view View, listing: Listing) -> Rulebook<'view> {
         let mut roots = Vec::new();
-        let mut inline = BTreeMap::new();
+        let mut inline: BTreeMap<Name, Document> = BTreeMap::new();
+        let mut competing_inline: BTreeSet<Name> = BTreeSet::new();
         for term in &listing.params {
             match &term.value {
                 ParamValue::Source { source } => roots.push(source.clone()),
@@ -260,7 +267,14 @@ impl<'view> Rulebook<'view> {
                     let document =
                         Document::inline(&term.value).expect("the term carries a document");
                     roots.push(source.clone());
-                    inline.insert(Name(source.clone()), document);
+                    let key = Name(source.clone());
+                    if let Some(earlier) = inline.get(&key) {
+                        if earlier.version() != document.version() {
+                            competing_inline.insert(key);
+                        }
+                    } else {
+                        inline.insert(key, document);
+                    }
                 }
                 ParamValue::Scalar { .. }
                 | ParamValue::Instant { .. }
@@ -271,17 +285,26 @@ impl<'view> Rulebook<'view> {
                 | ParamValue::Agreement { .. } => {}
             }
         }
+        for key in &competing_inline {
+            inline.remove(key);
+        }
         Rulebook {
             view,
             listing,
             cut: view.cut(),
             roots,
             inline,
+            competing_inline,
         }
     }
 
     pub fn close<'a>(&'a self, corpus: &'a Corpus) -> Closure<'a> {
-        corpus.close_with(Some(self.view), &self.roots, &self.inline_views())
+        corpus.close_with(
+            Some(self.view),
+            &self.roots,
+            &self.inline_views(),
+            &self.competing_inline,
+        )
     }
 
     fn inline_views(&self) -> BTreeMap<Name, &Document> {
@@ -404,13 +427,57 @@ impl Corpus {
         document: Document,
         references: Option<Vec<Reference>>,
     ) -> Vec<Source> {
-        let new_edges = edges(references.iter().flatten());
-        let old_edges = edges(
-            self.files
-                .get(&source)
-                .into_iter()
-                .flat_map(|file| file.references.iter().flatten()),
-        );
+        let old_refs: Vec<Reference> = self
+            .files
+            .get(&source)
+            .into_iter()
+            .flat_map(|file| file.references.iter().flatten().cloned())
+            .collect();
+        let mut old_edges = edges(old_refs.iter());
+        for (target, governors) in &self.governs_targets {
+            if governors.contains(&source) {
+                old_edges.insert((target.clone(), source.clone()));
+            }
+        }
+
+        // When `receive` supplies a new unfiled body (`references.is_none()`), retain previously
+        // known `Governs` push edges until `file(doc, Some(new_refs))` positively establishes the
+        // new version's references, so targets surface the revised amendment in `scope.unread`.
+        let new_edges: BTreeSet<(Name, Name)> = match &references {
+            Some(refs) => {
+                // Remove ALL prior Governs records authored by `source` (including ones retained
+                // across an earlier unfiled `receive`), then insert the newly filed ones.
+                let mut empty_targets = Vec::new();
+                for (target, governors) in &mut self.governs_targets {
+                    governors.remove(&source);
+                    if governors.is_empty() {
+                        empty_targets.push(target.clone());
+                    }
+                }
+                for target in empty_targets {
+                    self.governs_targets.remove(&target);
+                }
+                for r in refs {
+                    if r.kind == ReferenceKind::Governs {
+                        self.governs_targets
+                            .entry(Name(r.target.clone()))
+                            .or_default()
+                            .insert(source.clone());
+                    }
+                }
+                edges(refs.iter())
+            }
+            None => {
+                let mut retained = BTreeSet::new();
+                for (target, governors) in &self.governs_targets {
+                    if governors.contains(&source) {
+                        retained.insert((target.clone(), source.clone()));
+                    }
+                }
+                retained
+            }
+        };
+
         let mut affected = reached([source.clone()], &self.readers);
         for (from, to) in old_edges.difference(&new_edges) {
             remove(&mut self.reads, from, to);
@@ -437,10 +504,24 @@ impl Corpus {
         let source = Name(version.source.clone());
         if let Entry::Occupied(entry) = self.files.entry(source.clone()) {
             if &entry.get().document.version == version {
-                let affected = reached([source], &self.readers);
-                for (from, to) in edges(entry.remove().references.iter().flatten()) {
+                let affected = reached([source.clone()], &self.readers);
+                let removed = entry.remove();
+                for (from, to) in edges(removed.references.iter().flatten()) {
                     remove(&mut self.reads, &from, &to);
                     remove(&mut self.readers, &to, &from);
+                }
+                let mut empty_targets = Vec::new();
+                for (target, governors) in &mut self.governs_targets {
+                    if governors.remove(&source) {
+                        remove(&mut self.reads, target, &source);
+                        remove(&mut self.readers, &source, target);
+                    }
+                    if governors.is_empty() {
+                        empty_targets.push(target.clone());
+                    }
+                }
+                for t in empty_targets {
+                    self.governs_targets.remove(&t);
                 }
                 return affected.into_iter().map(|name| name.0).collect();
             }
@@ -449,7 +530,7 @@ impl Corpus {
     }
 
     pub fn close<'a>(&'a self, roots: &[Source]) -> Closure<'a> {
-        self.close_with(None, roots, &BTreeMap::new())
+        self.close_with(None, roots, &BTreeMap::new(), &BTreeSet::new())
     }
 
     pub(crate) fn close_listings<'a>(
@@ -459,8 +540,12 @@ impl Corpus {
     ) -> Result<Closure<'a>, DocumentError> {
         let mut roots = Vec::new();
         let mut inline = BTreeMap::new();
+        let mut competing = BTreeSet::new();
         for book in books {
             roots.extend_from_slice(&book.roots);
+            if !book.competing_inline.is_empty() {
+                return Err(DocumentError::CompetingVersion);
+            }
             for (name, document) in &book.inline {
                 if let Some(earlier) = inline.insert(name.clone(), document) {
                     if earlier.version() != document.version() {
@@ -468,8 +553,9 @@ impl Corpus {
                     }
                 }
             }
+            competing.extend(book.competing_inline.iter().cloned());
         }
-        Ok(self.close_with(Some(view), &roots, &inline))
+        Ok(self.close_with(Some(view), &roots, &inline, &competing))
     }
 
     fn at<'a>(
@@ -533,11 +619,40 @@ impl Corpus {
         })
     }
 
+    fn governs_active(
+        &self,
+        view: Option<&View>,
+        governor: &Name,
+        target: &Name,
+        inline: &BTreeMap<Name, &Document>,
+    ) -> bool {
+        if !self
+            .governs_targets
+            .get(target)
+            .is_some_and(|set| set.contains(governor))
+        {
+            return false;
+        }
+        // If the governor's current version has already been filed, trust its filed reference set;
+        // if it is awaited, disputed, or newly received and unfiled, keep the push edge active so
+        // the target's closure surfaces it in `scope.{owed,disputed,unread}`!
+        match self.at(view, governor, inline) {
+            Available::Body { document, .. } => match self.filed(document) {
+                Some(references) => references.iter().any(|reference| {
+                    reference.kind == ReferenceKind::Governs && reference.target == target.0
+                }),
+                None => true,
+            },
+            Available::Awaited { .. } | Available::Disputed => true,
+        }
+    }
+
     fn close_with<'a>(
         &'a self,
         view: Option<&View>,
         roots: &[Source],
         inline: &BTreeMap<Name, &'a Document>,
+        competing_inline: &BTreeSet<Name>,
     ) -> Closure<'a> {
         let mut reads = BTreeSet::new();
         let mut todo: Vec<Name> = roots.iter().cloned().map(Name).collect();
@@ -549,7 +664,7 @@ impl Corpus {
                 for target in neighbors.keys() {
                     if (inline.is_empty() && view.is_none())
                         || self.supports(view, &name, target, ReferenceKind::Reads, inline)
-                        || self.supports(view, target, &name, ReferenceKind::Governs, inline)
+                        || self.governs_active(view, target, &name, inline)
                     {
                         todo.push(target.clone());
                     }
@@ -565,6 +680,10 @@ impl Corpus {
             unread: Vec::new(),
         };
         for name in &reads {
+            if competing_inline.contains(name) {
+                scope.disputed.push(name.0.clone());
+                continue;
+            }
             match self.at(view, name, inline) {
                 Available::Body { document, served } => {
                     scope.documents.push(document);

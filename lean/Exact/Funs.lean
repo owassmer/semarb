@@ -4335,23 +4335,30 @@ def decimal.read
         ok (some q)
 
 /-- [exact::fees::{impl core::clone::Clone for exact::fees::FeeSchedule}::clone]:
-    Source: 'exact/src/fees.rs', lines 10:9-10:14
+    Source: 'exact/src/fees.rs', lines 11:9-11:14
     Visibility: public -/
 def fees.FeeSchedule.Insts.CoreCloneClone.clone
   (self : fees.FeeSchedule) : Result fees.FeeSchedule := do
   match self with
   | fees.FeeSchedule.Zero => ok fees.FeeSchedule.Zero
-  | fees.FeeSchedule.PerContract __self_0 __self_1 =>
+  | fees.FeeSchedule.PerContract __self_0 __self_1 __self_2 =>
     let q ← num.Q.Insts.CoreCloneClone.clone __self_0
-    let pq ← num.PosQ.Insts.CoreCloneClone.clone __self_1
-    ok (fees.FeeSchedule.PerContract q pq)
-  | fees.FeeSchedule.Quadratic __self_0 __self_1 =>
+    let r ← amount.Rounding.Insts.CoreCloneClone.clone __self_1
+    let pq ← num.PosQ.Insts.CoreCloneClone.clone __self_2
+    ok (fees.FeeSchedule.PerContract q r pq)
+  | fees.FeeSchedule.Notional __self_0 __self_1 __self_2 =>
     let q ← num.Q.Insts.CoreCloneClone.clone __self_0
-    let pq ← num.PosQ.Insts.CoreCloneClone.clone __self_1
-    ok (fees.FeeSchedule.Quadratic q pq)
+    let r ← amount.Rounding.Insts.CoreCloneClone.clone __self_1
+    let pq ← num.PosQ.Insts.CoreCloneClone.clone __self_2
+    ok (fees.FeeSchedule.Notional q r pq)
+  | fees.FeeSchedule.Quadratic __self_0 __self_1 __self_2 =>
+    let q ← num.Q.Insts.CoreCloneClone.clone __self_0
+    let r ← amount.Rounding.Insts.CoreCloneClone.clone __self_1
+    let pq ← num.PosQ.Insts.CoreCloneClone.clone __self_2
+    ok (fees.FeeSchedule.Quadratic q r pq)
 
 /-- Trait implementation: [exact::fees::{impl core::clone::Clone for exact::fees::FeeSchedule}]
-    Source: 'exact/src/fees.rs', lines 10:9-10:14 -/
+    Source: 'exact/src/fees.rs', lines 11:9-11:14 -/
 @[reducible]
 def fees.FeeSchedule.Insts.CoreCloneClone : core.clone.Clone fees.FeeSchedule
   := {
@@ -4359,7 +4366,7 @@ def fees.FeeSchedule.Insts.CoreCloneClone : core.clone.Clone fees.FeeSchedule
 }
 
 /-- [exact::fees::{impl core::cmp::PartialEq<exact::fees::FeeSchedule> for exact::fees::FeeSchedule}::eq]:
-    Source: 'exact/src/fees.rs', lines 10:16-10:25
+    Source: 'exact/src/fees.rs', lines 11:16-11:25
     Visibility: public -/
 def fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
   (self : fees.FeeSchedule) (other : fees.FeeSchedule) : Result Bool := do
@@ -4369,28 +4376,55 @@ def fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule.eq
   then
     match self with
     | fees.FeeSchedule.Zero => ok true
-    | fees.FeeSchedule.PerContract __self_0 __self_1 =>
+    | fees.FeeSchedule.PerContract __self_0 __self_1 __self_2 =>
       match other with
       | fees.FeeSchedule.Zero => ok true
-      | fees.FeeSchedule.PerContract __arg1_0 __arg1_1 =>
+      | fees.FeeSchedule.PerContract __arg1_0 __arg1_1 __arg1_2 =>
         let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
         if b
-        then num.PosQ.Insts.CoreCmpPartialEqPosQ.eq __self_1 __arg1_1
+        then
+          let b1 ←
+            amount.Rounding.Insts.CoreCmpPartialEqRounding.eq __self_1 __arg1_1
+          if b1
+          then num.PosQ.Insts.CoreCmpPartialEqPosQ.eq __self_2 __arg1_2
+          else ok false
         else ok false
-      | fees.FeeSchedule.Quadratic _ _ => ok true
-    | fees.FeeSchedule.Quadratic __self_0 __self_1 =>
+      | fees.FeeSchedule.Notional _ _ _ => ok true
+      | fees.FeeSchedule.Quadratic _ _ _ => ok true
+    | fees.FeeSchedule.Notional __self_0 __self_1 __self_2 =>
       match other with
       | fees.FeeSchedule.Zero => ok true
-      | fees.FeeSchedule.PerContract _ _ => ok true
-      | fees.FeeSchedule.Quadratic __arg1_0 __arg1_1 =>
+      | fees.FeeSchedule.PerContract _ _ _ => ok true
+      | fees.FeeSchedule.Notional __arg1_0 __arg1_1 __arg1_2 =>
         let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
         if b
-        then num.PosQ.Insts.CoreCmpPartialEqPosQ.eq __self_1 __arg1_1
+        then
+          let b1 ←
+            amount.Rounding.Insts.CoreCmpPartialEqRounding.eq __self_1 __arg1_1
+          if b1
+          then num.PosQ.Insts.CoreCmpPartialEqPosQ.eq __self_2 __arg1_2
+          else ok false
+        else ok false
+      | fees.FeeSchedule.Quadratic _ _ _ => ok true
+    | fees.FeeSchedule.Quadratic __self_0 __self_1 __self_2 =>
+      match other with
+      | fees.FeeSchedule.Zero => ok true
+      | fees.FeeSchedule.PerContract _ _ _ => ok true
+      | fees.FeeSchedule.Notional _ _ _ => ok true
+      | fees.FeeSchedule.Quadratic __arg1_0 __arg1_1 __arg1_2 =>
+        let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+        if b
+        then
+          let b1 ←
+            amount.Rounding.Insts.CoreCmpPartialEqRounding.eq __self_1 __arg1_1
+          if b1
+          then num.PosQ.Insts.CoreCmpPartialEqPosQ.eq __self_2 __arg1_2
+          else ok false
         else ok false
   else ok false
 
 /-- Trait implementation: [exact::fees::{impl core::cmp::PartialEq<exact::fees::FeeSchedule> for exact::fees::FeeSchedule}]
-    Source: 'exact/src/fees.rs', lines 10:16-10:25 -/
+    Source: 'exact/src/fees.rs', lines 11:16-11:25 -/
 @[reducible]
 def fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule : core.cmp.PartialEq
   fees.FeeSchedule fees.FeeSchedule := {
@@ -4398,26 +4432,58 @@ def fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::fees::{impl core::marker::StructuralPartialEq for exact::fees::FeeSchedule}]
-    Source: 'exact/src/fees.rs', lines 10:16-10:25 -/
+    Source: 'exact/src/fees.rs', lines 11:16-11:25 -/
 @[reducible]
 def fees.FeeSchedule.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq fees.FeeSchedule := {
 }
 
 /-- [exact::fees::{impl core::cmp::Eq for exact::fees::FeeSchedule}::assert_fields_are_eq]:
-    Source: 'exact/src/fees.rs', lines 10:27-10:29
+    Source: 'exact/src/fees.rs', lines 11:27-11:29
     Visibility: public -/
 def fees.FeeSchedule.Insts.CoreCmpEq.assert_fields_are_eq
   (self : fees.FeeSchedule) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::fees::{impl core::cmp::Eq for exact::fees::FeeSchedule}]
-    Source: 'exact/src/fees.rs', lines 10:27-10:29 -/
+    Source: 'exact/src/fees.rs', lines 11:27-11:29 -/
 @[reducible]
 def fees.FeeSchedule.Insts.CoreCmpEq : core.cmp.Eq fees.FeeSchedule := {
   partialEqInst := fees.FeeSchedule.Insts.CoreCmpPartialEqFeeSchedule
   assert_fields_are_eq := fees.FeeSchedule.Insts.CoreCmpEq.assert_fields_are_eq
 }
+
+/-- [exact::fees::le_q]:
+    Source: 'exact/src/fees.rs', lines 39:0-44:1 -/
+def fees.le_q (a : num.Q) (b : num.Q) : Result Bool := do
+  let c ← num.Q.compare a b
+  match c with
+  | num.Cmp.Less => ok true
+  | num.Cmp.Equal => ok true
+  | num.Cmp.Greater => ok false
+
+/-- [exact::fees::positive_size]:
+    Source: 'exact/src/fees.rs', lines 46:0-56:1 -/
+def fees.positive_size (q : num.Q) : Result (opt.Opt num.PosQ) := do
+  match q with
+  | num.Q.Zero => ok opt.Opt.None
+  | num.Q.Of sign size =>
+    match sign with
+    | num.Sign.Pos =>
+      let pq ← num.PosQ.Insts.CoreCloneClone.clone size
+      ok (opt.Opt.Some pq)
+    | num.Sign.Neg => ok opt.Opt.None
+
+/-- [exact::num::{exact::num::Q}::is_negative]:
+    Source: 'exact/src/num.rs', lines 901:4-909:5
+    Visibility: public -/
+def num.Q.is_negative (self : num.Q) : Result Bool := do
+  match self with
+  | num.Q.Zero => ok false
+  | num.Q.Of sign _ =>
+    match sign with
+    | num.Sign.Pos => ok false
+    | num.Sign.Neg => ok true
 
 /-- [exact::num::{exact::num::PosQ}::one]:
     Source: 'exact/src/num.rs', lines 775:4-777:5
@@ -4433,28 +4499,106 @@ def num.Q.one : Result num.Q := do
   let pq ← num.PosQ.one
   ok (num.Q.Of num.Sign.Pos pq)
 
+/-- [exact::fees::raw_quadratic_fee]:
+    Source: 'exact/src/fees.rs', lines 61:0-78:1
+    Visibility: public -/
+def fees.raw_quadratic_fee
+  (rate : num.Q) (qty : num.Q) (price : num.Q) (full_payout : num.Q) :
+  Result (opt.Opt num.Q)
+  := do
+  let b ← num.Q.is_negative rate
+  if b
+  then ok opt.Opt.None
+  else
+    let q ← num.Q.one
+    let b1 ← fees.le_q rate q
+    if b1
+    then
+      let b2 ← num.Q.is_negative qty
+      if b2
+      then ok opt.Opt.None
+      else
+        let b3 ← num.Q.is_negative price
+        if b3
+        then ok opt.Opt.None
+        else
+          let b4 ← fees.le_q price full_payout
+          if b4
+          then
+            let o ← fees.positive_size full_payout
+            match o with
+            | opt.Opt.None => ok opt.Opt.None
+            | opt.Opt.Some fp =>
+              let complement ← num.Q.sub full_payout price
+              let q1 ← num.Q.mul rate qty
+              let q2 ← num.Q.mul q1 price
+              let numer ← num.Q.mul q2 complement
+              let q3 ← num.Q.over numer num.Sign.Pos fp
+              ok (opt.Opt.Some q3)
+          else ok opt.Opt.None
+    else ok opt.Opt.None
+
+/-- [exact::num::{exact::num::Q}::is_positive]:
+    Source: 'exact/src/num.rs', lines 891:4-899:5
+    Visibility: public -/
+def num.Q.is_positive (self : num.Q) : Result Bool := do
+  match self with
+  | num.Q.Zero => ok false
+  | num.Q.Of sign _ =>
+    match sign with
+    | num.Sign.Pos => ok true
+    | num.Sign.Neg => ok false
+
 /-- [exact::fees::fill_fee]:
-    Source: 'exact/src/fees.rs', lines 22:0-35:1
+    Source: 'exact/src/fees.rs', lines 84:0-127:1
     Visibility: public -/
 def fees.fill_fee
-  (schedule : fees.FeeSchedule) (qty : num.Q) (price : num.Q) :
-  Result num.Q
+  (schedule : fees.FeeSchedule) (qty : num.Q) (price : num.Q)
+  (full_payout : num.Q) :
+  Result (opt.Opt num.Q)
   := do
-  match schedule with
-  | fees.FeeSchedule.Zero => num.Q.zero
-  | fees.FeeSchedule.PerContract rate quantum =>
-    let raw ← num.Q.mul rate qty
-    amount.Rounding.apply amount.Rounding.Up quantum raw
-  | fees.FeeSchedule.Quadratic rate quantum =>
-    let q ← num.Q.one
-    let one_less ← num.Q.sub q price
-    let q1 ← num.Q.mul rate qty
-    let q2 ← num.Q.mul q1 price
-    let raw ← num.Q.mul q2 one_less
-    amount.Rounding.apply amount.Rounding.Up quantum raw
+  let b ← num.Q.is_negative qty
+  if b
+  then ok opt.Opt.None
+  else
+    let b1 ← num.Q.is_positive full_payout
+    if b1
+    then
+      match schedule with
+      | fees.FeeSchedule.Zero => let q ← num.Q.zero
+                                 ok (opt.Opt.Some q)
+      | fees.FeeSchedule.PerContract rate rounding quantum =>
+        let b2 ← num.Q.is_negative rate
+        if b2
+        then ok opt.Opt.None
+        else
+          let raw ← num.Q.mul rate qty
+          let q ← amount.Rounding.apply rounding quantum raw
+          ok (opt.Opt.Some q)
+      | fees.FeeSchedule.Notional rate rounding quantum =>
+        let b2 ← num.Q.is_negative rate
+        if b2
+        then ok opt.Opt.None
+        else
+          let b3 ← num.Q.is_negative price
+          if b3
+          then ok opt.Opt.None
+          else
+            let q ← num.Q.mul rate qty
+            let raw ← num.Q.mul q price
+            let q1 ← amount.Rounding.apply rounding quantum raw
+            ok (opt.Opt.Some q1)
+      | fees.FeeSchedule.Quadratic rate rounding quantum =>
+        let o ← fees.raw_quadratic_fee rate qty price full_payout
+        match o with
+        | opt.Opt.None => ok opt.Opt.None
+        | opt.Opt.Some raw =>
+          let q ← amount.Rounding.apply rounding quantum raw
+          ok (opt.Opt.Some q)
+    else ok opt.Opt.None
 
 /-- [exact::fees::accumulated_order_fee]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 43:4-46:5
+    Source: 'exact/src/fees.rs', lines 135:4-138:5
     Visibility: public -/
 @[rust_loop_body]
 def fees.accumulated_order_fee_loop.body
@@ -4471,7 +4615,7 @@ def fees.accumulated_order_fee_loop.body
   else ok (done running_raw)
 
 /-- [exact::fees::accumulated_order_fee]: loop 0:
-    Source: 'exact/src/fees.rs', lines 43:4-46:5
+    Source: 'exact/src/fees.rs', lines 135:4-138:5
     Visibility: public -/
 @[rust_loop]
 def fees.accumulated_order_fee_loop
@@ -4484,7 +4628,7 @@ def fees.accumulated_order_fee_loop
     (running_raw, i)
 
 /-- [exact::fees::accumulated_order_fee]:
-    Source: 'exact/src/fees.rs', lines 40:0-48:1
+    Source: 'exact/src/fees.rs', lines 132:0-140:1
     Visibility: public -/
 def fees.accumulated_order_fee
   (raw_charges : Slice num.Q) (quantum : num.PosQ) : Result num.Q := do
@@ -4493,12 +4637,37 @@ def fees.accumulated_order_fee
     fees.accumulated_order_fee_loop raw_charges running_raw 0#usize
   amount.Rounding.apply amount.Rounding.Up quantum running_raw1
 
+/-- [exact::opt::{impl core::clone::Clone for exact::opt::Opt<T>}::clone]:
+    Source: 'exact/src/opt.rs', lines 13:9-13:14
+    Visibility: public -/
+def opt.Opt.Insts.CoreCloneClone.clone
+  {T : Type _} (corecloneCloneInst : core.clone.Clone T) (self : opt.Opt T) :
+  Result (opt.Opt T)
+  := do
+  match self with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some __self_0 =>
+    let t ← corecloneCloneInst.clone __self_0
+    ok (opt.Opt.Some t)
+
+/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Q}]
+    Source: 'exact/src/num.rs', lines 822:9-822:14 -/
+@[reducible]
+def num.Q.Insts.CoreCloneClone : core.clone.Clone num.Q := {
+  clone := num.Q.Insts.CoreCloneClone.clone
+}
+
 /-- [exact::fees::{impl core::clone::Clone for exact::fees::CashCheck}::clone]:
-    Source: 'exact/src/fees.rs', lines 52:9-52:14
+    Source: 'exact/src/fees.rs', lines 144:9-144:14
     Visibility: public -/
 def fees.CashCheck.Insts.CoreCloneClone.clone
   (self : fees.CashCheck) : Result fees.CashCheck := do
   match self with
+  | fees.CashCheck.Unestablished __self_0 __self_1 =>
+    let o ←
+      opt.Opt.Insts.CoreCloneClone.clone num.Q.Insts.CoreCloneClone __self_0
+    let i ← lift (core.clone.impls.CloneUsize.clone __self_1)
+    ok (fees.CashCheck.Unestablished o i)
   | fees.CashCheck.Reconciled __self_0 __self_1 =>
     let q ← num.Q.Insts.CoreCloneClone.clone __self_0
     let i ← lift (core.clone.impls.CloneUsize.clone __self_1)
@@ -4511,14 +4680,44 @@ def fees.CashCheck.Insts.CoreCloneClone.clone
     ok (fees.CashCheck.Residual q q1 q2 i)
 
 /-- Trait implementation: [exact::fees::{impl core::clone::Clone for exact::fees::CashCheck}]
-    Source: 'exact/src/fees.rs', lines 52:9-52:14 -/
+    Source: 'exact/src/fees.rs', lines 144:9-144:14 -/
 @[reducible]
 def fees.CashCheck.Insts.CoreCloneClone : core.clone.Clone fees.CashCheck := {
   clone := fees.CashCheck.Insts.CoreCloneClone.clone
 }
 
+/-- [exact::opt::{impl core::cmp::PartialEq<exact::opt::Opt<T>> for exact::opt::Opt<T>}::eq]:
+    Source: 'exact/src/opt.rs', lines 13:16-13:25
+    Visibility: public -/
+def opt.Opt.Insts.CoreCmpPartialEqOpt.eq
+  {T : Type _} (corecmpPartialEqInst : core.cmp.PartialEq T T)
+  (self : opt.Opt T) (other : opt.Opt T) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | opt.Opt.None => ok true
+    | opt.Opt.Some __self_0 =>
+      match other with
+      | opt.Opt.None => ok true
+      | opt.Opt.Some __arg1_0 =>
+        core.cmp.impls.PartialEqShared.eq corecmpPartialEqInst __self_0
+          __arg1_0
+  else ok false
+
+/-- Trait implementation: [exact::opt::{impl core::cmp::PartialEq<exact::opt::Opt<T>> for exact::opt::Opt<T>}]
+    Source: 'exact/src/opt.rs', lines 13:16-13:25 -/
+@[reducible]
+def opt.Opt.Insts.CoreCmpPartialEqOpt {T : Type _} (corecmpPartialEqInst :
+  core.cmp.PartialEq T T) : core.cmp.PartialEq (opt.Opt T) (opt.Opt T) := {
+  eq := opt.Opt.Insts.CoreCmpPartialEqOpt.eq corecmpPartialEqInst
+}
+
 /-- [exact::fees::{impl core::cmp::PartialEq<exact::fees::CashCheck> for exact::fees::CashCheck}::eq]:
-    Source: 'exact/src/fees.rs', lines 52:16-52:25
+    Source: 'exact/src/fees.rs', lines 144:16-144:25
     Visibility: public -/
 def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck.eq
   (self : fees.CashCheck) (other : fees.CashCheck) : Result Bool := do
@@ -4527,8 +4726,20 @@ def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck.eq
   if self1 = other1
   then
     match self with
+    | fees.CashCheck.Unestablished __self_0 __self_1 =>
+      match other with
+      | fees.CashCheck.Unestablished __arg1_0 __arg1_1 =>
+        let b ←
+          opt.Opt.Insts.CoreCmpPartialEqOpt.eq num.Q.Insts.CoreCmpPartialEqQ
+            __self_0 __arg1_0
+        if b
+        then lift (core.cmp.impls.PartialEqUsize.eq __self_1 __arg1_1)
+        else ok false
+      | fees.CashCheck.Reconciled _ _ => fail panic
+      | fees.CashCheck.Residual _ _ _ _ => fail panic
     | fees.CashCheck.Reconciled __self_0 __self_1 =>
       match other with
+      | fees.CashCheck.Unestablished _ _ => fail panic
       | fees.CashCheck.Reconciled __arg1_0 __arg1_1 =>
         let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
         if b
@@ -4537,6 +4748,7 @@ def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck.eq
       | fees.CashCheck.Residual _ _ _ _ => fail panic
     | fees.CashCheck.Residual __self_0 __self_1 __self_2 __self_3 =>
       match other with
+      | fees.CashCheck.Unestablished _ _ => fail panic
       | fees.CashCheck.Reconciled _ _ => fail panic
       | fees.CashCheck.Residual __arg1_0 __arg1_1 __arg1_2 __arg1_3 =>
         let b ← num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
@@ -4554,7 +4766,7 @@ def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck.eq
   else ok false
 
 /-- Trait implementation: [exact::fees::{impl core::cmp::PartialEq<exact::fees::CashCheck> for exact::fees::CashCheck}]
-    Source: 'exact/src/fees.rs', lines 52:16-52:25 -/
+    Source: 'exact/src/fees.rs', lines 144:16-144:25 -/
 @[reducible]
 def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck : core.cmp.PartialEq
   fees.CashCheck fees.CashCheck := {
@@ -4562,21 +4774,21 @@ def fees.CashCheck.Insts.CoreCmpPartialEqCashCheck : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::fees::{impl core::marker::StructuralPartialEq for exact::fees::CashCheck}]
-    Source: 'exact/src/fees.rs', lines 52:16-52:25 -/
+    Source: 'exact/src/fees.rs', lines 144:16-144:25 -/
 @[reducible]
 def fees.CashCheck.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq fees.CashCheck := {
 }
 
 /-- [exact::fees::{impl core::cmp::Eq for exact::fees::CashCheck}::assert_fields_are_eq]:
-    Source: 'exact/src/fees.rs', lines 52:27-52:29
+    Source: 'exact/src/fees.rs', lines 144:27-144:29
     Visibility: public -/
 def fees.CashCheck.Insts.CoreCmpEq.assert_fields_are_eq
   (self : fees.CashCheck) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::fees::{impl core::cmp::Eq for exact::fees::CashCheck}]
-    Source: 'exact/src/fees.rs', lines 52:27-52:29 -/
+    Source: 'exact/src/fees.rs', lines 144:27-144:29 -/
 @[reducible]
 def fees.CashCheck.Insts.CoreCmpEq : core.cmp.Eq fees.CashCheck := {
   partialEqInst := fees.CashCheck.Insts.CoreCmpPartialEqCashCheck
@@ -4584,7 +4796,7 @@ def fees.CashCheck.Insts.CoreCmpEq : core.cmp.Eq fees.CashCheck := {
 }
 
 /-- [exact::fees::reconcile_cash]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 70:4-73:5
+    Source: 'exact/src/fees.rs', lines 177:16-180:17
     Visibility: public -/
 @[rust_loop_body]
 def fees.reconcile_cash_loop.body
@@ -4601,7 +4813,7 @@ def fees.reconcile_cash_loop.body
   else ok (done computed)
 
 /-- [exact::fees::reconcile_cash]: loop 0:
-    Source: 'exact/src/fees.rs', lines 70:4-73:5
+    Source: 'exact/src/fees.rs', lines 177:16-180:17
     Visibility: public -/
 @[rust_loop]
 def fees.reconcile_cash_loop
@@ -4614,87 +4826,103 @@ def fees.reconcile_cash_loop
     (computed, i)
 
 /-- [exact::fees::reconcile_cash]:
-    Source: 'exact/src/fees.rs', lines 67:0-88:1
+    Source: 'exact/src/fees.rs', lines 163:0-198:1
     Visibility: public -/
 def fees.reconcile_cash
-  (opening : num.Q) (postings : Slice num.Q) (attested : num.Q) :
+  (opening : opt.Opt num.Q) (postings : Slice num.Q) (attested : opt.Opt num.Q)
+  :
   Result fees.CashCheck
   := do
-  let computed ← num.Q.Insts.CoreCloneClone.clone opening
-  let computed1 ← fees.reconcile_cash_loop postings computed 0#usize
-  let residual ← num.Q.sub computed1 attested
-  let b ← num.Q.is_zero residual
-  if b
-  then let i := Slice.len postings
-       ok (fees.CashCheck.Reconciled computed1 i)
-  else
-    let q ← num.Q.Insts.CoreCloneClone.clone attested
+  match opening with
+  | opt.Opt.None =>
+    let o ←
+      opt.Opt.Insts.CoreCloneClone.clone num.Q.Insts.CoreCloneClone attested
     let i := Slice.len postings
-    ok (fees.CashCheck.Residual computed1 q residual i)
+    ok (fees.CashCheck.Unestablished o i)
+  | opt.Opt.Some «open» =>
+    match attested with
+    | opt.Opt.None =>
+      let i := Slice.len postings
+      ok (fees.CashCheck.Unestablished opt.Opt.None i)
+    | opt.Opt.Some att =>
+      let computed ← num.Q.Insts.CoreCloneClone.clone «open»
+      let computed1 ← fees.reconcile_cash_loop postings computed 0#usize
+      let residual ← num.Q.sub computed1 att
+      let b ← num.Q.is_zero residual
+      if b
+      then
+        let i := Slice.len postings
+        ok (fees.CashCheck.Reconciled computed1 i)
+      else
+        let q ← num.Q.Insts.CoreCloneClone.clone att
+        let i := Slice.len postings
+        ok (fees.CashCheck.Residual computed1 q residual i)
 
-/-- [exact::num::{exact::num::Q}::is_negative]:
-    Source: 'exact/src/num.rs', lines 901:4-909:5
-    Visibility: public -/
-def num.Q.is_negative (self : num.Q) : Result Bool := do
-  match self with
-  | num.Q.Zero => ok false
-  | num.Q.Of sign _ =>
-    match sign with
-    | num.Sign.Pos => ok false
-    | num.Sign.Neg => ok true
-
-/-- [exact::fees::max_q]:
-    Source: 'exact/src/fees.rs', lines 91:0-97:1
-    Visibility: public -/
-def fees.max_q (left : num.Q) (right : num.Q) : Result num.Q := do
-  let q ← num.Q.sub left right
-  let b ← num.Q.is_negative q
-  if b
-  then num.Q.Insts.CoreCloneClone.clone right
-  else num.Q.Insts.CoreCloneClone.clone left
+/-- [exact::fees::merge_worst]:
+    Source: 'exact/src/fees.rs', lines 200:0-216:1 -/
+def fees.merge_worst
+  (acc : opt.Opt num.Q) (next : opt.Opt num.Q) (first : Bool) :
+  Result (opt.Opt num.Q)
+  := do
+  match next with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some charge =>
+    if first
+    then ok next
+    else
+      match acc with
+      | opt.Opt.None => ok opt.Opt.None
+      | opt.Opt.Some cur => let q ← num.Q.max cur charge
+                            ok (opt.Opt.Some q)
 
 /-- [exact::fees::worst_fill_fee]: loop body 0:
-    Source: 'exact/src/fees.rs', lines 103:4-107:5
+    Source: 'exact/src/fees.rs', lines 232:4-236:5
     Visibility: public -/
 @[rust_loop_body]
 def fees.worst_fill_fee_loop.body
   (schedules : Slice fees.FeeSchedule) (qty : num.Q) (price : num.Q)
-  (worst : num.Q) (i : Std.Usize) :
-  Result (ControlFlow (num.Q × Std.Usize) num.Q)
+  (full_payout : num.Q) (worst : opt.Opt num.Q) (i : Std.Usize) :
+  Result (ControlFlow ((opt.Opt num.Q) × Std.Usize) (opt.Opt num.Q))
   := do
   let i1 := Slice.len schedules
   if i < i1
   then
     let fs ← Slice.index_usize schedules i
-    let charge ← fees.fill_fee fs qty price
-    let worst1 ← fees.max_q worst charge
+    let charge ← fees.fill_fee fs qty price full_payout
+    let worst1 ← fees.merge_worst worst charge (i = 0#usize)
     let i2 ← i + 1#usize
     ok (cont (worst1, i2))
   else ok (done worst)
 
 /-- [exact::fees::worst_fill_fee]: loop 0:
-    Source: 'exact/src/fees.rs', lines 103:4-107:5
+    Source: 'exact/src/fees.rs', lines 232:4-236:5
     Visibility: public -/
 @[rust_loop]
 def fees.worst_fill_fee_loop
   (schedules : Slice fees.FeeSchedule) (qty : num.Q) (price : num.Q)
-  (worst : num.Q) (i : Std.Usize) :
-  Result num.Q
+  (full_payout : num.Q) (worst : opt.Opt num.Q) (i : Std.Usize) :
+  Result (opt.Opt num.Q)
   := do
   loop
     (fun (worst1, i1) => fees.worst_fill_fee_loop.body schedules qty price
-      worst1 i1)
+      full_payout worst1 i1)
     (worst, i)
 
 /-- [exact::fees::worst_fill_fee]:
-    Source: 'exact/src/fees.rs', lines 100:0-109:1
+    Source: 'exact/src/fees.rs', lines 221:0-238:1
     Visibility: public -/
 def fees.worst_fill_fee
-  (schedules : Slice fees.FeeSchedule) (qty : num.Q) (price : num.Q) :
-  Result num.Q
+  (schedules : Slice fees.FeeSchedule) (qty : num.Q) (price : num.Q)
+  (full_payout : num.Q) :
+  Result (opt.Opt num.Q)
   := do
-  let worst ← num.Q.zero
-  fees.worst_fill_fee_loop schedules qty price worst 0#usize
+  let b ← core.slice.Slice.is_empty schedules
+  if b
+  then ok opt.Opt.None
+  else
+    let q ← num.Q.zero
+    fees.worst_fill_fee_loop schedules qty price full_payout (opt.Opt.Some q)
+      0#usize
 
 /-- [exact::schema::{impl core::clone::Clone for exact::schema::Side}::clone]:
     Source: 'exact/src/schema.rs', lines 316:9-316:14
@@ -4704,7 +4932,7 @@ def schema.Side.Insts.CoreCloneClone.clone
   ok self
 
 /-- [exact::funding::{impl core::clone::Clone for exact::funding::OrderSpec}::clone]:
-    Source: 'exact/src/funding.rs', lines 22:9-22:14
+    Source: 'exact/src/funding.rs', lines 28:9-28:14
     Visibility: public -/
 def funding.OrderSpec.Insts.CoreCloneClone.clone
   (self : funding.OrderSpec) : Result funding.OrderSpec := do
@@ -4712,10 +4940,18 @@ def funding.OrderSpec.Insts.CoreCloneClone.clone
   let q ← num.Q.Insts.CoreCloneClone.clone self.quantity
   let q1 ← num.Q.Insts.CoreCloneClone.clone self.limit
   let pq ← num.PosQ.Insts.CoreCloneClone.clone self.least_fill
-  ok { side := s, quantity := q, limit := q1, least_fill := pq }
+  let pq1 ← num.PosQ.Insts.CoreCloneClone.clone self.price_tick
+  ok
+    {
+      side := s,
+      quantity := q,
+      limit := q1,
+      least_fill := pq,
+      price_tick := pq1
+    }
 
 /-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::OrderSpec}]
-    Source: 'exact/src/funding.rs', lines 22:9-22:14 -/
+    Source: 'exact/src/funding.rs', lines 28:9-28:14 -/
 @[reducible]
 def funding.OrderSpec.Insts.CoreCloneClone : core.clone.Clone funding.OrderSpec
   := {
@@ -4732,7 +4968,7 @@ def schema.Side.Insts.CoreCmpPartialEqSide.eq
   ok (self1 = other1)
 
 /-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::OrderSpec> for exact::funding::OrderSpec}::eq]:
-    Source: 'exact/src/funding.rs', lines 22:16-22:25
+    Source: 'exact/src/funding.rs', lines 28:16-28:25
     Visibility: public -/
 def funding.OrderSpec.Insts.CoreCmpPartialEqOrderSpec.eq
   (self : funding.OrderSpec) (other : funding.OrderSpec) : Result Bool := do
@@ -4745,13 +4981,20 @@ def funding.OrderSpec.Insts.CoreCmpPartialEqOrderSpec.eq
       let b2 ← num.Q.Insts.CoreCmpPartialEqQ.eq self.limit other.limit
       if b2
       then
-        num.PosQ.Insts.CoreCmpPartialEqPosQ.eq self.least_fill other.least_fill
+        let b3 ←
+          num.PosQ.Insts.CoreCmpPartialEqPosQ.eq self.least_fill
+            other.least_fill
+        if b3
+        then
+          num.PosQ.Insts.CoreCmpPartialEqPosQ.eq self.price_tick
+            other.price_tick
+        else ok false
       else ok false
     else ok false
   else ok false
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::OrderSpec> for exact::funding::OrderSpec}]
-    Source: 'exact/src/funding.rs', lines 22:16-22:25 -/
+    Source: 'exact/src/funding.rs', lines 28:16-28:25 -/
 @[reducible]
 def funding.OrderSpec.Insts.CoreCmpPartialEqOrderSpec : core.cmp.PartialEq
   funding.OrderSpec funding.OrderSpec := {
@@ -4759,21 +5002,21 @@ def funding.OrderSpec.Insts.CoreCmpPartialEqOrderSpec : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::OrderSpec}]
-    Source: 'exact/src/funding.rs', lines 22:16-22:25 -/
+    Source: 'exact/src/funding.rs', lines 28:16-28:25 -/
 @[reducible]
 def funding.OrderSpec.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq funding.OrderSpec := {
 }
 
 /-- [exact::funding::{impl core::cmp::Eq for exact::funding::OrderSpec}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 22:27-22:29
+    Source: 'exact/src/funding.rs', lines 28:27-28:29
     Visibility: public -/
 def funding.OrderSpec.Insts.CoreCmpEq.assert_fields_are_eq
   (self : funding.OrderSpec) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::OrderSpec}]
-    Source: 'exact/src/funding.rs', lines 22:27-22:29 -/
+    Source: 'exact/src/funding.rs', lines 28:27-28:29 -/
 @[reducible]
 def funding.OrderSpec.Insts.CoreCmpEq : core.cmp.Eq funding.OrderSpec := {
   partialEqInst := funding.OrderSpec.Insts.CoreCmpPartialEqOrderSpec
@@ -4782,7 +5025,7 @@ def funding.OrderSpec.Insts.CoreCmpEq : core.cmp.Eq funding.OrderSpec := {
 }
 
 /-- [exact::funding::{impl core::clone::Clone for exact::funding::Funded}::clone]:
-    Source: 'exact/src/funding.rs', lines 31:9-31:14
+    Source: 'exact/src/funding.rs', lines 38:9-38:14
     Visibility: public -/
 def funding.Funded.Insts.CoreCloneClone.clone
   (self : funding.Funded) : Result funding.Funded := do
@@ -4796,14 +5039,14 @@ def funding.Funded.Insts.CoreCloneClone.clone
   | funding.Funded.Unshown => ok funding.Funded.Unshown
 
 /-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::Funded}]
-    Source: 'exact/src/funding.rs', lines 31:9-31:14 -/
+    Source: 'exact/src/funding.rs', lines 38:9-38:14 -/
 @[reducible]
 def funding.Funded.Insts.CoreCloneClone : core.clone.Clone funding.Funded := {
   clone := funding.Funded.Insts.CoreCloneClone.clone
 }
 
 /-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::Funded> for exact::funding::Funded}::eq]:
-    Source: 'exact/src/funding.rs', lines 31:16-31:25
+    Source: 'exact/src/funding.rs', lines 38:16-38:25
     Visibility: public -/
 def funding.Funded.Insts.CoreCmpPartialEqFunded.eq
   (self : funding.Funded) (other : funding.Funded) : Result Bool := do
@@ -4828,7 +5071,7 @@ def funding.Funded.Insts.CoreCmpPartialEqFunded.eq
   else ok false
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::Funded> for exact::funding::Funded}]
-    Source: 'exact/src/funding.rs', lines 31:16-31:25 -/
+    Source: 'exact/src/funding.rs', lines 38:16-38:25 -/
 @[reducible]
 def funding.Funded.Insts.CoreCmpPartialEqFunded : core.cmp.PartialEq
   funding.Funded funding.Funded := {
@@ -4836,21 +5079,21 @@ def funding.Funded.Insts.CoreCmpPartialEqFunded : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::Funded}]
-    Source: 'exact/src/funding.rs', lines 31:16-31:25 -/
+    Source: 'exact/src/funding.rs', lines 38:16-38:25 -/
 @[reducible]
 def funding.Funded.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq funding.Funded := {
 }
 
 /-- [exact::funding::{impl core::cmp::Eq for exact::funding::Funded}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 31:27-31:29
+    Source: 'exact/src/funding.rs', lines 38:27-38:29
     Visibility: public -/
 def funding.Funded.Insts.CoreCmpEq.assert_fields_are_eq
   (self : funding.Funded) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::Funded}]
-    Source: 'exact/src/funding.rs', lines 31:27-31:29 -/
+    Source: 'exact/src/funding.rs', lines 38:27-38:29 -/
 @[reducible]
 def funding.Funded.Insts.CoreCmpEq : core.cmp.Eq funding.Funded := {
   partialEqInst := funding.Funded.Insts.CoreCmpPartialEqFunded
@@ -4858,7 +5101,7 @@ def funding.Funded.Insts.CoreCmpEq : core.cmp.Eq funding.Funded := {
 }
 
 /-- [exact::funding::{impl core::clone::Clone for exact::funding::LossRoom}::clone]:
-    Source: 'exact/src/funding.rs', lines 43:9-43:14
+    Source: 'exact/src/funding.rs', lines 50:9-50:14
     Visibility: public -/
 def funding.LossRoom.Insts.CoreCloneClone.clone
   (self : funding.LossRoom) : Result funding.LossRoom := do
@@ -4869,9 +5112,10 @@ def funding.LossRoom.Insts.CoreCloneClone.clone
   | funding.LossRoom.Exceeded __self_0 =>
     let q ← num.Q.Insts.CoreCloneClone.clone __self_0
     ok (funding.LossRoom.Exceeded q)
+  | funding.LossRoom.Unshown => ok funding.LossRoom.Unshown
 
 /-- Trait implementation: [exact::funding::{impl core::clone::Clone for exact::funding::LossRoom}]
-    Source: 'exact/src/funding.rs', lines 43:9-43:14 -/
+    Source: 'exact/src/funding.rs', lines 50:9-50:14 -/
 @[reducible]
 def funding.LossRoom.Insts.CoreCloneClone : core.clone.Clone funding.LossRoom
   := {
@@ -4879,7 +5123,7 @@ def funding.LossRoom.Insts.CoreCloneClone : core.clone.Clone funding.LossRoom
 }
 
 /-- [exact::funding::{impl core::cmp::PartialEq<exact::funding::LossRoom> for exact::funding::LossRoom}::eq]:
-    Source: 'exact/src/funding.rs', lines 43:16-43:25
+    Source: 'exact/src/funding.rs', lines 50:16-50:25
     Visibility: public -/
 def funding.LossRoom.Insts.CoreCmpPartialEqLossRoom.eq
   (self : funding.LossRoom) (other : funding.LossRoom) : Result Bool := do
@@ -4892,16 +5136,19 @@ def funding.LossRoom.Insts.CoreCmpPartialEqLossRoom.eq
       match other with
       | funding.LossRoom.Within __arg1_0 =>
         num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
-      | funding.LossRoom.Exceeded _ => fail panic
+      | funding.LossRoom.Exceeded _ => ok true
+      | funding.LossRoom.Unshown => ok true
     | funding.LossRoom.Exceeded __self_0 =>
       match other with
-      | funding.LossRoom.Within _ => fail panic
+      | funding.LossRoom.Within _ => ok true
       | funding.LossRoom.Exceeded __arg1_0 =>
         num.Q.Insts.CoreCmpPartialEqQ.eq __self_0 __arg1_0
+      | funding.LossRoom.Unshown => ok true
+    | funding.LossRoom.Unshown => ok true
   else ok false
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::PartialEq<exact::funding::LossRoom> for exact::funding::LossRoom}]
-    Source: 'exact/src/funding.rs', lines 43:16-43:25 -/
+    Source: 'exact/src/funding.rs', lines 50:16-50:25 -/
 @[reducible]
 def funding.LossRoom.Insts.CoreCmpPartialEqLossRoom : core.cmp.PartialEq
   funding.LossRoom funding.LossRoom := {
@@ -4909,21 +5156,21 @@ def funding.LossRoom.Insts.CoreCmpPartialEqLossRoom : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [exact::funding::{impl core::marker::StructuralPartialEq for exact::funding::LossRoom}]
-    Source: 'exact/src/funding.rs', lines 43:16-43:25 -/
+    Source: 'exact/src/funding.rs', lines 50:16-50:25 -/
 @[reducible]
 def funding.LossRoom.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq funding.LossRoom := {
 }
 
 /-- [exact::funding::{impl core::cmp::Eq for exact::funding::LossRoom}::assert_fields_are_eq]:
-    Source: 'exact/src/funding.rs', lines 43:27-43:29
+    Source: 'exact/src/funding.rs', lines 50:27-50:29
     Visibility: public -/
 def funding.LossRoom.Insts.CoreCmpEq.assert_fields_are_eq
   (self : funding.LossRoom) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [exact::funding::{impl core::cmp::Eq for exact::funding::LossRoom}]
-    Source: 'exact/src/funding.rs', lines 43:27-43:29 -/
+    Source: 'exact/src/funding.rs', lines 50:27-50:29 -/
 @[reducible]
 def funding.LossRoom.Insts.CoreCmpEq : core.cmp.Eq funding.LossRoom := {
   partialEqInst := funding.LossRoom.Insts.CoreCmpPartialEqLossRoom
@@ -4931,14 +5178,23 @@ def funding.LossRoom.Insts.CoreCmpEq : core.cmp.Eq funding.LossRoom := {
 }
 
 /-- [exact::funding::both]:
-    Source: 'exact/src/funding.rs', lines 51:0-57:1 -/
+    Source: 'exact/src/funding.rs', lines 60:0-66:1 -/
 def funding.both (left : Bool) (right : Bool) : Result Bool := do
   if left
   then ok right
   else ok false
 
+/-- [exact::funding::le_q]:
+    Source: 'exact/src/funding.rs', lines 68:0-73:1 -/
+def funding.le_q (a : num.Q) (b : num.Q) : Result Bool := do
+  let c ← num.Q.compare a b
+  match c with
+  | num.Cmp.Less => ok true
+  | num.Cmp.Equal => ok true
+  | num.Cmp.Greater => ok false
+
 /-- [exact::funding::on_whole]:
-    Source: 'exact/src/funding.rs', lines 60:0-65:1 -/
+    Source: 'exact/src/funding.rs', lines 76:0-81:1 -/
 def funding.on_whole (part : num.Part) : Result Bool := do
   match part with
   | num.Part.Whole => ok true
@@ -4946,8 +5202,17 @@ def funding.on_whole (part : num.Part) : Result Bool := do
   | num.Part.Half => ok false
   | num.Part.OverHalf => ok false
 
+/-- [exact::funding::is_round_up]:
+    Source: 'exact/src/funding.rs', lines 83:0-88:1 -/
+def funding.is_round_up (rounding : amount.Rounding) : Result Bool := do
+  match rounding with
+  | amount.Rounding.Down => ok false
+  | amount.Rounding.Up => ok true
+  | amount.Rounding.HalfUp => ok false
+  | amount.Rounding.HalfEven => ok false
+
 /-- [exact::funding::whole_count]:
-    Source: 'exact/src/funding.rs', lines 68:0-74:1 -/
+    Source: 'exact/src/funding.rs', lines 91:0-97:1 -/
 def funding.whole_count
   (whole : Bool) (negative : Bool) (count : num.Q) :
   Result (opt.Opt num.Q)
@@ -4958,7 +5223,7 @@ def funding.whole_count
   else ok opt.Opt.None
 
 /-- [exact::funding::least_fills]:
-    Source: 'exact/src/funding.rs', lines 77:0-82:1
+    Source: 'exact/src/funding.rs', lines 100:0-105:1
     Visibility: public -/
 def funding.least_fills
   (qty : num.Q) (least_fill : num.PosQ) : Result (opt.Opt num.Q) := do
@@ -4969,7 +5234,7 @@ def funding.least_fills
   funding.whole_count whole negative count
 
 /-- [exact::funding::fill_debit]:
-    Source: 'exact/src/funding.rs', lines 86:0-88:1
+    Source: 'exact/src/funding.rs', lines 109:0-111:1
     Visibility: public -/
 def funding.fill_debit
   (qty : num.Q) (outlay : num.Q) (charge : num.Q) (grid : num.PosQ) :
@@ -4980,21 +5245,25 @@ def funding.fill_debit
   amount.Rounding.apply amount.Rounding.Up grid q1
 
 /-- [exact::funding::worst_debit]:
-    Source: 'exact/src/funding.rs', lines 93:0-100:1
+    Source: 'exact/src/funding.rs', lines 116:0-126:1
     Visibility: public -/
 def funding.worst_debit
   (qty : num.Q) (least_fill : num.PosQ) (least_fill_debit : num.Q) :
   Result (opt.Opt num.Q)
   := do
-  let o ← funding.least_fills qty least_fill
-  match o with
-  | opt.Opt.None => ok opt.Opt.None
-  | opt.Opt.Some value =>
-    let q ← num.Q.mul value least_fill_debit
-    ok (opt.Opt.Some q)
+  let b ← num.Q.is_negative least_fill_debit
+  if b
+  then ok opt.Opt.None
+  else
+    let o ← funding.least_fills qty least_fill
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some value =>
+      let q ← num.Q.mul value least_fill_debit
+      ok (opt.Opt.Some q)
 
 /-- [exact::funding::least_fill_debit]:
-    Source: 'exact/src/funding.rs', lines 104:0-106:1
+    Source: 'exact/src/funding.rs', lines 130:0-132:1
     Visibility: public -/
 def funding.least_fill_debit
   (drawn : num.Q) (charge : num.Q) (grid : num.PosQ) : Result num.Q := do
@@ -5002,15 +5271,31 @@ def funding.least_fill_debit
   amount.Rounding.apply amount.Rounding.Up grid q
 
 /-- [exact::funding::binary_unit_outlay]:
-    Source: 'exact/src/funding.rs', lines 110:0-115:1
+    Source: 'exact/src/funding.rs', lines 137:0-146:1
     Visibility: public -/
 def funding.binary_unit_outlay
   (side : schema.Side) (limit : num.Q) (full_payout : num.Q) :
-  Result num.Q
+  Result (opt.Opt num.Q)
   := do
-  match side with
-  | schema.Side.Buy => num.Q.Insts.CoreCloneClone.clone limit
-  | schema.Side.Sell => num.Q.sub full_payout limit
+  let b ← num.Q.is_positive full_payout
+  if b
+  then
+    let b1 ← num.Q.is_negative limit
+    if b1
+    then ok opt.Opt.None
+    else
+      let b2 ← funding.le_q limit full_payout
+      if b2
+      then
+        match side with
+        | schema.Side.Buy =>
+          let outlay ← num.Q.Insts.CoreCloneClone.clone limit
+          ok (opt.Opt.Some outlay)
+        | schema.Side.Sell =>
+          let outlay ← num.Q.sub full_payout limit
+          ok (opt.Opt.Some outlay)
+      else ok opt.Opt.None
+  else ok opt.Opt.None
 
 /-- [exact::num::{exact::num::PosQ}::to_q]:
     Source: 'exact/src/num.rs', lines 813:4-818:5
@@ -5019,24 +5304,188 @@ def num.PosQ.to_q (self : num.PosQ) : Result num.Q := do
   let pq ← num.PosQ.Insts.CoreCloneClone.clone self
   ok (num.Q.Of num.Sign.Pos pq)
 
+/-- [exact::funding::on_fee_grid]:
+    Source: 'exact/src/funding.rs', lines 149:0-153:1 -/
+def funding.on_fee_grid
+  (least_fill : num.PosQ) (price_tick : num.PosQ) (fee_quantum : num.PosQ) :
+  Result Bool
+  := do
+  let q ← num.PosQ.to_q least_fill
+  let q1 ← num.PosQ.to_q price_tick
+  let step ← num.Q.mul q q1
+  let ratio ← num.Q.over step num.Sign.Pos fee_quantum
+  let f ← num.Q.floored ratio
+  funding.on_whole f.part
+
+/-- [exact::funding::lipschitz_charge]:
+    Source: 'exact/src/funding.rs', lines 158:0-164:1 -/
+def funding.lipschitz_charge
+  (raw : num.Q) (least_fill : num.PosQ) (price_tick : num.PosQ)
+  (quantum : num.PosQ) :
+  Result num.Q
+  := do
+  let b ← funding.on_fee_grid least_fill price_tick quantum
+  if b
+  then amount.Rounding.apply amount.Rounding.Up quantum raw
+  else let q ← num.PosQ.to_q quantum
+       num.Q.add raw q
+
+/-- [exact::funding::merge_debit]:
+    Source: 'exact/src/funding.rs', lines 166:0-182:1 -/
+def funding.merge_debit
+  (acc : opt.Opt num.Q) (next : opt.Opt num.Q) (first : Bool) :
+  Result (opt.Opt num.Q)
+  := do
+  match next with
+  | opt.Opt.None => ok opt.Opt.None
+  | opt.Opt.Some value =>
+    if first
+    then ok next
+    else
+      match acc with
+      | opt.Opt.None => ok opt.Opt.None
+      | opt.Opt.Some cur => let q ← num.Q.max cur value
+                            ok (opt.Opt.Some q)
+
+/-- [exact::funding::schedule_atomic_debit]:
+    Source: 'exact/src/funding.rs', lines 187:0-258:1 -/
+def funding.schedule_atomic_debit
+  (schedule : fees.FeeSchedule) (order : funding.OrderSpec)
+  (unit_outlay : num.Q) (full_payout : num.Q) (grid : num.PosQ) :
+  Result (opt.Opt num.Q)
+  := do
+  let least_q ← num.PosQ.to_q order.least_fill
+  let drawn ← num.Q.mul least_q unit_outlay
+  match schedule with
+  | fees.FeeSchedule.Zero =>
+    let q ← amount.Rounding.apply amount.Rounding.Up grid drawn
+    ok (opt.Opt.Some q)
+  | fees.FeeSchedule.PerContract rate rounding quantum =>
+    let b ← num.Q.is_negative rate
+    if b
+    then ok opt.Opt.None
+    else
+      let b1 ← funding.is_round_up rounding
+      if b1
+      then
+        let q ← num.Q.mul rate least_q
+        let charge ← amount.Rounding.apply amount.Rounding.Up quantum q
+        let q1 ← funding.least_fill_debit drawn charge grid
+        ok (opt.Opt.Some q1)
+      else ok opt.Opt.None
+  | fees.FeeSchedule.Notional rate rounding quantum =>
+    let b ← num.Q.is_negative rate
+    if b
+    then ok opt.Opt.None
+    else
+      let b1 ← funding.is_round_up rounding
+      if b1
+      then
+        let q ← num.Q.mul rate least_q
+        let raw ← num.Q.mul q order.limit
+        match order.side with
+        | schema.Side.Buy =>
+          let charge ← amount.Rounding.apply amount.Rounding.Up quantum raw
+          let q1 ← funding.least_fill_debit drawn charge grid
+          ok (opt.Opt.Some q1)
+        | schema.Side.Sell =>
+          let q1 ← num.Q.one
+          let b2 ← funding.le_q rate q1
+          if b2
+          then
+            let charge ←
+              funding.lipschitz_charge raw order.least_fill order.price_tick
+                quantum
+            let q2 ← funding.least_fill_debit drawn charge grid
+            ok (opt.Opt.Some q2)
+          else ok opt.Opt.None
+      else ok opt.Opt.None
+  | fees.FeeSchedule.Quadratic rate rounding quantum =>
+    let b ← funding.is_round_up rounding
+    if b
+    then
+      let o ← fees.raw_quadratic_fee rate least_q order.limit full_payout
+      match o with
+      | opt.Opt.None => ok opt.Opt.None
+      | opt.Opt.Some raw =>
+        let charge ←
+          funding.lipschitz_charge raw order.least_fill order.price_tick
+            quantum
+        let q ← funding.least_fill_debit drawn charge grid
+        ok (opt.Opt.Some q)
+    else ok opt.Opt.None
+
+/-- [exact::funding::binary_order_debit]: loop body 0:
+    Source: 'exact/src/funding.rs', lines 278:4-282:5
+    Visibility: public -/
+@[rust_loop_body]
+def funding.binary_order_debit_loop.body
+  (s : schema.Side) (q : num.Q) (q1 : num.Q) (pq : num.PosQ) (pq1 : num.PosQ)
+  (full_payout : num.Q) (schedules : Slice fees.FeeSchedule) (grid : num.PosQ)
+  (unit_outlay : num.Q) (worst_one : opt.Opt num.Q) (i : Std.Usize) :
+  Result (ControlFlow ((opt.Opt num.Q) × Std.Usize) (opt.Opt num.Q))
+  := do
+  let i1 := Slice.len schedules
+  if i < i1
+  then
+    let fs ← Slice.index_usize schedules i
+    let item ←
+      funding.schedule_atomic_debit fs
+        {
+          side := s,
+          quantity := q,
+          limit := q1,
+          least_fill := pq,
+          price_tick := pq1
+        } unit_outlay full_payout grid
+    let worst_one1 ← funding.merge_debit worst_one item (i = 0#usize)
+    let i2 ← i + 1#usize
+    ok (cont (worst_one1, i2))
+  else ok (done worst_one)
+
+/-- [exact::funding::binary_order_debit]: loop 0:
+    Source: 'exact/src/funding.rs', lines 278:4-282:5
+    Visibility: public -/
+@[rust_loop]
+def funding.binary_order_debit_loop
+  (s : schema.Side) (q : num.Q) (q1 : num.Q) (pq : num.PosQ) (pq1 : num.PosQ)
+  (full_payout : num.Q) (schedules : Slice fees.FeeSchedule) (grid : num.PosQ)
+  (unit_outlay : num.Q) (worst_one : opt.Opt num.Q) (i : Std.Usize) :
+  Result (opt.Opt num.Q)
+  := do
+  loop
+    (fun (worst_one1, i1) => funding.binary_order_debit_loop.body s q q1 pq pq1
+      full_payout schedules grid unit_outlay worst_one1 i1)
+    (worst_one, i)
+
 /-- [exact::funding::binary_order_debit]:
-    Source: 'exact/src/funding.rs', lines 119:0-131:1
+    Source: 'exact/src/funding.rs', lines 263:0-287:1
     Visibility: public -/
 def funding.binary_order_debit
   (order : funding.OrderSpec) (full_payout : num.Q)
   (schedules : Slice fees.FeeSchedule) (grid : num.PosQ) :
   Result (opt.Opt num.Q)
   := do
-  let least_q ← num.PosQ.to_q order.least_fill
-  let unit_outlay ←
-    funding.binary_unit_outlay order.side order.limit full_payout
-  let drawn ← num.Q.mul least_q unit_outlay
-  let charge ← fees.worst_fill_fee schedules least_q order.limit
-  let one_debit ← funding.least_fill_debit drawn charge grid
-  funding.worst_debit order.quantity order.least_fill one_debit
+  let b ← core.slice.Slice.is_empty schedules
+  if b
+  then ok opt.Opt.None
+  else
+    let o ← funding.binary_unit_outlay order.side order.limit full_payout
+    match o with
+    | opt.Opt.None => ok opt.Opt.None
+    | opt.Opt.Some value =>
+      let q ← num.Q.zero
+      let worst_one ←
+        funding.binary_order_debit_loop order.side order.quantity order.limit
+          order.least_fill order.price_tick full_payout schedules grid value
+          (opt.Opt.Some q) 0#usize
+      match worst_one with
+      | opt.Opt.None => ok opt.Opt.None
+      | opt.Opt.Some value1 =>
+        funding.worst_debit order.quantity order.least_fill value1
 
 /-- [exact::funding::with_reserve]:
-    Source: 'exact/src/funding.rs', lines 139:0-150:1 -/
+    Source: 'exact/src/funding.rs', lines 295:0-315:1 -/
 def funding.with_reserve
   (so_far : funding.Summed) (reserve : opt.Opt num.Q) :
   Result funding.Summed
@@ -5044,11 +5493,14 @@ def funding.with_reserve
   match reserve with
   | opt.Opt.None => ok { so_far with shown := false }
   | opt.Opt.Some value =>
-    let q ← num.Q.add so_far.total value
-    ok { so_far with total := q }
+    let b ← num.Q.is_negative value
+    if b
+    then ok { so_far with shown := false }
+    else let q ← num.Q.add so_far.total value
+         ok { so_far with total := q }
 
 /-- [exact::funding::summed]: loop body 0:
-    Source: 'exact/src/funding.rs', lines 158:4-161:5 -/
+    Source: 'exact/src/funding.rs', lines 323:4-326:5 -/
 @[rust_loop_body]
 def funding.summed_loop.body
   (reserves : Slice (opt.Opt num.Q)) (so_far : funding.Summed) (i : Std.Usize)
@@ -5065,7 +5517,7 @@ def funding.summed_loop.body
   else ok (done so_far)
 
 /-- [exact::funding::summed]: loop 0:
-    Source: 'exact/src/funding.rs', lines 158:4-161:5 -/
+    Source: 'exact/src/funding.rs', lines 323:4-326:5 -/
 @[rust_loop]
 def funding.summed_loop
   (reserves : Slice (opt.Opt num.Q)) (so_far : funding.Summed) (i : Std.Usize)
@@ -5077,14 +5529,14 @@ def funding.summed_loop
     (so_far, i)
 
 /-- [exact::funding::summed]:
-    Source: 'exact/src/funding.rs', lines 152:0-163:1 -/
+    Source: 'exact/src/funding.rs', lines 317:0-328:1 -/
 def funding.summed
   (reserves : Slice (opt.Opt num.Q)) : Result funding.Summed := do
   let q ← num.Q.zero
   funding.summed_loop reserves { total := q, shown := true } 0#usize
 
 /-- [exact::funding::left_over]:
-    Source: 'exact/src/funding.rs', lines 166:0-174:1 -/
+    Source: 'exact/src/funding.rs', lines 331:0-339:1 -/
 def funding.left_over
   (balance : num.Q) (covered : num.Q) : Result funding.Funded := do
   let left ← num.Q.sub balance covered
@@ -5095,7 +5547,7 @@ def funding.left_over
   else ok (funding.Funded.Admits left)
 
 /-- [exact::funding::when_shown]:
-    Source: 'exact/src/funding.rs', lines 177:0-183:1 -/
+    Source: 'exact/src/funding.rs', lines 342:0-348:1 -/
 def funding.when_shown
   (shown : Bool) (verdict : funding.Funded) : Result funding.Funded := do
   if shown
@@ -5103,7 +5555,7 @@ def funding.when_shown
   else ok funding.Funded.Unshown
 
 /-- [exact::funding::funded]:
-    Source: 'exact/src/funding.rs', lines 188:0-199:1
+    Source: 'exact/src/funding.rs', lines 353:0-368:1
     Visibility: public -/
 def funding.funded
   (attested : opt.Opt num.Q) (reserves : Slice (opt.Opt num.Q))
@@ -5117,25 +5569,41 @@ def funding.funded
     match debit with
     | opt.Opt.None => ok funding.Funded.Unshown
     | opt.Opt.Some own =>
-      let q ← num.Q.add all.total own
-      let f ← funding.left_over balance q
-      funding.when_shown all.shown f
+      let b ← num.Q.is_negative own
+      if b
+      then ok funding.Funded.Unshown
+      else
+        let q ← num.Q.add all.total own
+        let f ← funding.left_over balance q
+        funding.when_shown all.shown f
 
 /-- [exact::funding::check_loss_room]:
-    Source: 'exact/src/funding.rs', lines 202:0-216:1
+    Source: 'exact/src/funding.rs', lines 372:0-392:1
     Visibility: public -/
 def funding.check_loss_room
   (authorized_bound : num.Q) (committed_worst_loss : num.Q)
   (candidate_worst_loss : num.Q) :
   Result funding.LossRoom
   := do
-  let total ← num.Q.add committed_worst_loss candidate_worst_loss
-  let remaining ← num.Q.sub authorized_bound total
-  let b ← num.Q.is_negative remaining
+  let b ← num.Q.is_negative authorized_bound
   if b
-  then let q ← num.Q.neg remaining
-       ok (funding.LossRoom.Exceeded q)
-  else ok (funding.LossRoom.Within remaining)
+  then ok funding.LossRoom.Unshown
+  else
+    let b1 ← num.Q.is_negative committed_worst_loss
+    if b1
+    then ok funding.LossRoom.Unshown
+    else
+      let b2 ← num.Q.is_negative candidate_worst_loss
+      if b2
+      then ok funding.LossRoom.Unshown
+      else
+        let total ← num.Q.add committed_worst_loss candidate_worst_loss
+        let remaining ← num.Q.sub authorized_bound total
+        let b3 ← num.Q.is_negative remaining
+        if b3
+        then let q ← num.Q.neg remaining
+             ok (funding.LossRoom.Exceeded q)
+        else ok (funding.LossRoom.Within remaining)
 
 /-- [exact::instant::{impl core::clone::Clone for exact::instant::Precision}::clone]:
     Source: 'exact/src/instant.rs', lines 46:9-46:14
@@ -7361,13 +7829,6 @@ def num.PosQ.unit_fraction (denom : num.PosMag) : Result num.PosQ := do
   let pm ← num.PosMag.one
   ok { numer := pm, denom }
 
-/-- Trait implementation: [exact::num::{impl core::clone::Clone for exact::num::Q}]
-    Source: 'exact/src/num.rs', lines 822:9-822:14 -/
-@[reducible]
-def num.Q.Insts.CoreCloneClone : core.clone.Clone num.Q := {
-  clone := num.Q.Insts.CoreCloneClone.clone
-}
-
 /-- Trait implementation: [exact::num::{impl core::marker::StructuralPartialEq for exact::num::Q}]
     Source: 'exact/src/num.rs', lines 822:16-822:25 -/
 @[reducible]
@@ -7508,17 +7969,6 @@ def num.Q.from_u64_ratio
   let m ← num.Mag.from_u64 numer
   num.Q.from_ratio sign m denom
 
-/-- [exact::num::{exact::num::Q}::is_positive]:
-    Source: 'exact/src/num.rs', lines 891:4-899:5
-    Visibility: public -/
-def num.Q.is_positive (self : num.Q) : Result Bool := do
-  match self with
-  | num.Q.Zero => ok false
-  | num.Q.Of sign _ =>
-    match sign with
-    | num.Sign.Pos => ok true
-    | num.Sign.Neg => ok false
-
 /-- [exact::num::{exact::num::Q}::abs]:
     Source: 'exact/src/num.rs', lines 921:4-929:5
     Visibility: public -/
@@ -7529,55 +7979,12 @@ def num.Q.abs (self : num.Q) : Result num.Q := do
     let pq ← num.PosQ.Insts.CoreCloneClone.clone size
     ok (num.Q.Of num.Sign.Pos pq)
 
-/-- [exact::opt::{impl core::clone::Clone for exact::opt::Opt<T>}::clone]:
-    Source: 'exact/src/opt.rs', lines 13:9-13:14
-    Visibility: public -/
-def opt.Opt.Insts.CoreCloneClone.clone
-  {T : Type _} (corecloneCloneInst : core.clone.Clone T) (self : opt.Opt T) :
-  Result (opt.Opt T)
-  := do
-  match self with
-  | opt.Opt.None => ok opt.Opt.None
-  | opt.Opt.Some __self_0 =>
-    let t ← corecloneCloneInst.clone __self_0
-    ok (opt.Opt.Some t)
-
 /-- Trait implementation: [exact::opt::{impl core::clone::Clone for exact::opt::Opt<T>}]
     Source: 'exact/src/opt.rs', lines 13:9-13:14 -/
 @[reducible]
 def opt.Opt.Insts.CoreCloneClone {T : Type _} (corecloneCloneInst :
   core.clone.Clone T) : core.clone.Clone (opt.Opt T) := {
   clone := opt.Opt.Insts.CoreCloneClone.clone corecloneCloneInst
-}
-
-/-- [exact::opt::{impl core::cmp::PartialEq<exact::opt::Opt<T>> for exact::opt::Opt<T>}::eq]:
-    Source: 'exact/src/opt.rs', lines 13:16-13:25
-    Visibility: public -/
-def opt.Opt.Insts.CoreCmpPartialEqOpt.eq
-  {T : Type _} (corecmpPartialEqInst : core.cmp.PartialEq T T)
-  (self : opt.Opt T) (other : opt.Opt T) :
-  Result Bool
-  := do
-  let self1 := read_discriminant self
-  let other1 := read_discriminant other
-  if self1 = other1
-  then
-    match self with
-    | opt.Opt.None => ok true
-    | opt.Opt.Some __self_0 =>
-      match other with
-      | opt.Opt.None => ok true
-      | opt.Opt.Some __arg1_0 =>
-        core.cmp.impls.PartialEqShared.eq corecmpPartialEqInst __self_0
-          __arg1_0
-  else ok false
-
-/-- Trait implementation: [exact::opt::{impl core::cmp::PartialEq<exact::opt::Opt<T>> for exact::opt::Opt<T>}]
-    Source: 'exact/src/opt.rs', lines 13:16-13:25 -/
-@[reducible]
-def opt.Opt.Insts.CoreCmpPartialEqOpt {T : Type _} (corecmpPartialEqInst :
-  core.cmp.PartialEq T T) : core.cmp.PartialEq (opt.Opt T) (opt.Opt T) := {
-  eq := opt.Opt.Insts.CoreCmpPartialEqOpt.eq corecmpPartialEqInst
 }
 
 /-- Trait implementation: [exact::opt::{impl core::marker::StructuralPartialEq for exact::opt::Opt<T>}]

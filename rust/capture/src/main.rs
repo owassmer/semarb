@@ -63,18 +63,27 @@ fn parse_args() -> Result<CaptureConfig, String> {
                 let Some((origin, host)) = val.split_once('=') else {
                     return Err(format!("--host {val} is not ORIGIN=HOST"));
                 };
-                if origin == "kalshi" {
-                    kalshi_rest_host = host.to_owned();
+                match origin {
+                    "kalshi" => kalshi_rest_host = host.to_owned(),
+                    other => {
+                        return Err(format!(
+                            "unrecognized --host origin {other:?} (supported: \"kalshi\")"
+                        ))
+                    }
                 }
             }
             "--server" => {
                 let Some((channel, host)) = val.rsplit_once('=') else {
                     return Err(format!("--server {val} is not CHANNEL=HOST"));
                 };
-                if channel == "kalshi/trade-api/ws/v2" {
-                    kalshi_ws_hosts.push(host.to_owned());
-                } else if channel == "ibkr/tws-api" {
-                    ibkr_addr = Some(host.to_owned());
+                match channel {
+                    "kalshi/trade-api/ws/v2" => kalshi_ws_hosts.push(host.to_owned()),
+                    "ibkr/tws-api" => ibkr_addr = Some(host.to_owned()),
+                    other => {
+                        return Err(format!(
+                            "unrecognized --server channel {other:?} (supported: \"kalshi/trade-api/ws/v2\", \"ibkr/tws-api\")"
+                        ))
+                    }
                 }
             }
             "--tws" => {
@@ -120,7 +129,10 @@ fn parse_args() -> Result<CaptureConfig, String> {
             minimum: 228,
             client_id: 11,
         }),
-        (None, _) => None,
+        (None, Some(_)) => {
+            return Err("--tws requires --server ibkr/tws-api=HOST:PORT".to_owned());
+        }
+        (None, None) => None,
     };
 
     Ok(CaptureConfig {

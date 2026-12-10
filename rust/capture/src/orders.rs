@@ -1,18 +1,26 @@
 //! Money-moving `--word` authorization parser and order boundary.
 //!
 //! Strictly opt-in: this module is only activated when the operator explicitly passes `--word PATH`.
+//! On startup, it replays the full existing tape through [`intake::Fold`] (restoring every prior
+//! `Word`, `OrderIntent`, `OrderOutcome`, fill, and balance across restarts) and catches up from
+//! the authoritative `TapeReader` before every submission.
+//!
 //! Every candidate order arriving on the mode-0600 Unix submission socket must satisfy:
-//! 1. Origin is in `word.acting`
-//! 2. Monotonic deadline has not passed on `CLOCK_MONOTONIC_RAW`
-//! 3. `view.check_funded(...)` returns `Funded::Admits`
-//! 4. `view.check_loss_room(...)` returns `Some(LossRoom::Within)`
-//! 5. `Record::OrderIntent` is committed durably via `F_FULLFSYNC` (`append_durable`) BEFORE any
-//!    signed HTTP bytes are written to the venue socket.
+//! 1. Exact endpoint allowlist (order creation/cancel endpoints only — zero withdrawals/transfers)
+//! 2. Unique `client_order_id` matching the JSON body field when present
+//! 3. Strictly positive `worst_debit` and `worst_loss`, verified against `exact::funding`
+//! 4. Origin & `asset` authorized by `word` (`view.check_loss_room` returns `LossRoom::Within`)
+//! 5. Buying power verified (`view.check_funded` returns `Funded::Admits`)
+//! 6. Monotonic deadline checked BEFORE connect AND immediately BEFORE socket write begins
+//! 7. `Record::OrderIntent` committed durably via `F_FULLFSYNC` (`append_durable`) BEFORE any
+//!    signed HTTP bytes are written to the venue socket, followed by positive MECE
+//!    `DispatchStatus::{PreSendRefused, Accepted, VenueRejected, WireUncertain}` and explicit
+//!    socket acknowledgement.
 
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use exact::decimal::{read as read_decimal, Exponents};
 use exact::funding::{Funded, LossRoom};
@@ -21,13 +29,13 @@ use exact::num::Q;
 use intake::Fold;
 use serde_json::{json, Value};
 use tape::clock;
-use tape::record::Record;
-use tape::store::TapeWriter;
-use tape::submission::Submissions;
+use tape::record::{DispatchStatus, Record};
+use tape::store::{TapeReader, TapeWriter};
+use tape::submission::{PendingSubmission, Submissions};
 use wire::credentials::Credentials;
 use wire::http1::HttpConnection;
 use wire::sign::Header;
-use wire::tls::TrustStore;
+use wire::tls::{ShutdownHandle, TrustStore};
 
 use crate::StopSignal;
 
@@ -105,44 +113,88 @@ pub fn record_word(writer: &TapeWriter, word: &WordSpec) -> Result<(), String> {
     Ok(())
 }
 
-/// Serve order submissions on a mode-0600 Unix socket, folding live custody records and
-/// recording every refusal or dispatch outcome onto the tape.
+fn valid_order_id_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Positive allowlist of venue order endpoints. Withdrawals, transfers, and path traversals are
+/// structurally impossible to dispatch through the order boundary.
+fn endpoint_allowed(origin: &str, method: &str, target: &str) -> bool {
+    if target
+        .bytes()
+        .any(|b| matches!(b, b'\r' | b'\n' | b'?' | b'#' | b' ' | b'\t'))
+    {
+        return false;
+    }
+    let segs: Vec<&str> = target.split('/').collect();
+    match (origin, method, segs.as_slice()) {
+        ("kalshi", "POST", ["", "trade-api", "v2", "portfolio", "orders"]) => true,
+        ("kalshi", "DELETE", ["", "trade-api", "v2", "portfolio", "orders", id]) => {
+            valid_order_id_segment(id)
+        }
+        ("polymarket-us", "POST", ["", "v1" | "v2", "orders"]) => true,
+        ("polymarket-us", "DELETE", ["", "v1" | "v2", "orders", id]) => valid_order_id_segment(id),
+        ("coinbase", "POST", ["", "api", "v3", "brokerage", "orders"]) => true,
+        ("coinbase", "POST", ["", "api", "v3", "brokerage", "orders", "batch_cancel"]) => true,
+        _ => false,
+    }
+}
+
+fn catch_up_tape(reader: &mut TapeReader, fold: &mut Fold) -> Result<(), String> {
+    loop {
+        match reader.read_next() {
+            Ok(Some(env)) => {
+                let _ = fold.take(&env);
+            }
+            Ok(None) => return Ok(()),
+            Err(err) => return Err(format!("order-boundary tape catch-up failed: {err}")),
+        }
+    }
+}
+
+/// Serve order submissions on a mode-0600 Unix socket, folding the authoritative tape directly
+/// (replay on startup + catch-up before every decision) and recording every refusal or dispatch
+/// outcome durably onto the tape.
 pub fn serve_order_boundary(
     submissions: Submissions,
     writer: Arc<TapeWriter>,
     creds: Arc<Credentials>,
     trust: Arc<TrustStore>,
     kalshi_rest_host: String,
-    word: WordSpec,
     stop: StopSignal,
 ) {
-    let rx = writer.subscribe(4096);
+    let mut reader = match TapeReader::open(&writer.dir()) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("capture: order-boundary failed to open TapeReader: {err}");
+            stop.trigger("order_boundary_replay_failed");
+            return;
+        }
+    };
     let mut fold = Fold::new();
-    let now = clock::now();
-    fold.view_mut().apply(
-        0,
-        view::Stamp {
-            wall_ns: now.wall_ns,
-            monotonic_ns: now.monotonic_ns,
-        },
-        &view::Event::WordStated {
-            bound_asset: Asset::of(Scoped::of(b"asset", word.bound_asset_code.as_bytes())),
-            bound_loss: word.bound_loss.clone(),
-            acting: word.acting.clone(),
-        },
-    );
+    if let Err(err) = catch_up_tape(&mut reader, &mut fold) {
+        eprintln!("capture: {err}");
+        stop.trigger("order_boundary_replay_failed");
+        return;
+    }
 
     while !stop.is_stopped() {
-        while let Ok(env) = rx.try_recv() {
-            let _ = fold.take(&env);
-        }
         match submissions.try_accept() {
-            Ok(Some(payload)) => {
-                while let Ok(env) = rx.try_recv() {
-                    let _ = fold.take(&env);
+            Ok(Some(pending)) => {
+                if let Err(err) = catch_up_tape(&mut reader, &mut fold) {
+                    eprintln!("capture: {err}");
+                    let _ = pending.reply(false, "tape_catchup_failed");
+                    stop.trigger("order_boundary_replay_failed");
+                    return;
                 }
                 handle_order(
-                    &payload,
+                    pending,
+                    &mut reader,
                     &mut fold,
                     &writer,
                     &creds,
@@ -151,22 +203,61 @@ pub fn serve_order_boundary(
                     &stop,
                 );
             }
-            Ok(None) => stop.sleep_interruptible(Duration::from_millis(25)),
+            Ok(None) => {
+                let _ = catch_up_tape(&mut reader, &mut fold);
+                stop.sleep_interruptible(Duration::from_millis(20));
+            }
             Err(_) => stop.sleep_interruptible(Duration::from_millis(50)),
         }
     }
 }
 
-fn record_refusal(writer: &TapeWriter, client_order_id: &str, reason: &str) {
-    let _ = writer.append(Record::OrderOutcome {
+fn record_outcome(
+    writer: &TapeWriter,
+    stop: &StopSignal,
+    client_order_id: &str,
+    origin: &str,
+    account: &str,
+    status: DispatchStatus,
+    detail: &str,
+) {
+    if let Err(err) = writer.append_durable(Record::OrderOutcome {
         client_order_id: client_order_id.to_owned(),
-        sent: false,
-        detail: reason.to_owned(),
-    });
+        origin: origin.to_owned(),
+        account: account.to_owned(),
+        status,
+        detail: detail.to_owned(),
+    }) {
+        eprintln!("capture: durable Record::OrderOutcome failed: {err}");
+        stop.trigger("wal_fsync_failed");
+    }
 }
 
+fn refuse_pre_send(
+    pending: PendingSubmission,
+    writer: &TapeWriter,
+    stop: &StopSignal,
+    client_order_id: &str,
+    origin: &str,
+    account: &str,
+    reason: &str,
+) {
+    record_outcome(
+        writer,
+        stop,
+        client_order_id,
+        origin,
+        account,
+        DispatchStatus::PreSendRefused,
+        reason,
+    );
+    let _ = pending.reply(false, reason);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_order(
-    payload: &[u8],
+    pending: PendingSubmission,
+    reader: &mut TapeReader,
     fold: &mut Fold,
     writer: &TapeWriter,
     creds: &Credentials,
@@ -174,65 +265,255 @@ fn handle_order(
     kalshi_rest_host: &str,
     stop: &StopSignal,
 ) {
-    let Ok(req) = serde_json::from_slice::<Value>(payload) else {
+    let Ok(req) = serde_json::from_slice::<Value>(&pending.payload) else {
+        let _ = pending.reply(false, "invalid_json");
         return;
     };
     let Some(client_order_id) = req["client_order_id"].as_str() else {
+        let _ = pending.reply(false, "missing_client_order_id");
         return;
     };
+    if client_order_id.is_empty() {
+        let _ = pending.reply(false, "empty_client_order_id");
+        return;
+    }
     let Some(origin) = req["origin"].as_str() else {
-        record_refusal(writer, client_order_id, "missing_origin");
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            "",
+            "",
+            "missing_origin",
+        );
         return;
     };
+    let account = creds.account_id(origin);
     let Some(method) = req["method"].as_str() else {
-        record_refusal(writer, client_order_id, "missing_method");
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "missing_method",
+        );
         return;
     };
     let Some(target) = req["target"].as_str() else {
-        record_refusal(writer, client_order_id, "missing_target");
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "missing_target",
+        );
         return;
     };
+    if !endpoint_allowed(origin, method, target) {
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "endpoint_not_allowlisted",
+        );
+        return;
+    }
     let Some(debit_str) = req["worst_debit"].as_str() else {
-        record_refusal(writer, client_order_id, "missing_worst_debit");
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "missing_worst_debit",
+        );
         return;
     };
     let Some(loss_str) = req["worst_loss"].as_str() else {
-        record_refusal(writer, client_order_id, "missing_worst_loss");
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "missing_worst_loss",
+        );
         return;
     };
     let Some(deadline_mono) = req["deadline_monotonic_ns"].as_u64() else {
-        record_refusal(writer, client_order_id, "missing_deadline");
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "missing_deadline",
+        );
         return;
     };
     let Some(asset_code) = req["asset"].as_str() else {
-        record_refusal(writer, client_order_id, "missing_asset");
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "missing_asset",
+        );
         return;
     };
 
-    if clock::now().monotonic_ns > deadline_mono {
-        record_refusal(writer, client_order_id, "deadline_expired");
+    // Verify body client_order_id / clientOrderId matches outer idempotency key when present.
+    if let Some(body) = req.get("body").and_then(Value::as_object) {
+        for key in ["client_order_id", "clientOrderId"] {
+            if let Some(body_cid) = body.get(key).and_then(Value::as_str) {
+                if body_cid != client_order_id {
+                    refuse_pre_send(
+                        pending,
+                        writer,
+                        stop,
+                        client_order_id,
+                        origin,
+                        account,
+                        "client_order_id_body_mismatch",
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    // Reject duplicate client_order_id already seen on this tape.
+    if fold
+        .view()
+        .has_client_order_id(origin, account, client_order_id)
+    {
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "duplicate_client_order_id",
+        );
         return;
     }
+
+    let now_mono = clock::now().monotonic_ns;
+    let Some(rem_ns) = deadline_mono.checked_sub(now_mono) else {
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "deadline_expired",
+        );
+        return;
+    };
+    if rem_ns == 0 {
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "deadline_expired",
+        );
+        return;
+    }
+    let deadline_instant = Instant::now() + Duration::from_nanos(rem_ns);
+
     let Some(worst_debit) = read_decimal(debit_str.as_bytes(), Exponents::None) else {
-        record_refusal(writer, client_order_id, "invalid_worst_debit");
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "invalid_worst_debit",
+        );
         return;
     };
     let Some(worst_loss) = read_decimal(loss_str.as_bytes(), Exponents::None) else {
-        record_refusal(writer, client_order_id, "invalid_worst_loss");
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "invalid_worst_loss",
+        );
         return;
     };
+    if !worst_debit.is_positive() || !worst_loss.is_positive() {
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "non_positive_debit_or_loss",
+        );
+        return;
+    }
 
-    let account = creds.account_id(origin);
     let asset = Asset::of(Scoped::of(b"asset", asset_code.as_bytes()));
 
-    match fold.view().check_loss_room(origin, &worst_loss) {
+    match fold.view().check_loss_room(origin, &asset, &worst_loss) {
         Some(LossRoom::Within { .. }) => {}
         Some(LossRoom::Exceeded { .. }) => {
-            record_refusal(writer, client_order_id, "word_loss_room_exceeded");
+            refuse_pre_send(
+                pending,
+                writer,
+                stop,
+                client_order_id,
+                origin,
+                account,
+                "word_loss_room_exceeded",
+            );
+            return;
+        }
+        Some(LossRoom::Unshown) => {
+            refuse_pre_send(
+                pending,
+                writer,
+                stop,
+                client_order_id,
+                origin,
+                account,
+                "word_loss_room_unshown",
+            );
             return;
         }
         None => {
-            record_refusal(writer, client_order_id, "origin_not_permitted_by_word");
+            refuse_pre_send(
+                pending,
+                writer,
+                stop,
+                client_order_id,
+                origin,
+                account,
+                "origin_or_asset_not_permitted_by_word",
+            );
             return;
         }
     }
@@ -240,17 +521,41 @@ fn handle_order(
     match fold.view().check_funded(origin, account, &asset, &worst_debit) {
         Funded::Admits { .. } => {}
         Funded::Short { .. } => {
-            record_refusal(writer, client_order_id, "insufficient_buying_power");
+            refuse_pre_send(
+                pending,
+                writer,
+                stop,
+                client_order_id,
+                origin,
+                account,
+                "insufficient_buying_power",
+            );
             return;
         }
         Funded::Unshown => {
-            record_refusal(writer, client_order_id, "balance_unproven");
+            refuse_pre_send(
+                pending,
+                writer,
+                stop,
+                client_order_id,
+                origin,
+                account,
+                "balance_unproven",
+            );
             return;
         }
     }
 
     let Some(signer) = creds.get(origin) else {
-        record_refusal(writer, client_order_id, "no_credentials_for_origin");
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "no_credentials_for_origin",
+        );
         return;
     };
     let host = match origin {
@@ -258,7 +563,15 @@ fn handle_order(
         "polymarket-us" => "api.polymarket.us",
         "coinbase" => "api.coinbase.com",
         _ => {
-            record_refusal(writer, client_order_id, "unsupported_order_origin");
+            refuse_pre_send(
+                pending,
+                writer,
+                stop,
+                client_order_id,
+                origin,
+                account,
+                "unsupported_order_origin",
+            );
             return;
         }
     };
@@ -267,11 +580,8 @@ fn handle_order(
         _ => Vec::new(),
     };
 
-    // 1. Write-ahead F_FULLFSYNC durable intent BEFORE touching the wire!
+    // 1. Write-ahead F_FULLFSYNC durable typed intent BEFORE touching the wire!
     let intent_meta = json!({
-        "asset": asset_code,
-        "worst_debit": debit_str,
-        "worst_loss": loss_str,
         "method": method,
         "target": target,
         "body": req.get("body"),
@@ -282,59 +592,149 @@ fn handle_order(
         client_order_id: client_order_id.to_owned(),
         origin: origin.to_owned(),
         account: account.to_owned(),
+        asset: asset_code.to_owned(),
+        worst_debit: debit_str.to_owned(),
+        worst_loss: loss_str.to_owned(),
         deadline_monotonic_ns: deadline_mono,
         payload: intent_meta,
     };
-    let Ok(intent_env) = writer.append_durable(intent) else {
-        record_refusal(writer, client_order_id, "wal_fsync_failed");
+    if let Err(err) = writer.append_durable(intent) {
+        eprintln!("capture: WAL OrderIntent F_FULLFSYNC failed: {err}");
+        let _ = pending.reply(false, "wal_fsync_failed");
+        stop.trigger("wal_fsync_failed");
         return;
-    };
-    let _ = fold.take(&intent_env);
-
-    // 2. Final deadline check right before socket write
-    if clock::now().monotonic_ns > deadline_mono {
-        record_refusal(writer, client_order_id, "deadline_expired_after_wal");
+    }
+    // Fold the newly committed intent directly from the tape reader (zero double-fold).
+    if let Err(err) = catch_up_tape(reader, fold) {
+        eprintln!("capture: {err}");
+        let _ = pending.reply(false, "tape_catchup_failed");
+        stop.trigger("order_boundary_replay_failed");
         return;
     }
 
-    // 3. Sign & send
-    let path_only = match target.split_once('?') {
-        Some((p, _)) => p,
-        None => target,
+    // 2. Check deadline BEFORE connect/signing.
+    let Some(connect_rem) = deadline_instant.checked_duration_since(Instant::now()) else {
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "deadline_expired_after_wal",
+        );
+        return;
     };
-    let Ok(mut headers) = signer.sign_request(method, host, path_only) else {
-        record_refusal(writer, client_order_id, "signing_failed");
+    if connect_rem.is_zero() {
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "deadline_expired_after_wal",
+        );
+        return;
+    }
+
+    let Ok(mut headers) = signer.sign_request(method, host, target) else {
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "signing_failed",
+        );
         return;
     };
     headers.push(Header::plain("Content-Type", "application/json"));
 
-    let dispatch = HttpConnection::connect(
+    // 3. Connect interruptibly (registering ShutdownHandle before TLS handshake) and re-check the
+    //    exact monotonic deadline IMMEDIATELY before writing the first byte to the socket.
+    let mut handle_guard = None;
+    let conn_res = HttpConnection::connect_interruptible(
         host,
         443,
         trust,
-        Duration::from_secs(5),
+        connect_rem.min(Duration::from_secs(5)),
         Some(Duration::from_secs(10)),
-    )
-    .and_then(|mut conn| {
-        let _guard = stop.register(conn.shutdown_handle()?);
-        let body_opt = if body_bytes.is_empty() {
-            None
-        } else {
-            Some(body_bytes.as_slice())
-        };
-        conn.request(method, target, &headers, body_opt, stop.flag())
-    });
+        stop.flag(),
+        |sock| {
+            handle_guard = Some(stop.register(ShutdownHandle::of(sock)?));
+            Ok(())
+        },
+    );
 
-    match dispatch {
-        Ok(resp) => {
-            let _ = writer.append(Record::OrderOutcome {
-                client_order_id: client_order_id.to_owned(),
-                sent: true,
-                detail: format!("http {}", resp.status),
-            });
-        }
+    let mut conn = match conn_res {
+        Ok(c) => c,
         Err(err) => {
-            record_refusal(writer, client_order_id, &format!("wire_error: {err}"));
+            refuse_pre_send(
+                pending,
+                writer,
+                stop,
+                client_order_id,
+                origin,
+                account,
+                &format!("connect_failed: {err}"),
+            );
+            return;
         }
-    }
+    };
+
+    let body_opt = if body_bytes.is_empty() {
+        None
+    } else {
+        Some(body_bytes.as_slice())
+    };
+    let (written_to_wire, resp_res) = conn.request_tracked_with_deadline(
+        method,
+        target,
+        &headers,
+        body_opt,
+        stop.flag(),
+        Some(deadline_instant),
+    );
+    drop(handle_guard);
+
+    let (status, accepted, detail) = match (written_to_wire, resp_res) {
+        (false, Err(err)) => (
+            DispatchStatus::PreSendRefused,
+            false,
+            format!("pre_send_refused: {err}"),
+        ),
+        (true, Err(err)) => (
+            DispatchStatus::WireUncertain,
+            true,
+            format!("wire_uncertain: {err}"),
+        ),
+        (_, Ok(resp)) => match resp.status {
+            200..=299 => (
+                DispatchStatus::Accepted,
+                true,
+                format!("http {}", resp.status),
+            ),
+            408 | 429 | 500..=599 => (
+                DispatchStatus::WireUncertain,
+                true,
+                format!("http {} (uncertain)", resp.status),
+            ),
+            400..=499 => (
+                DispatchStatus::VenueRejected,
+                false,
+                format!("http {} rejected", resp.status),
+            ),
+            other => (
+                DispatchStatus::WireUncertain,
+                true,
+                format!("http {other} unexpected"),
+            ),
+        },
+    };
+
+    record_outcome(writer, stop, client_order_id, origin, account, status, &detail);
+    let _ = catch_up_tape(reader, fold);
+    let _ = pending.reply(accepted, &detail);
 }

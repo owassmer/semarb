@@ -2,8 +2,9 @@
 
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use rustls_pki_types::{CertificateDer, ServerName};
@@ -65,12 +66,31 @@ impl ShutdownHandle {
     }
 }
 
-/// Connect over TCP to `addr` with a per-address connect timeout.
-pub fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
+/// Connect over TCP to `addr` within a total `timeout` budget across resolved addresses,
+/// stopping immediately if `stop` becomes true between attempts.
+pub fn connect_tcp_interruptible(
+    addr: &str,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> io::Result<TcpStream> {
+    if stop.load(Ordering::Acquire) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+    }
+    let deadline = Instant::now() + timeout;
     let addrs: Vec<SocketAddr> = addr.to_socket_addrs()?.collect();
     let mut last = None;
     for sa in addrs {
-        match TcpStream::connect_timeout(&sa, timeout) {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let attempt = rem.min(Duration::from_secs(4));
+        match TcpStream::connect_timeout(&sa, attempt) {
             Ok(sock) => {
                 let _ = sock.set_nodelay(true);
                 return Ok(sock);
@@ -81,22 +101,39 @@ pub fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> io::Result<Tcp
     Err(match last {
         Some(err) => err,
         None => io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{addr:?} resolved to no socket address"),
+            io::ErrorKind::TimedOut,
+            format!("{addr:?} failed to connect within timeout"),
         ),
     })
 }
 
-/// Establish a verified TLS 1.2/1.3 stream over TCP.
-pub fn connect_tls(
+/// Connect over TCP to `addr` with a total connect timeout.
+pub fn connect_tcp_with_timeout(addr: &str, timeout: Duration) -> io::Result<TcpStream> {
+    let never = AtomicBool::new(false);
+    connect_tcp_interruptible(addr, timeout, &never)
+}
+
+/// Establish a verified TLS 1.2/1.3 stream over TCP, invoking `on_socket` immediately after TCP
+/// connect (BEFORE the TLS handshake begins) so a supervisor can register a [`ShutdownHandle`].
+pub fn connect_tls_interruptible<F>(
     addr: &str,
     server_name: &str,
     trust: &TrustStore,
     connect_timeout: Duration,
     read_timeout: Option<Duration>,
-) -> io::Result<StreamOwned<ClientConnection, TcpStream>> {
-    let tcp = connect_tcp_with_timeout(addr, connect_timeout)?;
-    tcp.set_read_timeout(read_timeout)?;
+    stop: &AtomicBool,
+    on_socket: F,
+) -> io::Result<StreamOwned<ClientConnection, TcpStream>>
+where
+    F: FnOnce(&TcpStream) -> io::Result<()>,
+{
+    let tcp = connect_tcp_interruptible(addr, connect_timeout, stop)?;
+    on_socket(&tcp)?;
+    if stop.load(Ordering::Acquire) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+    }
+    // Use bounded connect_timeout during the TLS handshake, then switch to read_timeout.
+    tcp.set_read_timeout(Some(connect_timeout))?;
     tcp.set_write_timeout(Some(connect_timeout))?;
     let config = trust
         .client_config()
@@ -107,7 +144,31 @@ pub fn connect_tls(
         .map_err(|err| io::Error::other(format!("TLS client: {err}")))?;
     let mut stream = StreamOwned::new(conn, tcp);
     while stream.conn.is_handshaking() {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
         stream.conn.complete_io(&mut stream.sock)?;
     }
+    stream.sock.set_read_timeout(read_timeout)?;
     Ok(stream)
+}
+
+/// Establish a verified TLS 1.2/1.3 stream over TCP.
+pub fn connect_tls(
+    addr: &str,
+    server_name: &str,
+    trust: &TrustStore,
+    connect_timeout: Duration,
+    read_timeout: Option<Duration>,
+) -> io::Result<StreamOwned<ClientConnection, TcpStream>> {
+    let never = AtomicBool::new(false);
+    connect_tls_interruptible(
+        addr,
+        server_name,
+        trust,
+        connect_timeout,
+        read_timeout,
+        &never,
+        |_| Ok(()),
+    )
 }

@@ -66,12 +66,13 @@ impl Latent {
         let mut items: Vec<(usize, Subject, Vec<u8>)> = Vec::with_capacity(events.len());
         let mut rounds: Vec<Vec<usize>> = Vec::new();
         let mut last_round: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+        let mut pending_reports: Vec<(exact::name::Quantity, Vec<u8>, usize)> = Vec::new();
 
         for (ev_idx, ev) in events.iter().enumerate() {
             for subject in Subject::of_event(ev) {
                 let key = subject.key();
                 if let Event::Report { quantity, .. } = ev {
-                    state.note_report(quantity, &key, ev, stamp);
+                    pending_reports.push((quantity.clone(), key.clone(), ev_idx));
                 }
                 let round = match last_round.get(&key) {
                     Some(prev) => prev + 1,
@@ -87,22 +88,28 @@ impl Latent {
             }
         }
 
-        let mut moved: BTreeMap<Vec<u8>, Subject> = BTreeMap::new();
+        // Pre-validate every round's encoding BEFORE mutating any state so `step()` is atomic on
+        // encoding overflow errors.
+        let mut encoded_rounds: Vec<Vec<Row>> = Vec::with_capacity(rounds.len());
+        let mut simulated_last_wall: BTreeMap<Vec<u8>, Mag> = BTreeMap::new();
         for round in &rounds {
             let mut batch: Vec<Row> = Vec::with_capacity(round.len());
             for &idx in round {
                 let (ev_idx, subject, key) = &items[idx];
                 let ev = &events[*ev_idx];
-                let previous = state
-                    .subjects
-                    .get(key)
-                    .and_then(|kept| kept.last_wall_ns.as_ref());
+                let previous = simulated_last_wall.get(key).or_else(|| {
+                    state
+                        .subjects
+                        .get(key)
+                        .and_then(|kept| kept.last_wall_ns.as_ref())
+                });
                 let since_ns = previous.map(|p| since(&wall, p));
                 let encoded = encode::event(ev, subject, stamp, since_ns.as_ref()).map_err(|o| {
                     LatentError::Encoding {
                         kind: o.kind.index(),
                     }
                 })?;
+                simulated_last_wall.insert(key.clone(), wall.clone());
                 batch.push(Row {
                     key: key.clone(),
                     subject: subject.clone(),
@@ -112,7 +119,16 @@ impl Latent {
                     owed: false,
                 });
             }
+            encoded_rounds.push(batch);
+        }
+
+        let mut moved: BTreeMap<Vec<u8>, Subject> = BTreeMap::new();
+        for batch in encoded_rounds {
             self.run(state, batch, &mut moved)?;
+        }
+        // Commit report snapshots strictly AFTER all rounds succeed (atomic step invariant).
+        for (quantity, key, ev_idx) in pending_reports {
+            state.note_report(&quantity, &key, &events[ev_idx], stamp);
         }
         state.now = Some(wall);
         state.cut = Some(view.cut());

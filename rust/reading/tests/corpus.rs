@@ -21,7 +21,7 @@ use view::{Event, Stamp, View};
 fn decode_fixture(fixture: &Value, channel: &str) -> Vec<Event> {
     let origin = fixture["origin"].as_str().expect("capture origin");
     let bytes = serde_json::to_vec(&fixture["payload"]).expect("reply bytes");
-    codec::decode_frame(origin, channel, "", &bytes).expect("decode fixture")
+    codec::decode_frame(origin, channel, "", 1, &bytes).expect("decode fixture")
 }
 
 fn apply_fixture(view: &mut View, fixture: &Value, channel: &str, position: u64) {

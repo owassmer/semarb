@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use codec::{decode_frame, DecodeError};
+use codec::{decode_frame, DecodeError, FRAME_KIND_HISTORY_COMPLETE};
 use exact::name::{Agreement, Asset, Scoped};
 use exact::num::Q;
-use tape::record::{Direction, Envelope, Record};
-use view::{Event, Stamp, View};
+use tape::record::{Direction, DispatchStatus, Envelope, Record};
+use view::{DispatchOutcome, Event, ReconciliationWindow, Stamp, View};
 
 /// Per-`(origin, channel)` accounting tally produced by [`Fold`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -51,6 +51,37 @@ impl Default for Fold {
     }
 }
 
+fn map_dispatch_status(status: DispatchStatus) -> DispatchOutcome {
+    match status {
+        DispatchStatus::PreSendRefused => DispatchOutcome::PreSendRefused,
+        DispatchStatus::Accepted => DispatchOutcome::Accepted,
+        DispatchStatus::VenueRejected => DispatchOutcome::VenueRejected,
+        DispatchStatus::WireUncertain => DispatchOutcome::WireUncertain,
+    }
+}
+
+/// Authoritative required balance-affecting history streams per venue whose cursor-to-EOF
+/// traversal establishes `ReconciliationWindow::CompleteFromGenesis`.
+///
+/// Only venues whose live APIs return complete lifetime cash histories from genesis belong here
+/// (PMUS `rest/activities`, Coinbase `rest/transactions` + `rest/fills`). Venues with rolling
+/// historical archival cutoffs (Kalshi `/portfolio/{fills,settlements}`) or point-in-time balance
+/// summaries (IBKR TWS) reconcile strictly via `ReconciliationWindow::FromWitnessedOpening`.
+fn required_cash_streams(origin: &str, channel: &str) -> Result<Vec<String>, DecodeError> {
+    match (origin, channel) {
+        ("polymarket-us", "rest/activities") => Ok(vec!["rest/activities".to_owned()]),
+        ("coinbase", "rest/transactions" | "rest/fills") => Ok(vec![
+            "rest/transactions".to_owned(),
+            "rest/fills".to_owned(),
+        ]),
+        _ => Err(DecodeError::new(
+            origin,
+            channel,
+            "FRAME_KIND_HISTORY_COMPLETE set on channel that does not establish genesis coverage",
+        )),
+    }
+}
+
 impl Fold {
     pub fn new() -> Self {
         Self {
@@ -92,12 +123,13 @@ impl Fold {
                 self.view.advance(cut, stamp);
             }
             Record::Frame {
+                stream_id,
                 origin,
                 channel,
                 account,
                 direction,
+                kind,
                 payload,
-                ..
             } => {
                 let stats = self
                     .count
@@ -112,8 +144,64 @@ impl Fold {
                     }
                     Direction::In => {
                         stats.frames_in += 1;
-                        match decode_frame(origin, channel, account, payload) {
-                            Ok(decoded) => {
+                        match decode_frame(origin, channel, account, *stream_id, payload) {
+                            Ok(mut decoded) => {
+                                if *kind == FRAME_KIND_HISTORY_COMPLETE {
+                                    // A complete cursor-to-EOF pass starting at page 1 establishes
+                                    // this stream's coverage of `CompleteFromGenesis` for every
+                                    // asset posted in the history (and USD for primary cash
+                                    // endpoints whose final page had zero additional postings).
+                                    match required_cash_streams(origin, channel) {
+                                        Ok(required_streams) => {
+                                            let mut seen_assets: Vec<Asset> = Vec::new();
+                                            for ev in &decoded {
+                                                match ev {
+                                                    Event::CashPosting { asset, .. }
+                                                    | Event::Fill { asset, .. } => {
+                                                        if !seen_assets.contains(asset) {
+                                                            seen_assets.push(asset.clone());
+                                                        }
+                                                    }
+                                                    Event::ListingDeclared { .. }
+                                                    | Event::AgreementTerms { .. }
+                                                    | Event::BookSnapshot { .. }
+                                                    | Event::BookUpdates { .. }
+                                                    | Event::TradePrint { .. }
+                                                    | Event::Determination { .. }
+                                                    | Event::SettlementFinalized { .. }
+                                                    | Event::Report { .. }
+                                                    | Event::BalanceAttested { .. }
+                                                    | Event::HistoryWindow { .. }
+                                                    | Event::OrderState { .. }
+                                                    | Event::SourceServed { .. }
+                                                    | Event::Maintenance { .. }
+                                                    | Event::WordStated { .. }
+                                                    | Event::OrderSubmitted { .. }
+                                                    | Event::OrderDispatched { .. }
+                                                    | Event::ForecastIssued { .. } => {}
+                                                }
+                                            }
+                                            if seen_assets.is_empty() {
+                                                seen_assets.push(codec::num::usd_asset());
+                                            }
+                                            for asset in seen_assets {
+                                                decoded.push(Event::HistoryWindow {
+                                                    origin: origin.clone(),
+                                                    account: account.clone(),
+                                                    asset,
+                                                    stream: channel.clone(),
+                                                    required_streams: required_streams.clone(),
+                                                    window:
+                                                        ReconciliationWindow::CompleteFromGenesis,
+                                                });
+                                            }
+                                        }
+                                        Err(err) => {
+                                            stats.errors += 1;
+                                            decode_error = Some(err);
+                                        }
+                                    }
+                                }
                                 stats.events += u64::try_from(decoded.len()).expect("len fits u64");
                                 if decoded.is_empty() {
                                     self.view.advance(cut, stamp);
@@ -160,50 +248,94 @@ impl Fold {
                 client_order_id,
                 origin,
                 account,
+                asset,
+                worst_debit,
+                worst_loss,
                 ..
             } => {
                 self.count.order_intents += 1;
-                let ev = Event::OrderSubmitted {
-                    client_order_id: client_order_id.clone(),
-                    origin: origin.clone(),
-                    account: account.clone(),
-                    asset: codec::num::usd_asset(),
-                    worst_debit: Q::zero(),
-                    worst_loss: Q::zero(),
-                };
-                self.view.apply(cut, stamp, &ev);
-                events.push(ev);
+                let parsed_debit =
+                    codec::num::parse_q_str(origin, "order_intent", "worst_debit", worst_debit);
+                let parsed_loss =
+                    codec::num::parse_q_str(origin, "order_intent", "worst_loss", worst_loss);
+                match (parsed_debit, parsed_loss) {
+                    (Ok(debit_q), Ok(loss_q)) => {
+                        let ev = Event::OrderSubmitted {
+                            client_order_id: client_order_id.clone(),
+                            origin: origin.clone(),
+                            account: account.clone(),
+                            asset: Asset::of(Scoped::of(b"asset", asset.as_bytes())),
+                            worst_debit: debit_q,
+                            worst_loss: loss_q,
+                        };
+                        self.view.apply(cut, stamp, &ev);
+                        events.push(ev);
+                    }
+                    (Err(err), _) | (_, Err(err)) => {
+                        self.view.advance(cut, stamp);
+                        decode_error = Some(err);
+                    }
+                }
             }
             Record::OrderOutcome {
                 client_order_id,
-                sent,
+                origin,
+                account,
+                status,
                 ..
             } => {
                 self.count.order_outcomes += 1;
                 let ev = Event::OrderDispatched {
                     client_order_id: client_order_id.clone(),
-                    sent: *sent,
+                    origin: origin.clone(),
+                    account: account.clone(),
+                    outcome: map_dispatch_status(*status),
                 };
                 self.view.apply(cut, stamp, &ev);
                 events.push(ev);
             }
             Record::Forecast {
                 cut: issued_cut,
+                model_training_cut,
                 listing_registry,
                 listing_code,
+                probabilities,
                 ..
             } => {
                 self.count.forecasts += 1;
-                let ev = Event::ForecastIssued {
-                    cut: issued_cut.0,
-                    listing: Agreement::of(Scoped::of(
-                        listing_registry.as_bytes(),
-                        listing_code.as_bytes(),
-                    )),
-                    probabilities: Vec::new(),
-                };
-                self.view.apply(cut, stamp, &ev);
-                events.push(ev);
+                let mut parsed: Result<Vec<Q>, DecodeError> = Ok(Vec::with_capacity(probabilities.len()));
+                for raw_p in probabilities {
+                    match codec::num::parse_q_str("desk", "forecast", "probability", raw_p) {
+                        Ok(q) => {
+                            if let Ok(vec) = &mut parsed {
+                                vec.push(q);
+                            }
+                        }
+                        Err(err) => {
+                            parsed = Err(err);
+                            break;
+                        }
+                    }
+                }
+                match parsed {
+                    Ok(probs) => {
+                        let ev = Event::ForecastIssued {
+                            cut: issued_cut.0,
+                            model_training_cut: model_training_cut.0,
+                            listing: Agreement::of(Scoped::of(
+                                listing_registry.as_bytes(),
+                                listing_code.as_bytes(),
+                            )),
+                            probabilities: probs,
+                        };
+                        self.view.apply(cut, stamp, &ev);
+                        events.push(ev);
+                    }
+                    Err(err) => {
+                        self.view.advance(cut, stamp);
+                        decode_error = Some(err);
+                    }
+                }
             }
         }
 

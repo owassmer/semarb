@@ -1,7 +1,7 @@
-//! RFC 5905 NTPv4 client over UDP.
+//! RFC 5905 NTPv4 client over UDP with header and originate-timestamp validation.
 
 use std::io;
-use std::net::UdpSocket;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Seconds between NTP epoch (1900-01-01) and Unix epoch (1970-01-01).
@@ -14,18 +14,26 @@ pub struct NtpReading {
     pub server_transmit_unix_ns: u64,
 }
 
-/// Perform one NTPv4 exchange against `addr` (e.g. `"time.cloudflare.com:123"`).
+/// Perform one validated NTPv4 exchange against `addr` (e.g. `"time.cloudflare.com:123"`).
 pub fn query(addr: &str, timeout: Duration) -> io::Result<NtpReading> {
-    let sock = UdpSocket::bind("0.0.0.0:0")?;
+    let target: SocketAddr = addr
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "NTP addr unresolved"))?;
+    let bind_addr = match target {
+        SocketAddr::V4(_) => "0.0.0.0:0",
+        SocketAddr::V6(_) => "[::]:0",
+    };
+    let sock = UdpSocket::bind(bind_addr)?;
     sock.set_read_timeout(Some(timeout))?;
     sock.set_write_timeout(Some(timeout))?;
-    sock.connect(addr)?;
+    sock.connect(target)?;
 
     let mut req = [0u8; 48];
     req[0] = 0x23; // LI=0, VN=4, Mode=3 (client)
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("clock after Unix epoch");
+        .map_err(|_| io::Error::other("system clock precedes Unix epoch"))?;
     let ntp_secs = u32::try_from(now.as_secs() + NTP_UNIX_OFFSET_SECS)
         .map_err(|_| io::Error::other("NTP seconds overflow"))?;
     let ntp_frac = u32::try_from((u128::from(now.subsec_nanos()) << 32) / 1_000_000_000)
@@ -42,6 +50,35 @@ pub fn query(addr: &str, timeout: Duration) -> io::Result<NtpReading> {
             format!("short NTP reply ({n} bytes)"),
         ));
     }
+
+    let li = (reply[0] >> 6) & 0x03;
+    let mode = reply[0] & 0x07;
+    let stratum = reply[1];
+    if mode != 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected NTP mode {mode} (expected 4)"),
+        ));
+    }
+    if li == 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "NTP server clock unsynchronized (LI=3)",
+        ));
+    }
+    if stratum == 0 || stratum > 15 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid NTP stratum {stratum}"),
+        ));
+    }
+    if reply[24..32] != req[40..48] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "NTP originate timestamp mismatch",
+        ));
+    }
+
     let tx_secs = u64::from(u32::from_be_bytes([
         reply[40], reply[41], reply[42], reply[43],
     ]));
@@ -49,10 +86,16 @@ pub fn query(addr: &str, timeout: Duration) -> io::Result<NtpReading> {
         reply[44], reply[45], reply[46], reply[47],
     ]));
     let unix_secs = tx_secs.checked_sub(NTP_UNIX_OFFSET_SECS).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "NTP timestamp precedes Unix epoch")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "NTP timestamp precedes Unix epoch",
+        )
     })?;
     let nanos = (u128::from(tx_frac) * 1_000_000_000) >> 32;
-    let total_ns = unix_secs * 1_000_000_000 + u64::try_from(nanos).expect("nanos fit u64");
+    let total_ns = unix_secs
+        .checked_mul(1_000_000_000)
+        .and_then(|s| s.checked_add(u64::try_from(nanos).expect("nanos fit u64")))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "NTP timestamp overflow"))?;
     Ok(NtpReading {
         raw_reply: reply,
         server_transmit_unix_ns: total_ns,

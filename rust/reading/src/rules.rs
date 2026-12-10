@@ -168,7 +168,10 @@ fn strip_tail<'a>(text: &'a str, tail: &str) -> Option<&'a str> {
 fn locate_subslice(haystack: &str, needle: &str) -> Option<usize> {
     let hb = haystack.as_bytes();
     let nb = needle.as_bytes();
-    if nb.is_empty() || nb.len() > hb.len() {
+    if nb.is_empty() {
+        return Some(0);
+    }
+    if nb.len() > hb.len() {
         return None;
     }
     hb.windows(nb.len()).position(|w| w == nb)

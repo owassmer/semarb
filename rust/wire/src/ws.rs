@@ -1,15 +1,26 @@
-//! Stop-interruptible RFC 6455 WebSocket client over `rustls`.
+//! Stop-interruptible, stateful RFC 6455 WebSocket client over `rustls`.
+//!
+//! Preserves partial-frame and fragmented-message reassembly across timeouts and wakeups,
+//! enforces total monotonic deadlines (never reset by internal `Ping`/`Pong`), validates RFC 6455
+//! upgrade headers (`Sec-WebSocket-Accept`), caps message sizes, and wakes in microseconds via
+//! [`WakeablePoll`] when subscription state changes.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use rustls::{ClientConnection, StreamOwned};
 
+use crate::poll::WakeablePoll;
 use crate::sign::Header;
-use crate::tls::{connect_tls, ShutdownHandle, TrustStore};
+use crate::tls::{connect_tls_interruptible, ShutdownHandle, TrustStore};
+
+/// Maximum single WebSocket frame or reassembled message size (16 MiB).
+pub const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+/// RFC 6455 §1.3 WebSocket handshake GUID.
+const WS_ACCEPT_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 /// One received WebSocket message (after reassembling fragmented frames).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,14 +30,97 @@ pub enum WsMessage {
     Close(Vec<u8>),
 }
 
-/// RFC 6455 WebSocket connection over TLS with immediate stop interruption.
+/// RFC 6455 WebSocket connection over TLS with stateful reassembly and microsecond wakeups.
 pub struct WsConnection {
     tls: StreamOwned<ClientConnection, TcpStream>,
     buf: Vec<u8>,
+    msg_opcode: Option<u8>,
+    assembled: Vec<u8>,
+}
+
+fn check_no_crlf(label: &str, value: &str) -> io::Result<()> {
+    if value.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("CRLF forbidden in WS {label}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Minimal pure-Rust RFC 3174 SHA-1 used exclusively for RFC 6455 `Sec-WebSocket-Accept`.
+fn sha1_rfc3174(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = u64::try_from(data.len()).expect("ws key fits u64") * 8;
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (slot, word) in w.iter_mut().take(16).zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+fn expected_ws_accept(ws_key: &str) -> String {
+    let mut input = Vec::with_capacity(ws_key.len() + WS_ACCEPT_GUID.len());
+    input.extend_from_slice(ws_key.as_bytes());
+    input.extend_from_slice(WS_ACCEPT_GUID);
+    base64::engine::general_purpose::STANDARD.encode(sha1_rfc3174(&input))
 }
 
 impl WsConnection {
-    pub fn connect(
+    /// Connect and perform RFC 6455 upgrade, invoking `on_socket` before TLS handshake and
+    /// upgrade I/O so stop interruption covers connection setup.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_interruptible<F>(
         host: &str,
         port: u16,
         path: &str,
@@ -34,13 +128,34 @@ impl WsConnection {
         trust: &TrustStore,
         connect_timeout: Duration,
         read_timeout: Option<Duration>,
-    ) -> io::Result<Self> {
+        stop: &AtomicBool,
+        on_socket: F,
+    ) -> io::Result<Self>
+    where
+        F: FnOnce(&TcpStream) -> io::Result<()>,
+    {
+        check_no_crlf("host", host)?;
+        check_no_crlf("path", path)?;
+        for h in headers {
+            check_no_crlf("header name", &h.name)?;
+            check_no_crlf("header value", &h.value)?;
+        }
+
         let addr = format!("{host}:{port}");
-        let mut tls = connect_tls(&addr, host, trust, connect_timeout, read_timeout)?;
+        let mut tls = connect_tls_interruptible(
+            &addr,
+            host,
+            trust,
+            connect_timeout,
+            Some(connect_timeout),
+            stop,
+            on_socket,
+        )?;
 
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|err| io::Error::other(format!("ws nonce: {err}")))?;
         let ws_key = base64::engine::general_purpose::STANDARD.encode(nonce);
+        let expected_accept = expected_ws_accept(&ws_key);
 
         let mut req = Vec::with_capacity(512);
         write!(req, "GET {path} HTTP/1.1\r\n")?;
@@ -58,6 +173,9 @@ impl WsConnection {
 
         let mut buf = Vec::with_capacity(16 * 1024);
         let head_end = loop {
+            if stop.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+            }
             if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 break pos + 4;
             }
@@ -95,8 +213,66 @@ impl WsConnection {
                 ))
             }
         }
+        let mut has_upgrade = false;
+        let mut has_connection = false;
+        let mut accept_ok = false;
+        for h in parsed.headers.iter() {
+            let Ok(raw_val) = std::str::from_utf8(h.value) else {
+                continue;
+            };
+            let val = raw_val.trim();
+            if h.name.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket") {
+                has_upgrade = true;
+            } else if h.name.eq_ignore_ascii_case("connection")
+                && val
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+            {
+                has_connection = true;
+            } else if h.name.eq_ignore_ascii_case("sec-websocket-accept")
+                && val == expected_accept
+            {
+                accept_ok = true;
+            }
+        }
+        if !has_upgrade || !has_connection || !accept_ok {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WS 101 response failed RFC 6455 Upgrade/Connection/Sec-WebSocket-Accept check",
+            ));
+        }
+
+        tls.sock.set_read_timeout(read_timeout)?;
         buf.drain(..head_end);
-        Ok(Self { tls, buf })
+        Ok(Self {
+            tls,
+            buf,
+            msg_opcode: None,
+            assembled: Vec::new(),
+        })
+    }
+
+    pub fn connect(
+        host: &str,
+        port: u16,
+        path: &str,
+        headers: &[Header],
+        trust: &TrustStore,
+        connect_timeout: Duration,
+        read_timeout: Option<Duration>,
+    ) -> io::Result<Self> {
+        let never = AtomicBool::new(false);
+        Self::connect_interruptible(
+            host,
+            port,
+            path,
+            headers,
+            trust,
+            connect_timeout,
+            read_timeout,
+            &never,
+            |_| Ok(()),
+        )
     }
 
     pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
@@ -111,7 +287,23 @@ impl WsConnection {
         self.write_masked_frame(0x2, data)
     }
 
+    pub fn send_ping(&mut self, payload: &[u8]) -> io::Result<()> {
+        if payload.len() > 125 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WS ping payload exceeds 125 bytes",
+            ));
+        }
+        self.write_masked_frame(0x9, payload)
+    }
+
     pub fn send_pong(&mut self, payload: &[u8]) -> io::Result<()> {
+        if payload.len() > 125 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WS pong payload exceeds 125 bytes",
+            ));
+        }
         self.write_masked_frame(0xA, payload)
     }
 
@@ -138,56 +330,160 @@ impl WsConnection {
         for (i, &b) in payload.iter().enumerate() {
             frame.push(b ^ mask[i & 3]);
         }
+        self.tls.sock.set_nonblocking(false)?;
         self.tls.write_all(&frame)?;
         self.tls.flush()
     }
 
-    fn ensure_bytes(&mut self, need: usize, stop: &AtomicBool) -> io::Result<()> {
+    /// Fill `self.buf` until it holds at least `need` bytes, stopping on `stop`, returning
+    /// `Ok(false)` if `deadline` elapses or `wake` fires. Never loses partial bytes or buffered
+    /// rustls plaintext.
+    fn ensure_bytes_until(
+        &mut self,
+        need: usize,
+        stop: &AtomicBool,
+        deadline: Instant,
+        wake: Option<&WakeablePoll>,
+    ) -> io::Result<bool> {
         while self.buf.len() < need {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Acquire) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
             }
-            let mut tmp = [0u8; 16 * 1024];
-            let n = self.tls.read(&mut tmp)?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "WS socket closed",
-                ));
+            if let Some(wp) = wake {
+                if wp.take_wake() {
+                    return Ok(false);
+                }
             }
-            self.buf.extend_from_slice(&tmp[..n]);
+            let now = Instant::now();
+            let Some(rem) = deadline.checked_duration_since(now) else {
+                return Ok(false);
+            };
+            if rem.is_zero() {
+                return Ok(false);
+            }
+
+            if let Some(wp) = wake {
+                // Drain any already-buffered TLS plaintext or immediately readable socket bytes
+                // in non-blocking mode before sleeping in poll(2).
+                self.tls.sock.set_nonblocking(true)?;
+                let mut tmp = [0u8; 16 * 1024];
+                let read_res = self.tls.read(&mut tmp);
+                self.tls.sock.set_nonblocking(false)?;
+                match read_res {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "WS socket closed",
+                        ));
+                    }
+                    Ok(n) => {
+                        self.buf.extend_from_slice(&tmp[..n]);
+                        continue;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        let ready = wp.wait(&self.tls.sock, Some(rem))?;
+                        if stop.load(Ordering::Acquire) {
+                            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+                        }
+                        if ready.woken {
+                            return Ok(false);
+                        }
+                        if !ready.socket_readable && !ready.socket_hangup_or_err {
+                            if Instant::now() >= deadline {
+                                return Ok(false);
+                            }
+                            if ready.wake_closed {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            } else {
+                self.tls.sock.set_read_timeout(Some(rem))?;
+                let mut tmp = [0u8; 16 * 1024];
+                match self.tls.read(&mut tmp) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "WS socket closed",
+                        ));
+                    }
+                    Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                    Err(err)
+                        if err.kind() == io::ErrorKind::WouldBlock
+                            || err.kind() == io::ErrorKind::TimedOut =>
+                    {
+                        if Instant::now() >= deadline {
+                            return Ok(false);
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            }
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// Read the next complete WebSocket message (auto-answering Pings and skipping Pongs).
-    pub fn read_message(&mut self, stop: &AtomicBool) -> io::Result<WsMessage> {
-        let mut msg_opcode: Option<u8> = None;
-        let mut assembled = Vec::new();
+    /// Read the next complete WebSocket message before `deadline` (or until `wake` signals),
+    /// returning `Ok(None)` on deadline or wakeup while preserving any partial frame/fragments.
+    ///
+    /// Auto-answers `Ping` frames without resetting `deadline`, so idle pings can never starve
+    /// subscription readiness or liveness checks.
+    pub fn read_message_until(
+        &mut self,
+        stop: &AtomicBool,
+        deadline: Instant,
+        wake: Option<&WakeablePoll>,
+    ) -> io::Result<Option<WsMessage>> {
         loop {
-            self.ensure_bytes(2, stop)?;
+            if !self.ensure_bytes_until(2, stop, deadline, wake)? {
+                return Ok(None);
+            }
             let b0 = self.buf[0];
             let b1 = self.buf[1];
             let fin = (b0 & 0x80) != 0;
             let opcode = b0 & 0x0F;
             let masked = (b1 & 0x80) != 0;
             let len7 = b1 & 0x7F;
+
+            // RFC 6455 §5.5: control frames MUST have FIN=1 and payload length <= 125.
+            let is_control = opcode >= 0x8;
+            if is_control && (!fin || len7 > 125) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid WS control frame (fragmented or >125 bytes)",
+                ));
+            }
+
             let mut header_len: usize = 2;
             let payload_len: usize = if len7 < 126 {
                 usize::from(len7)
             } else if len7 == 126 {
                 header_len += 2;
-                self.ensure_bytes(header_len, stop)?;
+                if !self.ensure_bytes_until(header_len, stop, deadline, wake)? {
+                    return Ok(None);
+                }
                 usize::from(u16::from_be_bytes([self.buf[2], self.buf[3]]))
             } else {
                 header_len += 8;
-                self.ensure_bytes(header_len, stop)?;
+                if !self.ensure_bytes_until(header_len, stop, deadline, wake)? {
+                    return Ok(None);
+                }
                 let mut arr = [0u8; 8];
                 arr.copy_from_slice(&self.buf[2..10]);
                 usize::try_from(u64::from_be_bytes(arr)).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "WS frame exceeds usize")
                 })?
             };
+            if payload_len > MAX_WS_MESSAGE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WS frame exceeds MAX_WS_MESSAGE_BYTES",
+                ));
+            }
             let mask_offset = header_len;
             if masked {
                 header_len += 4;
@@ -195,7 +491,9 @@ impl WsConnection {
             let total = header_len
                 .checked_add(payload_len)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WS length overflow"))?;
-            self.ensure_bytes(total, stop)?;
+            if !self.ensure_bytes_until(total, stop, deadline, wake)? {
+                return Ok(None);
+            }
 
             let mut payload = self.buf[header_len..total].to_vec();
             if masked {
@@ -213,35 +511,71 @@ impl WsConnection {
 
             match opcode {
                 0x9 => {
-                    let _ = self.send_pong(&payload);
+                    self.send_pong(&payload)?;
+                    // Check deadline/wake immediately after answering Ping so rapid pings can
+                    // never starve the caller.
+                    if let Some(wp) = wake {
+                        if wp.take_wake() {
+                            return Ok(None);
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
                 }
-                0xA => {}
-                0x8 => return Ok(WsMessage::Close(payload)),
+                0xA => {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                }
+                0x8 => return Ok(Some(WsMessage::Close(payload))),
                 0x1 | 0x2 => {
+                    if self.msg_opcode.is_some() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "new WS data frame received before fragmented message finished",
+                        ));
+                    }
                     if fin {
-                        return Ok(if opcode == 0x1 {
+                        return Ok(Some(if opcode == 0x1 {
                             WsMessage::Text(payload)
                         } else {
                             WsMessage::Binary(payload)
-                        });
+                        }));
                     }
-                    msg_opcode = Some(opcode);
-                    assembled.extend_from_slice(&payload);
+                    self.msg_opcode = Some(opcode);
+                    self.assembled.clear();
+                    self.assembled.extend_from_slice(&payload);
                 }
                 0x0 => {
-                    assembled.extend_from_slice(&payload);
-                    if fin {
-                        let kind = msg_opcode.ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "continuation frame without start",
-                            )
+                    if self.msg_opcode.is_none() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "continuation frame without start",
+                        ));
+                    }
+                    let new_len = self
+                        .assembled
+                        .len()
+                        .checked_add(payload.len())
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "WS message size overflow")
                         })?;
-                        return Ok(if kind == 0x1 {
-                            WsMessage::Text(assembled)
+                    if new_len > MAX_WS_MESSAGE_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "reassembled WS message exceeds MAX_WS_MESSAGE_BYTES",
+                        ));
+                    }
+                    self.assembled.extend_from_slice(&payload);
+                    if fin {
+                        let kind = self.msg_opcode.take().expect("checked is_some");
+                        let msg = std::mem::take(&mut self.assembled);
+                        return Ok(Some(if kind == 0x1 {
+                            WsMessage::Text(msg)
                         } else {
-                            WsMessage::Binary(assembled)
-                        });
+                            WsMessage::Binary(msg)
+                        }));
                     }
                 }
                 other => {
@@ -252,5 +586,28 @@ impl WsConnection {
                 }
             }
         }
+    }
+
+    /// Read the next complete WebSocket message with a default 15-second deadline.
+    pub fn read_message(&mut self, stop: &AtomicBool) -> io::Result<WsMessage> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        match self.read_message_until(stop, deadline, None)? {
+            Some(msg) => Ok(msg),
+            None => Err(io::Error::new(io::ErrorKind::TimedOut, "WS read timed out")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RFC 6455 §1.3 official test vector for `Sec-WebSocket-Accept`.
+    #[test]
+    fn sec_websocket_accept_matches_rfc6455_vector() {
+        assert_eq!(
+            expected_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
     }
 }

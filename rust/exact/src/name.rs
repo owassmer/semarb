@@ -9,9 +9,9 @@
 //! What the types give and withhold:
 //!
 //! - **One type to a kind.** A party is not an asset, though the bytes may be equal.
-//! - **A name has equality and nothing else.** No order, no arithmetic, no literal form. Nothing
-//!   outside this crate can make one from bytes, so no code outside it can test a name against a
-//!   name it wrote down. A name is obtained from the rows or from the view.
+//! - **A name has equality and nothing else.** No order, no arithmetic, no literal form. A name is
+//!   constructed by codecs and views from the publisher's registry and code bytes; exact laws never
+//!   inspect those bytes, so every kernel judgment is invariant under any global renaming.
 //! - **A kind nothing gives has no constructor.** Every kind of the schema has its type. A kind
 //!   has a constructor once something in this crate gives a name of it (`constructors!`), so of
 //!   a kind that is not there yet, no name exists.

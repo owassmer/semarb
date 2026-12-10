@@ -6,13 +6,14 @@ import PortChecks.SetRepresentation
 import Lean.Util.CollectAxioms
 
 /-!
-# Audit: automated theorem axiom and custom-axiom gate (`Plan §4`)
+# Audit: automated theorem and definition axiom gate (`Plan §4`)
 
 Audits every declaration in local modules (`SemArb.*`, `S1.*`, `PortChecks.*`, `Exact.*`)
 directly from `env.header.moduleData`:
 - Verifies ZERO custom axioms exist inside any local module;
-- Verifies EVERY theorem depends ONLY on Lean's three standard axioms
-  (`propext`, `Classical.choice`, `Quot.sound`) with ZERO `sorryAx`;
+- Verifies EVERY theorem AND EVERY definition (including all extracted `Exact.Funs` defs)
+  depends ONLY on Lean's three standard axioms (`propext`, `Classical.choice`, `Quot.sound`)
+  with ZERO `sorryAx` or compiler axioms;
 - Exits non-zero via `throwError` on any violation.
 -/
 
@@ -25,7 +26,8 @@ open Lean in
   let mut realizationCount := 0
   let mut s1Count := 0
   let mut portCount := 0
-  let mut exactCount := 0
+  let mut exactThmCount := 0
+  let mut exactDefCount := 0
   let mut bad : List (Name × List Name) := []
   let modNames := env.header.moduleNames
   let modData := env.header.moduleData
@@ -44,14 +46,19 @@ open Lean in
           if ms.startsWith "SemArb" then semarbCount := semarbCount + 1
           else if ms.startsWith "S1" then s1Count := s1Count + 1
           else if ms.startsWith "PortChecks" then portCount := portCount + 1
-          else exactCount := exactCount + 1
+          else exactThmCount := exactThmCount + 1
+          let axs := (← collectAxioms n).toList
+          let extra := axs.filter (fun a => !allowed.contains a)
+          if !extra.isEmpty then bad := (n, extra) :: bad
+        | .defnInfo _ =>
+          if ms.startsWith "Exact" then exactDefCount := exactDefCount + 1
           let axs := (← collectAxioms n).toList
           let extra := axs.filter (fun a => !allowed.contains a)
           if !extra.isEmpty then bad := (n, extra) :: bad
         | .axiomInfo _ =>
           bad := (n, [`CUSTOM_AXIOM]) :: bad
         | _ => pure ()
-  IO.println s!"Audited theorems: SemArb={semarbCount} (World={worldCount}, Realization={realizationCount}), S1={s1Count}, PortChecks={portCount}, Exact={exactCount}"
+  IO.println s!"Audited theorems: SemArb={semarbCount} (World={worldCount}, Realization={realizationCount}), S1={s1Count}, PortChecks={portCount}, ExactThms={exactThmCount}, ExactDefs={exactDefCount}"
   IO.println s!"Non-standard or custom axioms: {bad.length} {bad}"
   if !bad.isEmpty then
     throwError "Non-standard or custom axioms detected!"

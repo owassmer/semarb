@@ -357,19 +357,21 @@ structure decimal.Exponent where
   «end» : Std.Usize
 
 /-- [exact::fees::FeeSchedule]
-    Source: 'exact/src/fees.rs', lines 11:0-19:1
+    Source: 'exact/src/fees.rs', lines 12:0-37:1
     Visibility: public -/
 @[discriminant isize]
 inductive fees.FeeSchedule where
 | Zero : fees.FeeSchedule
-| PerContract : num.Q → num.PosQ → fees.FeeSchedule
-| Quadratic : num.Q → num.PosQ → fees.FeeSchedule
+| PerContract : num.Q → amount.Rounding → num.PosQ → fees.FeeSchedule
+| Notional : num.Q → amount.Rounding → num.PosQ → fees.FeeSchedule
+| Quadratic : num.Q → amount.Rounding → num.PosQ → fees.FeeSchedule
 
 /-- [exact::fees::CashCheck]
-    Source: 'exact/src/fees.rs', lines 53:0-64:1
+    Source: 'exact/src/fees.rs', lines 145:0-159:1
     Visibility: public -/
 @[discriminant isize]
 inductive fees.CashCheck where
+| Unestablished : opt.Opt num.Q → Std.Usize → fees.CashCheck
 | Reconciled : num.Q → Std.Usize → fees.CashCheck
 | Residual : num.Q → num.Q → num.Q → Std.Usize → fees.CashCheck
 
@@ -382,16 +384,17 @@ inductive schema.Side where
 | Sell : schema.Side
 
 /-- [exact::funding::OrderSpec]
-    Source: 'exact/src/funding.rs', lines 23:0-28:1
+    Source: 'exact/src/funding.rs', lines 29:0-35:1
     Visibility: public -/
 structure funding.OrderSpec where
   side : schema.Side
   quantity : num.Q
   limit : num.Q
   least_fill : num.PosQ
+  price_tick : num.PosQ
 
 /-- [exact::funding::Funded]
-    Source: 'exact/src/funding.rs', lines 32:0-40:1
+    Source: 'exact/src/funding.rs', lines 39:0-47:1
     Visibility: public -/
 @[discriminant isize]
 inductive funding.Funded where
@@ -400,15 +403,16 @@ inductive funding.Funded where
 | Unshown : funding.Funded
 
 /-- [exact::funding::LossRoom]
-    Source: 'exact/src/funding.rs', lines 44:0-49:1
+    Source: 'exact/src/funding.rs', lines 51:0-58:1
     Visibility: public -/
 @[discriminant isize]
 inductive funding.LossRoom where
 | Within : num.Q → funding.LossRoom
 | Exceeded : num.Q → funding.LossRoom
+| Unshown : funding.LossRoom
 
 /-- [exact::funding::Summed]
-    Source: 'exact/src/funding.rs', lines 134:0-137:1 -/
+    Source: 'exact/src/funding.rs', lines 290:0-293:1 -/
 structure funding.Summed where
   total : num.Q
   shown : Bool

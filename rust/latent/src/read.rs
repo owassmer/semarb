@@ -44,7 +44,7 @@ use burn::tensor::TensorData;
 use exact::name::{Agreement, Quantity};
 use exact::num::{Cmp, Mag, PosMag, PosQ, Sign, Q};
 use exact::schema::FixBasis;
-use view::{Event, Stamp, View};
+use view::{Event, View};
 
 use crate::encode::{self, Encoded, MEMBER};
 use crate::model::{read_back, Latent, LatentError, PayoutInput, Weights, D, GRID_STEPS, S, U};
@@ -370,11 +370,13 @@ fn moved_report(
         Event::ListingDeclared { .. }
         | Event::AgreementTerms { .. }
         | Event::BookSnapshot { .. }
-        | Event::BookDelta { .. }
+        | Event::BookUpdates { .. }
         | Event::TradePrint { .. }
         | Event::Determination { .. }
+        | Event::SettlementFinalized { .. }
         | Event::BalanceAttested { .. }
         | Event::CashPosting { .. }
+        | Event::HistoryWindow { .. }
         | Event::Fill { .. }
         | Event::OrderState { .. }
         | Event::SourceServed { .. }
@@ -660,17 +662,11 @@ impl Latent {
             }
         }
 
-        // The terms, whole, each instant from the read's now.
-        let at_now = now.as_ref().and_then(|wall| match wall {
-            Mag::Small { value } => Some(Stamp {
-                wall_ns: *value,
-                monotonic_ns: *value,
-            }),
-            Mag::Wide { .. } => None,
-        });
+        // The terms, whole, each instant measured directly from exact `Option<&Mag>` (no `u64`
+        // truncation on `Mag::Wide`, and missing time encoded orthogonally to `0.0` offset).
         let mut terms: Vec<[f32; MEMBER]> = Vec::new();
         for param in parameters {
-            terms.push(encode::term(&param, &subject, at_now).map_err(|o| {
+            terms.push(encode::term(&param, &subject, now.as_ref()).map_err(|o| {
                 LatentError::Encoding {
                     kind: o.kind.index(),
                 }

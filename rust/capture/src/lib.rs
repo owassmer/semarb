@@ -4,32 +4,41 @@
 //! Architecture:
 //! - Writes raw exchange and primary-source frames directly to [`tape::store::TapeWriter`] on
 //!   dedicated per-feed threads (no `desk record` IPC round-trip).
-//! - Shares one [`StopSignal`] holding an `AtomicBool` and every live socket's
-//!   [`wire::tls::ShutdownHandle`]. When `--stop-file` appears or volume free space falls below
-//!   `--floor`, every active TCP/TLS/WS/TWS read is aborted immediately via `shutdown(SHUT_RDWR)`
-//!   so shutdown completes in well under two seconds even under active streaming traffic.
+//! - Allocates a fresh monotonic `stream_id` on every WebSocket/TWS connect and reconnect so book
+//!   sequence continuity never collides across sockets or reconnects.
+//! - Uses [`wire::poll::WakeablePoll`] so REST market discovery wakes WebSocket workers in
+//!   microseconds (eliminating startup stalls and supporting market rollovers).
+//! - Shares one [`StopSignal`] holding an `AtomicBool`, every live socket's
+//!   [`wire::tls::ShutdownHandle`], and every worker's [`wire::poll::WakeHandle`]. When
+//!   `--stop-file` appears, volume free space falls below `--floor`, or a tape write fails, every
+//!   active socket and poll wait aborts immediately.
 //! - Without `--word`, zero order submission socket is opened and zero mutating venue requests can
-//!   be sent. With `--word PATH`, orders arriving over the mode-0600 Unix submission socket must
-//!   pass exact buying-power (`exact::funding::funded`), worst-case loss room (`check_loss_room`),
-//!   monotonic deadline, and `F_FULLFSYNC` `Record::OrderIntent` write-ahead logging before
-//!   touching the wire.
+//!   be sent. With `--word PATH`, `--retain-segments` is strictly refused so cumulative exposure
+//!   history is never discarded, and every order must pass tape-replayed exact buying-power,
+//!   worst-case loss room, endpoint allowlist, unique `client_order_id`, pre-write monotonic
+//!   deadline, and `F_FULLFSYNC` `Record::OrderIntent` write-ahead logging before touching the wire.
 
 pub mod feeds;
 pub mod orders;
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rustix::fs::statvfs;
+use tape::clock;
+use tape::record::Record;
 use tape::store::{TapeConfig, TapeWriter};
 use wire::credentials::Credentials;
+use wire::poll::{WakeHandle, WakeablePoll};
+use wire::sign::sha256;
 use wire::tls::{ShutdownHandle, TrustStore};
 
-/// Shared cancellation signal and registry of active socket shutdown handles.
+/// Shared cancellation signal and registry of active socket shutdown and poll wake handles.
 #[derive(Clone)]
 pub struct StopSignal {
     inner: Arc<StopInner>,
@@ -40,6 +49,7 @@ struct StopInner {
     reason: Mutex<Option<String>>,
     next_id: AtomicU64,
     handles: Mutex<BTreeMap<u64, ShutdownHandle>>,
+    wakes: Mutex<BTreeMap<u64, WakeHandle>>,
 }
 
 /// RAII registration guard that unregisters a socket handle when its connection closes.
@@ -55,6 +65,19 @@ impl Drop for HandleGuard {
     }
 }
 
+/// RAII registration guard that unregisters a poll wake handle when a worker exits.
+pub struct WakeGuard {
+    signal: StopSignal,
+    id: u64,
+}
+
+impl Drop for WakeGuard {
+    fn drop(&mut self) {
+        let mut guard = self.signal.inner.wakes.lock().expect("wakes lock");
+        guard.remove(&self.id);
+    }
+}
+
 impl StopSignal {
     pub fn new() -> Self {
         Self {
@@ -63,6 +86,7 @@ impl StopSignal {
                 reason: Mutex::new(None),
                 next_id: AtomicU64::new(1),
                 handles: Mutex::new(BTreeMap::new()),
+                wakes: Mutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -79,7 +103,7 @@ impl StopSignal {
         self.inner.reason.lock().expect("reason lock").clone()
     }
 
-    /// Register an active socket so `trigger()` aborts any blocked read immediately.
+    /// Register an active socket so `trigger()` aborts any blocked read/handshake immediately.
     pub fn register(&self, handle: ShutdownHandle) -> HandleGuard {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         if self.is_stopped() {
@@ -99,7 +123,27 @@ impl StopSignal {
         }
     }
 
-    /// Signal stop and immediately call `shut()` on every registered live socket handle.
+    /// Register a [`WakeHandle`] so `trigger()` wakes any blocked [`WakeablePoll`] immediately.
+    pub fn register_wake(&self, wake: WakeHandle) -> WakeGuard {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        if self.is_stopped() {
+            let _ = wake.wake();
+        } else {
+            let mut guard = self.inner.wakes.lock().expect("wakes lock");
+            guard.insert(id, wake);
+            if self.is_stopped() {
+                if let Some(w) = guard.remove(&id) {
+                    let _ = w.wake();
+                }
+            }
+        }
+        WakeGuard {
+            signal: self.clone(),
+            id,
+        }
+    }
+
+    /// Signal stop and immediately call `shut()` on every live socket and `wake()` on every poll.
     pub fn trigger(&self, reason: &str) {
         {
             let mut r = self.inner.reason.lock().expect("reason lock");
@@ -115,6 +159,13 @@ impl StopSignal {
         for h in handles {
             let _ = h.shut();
         }
+        let wakes: Vec<WakeHandle> = {
+            let mut guard = self.inner.wakes.lock().expect("wakes lock");
+            std::mem::take(&mut *guard).into_values().collect()
+        };
+        for w in wakes {
+            let _ = w.wake();
+        }
     }
 
     /// Sleep up to `duration`, waking within 50ms if `trigger()` is called.
@@ -125,7 +176,10 @@ impl StopSignal {
             if now >= deadline {
                 break;
             }
-            let step = (deadline - now).min(Duration::from_millis(50));
+            let step = match deadline.checked_duration_since(now) {
+                Some(rem) => rem.min(Duration::from_millis(50)),
+                None => break,
+            };
             thread::sleep(step);
         }
     }
@@ -171,8 +225,49 @@ pub fn available_bytes(dir: &Path) -> Result<u64, String> {
         .ok_or_else(|| "statvfs free-byte multiplication overflow".to_owned())
 }
 
-/// Run the custodian until `--stop-file`, `--floor`, or an external `StopSignal` triggers.
+fn current_exe_sha256() -> [u8; 32] {
+    match std::env::current_exe().and_then(fs::read) {
+        Ok(bytes) => sha256(&bytes),
+        Err(_) => [0u8; 32],
+    }
+}
+
+fn cleanup_on_startup_error(
+    handles: Vec<JoinHandle<()>>,
+    stop: &StopSignal,
+    writer: &TapeWriter,
+    err: String,
+) -> String {
+    stop.trigger("startup_error");
+    for h in handles {
+        let _ = h.join();
+    }
+    let _ = writer.close("startup_error");
+    err
+}
+
+/// Run the custodian until `--stop-file`, `--floor`, a write error, or an external `StopSignal`
+/// triggers.
 pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
+    // Hard custody invariant: a `--word` trading tape MUST retain every segment so cumulative
+    // worst-case loss reserves can never be pruned away across restarts.
+    if config.word_path.is_some() && config.retain_closed_segments.is_some() {
+        return Err(
+            "cannot combine --word with --retain-segments: trading tapes must retain full exposure history"
+                .to_owned(),
+        );
+    }
+
+    fs::create_dir_all(&config.directory)
+        .map_err(|err| format!("create tape dir {}: {err}", config.directory.display()))?;
+    let free = available_bytes(&config.directory)?;
+    if free < config.disk_floor_bytes {
+        return Err(format!(
+            "disk floor refused startup: free {free} < floor {}",
+            config.disk_floor_bytes
+        ));
+    }
+
     let tape_cfg = TapeConfig {
         max_segment_bytes: 64 * 1024 * 1024,
         retain_closed_segments: config.retain_closed_segments,
@@ -182,33 +277,59 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
             .map_err(|err| format!("open tape {}: {err}", config.directory.display()))?,
     );
 
-    let mut handles = Vec::new();
-    let mut next_stream_id: u64 = 1;
-    let mut alloc_stream = || {
-        let id = next_stream_id;
-        next_stream_id += 1;
-        id
-    };
+    // Record the run boundary with executable digest and monotonic clock identity.
+    if let Err(err) = writer.append_durable(Record::Began {
+        run_id: clock::now().wall_ns,
+        monotonic_clock: clock::MONOTONIC_CLOCK.to_owned(),
+        binary_sha256: current_exe_sha256(),
+    }) {
+        let _ = writer.close("began_write_error");
+        return Err(format!("append Record::Began: {err}"));
+    }
+
+    let mut handles: Vec<JoinHandle<()>> = Vec::new();
+    let stream_alloc = Arc::new(AtomicU64::new(1));
 
     // Optional money-moving `--word` order boundary (strictly disabled when word_path is None).
     if let Some(word_path) = &config.word_path {
-        let word = orders::load_word(word_path)?;
-        orders::record_word(&writer, &word)?;
-        let submissions = tape::submission::Submissions::bind(&config.directory)
-            .map_err(|err| format!("bind submissions socket: {err}"))?;
+        let word = match orders::load_word(word_path) {
+            Ok(w) => w,
+            Err(err) => return Err(cleanup_on_startup_error(handles, &stop, &writer, err)),
+        };
+        if let Err(err) = orders::record_word(&writer, &word) {
+            return Err(cleanup_on_startup_error(handles, &stop, &writer, err));
+        }
+        let submissions = match tape::submission::Submissions::bind(&config.directory) {
+            Ok(s) => s,
+            Err(err) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    &writer,
+                    format!("bind submissions socket: {err}"),
+                ))
+            }
+        };
         let w = Arc::clone(&writer);
         let c = Arc::clone(&config.credentials);
         let t = Arc::clone(&config.trust);
         let s = stop.clone();
         let rest_host = config.kalshi_rest_host.clone();
-        handles.push(
-            thread::Builder::new()
-                .name("order-boundary".to_owned())
-                .spawn(move || {
-                    orders::serve_order_boundary(submissions, w, c, t, rest_host, word, s);
-                })
-                .map_err(|err| format!("spawn order-boundary: {err}"))?,
-        );
+        match thread::Builder::new()
+            .name("order-boundary".to_owned())
+            .spawn(move || {
+                orders::serve_order_boundary(submissions, w, c, t, rest_host, s);
+            }) {
+            Ok(h) => handles.push(h),
+            Err(err) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    &writer,
+                    format!("spawn order-boundary: {err}"),
+                ))
+            }
+        }
     }
 
     let enabled = |origin: &str| {
@@ -216,23 +337,9 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
             || config.public_origins.iter().any(|o| o == origin)
     };
 
-    // Kalshi REST + dual WebSocket feeds
+    // Kalshi REST + wakeable dual WebSocket feeds
     if enabled("kalshi") {
         let tickers: Arc<RwLock<Vec<String>>> = Arc::new(RwLock::new(Vec::new()));
-        let rest_stream = alloc_stream();
-        let w = Arc::clone(&writer);
-        let c = Arc::clone(&config.credentials);
-        let t = Arc::clone(&config.trust);
-        let s = stop.clone();
-        let host = config.kalshi_rest_host.clone();
-        let tk = Arc::clone(&tickers);
-        handles.push(
-            thread::Builder::new()
-                .name("kalshi-rest".to_owned())
-                .spawn(move || feeds::run_kalshi_rest(rest_stream, host, w, c, t, tk, s))
-                .map_err(|err| format!("spawn kalshi-rest: {err}"))?,
-        );
-
         let ws_hosts = if config.kalshi_ws_hosts.is_empty() {
             vec![
                 "external-api-ws.kalshi.com".to_owned(),
@@ -241,107 +348,230 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         } else {
             config.kalshi_ws_hosts.clone()
         };
-        for (idx, ws_host) in ws_hosts.into_iter().enumerate() {
-            let ws_stream = alloc_stream();
+
+        let mut ws_polls: Vec<(String, WakeablePoll)> = Vec::with_capacity(ws_hosts.len());
+        let mut ws_wakes: Vec<WakeHandle> = Vec::with_capacity(ws_hosts.len());
+        for ws_host in ws_hosts {
+            let (poll, wake) = match WakeablePoll::new() {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return Err(cleanup_on_startup_error(
+                        handles,
+                        &stop,
+                        &writer,
+                        format!("kalshi wake pipe: {err}"),
+                    ))
+                }
+            };
+            ws_wakes.push(wake);
+            ws_polls.push((ws_host, poll));
+        }
+
+        let rest_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
+        let w = Arc::clone(&writer);
+        let c = Arc::clone(&config.credentials);
+        let t = Arc::clone(&config.trust);
+        let s = stop.clone();
+        let host = config.kalshi_rest_host.clone();
+        let tk = Arc::clone(&tickers);
+        let rest_wakes = ws_wakes.clone();
+        match thread::Builder::new()
+            .name("kalshi-rest".to_owned())
+            .spawn(move || feeds::run_kalshi_rest(rest_stream, host, w, c, t, tk, rest_wakes, s))
+        {
+            Ok(h) => handles.push(h),
+            Err(err) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    &writer,
+                    format!("spawn kalshi-rest: {err}"),
+                ))
+            }
+        }
+
+        for (idx, ((ws_host, poll), wake)) in ws_polls.into_iter().zip(ws_wakes).enumerate() {
+            let alloc = Arc::clone(&stream_alloc);
             let w = Arc::clone(&writer);
             let c = Arc::clone(&config.credentials);
             let t = Arc::clone(&config.trust);
             let s = stop.clone();
             let tk = Arc::clone(&tickers);
-            handles.push(
-                thread::Builder::new()
-                    .name(format!("kalshi-ws-{idx}"))
-                    .spawn(move || feeds::run_kalshi_ws(ws_stream, ws_host, w, c, t, tk, s))
-                    .map_err(|err| format!("spawn kalshi-ws-{idx}: {err}"))?,
-            );
+            match thread::Builder::new()
+                .name(format!("kalshi-ws-{idx}"))
+                .spawn(move || feeds::run_kalshi_ws(alloc, ws_host, w, c, t, tk, poll, wake, s))
+            {
+                Ok(h) => handles.push(h),
+                Err(err) => {
+                    return Err(cleanup_on_startup_error(
+                        handles,
+                        &stop,
+                        &writer,
+                        format!("spawn kalshi-ws-{idx}: {err}"),
+                    ))
+                }
+            }
         }
     }
 
-    // Polymarket US REST + WebSocket feeds
+    // Polymarket US REST + wakeable WebSocket feeds
     if enabled("polymarket-us") {
         let slugs: Arc<RwLock<Vec<String>>> = Arc::new(RwLock::new(Vec::new()));
-        let rest_stream = alloc_stream();
-        let w = Arc::clone(&writer);
-        let c = Arc::clone(&config.credentials);
-        let t = Arc::clone(&config.trust);
-        let s = stop.clone();
-        let sl = Arc::clone(&slugs);
-        handles.push(
-            thread::Builder::new()
-                .name("pmus-rest".to_owned())
-                .spawn(move || feeds::run_pmus_rest(rest_stream, w, c, t, sl, s))
-                .map_err(|err| format!("spawn pmus-rest: {err}"))?,
-        );
+        let (pmus_poll, pmus_wake) = match WakeablePoll::new() {
+            Ok(pair) => pair,
+            Err(err) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    &writer,
+                    format!("pmus wake pipe: {err}"),
+                ))
+            }
+        };
 
-        let ws_stream = alloc_stream();
+        let rest_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
         let w = Arc::clone(&writer);
         let c = Arc::clone(&config.credentials);
         let t = Arc::clone(&config.trust);
         let s = stop.clone();
         let sl = Arc::clone(&slugs);
-        handles.push(
-            thread::Builder::new()
-                .name("pmus-ws".to_owned())
-                .spawn(move || feeds::run_pmus_ws(ws_stream, w, c, t, sl, s))
-                .map_err(|err| format!("spawn pmus-ws: {err}"))?,
-        );
+        let rest_wake = pmus_wake.clone();
+        match thread::Builder::new()
+            .name("pmus-rest".to_owned())
+            .spawn(move || feeds::run_pmus_rest(rest_stream, w, c, t, sl, rest_wake, s))
+        {
+            Ok(h) => handles.push(h),
+            Err(err) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    &writer,
+                    format!("spawn pmus-rest: {err}"),
+                ))
+            }
+        }
+
+        let alloc = Arc::clone(&stream_alloc);
+        let w = Arc::clone(&writer);
+        let c = Arc::clone(&config.credentials);
+        let t = Arc::clone(&config.trust);
+        let s = stop.clone();
+        let sl = Arc::clone(&slugs);
+        match thread::Builder::new()
+            .name("pmus-ws".to_owned())
+            .spawn(move || feeds::run_pmus_ws(alloc, w, c, t, sl, pmus_poll, pmus_wake, s))
+        {
+            Ok(h) => handles.push(h),
+            Err(err) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    &writer,
+                    format!("spawn pmus-ws: {err}"),
+                ))
+            }
+        }
     }
 
     // IBKR TWS v228 feed
     if let Some(tws) = config.tws.clone() {
-        let tws_stream = alloc_stream();
+        let alloc = Arc::clone(&stream_alloc);
         let w = Arc::clone(&writer);
         let s = stop.clone();
-        handles.push(
-            thread::Builder::new()
-                .name("ibkr-tws".to_owned())
-                .spawn(move || feeds::run_ibkr_tws(tws_stream, tws, w, s))
-                .map_err(|err| format!("spawn ibkr-tws: {err}"))?,
-        );
+        match thread::Builder::new()
+            .name("ibkr-tws".to_owned())
+            .spawn(move || feeds::run_ibkr_tws(alloc, tws, w, s))
+        {
+            Ok(h) => handles.push(h),
+            Err(err) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    &writer,
+                    format!("spawn ibkr-tws: {err}"),
+                ))
+            }
+        }
     }
 
     // Coinbase REST + WebSocket feeds
     if enabled("coinbase") {
-        let rest_stream = alloc_stream();
+        let rest_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
         let w = Arc::clone(&writer);
         let c = Arc::clone(&config.credentials);
         let t = Arc::clone(&config.trust);
         let s = stop.clone();
-        handles.push(
-            thread::Builder::new()
-                .name("coinbase-rest".to_owned())
-                .spawn(move || feeds::run_coinbase_rest(rest_stream, w, c, t, s))
-                .map_err(|err| format!("spawn coinbase-rest: {err}"))?,
-        );
+        match thread::Builder::new()
+            .name("coinbase-rest".to_owned())
+            .spawn(move || feeds::run_coinbase_rest(rest_stream, w, c, t, s))
+        {
+            Ok(h) => handles.push(h),
+            Err(err) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    &writer,
+                    format!("spawn coinbase-rest: {err}"),
+                ))
+            }
+        }
 
-        let ws_stream = alloc_stream();
+        let (cb_poll, cb_wake) = match WakeablePoll::new() {
+            Ok(pair) => pair,
+            Err(err) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    &writer,
+                    format!("coinbase wake pipe: {err}"),
+                ))
+            }
+        };
+        let alloc = Arc::clone(&stream_alloc);
         let w = Arc::clone(&writer);
         let c = Arc::clone(&config.credentials);
         let t = Arc::clone(&config.trust);
         let s = stop.clone();
-        handles.push(
-            thread::Builder::new()
-                .name("coinbase-ws".to_owned())
-                .spawn(move || feeds::run_coinbase_ws(ws_stream, w, c, t, s))
-                .map_err(|err| format!("spawn coinbase-ws: {err}"))?,
-        );
+        match thread::Builder::new()
+            .name("coinbase-ws".to_owned())
+            .spawn(move || feeds::run_coinbase_ws(alloc, w, c, t, cb_poll, cb_wake, s))
+        {
+            Ok(h) => handles.push(h),
+            Err(err) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    &writer,
+                    format!("spawn coinbase-ws: {err}"),
+                ))
+            }
+        }
     }
 
     // Cloudflare NTPv4 clock grounding
     if enabled("cloudflare_ntp") {
-        let ntp_stream = alloc_stream();
+        let ntp_stream = stream_alloc.fetch_add(1, Ordering::Relaxed);
         let w = Arc::clone(&writer);
         let s = stop.clone();
-        handles.push(
-            thread::Builder::new()
-                .name("cloudflare-ntp".to_owned())
-                .spawn(move || feeds::run_cloudflare_ntp(ntp_stream, w, s))
-                .map_err(|err| format!("spawn cloudflare-ntp: {err}"))?,
-        );
+        match thread::Builder::new()
+            .name("cloudflare-ntp".to_owned())
+            .spawn(move || feeds::run_cloudflare_ntp(ntp_stream, w, s))
+        {
+            Ok(h) => handles.push(h),
+            Err(err) => {
+                return Err(cleanup_on_startup_error(
+                    handles,
+                    &stop,
+                    &writer,
+                    format!("spawn cloudflare-ntp: {err}"),
+                ))
+            }
+        }
     }
 
     // Watchdog loop on main thread: checks stop file every 100ms, disk floor every 2s.
-    let mut last_disk_check = Instant::now() - Duration::from_secs(10);
+    let mut last_disk_check: Option<Instant> = None;
+    let mut statvfs_errors: u32 = 0;
     while !stop.is_stopped() {
         if let Some(path) = &config.stop_file {
             if path.exists() {
@@ -349,12 +579,27 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
                 break;
             }
         }
-        if last_disk_check.elapsed() >= Duration::from_secs(2) {
-            last_disk_check = Instant::now();
-            if let Ok(free) = available_bytes(&config.directory) {
-                if free < config.disk_floor_bytes {
-                    stop.trigger("disk_floor");
-                    break;
+        let check_disk = match last_disk_check {
+            None => true,
+            Some(prev) => prev.elapsed() >= Duration::from_secs(2),
+        };
+        if check_disk {
+            last_disk_check = Some(Instant::now());
+            match available_bytes(&config.directory) {
+                Ok(free) => {
+                    statvfs_errors = 0;
+                    if free < config.disk_floor_bytes {
+                        stop.trigger("disk_floor");
+                        break;
+                    }
+                }
+                Err(err) => {
+                    statvfs_errors += 1;
+                    eprintln!("capture: disk space check error ({statvfs_errors}/3): {err}");
+                    if statvfs_errors >= 3 {
+                        stop.trigger("statvfs_error");
+                        break;
+                    }
                 }
             }
         }

@@ -3,12 +3,19 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::{ClientConnection, StreamOwned};
 
 use crate::sign::Header;
-use crate::tls::{connect_tls, ShutdownHandle, TrustStore};
+use crate::tls::{connect_tls_interruptible, ShutdownHandle, TrustStore};
+
+/// Maximum HTTP response head size (256 KiB).
+const MAX_HTTP_HEAD_BYTES: usize = 256 * 1024;
+/// Maximum HTTP response body size (64 MiB).
+const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum HTTP chunk size / trailer line length (8 KiB).
+const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
 
 /// Complete HTTP/1.1 response.
 #[derive(Debug, Clone)]
@@ -27,7 +34,17 @@ impl Response {
     }
 }
 
-/// Persistent or single-shot HTTPS/1.1 connection with immediate stop interruption.
+fn check_no_crlf(label: &str, value: &str) -> io::Result<()> {
+    if value.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("CRLF forbidden in HTTP {label}"),
+        ));
+    }
+    Ok(())
+}
+
+/// HTTPS/1.1 connection with immediate stop interruption and strict RFC 9112 framing.
 pub struct HttpConnection {
     tls: StreamOwned<ClientConnection, TcpStream>,
     host: String,
@@ -35,15 +52,29 @@ pub struct HttpConnection {
 }
 
 impl HttpConnection {
-    pub fn connect(
+    pub fn connect_interruptible<F>(
         host: &str,
         port: u16,
         trust: &TrustStore,
         connect_timeout: Duration,
         read_timeout: Option<Duration>,
-    ) -> io::Result<Self> {
+        stop: &AtomicBool,
+        on_socket: F,
+    ) -> io::Result<Self>
+    where
+        F: FnOnce(&TcpStream) -> io::Result<()>,
+    {
+        check_no_crlf("host", host)?;
         let addr = format!("{host}:{port}");
-        let tls = connect_tls(&addr, host, trust, connect_timeout, read_timeout)?;
+        let tls = connect_tls_interruptible(
+            &addr,
+            host,
+            trust,
+            connect_timeout,
+            read_timeout,
+            stop,
+            on_socket,
+        )?;
         Ok(Self {
             tls,
             host: host.to_owned(),
@@ -51,12 +82,32 @@ impl HttpConnection {
         })
     }
 
+    pub fn connect(
+        host: &str,
+        port: u16,
+        trust: &TrustStore,
+        connect_timeout: Duration,
+        read_timeout: Option<Duration>,
+    ) -> io::Result<Self> {
+        let never = AtomicBool::new(false);
+        Self::connect_interruptible(
+            host,
+            port,
+            trust,
+            connect_timeout,
+            read_timeout,
+            &never,
+            |_| Ok(()),
+        )
+    }
+
     pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
         ShutdownHandle::of(&self.tls.sock)
     }
 
-    /// Execute one HTTP/1.1 request and read the full response, checking `stop` on every read so
-    /// an active streaming response aborts cleanly in milliseconds.
+    /// Execute one HTTP/1.1 request and read the full response. Returns `(bytes_written_to_wire,
+    /// Result<Response>)` semantics cleanly via `request_tracked` so callers know whether bytes
+    /// left the wire before any subsequent read failure.
     pub fn request(
         &mut self,
         method: &str,
@@ -65,38 +116,122 @@ impl HttpConnection {
         body: Option<&[u8]>,
         stop: &AtomicBool,
     ) -> io::Result<Response> {
-        if stop.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
-        }
-        let mut req = Vec::with_capacity(512);
-        write!(req, "{method} {target} HTTP/1.1\r\n")?;
-        write!(req, "Host: {}\r\n", self.host)?;
-        write!(req, "Accept: application/json\r\n")?;
-        write!(req, "Connection: keep-alive\r\n")?;
-        for h in headers {
-            write!(req, "{}: {}\r\n", h.name, h.value)?;
-        }
-        if let Some(payload) = body {
-            write!(req, "Content-Length: {}\r\n", payload.len())?;
-        }
-        req.extend_from_slice(b"\r\n");
-        if let Some(payload) = body {
-            req.extend_from_slice(payload);
-        }
-        self.tls.write_all(&req)?;
-        self.tls.flush()?;
+        let (_, res) = self.request_tracked(method, target, headers, body, stop);
+        res
+    }
 
-        // Read response head (skipping 1xx interim responses).
+    /// Like [`request`], additionally returning `true` if request bytes were written to the TLS
+    /// socket before any error (critical for distinguishing `PreSendRefused` vs `WireUncertain`).
+    pub fn request_tracked(
+        &mut self,
+        method: &str,
+        target: &str,
+        headers: &[Header],
+        body: Option<&[u8]>,
+        stop: &AtomicBool,
+    ) -> (bool, io::Result<Response>) {
+        self.request_tracked_with_deadline(method, target, headers, body, stop, None)
+    }
+
+    /// Like [`request_tracked`], enforcing an explicit monotonic `deadline` immediately before the
+    /// first byte of the HTTP request is written to the socket (catching expiration that occurred
+    /// during TCP/TLS handshake before anything reaches the wire).
+    pub fn request_tracked_with_deadline(
+        &mut self,
+        method: &str,
+        target: &str,
+        headers: &[Header],
+        body: Option<&[u8]>,
+        stop: &AtomicBool,
+        deadline: Option<Instant>,
+    ) -> (bool, io::Result<Response>) {
+        if stop.load(Ordering::Acquire) {
+            return (
+                false,
+                Err(io::Error::new(io::ErrorKind::Interrupted, "stopped")),
+            );
+        }
+        if let Err(err) = check_no_crlf("method", method)
+            .and_then(|()| check_no_crlf("target", target))
+            .and_then(|()| {
+                for h in headers {
+                    check_no_crlf("header name", &h.name)?;
+                    check_no_crlf("header value", &h.value)?;
+                }
+                Ok(())
+            })
+        {
+            return (false, Err(err));
+        }
+
+        let mut req = Vec::with_capacity(512);
+        if let Err(err) = (|| -> io::Result<()> {
+            write!(req, "{method} {target} HTTP/1.1\r\n")?;
+            write!(req, "Host: {}\r\n", self.host)?;
+            write!(req, "Accept: application/json\r\n")?;
+            write!(req, "Connection: close\r\n")?;
+            for h in headers {
+                write!(req, "{}: {}\r\n", h.name, h.value)?;
+            }
+            if let Some(payload) = body {
+                write!(req, "Content-Length: {}\r\n", payload.len())?;
+            }
+            req.extend_from_slice(b"\r\n");
+            if let Some(payload) = body {
+                req.extend_from_slice(payload);
+            }
+            Ok(())
+        })() {
+            return (false, Err(err));
+        }
+
+        // Final pre-write check: catch stop or deadline expiration that occurred during TCP/TLS
+        // handshake immediately before writing a single byte of the request onto the wire.
+        if stop.load(Ordering::Acquire) {
+            return (
+                false,
+                Err(io::Error::new(io::ErrorKind::Interrupted, "stopped")),
+            );
+        }
+        if let Some(dl) = deadline {
+            match dl.checked_duration_since(Instant::now()) {
+                Some(rem) if !rem.is_zero() => {
+                    let _ = self.tls.sock.set_write_timeout(Some(rem));
+                }
+                _ => {
+                    return (
+                        false,
+                        Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "deadline expired immediately before socket write",
+                        )),
+                    );
+                }
+            }
+        }
+
+        if let Err(err) = self.tls.write_all(&req).and_then(|()| self.tls.flush()) {
+            // Partial write may have reached the peer; treat write failure as wire-uncertain.
+            return (true, Err(err));
+        }
+
+        (true, self.read_response(method, stop))
+    }
+
+    fn read_response(&mut self, method: &str, stop: &AtomicBool) -> io::Result<Response> {
         let (status, resp_headers) = loop {
             let head_end = self.read_until_head_end(stop)?;
             let mut parsed_headers = [httparse::EMPTY_HEADER; 96];
             let mut parsed = httparse::Response::new(&mut parsed_headers);
             let status_code = match parsed.parse(&self.buf[..head_end]) {
-                Ok(httparse::Status::Complete(_)) => parsed
-                    .code
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP status"))?,
+                Ok(httparse::Status::Complete(_)) => parsed.code.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "missing HTTP status")
+                })?,
                 Ok(httparse::Status::Partial) => {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "partial HTTP head"))
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "partial HTTP head",
+                    ))
                 }
                 Err(err) => {
                     return Err(io::Error::new(
@@ -122,31 +257,45 @@ impl HttpConnection {
                 && v.split(',')
                     .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
         });
-        let content_length: Option<usize> = match resp_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        {
-            Some((_, v)) => Some(v.trim().parse::<usize>().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid Content-Length {v:?}"),
-                )
-            })?),
-            None => None,
-        };
 
-        let resp_body = if method.eq_ignore_ascii_case("HEAD")
-            || status == 204
-            || status == 304
-        {
-            Vec::new()
-        } else if is_chunked {
-            self.read_chunked_body(stop)?
-        } else if let Some(len) = content_length {
-            self.read_exact_body(len, stop)?
-        } else {
-            self.read_until_eof(stop)?
-        };
+        // Reject conflicting duplicate Content-Length headers (RFC 9112 §6.3).
+        let mut content_length: Option<usize> = None;
+        for (k, v) in &resp_headers {
+            if k.eq_ignore_ascii_case("content-length") {
+                let parsed_len = v.trim().parse::<usize>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid Content-Length {v:?}"),
+                    )
+                })?;
+                if let Some(prev) = content_length {
+                    if prev != parsed_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "conflicting duplicate Content-Length headers",
+                        ));
+                    }
+                }
+                content_length = Some(parsed_len);
+            }
+        }
+
+        let resp_body =
+            if method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 {
+                Vec::new()
+            } else if is_chunked {
+                self.read_chunked_body(stop)?
+            } else if let Some(len) = content_length {
+                if len > MAX_HTTP_BODY_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "HTTP Content-Length exceeds MAX_HTTP_BODY_BYTES",
+                    ));
+                }
+                self.read_exact_body(len, stop)?
+            } else {
+                self.read_until_eof(stop)?
+            };
 
         Ok(Response {
             status,
@@ -156,15 +305,15 @@ impl HttpConnection {
     }
 
     fn fill_more(&mut self, stop: &AtomicBool) -> io::Result<usize> {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
         }
         let mut tmp = [0u8; 16 * 1024];
         let n = self.tls.read(&mut tmp)?;
-        if stop.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        // Never discard already-received bytes when `n > 0`.
+        if n > 0 {
+            self.buf.extend_from_slice(&tmp[..n]);
         }
-        self.buf.extend_from_slice(&tmp[..n]);
         Ok(n)
     }
 
@@ -173,7 +322,7 @@ impl HttpConnection {
             if let Some(pos) = find_crlf_crlf(&self.buf) {
                 return Ok(pos + 4);
             }
-            if self.buf.len() > 256 * 1024 {
+            if self.buf.len() > MAX_HTTP_HEAD_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "HTTP response head exceeds 256 KiB",
@@ -201,7 +350,14 @@ impl HttpConnection {
     }
 
     fn read_until_eof(&mut self, stop: &AtomicBool) -> io::Result<Vec<u8>> {
-        while self.fill_more(stop)? > 0 {}
+        while self.fill_more(stop)? > 0 {
+            if self.buf.len() > MAX_HTTP_BODY_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP response body exceeds MAX_HTTP_BODY_BYTES",
+                ));
+            }
+        }
         Ok(std::mem::take(&mut self.buf))
     }
 
@@ -211,6 +367,12 @@ impl HttpConnection {
             let line_end = loop {
                 if let Some(pos) = find_crlf(&self.buf) {
                     break pos;
+                }
+                if self.buf.len() > MAX_CHUNK_LINE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "HTTP chunk-size line exceeds limit",
+                    ));
                 }
                 if self.fill_more(stop)? == 0 {
                     return Err(io::Error::new(
@@ -226,18 +388,29 @@ impl HttpConnection {
                 None => line.trim(),
             };
             let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("bad chunk size {hex_part:?}"))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("bad chunk size {hex_part:?}"),
+                )
             })?;
             self.buf.drain(..line_end + 2);
             if chunk_len == 0 {
-                // Drain trailers until blank CRLF line.
                 loop {
                     let trailer_end = loop {
                         if let Some(pos) = find_crlf(&self.buf) {
                             break pos;
                         }
+                        if self.buf.len() > MAX_CHUNK_LINE_BYTES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "HTTP chunk trailer line exceeds limit",
+                            ));
+                        }
                         if self.fill_more(stop)? == 0 {
-                            return Ok(out);
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "EOF before chunked trailer terminator",
+                            ));
                         }
                     };
                     self.buf.drain(..trailer_end + 2);
@@ -246,7 +419,18 @@ impl HttpConnection {
                     }
                 }
             }
-            let need = chunk_len + 2;
+            let new_total = out.len().checked_add(chunk_len).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "chunked body size overflow")
+            })?;
+            if new_total > MAX_HTTP_BODY_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "chunked HTTP body exceeds MAX_HTTP_BODY_BYTES",
+                ));
+            }
+            let need = chunk_len.checked_add(2).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "chunk length overflow")
+            })?;
             while self.buf.len() < need {
                 if self.fill_more(stop)? == 0 {
                     return Err(io::Error::new(
@@ -254,6 +438,12 @@ impl HttpConnection {
                         "EOF reading chunk payload",
                     ));
                 }
+            }
+            if &self.buf[chunk_len..need] != b"\r\n" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing CRLF after HTTP chunk payload",
+                ));
             }
             out.extend_from_slice(&self.buf[..chunk_len]);
             self.buf.drain(..need);
@@ -274,8 +464,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn find_delimiters_work_on_http_buffers() {
+    fn find_delimiters_and_crlf_checks_work() {
         assert_eq!(find_crlf(b"1a\r\nabc"), Some(2));
         assert_eq!(find_crlf_crlf(b"HTTP/1.1 200 OK\r\n\r\n{}"), Some(15));
+        assert!(check_no_crlf("target", "/v1/orders").is_ok());
+        assert!(check_no_crlf("target", "/v1/orders\r\nX-Inject: 1").is_err());
     }
 }

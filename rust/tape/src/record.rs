@@ -4,6 +4,13 @@ use std::io;
 
 use crate::clock::Stamp;
 
+/// Maximum encoded size of any single record body (64 MiB).
+pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum number of acting origins in a `Word` record.
+const MAX_ACTING_COUNT: usize = 1024;
+/// Maximum number of probability cells in a `Forecast` record.
+const MAX_FORECAST_PROBS: usize = 64;
+
 /// Monotonic zero-based sequence number of a record on a tape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Seq(pub u64);
@@ -19,6 +26,22 @@ impl Seq {
 pub enum Direction {
     In,
     Out,
+}
+
+/// Positive MECE outcome of an order dispatch attempt.
+///
+/// Only `PreSendRefused` and `VenueRejected` prove no live exposure exists at the venue;
+/// `Accepted` and `WireUncertain` MUST preserve reserves until venue order/balance reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchStatus {
+    /// Refused before any bytes were written to the venue socket.
+    PreSendRefused,
+    /// Dispatched and accepted by the venue HTTP/WS endpoint (2xx).
+    Accepted,
+    /// Dispatched and explicitly rejected by the venue (4xx non-ambiguous rejection).
+    VenueRejected,
+    /// Bytes may have left the wire (timeout, reset, stop, or 5xx); exposure is uncertain.
+    WireUncertain,
 }
 
 /// One typed record stored on the tape.
@@ -40,27 +63,35 @@ pub enum Record {
         kind: u16,
         payload: Vec<u8>,
     },
-    /// Durable write-ahead intent committed (`F_FULLFSYNC`) before a money-moving order leaves
-    /// the wire.
+    /// Durable write-ahead intent committed (`F_FULLFSYNC` + `xxHash64` zstd frame trailer)
+    /// before a money-moving order leaves the wire.
     OrderIntent {
         client_order_id: String,
         origin: String,
         account: String,
+        asset: String,
+        worst_debit: String,
+        worst_loss: String,
         deadline_monotonic_ns: u64,
         payload: Vec<u8>,
     },
     /// Outcome recorded after attempting or withholding an `OrderIntent`.
     OrderOutcome {
         client_order_id: String,
-        sent: bool,
+        origin: String,
+        account: String,
+        status: DispatchStatus,
         detail: String,
     },
-    /// Durable prospective forecast recorded before the outcome's cut.
+    /// Durable prospective forecast recorded before the outcome's cut, pinning the highest cut
+    /// observed by the model weights at training time (`model_training_cut <= cut`).
     Forecast {
         cut: Seq,
+        model_training_cut: Seq,
         listing_registry: String,
         listing_code: String,
-        payload: Vec<u8>,
+        probabilities: Vec<String>,
+        weights_sha256: [u8; 32],
     },
     /// Operator authorization word binding the worst-case loss cap for a live run.
     Word {
@@ -121,6 +152,10 @@ struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.pos
+    }
+
     fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
         let end = self
             .pos
@@ -159,6 +194,12 @@ impl<'a> Cursor<'a> {
     fn bytes(&mut self) -> io::Result<Vec<u8>> {
         let len = usize::try_from(self.u32()?)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "length exceeds usize"))?;
+        if len > self.remaining() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "field length exceeds remaining record bytes",
+            ));
+        }
         Ok(self.take(len)?.to_vec())
     }
 
@@ -167,11 +208,37 @@ impl<'a> Cursor<'a> {
         String::from_utf8(raw)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("utf8: {err}")))
     }
+
+    fn string_list(&mut self, max_items: usize) -> io::Result<Vec<String>> {
+        let count = usize::try_from(self.u32()?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "list count overflow"))?;
+        if count > max_items {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("list count {count} exceeds limit {max_items}"),
+            ));
+        }
+        // Each string requires at least a 4-byte length prefix.
+        let min_bytes = count.checked_mul(4).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "list byte bound overflow")
+        })?;
+        if min_bytes > self.remaining() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "list count exceeds remaining record bytes",
+            ));
+        }
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            items.push(self.string()?);
+        }
+        Ok(items)
+    }
 }
 
 /// Encode an envelope into a self-delimited frame (`[u32 payload_len][body...]`).
 pub fn encode_envelope(env: &Envelope) -> io::Result<Vec<u8>> {
-    let mut body = Vec::with_capacity(64);
+    let mut body = Vec::with_capacity(96);
     put_u64(&mut body, env.seq.0);
     put_u64(&mut body, env.stamp.wall_ns);
     put_u64(&mut body, env.stamp.monotonic_ns);
@@ -211,6 +278,9 @@ pub fn encode_envelope(env: &Envelope) -> io::Result<Vec<u8>> {
             client_order_id,
             origin,
             account,
+            asset,
+            worst_debit,
+            worst_loss,
             deadline_monotonic_ns,
             payload,
         } => {
@@ -218,30 +288,58 @@ pub fn encode_envelope(env: &Envelope) -> io::Result<Vec<u8>> {
             put_str(&mut body, client_order_id)?;
             put_str(&mut body, origin)?;
             put_str(&mut body, account)?;
+            put_str(&mut body, asset)?;
+            put_str(&mut body, worst_debit)?;
+            put_str(&mut body, worst_loss)?;
             put_u64(&mut body, *deadline_monotonic_ns);
             put_bytes(&mut body, payload)?;
         }
         Record::OrderOutcome {
             client_order_id,
-            sent,
+            origin,
+            account,
+            status,
             detail,
         } => {
             body.push(TAG_ORDER_OUTCOME);
             put_str(&mut body, client_order_id)?;
-            body.push(if *sent { 1 } else { 0 });
+            put_str(&mut body, origin)?;
+            put_str(&mut body, account)?;
+            body.push(match status {
+                DispatchStatus::PreSendRefused => 0,
+                DispatchStatus::Accepted => 1,
+                DispatchStatus::VenueRejected => 2,
+                DispatchStatus::WireUncertain => 3,
+            });
             put_str(&mut body, detail)?;
         }
         Record::Forecast {
             cut,
+            model_training_cut,
             listing_registry,
             listing_code,
-            payload,
+            probabilities,
+            weights_sha256,
         } => {
+            if probabilities.len() > MAX_FORECAST_PROBS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "forecast probabilities exceed maximum",
+                ));
+            }
             body.push(TAG_FORECAST);
             put_u64(&mut body, cut.0);
+            put_u64(&mut body, model_training_cut.0);
             put_str(&mut body, listing_registry)?;
             put_str(&mut body, listing_code)?;
-            put_bytes(&mut body, payload)?;
+            let count = u32::try_from(probabilities.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "probability count overflow")
+            })?;
+            put_u32(&mut body, count);
+            for p in probabilities {
+                put_str(&mut body, p)?;
+            }
+            body.extend_from_slice(weights_sha256);
         }
         Record::Word {
             said,
@@ -251,6 +349,12 @@ pub fn encode_envelope(env: &Envelope) -> io::Result<Vec<u8>> {
             bound_loss,
             acting,
         } => {
+            if acting.len() > MAX_ACTING_COUNT {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "acting list exceeds maximum",
+                ));
+            }
             body.push(TAG_WORD);
             put_str(&mut body, said)?;
             put_str(&mut body, at)?;
@@ -269,6 +373,12 @@ pub fn encode_envelope(env: &Envelope) -> io::Result<Vec<u8>> {
             put_str(&mut body, reason)?;
         }
     }
+    if body.len() > MAX_ENVELOPE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "envelope exceeds MAX_ENVELOPE_BYTES",
+        ));
+    }
     let len = u32::try_from(body.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "envelope exceeds u32"))?;
     let mut framed = Vec::with_capacity(4 + body.len());
@@ -279,6 +389,12 @@ pub fn encode_envelope(env: &Envelope) -> io::Result<Vec<u8>> {
 
 /// Decode one envelope body (after reading its `u32` byte length prefix).
 pub fn decode_body(body: &[u8]) -> io::Result<Envelope> {
+    if body.len() > MAX_ENVELOPE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "envelope body exceeds MAX_ENVELOPE_BYTES",
+        ));
+    }
     let mut cur = Cursor {
         bytes: body,
         pos: 0,
@@ -332,46 +448,61 @@ pub fn decode_body(body: &[u8]) -> io::Result<Envelope> {
             client_order_id: cur.string()?,
             origin: cur.string()?,
             account: cur.string()?,
+            asset: cur.string()?,
+            worst_debit: cur.string()?,
+            worst_loss: cur.string()?,
             deadline_monotonic_ns: cur.u64()?,
             payload: cur.bytes()?,
         },
         TAG_ORDER_OUTCOME => {
             let client_order_id = cur.string()?;
-            let sent = match cur.u8()? {
-                0 => false,
-                1 => true,
+            let origin = cur.string()?;
+            let account = cur.string()?;
+            let status = match cur.u8()? {
+                0 => DispatchStatus::PreSendRefused,
+                1 => DispatchStatus::Accepted,
+                2 => DispatchStatus::VenueRejected,
+                3 => DispatchStatus::WireUncertain,
                 other => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("invalid bool tag {other}"),
+                        format!("invalid dispatch status tag {other}"),
                     ))
                 }
             };
             let detail = cur.string()?;
             Record::OrderOutcome {
                 client_order_id,
-                sent,
+                origin,
+                account,
+                status,
                 detail,
             }
         }
-        TAG_FORECAST => Record::Forecast {
-            cut: Seq(cur.u64()?),
-            listing_registry: cur.string()?,
-            listing_code: cur.string()?,
-            payload: cur.bytes()?,
-        },
+        TAG_FORECAST => {
+            let cut = Seq(cur.u64()?);
+            let model_training_cut = Seq(cur.u64()?);
+            let listing_registry = cur.string()?;
+            let listing_code = cur.string()?;
+            let probabilities = cur.string_list(MAX_FORECAST_PROBS)?;
+            let mut weights_sha256 = [0u8; 32];
+            weights_sha256.copy_from_slice(cur.take(32)?);
+            Record::Forecast {
+                cut,
+                model_training_cut,
+                listing_registry,
+                listing_code,
+                probabilities,
+                weights_sha256,
+            }
+        }
         TAG_WORD => {
             let said = cur.string()?;
             let at = cur.string()?;
             let given_in = cur.string()?;
             let bound_asset = cur.string()?;
             let bound_loss = cur.string()?;
-            let count = usize::try_from(cur.u32()?)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "acting count overflow"))?;
-            let mut acting = Vec::with_capacity(count);
-            for _ in 0..count {
-                acting.push(cur.string()?);
-            }
+            let acting = cur.string_list(MAX_ACTING_COUNT)?;
             Record::Word {
                 said,
                 at,

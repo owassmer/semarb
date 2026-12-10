@@ -4,8 +4,8 @@ Use `recorder.py install CONFIG` to install the launchd recorder. CONFIG names t
 tape volume, dotenv file, read-only capture flags, TWS client IDs and initially active `revision`.
 Optional `next_flags` apply to the next release and become its active `flags` at promotion. A
 successful replacement persists its pin in CONFIG after `desk count` confirms the candidate
-capture is writing live decodable venue frames. The `build` subcommand publishes the gated binary
-pair of one detached commit.
+capture is writing live decodable venue frames with zero decode errors. The `build` subcommand
+publishes the gated binary pair of one detached commit.
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ def share_lake_packages(root: Path, source: Path) -> None:
         (staged / name).read_bytes() == (current / name).read_bytes()
         for name in ("lean-toolchain", "lake-manifest.json")
     ):
-        (staged / ".lake").mkdir(exist_ok=True)
+        (staged / ".lake").mkdir(parents=True, exist_ok=True)
         (staged / ".lake" / "packages").symlink_to(cache, target_is_directory=True)
 
 
@@ -57,8 +57,10 @@ def build(root: Path, revision: str) -> None:
     """Run the workspace proof gate on one commit and publish capture & desk release binaries."""
     with tempfile.TemporaryDirectory(prefix="recorder-build-", dir=root / "data") as scratch:
         source = Path(scratch) / "source"
-        git(root, "worktree", "add", "--detach", str(source), revision)
+        added = False
         try:
+            git(root, "worktree", "add", "--detach", str(source), revision)
+            added = True
             share_lake_packages(root, source)
             cargo = Path.home() / ".cargo" / "bin" / "cargo"
             target = root / "rust" / "target" / "recorder"
@@ -67,6 +69,33 @@ def build(root: Path, revision: str) -> None:
                 "CARGO_INCREMENTAL": "0",
                 "CARGO_TARGET_DIR": str(target),
             }
+            # Purge cached workspace crate artifacts before building a detached worktree so
+            # Cargo never reuses stale mtime-matched rlibs from a different commit, while
+            # keeping compiled third-party dependencies warm in `target`.
+            workspace_crates = (
+                "exact",
+                "view",
+                "tape",
+                "wire",
+                "codec",
+                "intake",
+                "capture",
+                "desk",
+                "latent",
+                "proposer",
+                "reading",
+                "judge",
+                "xtask",
+            )
+            clean_args = [
+                cargo,
+                "clean",
+                "--locked",
+                "--offline",
+                "--release",
+                *[arg for crate in workspace_crates for arg in ("-p", crate)],
+            ]
+            subprocess.run(clean_args, cwd=source / "rust", env=environment, check=False)
             command = [cargo, "run", "--release", "--locked", "--offline", "-p", "xtask", "--"]
             receipt = subprocess.check_output(
                 [*command, "gate"], cwd=source / "rust", env=environment,
@@ -74,7 +103,7 @@ def build(root: Path, revision: str) -> None:
             if json.loads(receipt)["git_head"] != revision:
                 raise ValueError("the gate receipt names a different revision")
             releases = root / "data" / "bin"
-            releases.mkdir(exist_ok=True)
+            releases.mkdir(parents=True, exist_ok=True)
             paths = pin(revision)
             for name, original in (
                 ("capture", target / "release" / "capture"),
@@ -87,7 +116,19 @@ def build(root: Path, revision: str) -> None:
             proof.write_bytes(receipt)
             os.replace(proof, releases / f"gate-{revision}.json")
         finally:
-            git(root, "worktree", "remove", "--force", str(source))
+            if added or source.exists():
+                subprocess.run(
+                    ["git", "-C", root, "worktree", "remove", "--force", str(source)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            subprocess.run(
+                ["git", "-C", root, "worktree", "prune"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
 
 
 def say(message: str) -> None:
@@ -117,9 +158,10 @@ def publish(path: Path, config: dict) -> None:
             pending.unlink(missing_ok=True)
 
 
-def parse_desk_count(output: str) -> tuple[int, int] | None:
-    """Parse `records=<N> events=<E> ...` from the first line of `desk count`."""
-    first = output.splitlines()[0] if output.splitlines() else ""
+def parse_desk_count(output: str) -> tuple[int, int, int] | None:
+    """Parse `(records, events, decode_errors)` from the first line of `desk count`."""
+    lines = output.splitlines()
+    first = lines[0] if lines else ""
     values: dict[str, int] = {}
     for token in first.split():
         if "=" not in token:
@@ -127,9 +169,16 @@ def parse_desk_count(output: str) -> tuple[int, int] | None:
         key, raw = token.split("=", 1)
         if raw.isascii() and raw.isdecimal():
             values[key] = int(raw)
-    if "records" in values and "events" in values:
-        return values["records"], values["events"]
+    if "records" in values and "events" in values and "decode_errors" in values:
+        return values["records"], values["events"], values["decode_errors"]
     return None
+
+
+def contains_word_flag(flags: list[str]) -> bool:
+    for flag in flags:
+        if flag == "--word" or flag.split("=", 1)[0] == "--word":
+            return True
+    return False
 
 
 class Run:
@@ -140,16 +189,17 @@ class Run:
         self.revision = config["revision"]
         self.client = client
         self.root = Path(config["root"])
+        flags = [flag.replace("{client}", str(client)) for flag in config["flags"]]
+        if contains_word_flag(flags):
+            raise ValueError("the recording service carries information requests only")
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         self.tape = Path(tempfile.mkdtemp(prefix=f"tape_{stamp}-", dir=config["tapes"]))
         self.stop_file = self.tape.with_name(f"{self.tape.name}.stop")
         self.began = time.monotonic()
         self.candidate = candidate
         self.logs = self.root / "data" / "recorder_logs"
-        self.logs.mkdir(exist_ok=True)
-        flags = [flag.replace("{client}", str(client)) for flag in config["flags"]]
-        if "--word" in flags:
-            raise ValueError("the recording service carries information requests only")
+        self.logs.mkdir(parents=True, exist_ok=True)
+        self.stderr_log = self.logs / f"{self.tape.name}.capture.err"
         environment = os.environ | {
             key: value for key, value in dotenv_values(
                 self.root / config["env_file"], interpolate=False
@@ -169,6 +219,13 @@ class Run:
                 command, cwd=self.root, stdin=subprocess.DEVNULL, stdout=out, stderr=err, **options,
             )
 
+    def exited_on_disk_floor(self) -> bool:
+        try:
+            text = self.stderr_log.read_text(errors="replace")
+        except OSError:
+            return False
+        return "(disk_floor)" in text
+
     def ready_cut(self) -> int | None:
         if self.capture.poll() is not None:
             return None
@@ -185,8 +242,8 @@ class Run:
         parsed = parse_desk_count(proc.stdout)
         if parsed is None:
             return None
-        records, events = parsed
-        if records >= 5 and events >= 1:
+        records, events, decode_errors = parsed
+        if records >= 5 and events >= 1 and decode_errors == 0:
             return records
         return None
 
@@ -214,7 +271,9 @@ def next_pause(pause: float, lasted: float) -> float:
 
 
 def build_in_background(root: Path, revision: str) -> subprocess.Popen:
-    log = root / "data" / "recorder_logs" / f"gate-{revision}.log"
+    logs = root / "data" / "recorder_logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    log = logs / f"gate-{revision}.log"
     with log.open("ab") as output:
         return subprocess.Popen(
             ["/usr/sbin/taskpolicy", "-b", sys.executable, Path(__file__).resolve(),
@@ -237,6 +296,7 @@ def install(config_path: Path) -> None:
     if status.returncode == 0:
         raise SystemExit(f"{label} is already installed")
     script = root / "data" / "bin" / "recorder.py"
+    script.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=script.parent, delete=False) as staged:
         pending = Path(staged.name)
         try:
@@ -268,6 +328,21 @@ def install(config_path: Path) -> None:
         raise
 
 
+def stop_worker_group(worker: subprocess.Popen) -> None:
+    if worker.poll() is not None:
+        return
+    try:
+        os.killpg(worker.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    if not wait(worker, 10.0):
+        try:
+            os.killpg(worker.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        wait(worker, 5.0)
+
+
 def supervise(config_path: Path) -> None:
     config = json.loads(config_path.read_text())
     root = Path(config["root"])
@@ -297,14 +372,26 @@ def supervise(config_path: Path) -> None:
         while not asked:
             now = time.monotonic()
             if run is not None and run.capture.poll() is not None:
-                pause = next_pause(pause, now - run.began)
+                disk_paused = (
+                    run.capture.returncode == 0
+                    and hasattr(run, "exited_on_disk_floor")
+                    and run.exited_on_disk_floor()
+                )
+                pause = RETRY_MAX if disk_paused else next_pause(pause, now - run.began)
+                if disk_paused:
+                    say(f"{run.tape}: disk_floor hit; pausing {RETRY_MAX}s before restart")
                 run.stop()
                 run = None
                 retry_at = time.monotonic() + pause
             if run is None and now >= retry_at:
                 other = candidate.client if candidate is not None else None
-                run = Run(active, next(client for client in clients if client != other),
-                          candidate=False)
+                selected = next(client for client in clients if client != other)
+                try:
+                    run = Run(active, selected, candidate=False)
+                except (OSError, ValueError) as error:
+                    say(f"{active['revision'][:12]}: unable to start primary run: {error}")
+                    retry_at = time.monotonic() + pause
+                    pause = next_pause(pause, 0.0)
 
             if candidate is not None:
                 if candidate.capture.poll() is not None:
@@ -350,25 +437,31 @@ def supervise(config_path: Path) -> None:
                     candidate_retry = time.monotonic() + candidate_pause
                     candidate_pause = next_pause(candidate_pause, 0.0)
             if worker is None:
-                head = git(root, "rev-parse", "refs/heads/main")
+                try:
+                    head = git(root, "rev-parse", "refs/heads/main")
+                except (OSError, subprocess.CalledProcessError) as error:
+                    say(f"git rev-parse main failed: {error}")
+                    head = attempted
                 if head != attempted:
-                    attempted = head
                     try:
                         worker = build_in_background(root, head)
                     except OSError as error:
                         say(f"{head[:12]}: unable to start the release gate: {error}")
                     else:
+                        attempted = head
                         say(f"{head[:12]}: release gate started")
             time.sleep(1)
     finally:
-        if worker is not None and worker.poll() is None:
-            os.killpg(worker.pid, signal.SIGTERM)
-            worker.wait()
+        if worker is not None:
+            stop_worker_group(worker)
         if candidate is not None:
             candidate.stop()
         if run is not None:
             run.stop()
-        awake.terminate()
+        try:
+            awake.terminate()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

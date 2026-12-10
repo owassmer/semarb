@@ -51,5 +51,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "view"
+version = "0.0.0"
+dependencies = [
+ "codec",
+ "tape",
+ "wire",
+]
+
+[[package]]
 name = "wire"
 version = "0.0.0"
+dependencies = [
+ "exact",
+]

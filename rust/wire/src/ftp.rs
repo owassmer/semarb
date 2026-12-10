@@ -6,6 +6,9 @@ use std::time::Duration;
 
 use crate::tls::connect_tcp_with_timeout;
 
+/// Maximum retrieved FTP object size (64 MiB).
+const MAX_FTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 /// Anonymous passive FTP session.
 pub struct FtpClient {
     host: String,
@@ -27,30 +30,46 @@ impl FtpClient {
         if code != 220 {
             return Err(io::Error::other(format!("FTP greeting code {code}")));
         }
-        client.command_expect("USER anonymous", &[230, 331])?;
-        client.command_expect("PASS anonymous@semarb", &[230])?;
+        let (user_code, _) = client.command_expect("USER anonymous", &[230, 331])?;
+        if user_code == 331 {
+            client.command_expect("PASS anonymous@semarb", &[230])?;
+        }
         client.command_expect("TYPE I", &[200])?;
         Ok(client)
     }
 
     pub fn retrieve(&mut self, path: &str) -> io::Result<Vec<u8>> {
+        if path.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CRLF forbidden in FTP path",
+            ));
+        }
         let data_port = self.enter_epsv()?;
-        let mut data = connect_tcp_with_timeout(&format!("{}:{data_port}", self.host), self.timeout)?;
+        let data = connect_tcp_with_timeout(&format!("{}:{data_port}", self.host), self.timeout)?;
         data.set_read_timeout(Some(self.timeout))?;
         self.command_expect(&format!("RETR {path}"), &[125, 150])?;
         let mut body = Vec::new();
-        data.read_to_end(&mut body)?;
-        drop(data);
+        let mut limited = data.take(u64::try_from(MAX_FTP_BODY_BYTES + 1).expect("fits u64"));
+        limited.read_to_end(&mut body)?;
+        if body.len() > MAX_FTP_BODY_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "FTP payload exceeds MAX_FTP_BODY_BYTES",
+            ));
+        }
+        drop(limited);
         let (done_code, _) = self.read_reply()?;
         if done_code != 226 && done_code != 250 {
-            return Err(io::Error::other(format!("FTP RETR completion code {done_code}")));
+            return Err(io::Error::other(format!(
+                "FTP RETR completion code {done_code}"
+            )));
         }
         Ok(body)
     }
 
     fn enter_epsv(&mut self) -> io::Result<u16> {
         let (_, text) = self.command_expect("EPSV", &[229])?;
-        // RFC 2428: "229 Entering Extended Passive Mode (|||port|)"
         let (_, after_open) = text
             .split_once("|||")
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed EPSV reply"))?;
@@ -79,23 +98,27 @@ impl FtpClient {
     fn read_reply(&mut self) -> io::Result<(u16, String)> {
         let mut first = String::new();
         self.reader.read_line(&mut first)?;
-        if first.len() < 3 {
+        let fb = first.as_bytes();
+        if fb.len() < 3 || !fb[0].is_ascii_digit() || !fb[1].is_ascii_digit() || !fb[2].is_ascii_digit() {
             return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "short FTP reply",
+                io::ErrorKind::InvalidData,
+                "invalid FTP reply code prefix",
             ));
         }
         let code: u16 = first[..3]
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad FTP reply code"))?;
-        let is_multiline = first.as_bytes().get(3) == Some(&b'-');
+        let is_multiline = fb.get(3) == Some(&b'-');
         let mut last = first;
         if is_multiline {
             let end_prefix = format!("{code} ");
             loop {
                 let mut line = String::new();
                 if self.reader.read_line(&mut line)? == 0 {
-                    break;
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "EOF inside multiline FTP reply",
+                    ));
                 }
                 let done = line.as_bytes().get(..4) == Some(end_prefix.as_bytes());
                 last = line;

@@ -4,25 +4,40 @@
 //! bit. All exact-rational financial checks delegate to `#![no_std]` `exact::{cumulative, fees,
 //! funding}`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use exact::cumulative::{cumulative, Cumulative};
 use exact::fees::{reconcile_cash, CashCheck};
 use exact::funding::{check_loss_room, funded, Funded, LossRoom};
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Asset, Party, Quantity, Source};
-use exact::num::{Mag, Q};
+use exact::num::{Cmp, Mag, Q};
 use exact::opt::Opt;
 use exact::schema::{BookExtent, BookLevel, FixBasis, Leg, Param, ParamValue, Side, SourceVersion};
 use exact::unit::UnitSpec;
 
-use crate::event::{scoped_key, Event, Stamp};
+use crate::event::{
+    scoped_key, DispatchOutcome, Event, LevelOp, LevelUpdate, ReconciliationWindow, Stamp,
+};
 
 /// Canonical `BTreeMap` key for any `exact::name::Scoped` identifier `(registry, code)`.
 pub type Key = (Vec<u8>, Vec<u8>);
 
 /// Canonical account-asset key `(origin, account_id, asset_key)`.
 pub type AccountKey = (String, String, Key);
+
+/// Canonical book key `(origin, listing_key)`.
+pub type BookKey = (String, Key);
+
+/// Per-socket-connection book key `(origin, listing_key, stream_id)` where `stream_id` is a
+/// monotonically allocated connection epoch never reused across reconnects.
+pub type SocketBookKey = (String, Key, u64);
+
+/// Canonical report key `(party_key, quantity_key, period)`.
+pub type ReportKey = (Key, Key, String);
+
+/// Canonical reserve key `(origin, account, client_order_id)`.
+pub type ReserveKey = (String, String, String);
 
 /// Missing obligation tracked explicitly on a listing or source (never defaulted away).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,14 +59,24 @@ pub struct Listing {
     pub owed: Vec<Wanted>,
 }
 
-/// Current resting order book for one listing (deduplicated across redundant venue sockets by
-/// sequence number and invalidated on operator maintenance).
+/// Stored parent agreement terms alongside the cuts that established them.
+#[derive(Clone, Default)]
+struct AgreementEntry {
+    params: Vec<Param>,
+    records: Vec<Mag>,
+}
+
+/// Full L2 resting order book for one `(origin, listing)`.
+///
+/// Levels are strictly positive (`qty > 0`), unique by price, and sorted (`bids` descending,
+/// `asks` ascending). Sequence continuity is tracked per `(stream_id)` and invalidated on
+/// underflow or operator maintenance.
 #[derive(Clone)]
 pub struct Book {
     pub origin: String,
+    pub stream_id: u64,
     pub listing: Agreement,
     pub extent: BookExtent,
-    /// Bids keyed by exact price bytes (`Vec<u8>` key → `(price, qty)`), keeping only positive qty.
     pub bids: Vec<BookLevel>,
     pub asks: Vec<BookLevel>,
     pub last_sequence: Option<u64>,
@@ -60,25 +85,108 @@ pub struct Book {
     pub cut: u64,
 }
 
-impl Book {
-    fn apply_delta(&mut self, side: Side, price: &Q, delta_qty: &Q) {
-        let levels = match side {
-            Side::Buy => &mut self.bids,
-            Side::Sell => &mut self.asks,
-        };
-        if let Some(pos) = levels.iter().position(|lvl| &lvl.price == price) {
-            let next = levels[pos].qty.add(delta_qty);
-            if next.is_zero() || next.is_negative() {
-                levels.remove(pos);
-            } else {
-                levels[pos].qty = next;
-            }
-        } else if !delta_qty.is_zero() && !delta_qty.is_negative() {
-            levels.push(BookLevel {
-                price: price.clone(),
-                qty: delta_qty.clone(),
-            });
+/// Top-of-book quote from ticker feeds — stored orthogonally from full L2 [`Book`] so a ticker
+/// never overwrites an L2 depth ladder or clears its sequence.
+#[derive(Clone)]
+pub struct TopQuote {
+    pub origin: String,
+    pub listing: Agreement,
+    pub bids: Vec<BookLevel>,
+    pub asks: Vec<BookLevel>,
+    pub sequence: Option<u64>,
+    pub epoch: u64,
+    pub updated_at: Stamp,
+    pub cut: u64,
+}
+
+fn clean_and_sort_levels(raw: &[BookLevel], descending: bool) -> Vec<BookLevel> {
+    let mut out: Vec<BookLevel> = Vec::new();
+    for lvl in raw {
+        if !lvl.qty.is_positive() {
+            continue;
         }
+        if let Some(existing) = out.iter_mut().find(|x| x.price == lvl.price) {
+            existing.qty = lvl.qty.clone();
+        } else {
+            out.push(lvl.clone());
+        }
+    }
+    sort_levels(&mut out, descending);
+    out
+}
+
+fn sort_levels(levels: &mut [BookLevel], descending: bool) {
+    levels.sort_by(|a, b| {
+        let ord = match a.price.compare(&b.price) {
+            Cmp::Less => std::cmp::Ordering::Less,
+            Cmp::Equal => std::cmp::Ordering::Equal,
+            Cmp::Greater => std::cmp::Ordering::Greater,
+        };
+        if descending {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+}
+
+impl Book {
+    /// Apply one atomic batch of level updates. Returns `false` if any update causes negative
+    /// resting quantity (underflow / missing-level decrement), signaling book desynchronization
+    /// so the caller invalidates the book rather than silently corrupting depth.
+    fn apply_updates(&mut self, updates: &[LevelUpdate]) -> bool {
+        let mut next_bids = self.bids.clone();
+        let mut next_asks = self.asks.clone();
+        for u in updates {
+            let (levels, descending) = match u.side {
+                Side::Buy => (&mut next_bids, true),
+                Side::Sell => (&mut next_asks, false),
+            };
+            match u.op {
+                LevelOp::AddDelta => {
+                    if let Some(pos) = levels.iter().position(|lvl| lvl.price == u.price) {
+                        let next = levels[pos].qty.add(&u.qty);
+                        if next.is_negative() {
+                            return false;
+                        }
+                        if next.is_zero() {
+                            levels.remove(pos);
+                        } else {
+                            levels[pos].qty = next;
+                        }
+                    } else if u.qty.is_negative() {
+                        return false;
+                    } else if u.qty.is_positive() {
+                        levels.push(BookLevel {
+                            price: u.price.clone(),
+                            qty: u.qty.clone(),
+                        });
+                        sort_levels(levels, descending);
+                    }
+                }
+                LevelOp::SetLevel => {
+                    if u.qty.is_negative() {
+                        return false;
+                    }
+                    if let Some(pos) = levels.iter().position(|lvl| lvl.price == u.price) {
+                        if u.qty.is_zero() {
+                            levels.remove(pos);
+                        } else {
+                            levels[pos].qty = u.qty.clone();
+                        }
+                    } else if u.qty.is_positive() {
+                        levels.push(BookLevel {
+                            price: u.price.clone(),
+                            qty: u.qty.clone(),
+                        });
+                        sort_levels(levels, descending);
+                    }
+                }
+            }
+        }
+        self.bids = next_bids;
+        self.asks = next_asks;
+        true
     }
 }
 
@@ -91,20 +199,33 @@ pub struct PayoutFix {
     pub basis: Option<FixBasis>,
     pub label: String,
     pub preliminary: bool,
+    pub disputed: bool,
     pub record: Mag,
     pub stamp: Stamp,
 }
 
-/// Latest external measurement or index tick from a publisher.
+/// External measurement, milestone, or index tick from a publisher, keyed by `(party, quantity,
+/// period)`. Preserves both `first_value` (`Release::First`) and latest `value`.
 #[derive(Clone)]
 pub struct ReportState {
     pub party: Party,
     pub quantity: Quantity,
     pub period: String,
+    pub first_value: Q,
     pub value: Q,
     pub unit: UnitSpec,
     pub valid_at: Option<UtcInstant>,
     pub stamp: Stamp,
+    pub cut: u64,
+}
+
+/// One deduplicated cash posting preserving kind, effective time, and cut.
+#[derive(Clone)]
+pub struct PostingRecord {
+    pub posting_id: String,
+    pub amount: Q,
+    pub kind: String,
+    pub effective_at: Option<UtcInstant>,
     pub cut: u64,
 }
 
@@ -130,25 +251,31 @@ pub struct OrderRecord {
     pub side: Side,
     pub limit: Q,
     pub qty: Q,
-    pub filled: Q,
+    pub filled: Option<Q>,
     pub terminal: bool,
     pub status: String,
     pub cut: u64,
 }
 
-/// Complete reconciled ledger for one `(origin, account, asset)`.
+/// Complete windowed ledger for one `(origin, account, asset)`.
 #[derive(Clone)]
 pub struct AccountLedger {
     pub origin: String,
     pub account: String,
     pub asset: Asset,
-    pub opening_balance: Q,
-    pub postings: BTreeMap<String, Q>,
+    pub window: ReconciliationWindow,
+    pub required_streams: BTreeSet<String>,
+    pub completed_streams: BTreeSet<String>,
+    pub postings: BTreeMap<String, PostingRecord>,
     pub fills: BTreeMap<String, FillRecord>,
     pub orders: BTreeMap<String, OrderRecord>,
-    pub attested_balance: Option<Q>,
+    pub attested_total_cash: Option<Q>,
     pub attested_available: Option<Q>,
     pub attested_hold: Option<Q>,
+    pub attested_net_liquidation: Option<Q>,
+    pub attested_cut: Option<u64>,
+    pub attested_stamp: Option<Stamp>,
+    pub conflicts: Vec<String>,
 }
 
 impl AccountLedger {
@@ -157,21 +284,67 @@ impl AccountLedger {
             origin,
             account,
             asset,
-            opening_balance: Q::zero(),
+            window: ReconciliationWindow::Unestablished,
+            required_streams: BTreeSet::new(),
+            completed_streams: BTreeSet::new(),
             postings: BTreeMap::new(),
             fills: BTreeMap::new(),
             orders: BTreeMap::new(),
-            attested_balance: None,
+            attested_total_cash: None,
             attested_available: None,
             attested_hold: None,
+            attested_net_liquidation: None,
+            attested_cut: None,
+            attested_stamp: None,
+            conflicts: Vec::new(),
         }
     }
 
-    /// Exact cash conservation check (`opening + sum(postings) == attested_balance`) via `exact::fees`.
-    pub fn reconcile(&self) -> Option<CashCheck> {
-        let attested = self.attested_balance.as_ref()?;
-        let amounts: Vec<Q> = self.postings.values().cloned().collect();
-        Some(reconcile_cash(&self.opening_balance, &amounts, attested))
+    /// Whether every required balance-affecting stream has completed for the active window basis.
+    pub fn window_complete(&self) -> bool {
+        !matches!(self.window, ReconciliationWindow::Unestablished)
+            && !self.required_streams.is_empty()
+            && self.required_streams.is_subset(&self.completed_streams)
+    }
+
+    /// Exact cash conservation check via `exact::fees::reconcile_cash`.
+    /// Returns `CashCheck::Unestablished` unless EVERY required balance-affecting stream has
+    /// completed for the reconciliation window AND `attested_total_cash` is present.
+    pub fn reconcile(&self) -> CashCheck {
+        let attested = match &self.attested_total_cash {
+            Some(v) => Opt::Some { value: v.clone() },
+            None => Opt::None,
+        };
+        let (opening, effective_from) = if !self.window_complete() {
+            (Opt::None, None)
+        } else {
+            match &self.window {
+                ReconciliationWindow::Unestablished => (Opt::None, None),
+                ReconciliationWindow::CompleteFromGenesis => {
+                    (Opt::Some { value: Q::zero() }, None)
+                }
+                ReconciliationWindow::FromWitnessedOpening {
+                    opening,
+                    effective_from,
+                } => (
+                    Opt::Some {
+                        value: opening.clone(),
+                    },
+                    effective_from.as_ref(),
+                ),
+            }
+        };
+        let amounts: Vec<Q> = self
+            .postings
+            .values()
+            .filter(|p| match (effective_from, &p.effective_at) {
+                (Some(cutoff), Some(ts)) => cutoff.strictly_before(ts),
+                (Some(_), None) => false,
+                (None, _) => true,
+            })
+            .map(|p| p.amount.clone())
+            .collect();
+        reconcile_cash(&opening, &amounts, &attested)
     }
 
     /// Exact cumulative fill-quantity consistency check for one order via `exact::cumulative`.
@@ -185,28 +358,23 @@ impl AccountLedger {
             .filter(|f| f.order_id == order_id)
             .map(|f| f.qty.clone())
             .collect();
-        cumulative(
-            &Opt::Some {
-                value: order.filled.clone(),
-            },
-            order.terminal,
-            &fill_qtys,
-        )
+        let stated_filled = match &order.filled {
+            Some(q) => Opt::Some { value: q.clone() },
+            None => Opt::None,
+        };
+        cumulative(&stated_filled, order.terminal, &fill_qtys)
     }
 }
 
 /// Host-served version state of an issuer source document (for System One corpus closure).
 #[derive(Clone, PartialEq, Eq)]
 pub enum Served {
-    Known {
-        version: SourceVersion,
-        record: Mag,
-    },
+    Known { version: SourceVersion, record: Mag },
     Owed,
     Disputed,
 }
 
-/// Operator authorization word governing live trading exposure.
+/// Operator authorization word governing live trading exposure (immutable once stated).
 #[derive(Clone)]
 pub struct WordState {
     pub bound_asset: Asset,
@@ -214,7 +382,8 @@ pub struct WordState {
     pub acting: Vec<String>,
 }
 
-/// Active worst-case cash & loss reserve held against an open/unproven submitted order.
+/// Active worst-case cash & loss reserve held against an open, unproven, or filled-awaiting-balance
+/// submitted order.
 #[derive(Clone)]
 pub struct Reserve {
     pub client_order_id: String,
@@ -223,12 +392,16 @@ pub struct Reserve {
     pub asset: Asset,
     pub worst_debit: Q,
     pub worst_loss: Q,
+    /// Set once a terminal fill arrives; buying-power reserve stays held until a newer
+    /// `BalanceAttested` (`cut > terminal_cut`) confirms the balance reflects the fill debit.
+    pub terminal_filled_cut: Option<u64>,
 }
 
 /// Durable prospective forecast recorded strictly before settlement.
 #[derive(Clone)]
 pub struct ForecastRecord {
     pub cut: u64,
+    pub model_training_cut: u64,
     pub listing: Agreement,
     pub probabilities: Vec<Q>,
     pub stamp: Stamp,
@@ -240,16 +413,57 @@ pub struct View {
     cut: u64,
     last_stamp: Option<Stamp>,
     listings: BTreeMap<Key, Listing>,
-    agreements: BTreeMap<Key, Vec<Param>>,
-    books: BTreeMap<Key, Book>,
+    agreements: BTreeMap<Key, AgreementEntry>,
+    /// Per-socket-connection L2 books indexed by `(origin, listing_key, stream_id)`.
+    /// Deltas apply strictly within one connection's sequence and never merge across sockets.
+    socket_books: BTreeMap<SocketBookKey, Book>,
+    /// Coherent published L2 book per `(origin, listing_key)`, always a whole copy of the freshest
+    /// valid per-socket book (switching via coherent replacement).
+    full_books: BTreeMap<BookKey, Book>,
+    top_quotes: BTreeMap<BookKey, TopQuote>,
     origin_epoch: BTreeMap<String, u64>,
+    maintenance_active: BTreeMap<String, bool>,
     payout_fixes: BTreeMap<Key, PayoutFix>,
-    reports: BTreeMap<(Key, Key), ReportState>,
+    reports: BTreeMap<ReportKey, ReportState>,
     accounts: BTreeMap<AccountKey, AccountLedger>,
     served: BTreeMap<Key, Served>,
     word: Option<WordState>,
-    open_reserves: BTreeMap<String, Reserve>,
+    open_reserves: BTreeMap<ReserveKey, Reserve>,
+    /// Cumulative worst-case loss committed by filled orders that already exited `open_reserves`,
+    /// preserving the `--word` loss bound across terminal fills and restarts.
+    committed_filled_loss: BTreeMap<ReserveKey, (Asset, Q)>,
     forecasts: Vec<ForecastRecord>,
+    trade_prints: u64,
+}
+
+fn upsert_params(target: &mut Vec<Param>, incoming: &[Param]) {
+    for p in incoming {
+        if let Some(slot) = target.iter_mut().find(|old| old.quantity == p.quantity) {
+            slot.value = p.value.clone();
+        } else {
+            target.push(p.clone());
+        }
+    }
+}
+
+fn push_unique_record(records: &mut Vec<Mag>, rec: Mag) {
+    if !records.iter().any(|r| r == &rec) {
+        records.push(rec);
+    }
+}
+
+fn valid_probabilities(probs: &[Q]) -> bool {
+    if probs.is_empty() {
+        return false;
+    }
+    let mut sum = Q::zero();
+    for p in probs {
+        if p.is_negative() || matches!(p.compare(&Q::one()), Cmp::Greater) {
+            return false;
+        }
+        sum = sum.add(p);
+    }
+    sum == Q::one()
 }
 
 impl View {
@@ -269,37 +483,37 @@ impl View {
         self.last_stamp
     }
 
-    /// Advance the cut and timestamp for a record that carries no domain events.
-    pub fn advance(&mut self, cut: u64, stamp: Stamp) {
-        if cut >= self.cut {
-            self.cut = cut + 1;
-        }
-        self.last_stamp = Some(stamp);
+    pub fn trade_print_count(&self) -> u64 {
+        self.trade_prints
     }
 
-    /// Set a documented opening balance for a historical account tie-out window (e.g. Kalshi's
-    /// $100.31 opening balance from the 2026-12-03 bankroll record).
-    pub fn set_opening_balance(
-        &mut self,
-        origin: &str,
-        account: &str,
-        asset: Asset,
-        opening: Q,
-    ) {
-        let key = (origin.to_owned(), account.to_owned(), scoped_key(asset.id()));
-        let ledger = self
-            .accounts
-            .entry(key)
-            .or_insert_with(|| AccountLedger::new(origin.to_owned(), account.to_owned(), asset));
-        ledger.opening_balance = opening;
+    pub fn is_in_maintenance(&self, origin: &str) -> bool {
+        matches!(self.maintenance_active.get(origin), Some(true))
+    }
+
+    fn advance_clock(&mut self, cut: u64, stamp: Stamp) {
+        if cut >= self.cut {
+            if let Some(next) = cut.checked_add(1) {
+                self.cut = next;
+            }
+        }
+        self.last_stamp = Some(match self.last_stamp {
+            Some(prev) => Stamp {
+                wall_ns: prev.wall_ns.max(stamp.wall_ns),
+                monotonic_ns: prev.monotonic_ns.max(stamp.monotonic_ns),
+            },
+            None => stamp,
+        });
+    }
+
+    /// Advance the cut and timestamp for a record that carries no domain events.
+    pub fn advance(&mut self, cut: u64, stamp: Stamp) {
+        self.advance_clock(cut, stamp);
     }
 
     /// Apply one canonical domain `Event` at `cut` and `stamp`.
     pub fn apply(&mut self, cut: u64, stamp: Stamp, event: &Event) {
-        if cut >= self.cut {
-            self.cut = cut + 1;
-        }
-        self.last_stamp = Some(stamp);
+        self.advance_clock(cut, stamp);
         let rec_mag = Mag::from_u64(cut);
 
         match event {
@@ -312,33 +526,35 @@ impl View {
                 let key = scoped_key(listing.id());
                 match self.listings.get_mut(&key) {
                     Some(existing) => {
+                        let changed = existing.constituting_source != *constituting_source
+                            || params.iter().any(|p| {
+                                !existing
+                                    .params
+                                    .iter()
+                                    .any(|o| o.quantity == p.quantity && o.value == p.value)
+                            })
+                            || (!legs.is_empty() && existing.legs != *legs);
                         existing.constituting_source = constituting_source.clone();
-                        for p in params {
-                            if let Some(slot) = existing
-                                .params
-                                .iter_mut()
-                                .find(|old| old.quantity == p.quantity)
-                            {
-                                slot.value = p.value.clone();
-                            } else {
-                                existing.params.push(p.clone());
-                            }
-                        }
+                        upsert_params(&mut existing.params, params);
                         if !legs.is_empty() {
                             existing.legs = legs.clone();
                         }
-                        existing.records.push(rec_mag);
+                        if changed {
+                            push_unique_record(&mut existing.records, rec_mag);
+                        }
                     }
                     None => {
+                        let mut deduped = Vec::new();
+                        upsert_params(&mut deduped, params);
                         self.listings.insert(
                             key,
                             Listing {
                                 agreement: listing.clone(),
                                 constituting_source: constituting_source.clone(),
-                                params: params.clone(),
+                                params: deduped,
                                 legs: legs.clone(),
                                 records: vec![rec_mag],
-                                owed: vec![Wanted::Terms],
+                                owed: Vec::new(),
                             },
                         );
                     }
@@ -347,76 +563,176 @@ impl View {
             Event::AgreementTerms { agreement, params } => {
                 let key = scoped_key(agreement.id());
                 let entry = self.agreements.entry(key).or_default();
-                for p in params {
-                    if let Some(slot) = entry.iter_mut().find(|old| old.quantity == p.quantity) {
-                        slot.value = p.value.clone();
-                    } else {
-                        entry.push(p.clone());
-                    }
+                let changed = params.iter().any(|p| {
+                    !entry
+                        .params
+                        .iter()
+                        .any(|o| o.quantity == p.quantity && o.value == p.value)
+                });
+                upsert_params(&mut entry.params, params);
+                if changed || entry.records.is_empty() {
+                    push_unique_record(&mut entry.records, rec_mag);
                 }
             }
             Event::BookSnapshot {
                 origin,
+                stream_id,
                 listing,
                 extent,
                 bids,
                 asks,
                 sequence,
             } => {
-                let key = scoped_key(listing.id());
-                let epoch = self.epoch_of(origin);
-                let accept = match self.books.get(&key) {
-                    Some(cur) if cur.epoch == epoch => match (cur.last_sequence, *sequence) {
-                        (Some(old), Some(new)) => new >= old,
-                        _ => true,
-                    },
-                    _ => true,
-                };
-                if accept {
-                    self.books.insert(
-                        key,
-                        Book {
-                            origin: origin.clone(),
-                            listing: listing.clone(),
-                            extent: *extent,
-                            bids: bids.clone(),
-                            asks: asks.clone(),
-                            last_sequence: *sequence,
-                            epoch,
-                            updated_at: stamp,
-                            cut,
-                        },
-                    );
+                if self.is_in_maintenance(origin) {
+                    return;
                 }
-            }
-            Event::BookDelta {
-                origin,
-                listing,
-                side,
-                price,
-                delta_qty,
-                sequence,
-            } => {
-                let key = scoped_key(listing.id());
+                let listing_key = scoped_key(listing.id());
+                let key = (origin.clone(), listing_key.clone());
                 let epoch = self.epoch_of(origin);
-                if let Some(book) = self.books.get_mut(&key) {
-                    if book.epoch == epoch {
-                        let accept = match (book.last_sequence, *sequence) {
-                            (Some(old), Some(new)) => new > old,
-                            _ => true,
+                let clean_bids = clean_and_sort_levels(bids, true);
+                let clean_asks = clean_and_sort_levels(asks, false);
+                match extent {
+                    BookExtent::Full => {
+                        let skey = (origin.clone(), listing_key, *stream_id);
+                        let accept = match self.socket_books.get(&skey) {
+                            Some(cur) if cur.epoch == epoch => {
+                                match (cur.last_sequence, *sequence) {
+                                    (Some(old), Some(new)) => new >= old,
+                                    (Some(_), None) => false,
+                                    (None, _) => true,
+                                }
+                            }
+                            Some(_) | None => true,
                         };
                         if accept {
-                            book.apply_delta(*side, price, delta_qty);
-                            if sequence.is_some() {
-                                book.last_sequence = *sequence;
-                            }
-                            book.updated_at = stamp;
-                            book.cut = cut;
+                            let book = Book {
+                                origin: origin.clone(),
+                                stream_id: *stream_id,
+                                listing: listing.clone(),
+                                extent: BookExtent::Full,
+                                bids: clean_bids,
+                                asks: clean_asks,
+                                last_sequence: *sequence,
+                                epoch,
+                                updated_at: stamp,
+                                cut,
+                            };
+                            self.socket_books.insert(skey, book.clone());
+                            // Coherent replacement: publish this complete per-socket snapshot.
+                            self.full_books.insert(key, book);
+                        }
+                    }
+                    BookExtent::Top => {
+                        let accept = match self.top_quotes.get(&key) {
+                            Some(cur) if cur.epoch == epoch => match (cur.sequence, *sequence) {
+                                (Some(old), Some(new)) => new >= old,
+                                (Some(_), None) | (None, _) => true,
+                            },
+                            Some(_) | None => true,
+                        };
+                        if accept {
+                            self.top_quotes.insert(
+                                key,
+                                TopQuote {
+                                    origin: origin.clone(),
+                                    listing: listing.clone(),
+                                    bids: clean_bids,
+                                    asks: clean_asks,
+                                    sequence: *sequence,
+                                    epoch,
+                                    updated_at: stamp,
+                                    cut,
+                                },
+                            );
                         }
                     }
                 }
             }
-            Event::TradePrint { .. } => {}
+            Event::BookUpdates {
+                origin,
+                stream_id,
+                listing,
+                updates,
+                sequence,
+            } => {
+                if self.is_in_maintenance(origin) {
+                    return;
+                }
+                let listing_key = scoped_key(listing.id());
+                let key = (origin.clone(), listing_key.clone());
+                let skey = (origin.clone(), listing_key.clone(), *stream_id);
+                let epoch = self.epoch_of(origin);
+                let mut invalidated = false;
+                let mut updated_book: Option<Book> = None;
+                if let Some(book) = self.socket_books.get_mut(&skey) {
+                    if book.epoch == epoch {
+                        match (book.last_sequence, *sequence) {
+                            (Some(old), Some(new)) => match new.cmp(&old) {
+                                std::cmp::Ordering::Greater => {
+                                    if book.apply_updates(updates) {
+                                        book.last_sequence = Some(new);
+                                        book.updated_at = stamp;
+                                        book.cut = cut;
+                                        updated_book = Some(book.clone());
+                                    } else {
+                                        invalidated = true;
+                                    }
+                                }
+                                std::cmp::Ordering::Less | std::cmp::Ordering::Equal => {}
+                            },
+                            (Some(_), None) => {}
+                            (None, seq_opt) => {
+                                if book.apply_updates(updates) {
+                                    book.last_sequence = seq_opt;
+                                    book.updated_at = stamp;
+                                    book.cut = cut;
+                                    updated_book = Some(book.clone());
+                                } else {
+                                    invalidated = true;
+                                }
+                            }
+                        }
+                    } else {
+                        invalidated = true;
+                    }
+                }
+                if let Some(book) = updated_book {
+                    // Coherent replacement of the active published book with this socket's
+                    // complete post-update book (never merging deltas across sockets).
+                    self.full_books.insert(key, book);
+                } else if invalidated {
+                    self.socket_books.remove(&skey);
+                    let was_active = self
+                        .full_books
+                        .get(&key)
+                        .is_some_and(|b| b.stream_id == *stream_id);
+                    if was_active {
+                        // Fail over coherently to the freshest remaining valid socket book for
+                        // `(origin, listing)`, or clear `full_books` if none remain.
+                        let replacement = self
+                            .socket_books
+                            .iter()
+                            .filter(|((o, lk, _), b)| {
+                                o == origin && lk == &listing_key && b.epoch == epoch
+                            })
+                            .max_by_key(|(_, b)| b.cut)
+                            .map(|(_, b)| b.clone());
+                        match replacement {
+                            Some(fallback) => {
+                                self.full_books.insert(key, fallback);
+                            }
+                            None => {
+                                self.full_books.remove(&key);
+                            }
+                        }
+                    }
+                }
+            }
+            Event::TradePrint { .. } => {
+                if let Some(next) = self.trade_prints.checked_add(1) {
+                    self.trade_prints = next;
+                }
+            }
             Event::Determination {
                 listing,
                 value,
@@ -426,19 +742,49 @@ impl View {
                 preliminary,
             } => {
                 let key = scoped_key(listing.id());
-                self.payout_fixes.insert(
-                    key,
-                    PayoutFix {
-                        listing: listing.clone(),
-                        value: value.clone(),
-                        unit: unit.clone(),
-                        basis: *basis,
-                        label: label.clone(),
-                        preliminary: *preliminary,
-                        record: rec_mag,
-                        stamp,
-                    },
-                );
+                match self.payout_fixes.get_mut(&key) {
+                    Some(existing) => {
+                        if !existing.preliminary {
+                            // Never let a preliminary determination overwrite a final settlement.
+                            if !*preliminary && (&existing.value != value || &existing.unit != unit)
+                            {
+                                existing.disputed = true;
+                            }
+                            return;
+                        }
+                        existing.value = value.clone();
+                        existing.unit = unit.clone();
+                        existing.basis = *basis;
+                        existing.label = label.clone();
+                        existing.preliminary = *preliminary;
+                        existing.record = rec_mag;
+                        existing.stamp = stamp;
+                    }
+                    None => {
+                        self.payout_fixes.insert(
+                            key,
+                            PayoutFix {
+                                listing: listing.clone(),
+                                value: value.clone(),
+                                unit: unit.clone(),
+                                basis: *basis,
+                                label: label.clone(),
+                                preliminary: *preliminary,
+                                disputed: false,
+                                record: rec_mag,
+                                stamp,
+                            },
+                        );
+                    }
+                }
+            }
+            Event::SettlementFinalized { listing } => {
+                let key = scoped_key(listing.id());
+                if let Some(existing) = self.payout_fixes.get_mut(&key) {
+                    existing.preliminary = false;
+                    existing.record = rec_mag;
+                    existing.stamp = stamp;
+                }
             }
             Event::Report {
                 party,
@@ -448,36 +794,96 @@ impl View {
                 unit,
                 valid_at,
             } => {
-                let key = (scoped_key(party.id()), scoped_key(quantity.id()));
-                self.reports.insert(
-                    key,
-                    ReportState {
-                        party: party.clone(),
-                        quantity: quantity.clone(),
-                        period: period.clone(),
-                        value: value.clone(),
-                        unit: unit.clone(),
-                        valid_at: valid_at.clone(),
-                        stamp,
-                        cut,
-                    },
+                let key = (
+                    scoped_key(party.id()),
+                    scoped_key(quantity.id()),
+                    period.clone(),
                 );
+                match self.reports.get_mut(&key) {
+                    Some(existing) => {
+                        let older = match (&existing.valid_at, valid_at) {
+                            (Some(cur_ts), Some(new_ts)) => new_ts.strictly_before(cur_ts),
+                            _ => false,
+                        };
+                        if !older {
+                            existing.value = value.clone();
+                            existing.unit = unit.clone();
+                            existing.valid_at = valid_at.clone();
+                            existing.stamp = stamp;
+                            existing.cut = cut;
+                        }
+                    }
+                    None => {
+                        self.reports.insert(
+                            key,
+                            ReportState {
+                                party: party.clone(),
+                                quantity: quantity.clone(),
+                                period: period.clone(),
+                                first_value: value.clone(),
+                                value: value.clone(),
+                                unit: unit.clone(),
+                                valid_at: valid_at.clone(),
+                                stamp,
+                                cut,
+                            },
+                        );
+                    }
+                }
             }
             Event::BalanceAttested {
                 origin,
                 account,
                 asset,
-                balance,
+                total_cash,
                 available,
                 hold,
+                net_liquidation,
             } => {
-                let key = (origin.clone(), account.clone(), scoped_key(asset.id()));
+                let asset_key = scoped_key(asset.id());
+                let key = (origin.clone(), account.clone(), asset_key.clone());
                 let ledger = self.accounts.entry(key).or_insert_with(|| {
                     AccountLedger::new(origin.clone(), account.clone(), asset.clone())
                 });
-                ledger.attested_balance = Some(balance.clone());
-                ledger.attested_available = Some(available.clone());
-                ledger.attested_hold = Some(hold.clone());
+                if let Some(v) = total_cash {
+                    ledger.attested_total_cash = Some(v.clone());
+                }
+                if let Some(v) = available {
+                    ledger.attested_available = Some(v.clone());
+                }
+                if let Some(v) = hold {
+                    ledger.attested_hold = Some(v.clone());
+                }
+                if let Some(v) = net_liquidation {
+                    ledger.attested_net_liquidation = Some(v.clone());
+                }
+                ledger.attested_cut = Some(cut);
+                ledger.attested_stamp = Some(stamp);
+
+                // A fresh balance attestation strictly after a terminal fill allows releasing the
+                // buying-power reserve while retaining its worst_loss in `committed_filled_loss`.
+                if available.is_some() {
+                    let mut settled_keys = Vec::new();
+                    for (rkey, res) in &self.open_reserves {
+                        if res.origin == *origin
+                            && res.account == *account
+                            && scoped_key(res.asset.id()) == asset_key
+                        {
+                            if let Some(term_cut) = res.terminal_filled_cut {
+                                if cut > term_cut {
+                                    settled_keys.push(rkey.clone());
+                                }
+                            }
+                        }
+                    }
+                    for rkey in settled_keys {
+                        if let Some(res) = self.open_reserves.remove(&rkey) {
+                            self.committed_filled_loss
+                                .entry(rkey)
+                                .or_insert((res.asset, res.worst_loss));
+                        }
+                    }
+                }
             }
             Event::CashPosting {
                 origin,
@@ -485,21 +891,84 @@ impl View {
                 asset,
                 posting_id,
                 amount,
-                ..
+                kind,
+                effective_at,
             } => {
                 let key = (origin.clone(), account.clone(), scoped_key(asset.id()));
                 let ledger = self.accounts.entry(key).or_insert_with(|| {
                     AccountLedger::new(origin.clone(), account.clone(), asset.clone())
                 });
-                // Idempotent by keeper posting_id (deduplicates across paginated re-reads).
-                ledger
-                    .postings
-                    .entry(posting_id.clone())
-                    .or_insert_with(|| amount.clone());
+                match ledger.postings.get(posting_id) {
+                    Some(existing) => {
+                        if existing.amount != *amount {
+                            ledger
+                                .conflicts
+                                .push(format!("conflicting posting_id {posting_id}"));
+                        }
+                    }
+                    None => {
+                        ledger.postings.insert(
+                            posting_id.clone(),
+                            PostingRecord {
+                                posting_id: posting_id.clone(),
+                                amount: amount.clone(),
+                                kind: kind.clone(),
+                                effective_at: effective_at.clone(),
+                                cut,
+                            },
+                        );
+                    }
+                }
+            }
+            Event::HistoryWindow {
+                origin,
+                account,
+                asset,
+                stream,
+                required_streams,
+                window,
+            } => {
+                let key = (origin.clone(), account.clone(), scoped_key(asset.id()));
+                let ledger = self.accounts.entry(key).or_insert_with(|| {
+                    AccountLedger::new(origin.clone(), account.clone(), asset.clone())
+                });
+                if matches!(window, ReconciliationWindow::Unestablished) {
+                    return;
+                }
+                for req in required_streams {
+                    if !req.is_empty() {
+                        ledger.required_streams.insert(req.clone());
+                    }
+                }
+                match &ledger.window {
+                    ReconciliationWindow::Unestablished => {
+                        ledger.window = window.clone();
+                        if !stream.is_empty() {
+                            ledger.completed_streams.insert(stream.clone());
+                        }
+                    }
+                    existing if existing == window => {
+                        if !stream.is_empty() {
+                            ledger.completed_streams.insert(stream.clone());
+                        }
+                    }
+                    ReconciliationWindow::CompleteFromGenesis
+                    | ReconciliationWindow::FromWitnessedOpening { .. } => {
+                        // A new explicit basis (e.g. witnessed opening replacing genesis) resets
+                        // stream completion tracking so all required streams must confirm the new
+                        // basis.
+                        ledger.window = window.clone();
+                        ledger.completed_streams.clear();
+                        if !stream.is_empty() {
+                            ledger.completed_streams.insert(stream.clone());
+                        }
+                    }
+                }
             }
             Event::Fill {
                 origin,
                 account,
+                asset,
                 listing,
                 order_id,
                 trade_id,
@@ -508,29 +977,42 @@ impl View {
                 qty,
                 fee,
             } => {
-                let usd = Asset::of(exact::name::Scoped::of(b"asset", b"USD"));
-                let key = (origin.clone(), account.clone(), scoped_key(usd.id()));
-                let ledger = self
-                    .accounts
-                    .entry(key)
-                    .or_insert_with(|| AccountLedger::new(origin.clone(), account.clone(), usd));
-                ledger
-                    .fills
-                    .entry(trade_id.clone())
-                    .or_insert_with(|| FillRecord {
-                        trade_id: trade_id.clone(),
-                        order_id: order_id.clone(),
-                        listing: listing.clone(),
-                        side: *side,
-                        price: price.clone(),
-                        qty: qty.clone(),
-                        fee: fee.clone(),
-                        cut,
-                    });
+                let key = (origin.clone(), account.clone(), scoped_key(asset.id()));
+                let ledger = self.accounts.entry(key).or_insert_with(|| {
+                    AccountLedger::new(origin.clone(), account.clone(), asset.clone())
+                });
+                match ledger.fills.get(trade_id) {
+                    Some(existing) => {
+                        if existing.qty != *qty
+                            || existing.price != *price
+                            || existing.fee != *fee
+                        {
+                            ledger
+                                .conflicts
+                                .push(format!("conflicting trade_id {trade_id}"));
+                        }
+                    }
+                    None => {
+                        ledger.fills.insert(
+                            trade_id.clone(),
+                            FillRecord {
+                                trade_id: trade_id.clone(),
+                                order_id: order_id.clone(),
+                                listing: listing.clone(),
+                                side: *side,
+                                price: price.clone(),
+                                qty: qty.clone(),
+                                fee: fee.clone(),
+                                cut,
+                            },
+                        );
+                    }
+                }
             }
             Event::OrderState {
                 origin,
                 account,
+                asset,
                 listing,
                 order_id,
                 client_order_id,
@@ -541,29 +1023,60 @@ impl View {
                 terminal,
                 status,
             } => {
-                let usd = Asset::of(exact::name::Scoped::of(b"asset", b"USD"));
-                let key = (origin.clone(), account.clone(), scoped_key(usd.id()));
-                let ledger = self
-                    .accounts
-                    .entry(key)
-                    .or_insert_with(|| AccountLedger::new(origin.clone(), account.clone(), usd));
-                ledger.orders.insert(
-                    order_id.clone(),
-                    OrderRecord {
-                        order_id: order_id.clone(),
-                        client_order_id: client_order_id.clone(),
-                        listing: listing.clone(),
-                        side: *side,
-                        limit: limit.clone(),
-                        qty: qty.clone(),
-                        filled: filled.clone(),
-                        terminal: *terminal,
-                        status: status.clone(),
-                        cut,
-                    },
-                );
+                let key = (origin.clone(), account.clone(), scoped_key(asset.id()));
+                let ledger = self.accounts.entry(key).or_insert_with(|| {
+                    AccountLedger::new(origin.clone(), account.clone(), asset.clone())
+                });
+                // Monotonic progression: never regress a terminal order back to non-terminal or
+                // reduce cumulative filled quantity on stale polls.
+                let accept_state = match ledger.orders.get(order_id) {
+                    Some(prev) => {
+                        if prev.terminal && !*terminal {
+                            false
+                        } else {
+                            match (&prev.filled, filled) {
+                                (Some(pf), Some(nf)) => {
+                                    !matches!(nf.compare(pf), Cmp::Less)
+                                }
+                                (Some(_), None) => false,
+                                (None, _) => true,
+                            }
+                        }
+                    }
+                    None => true,
+                };
+                if accept_state {
+                    ledger.orders.insert(
+                        order_id.clone(),
+                        OrderRecord {
+                            order_id: order_id.clone(),
+                            client_order_id: client_order_id.clone(),
+                            listing: listing.clone(),
+                            side: *side,
+                            limit: limit.clone(),
+                            qty: qty.clone(),
+                            filled: filled.clone(),
+                            terminal: *terminal,
+                            status: status.clone(),
+                            cut,
+                        },
+                    );
+                }
                 if *terminal && !client_order_id.is_empty() {
-                    self.open_reserves.remove(client_order_id);
+                    let rkey = (origin.clone(), account.clone(), client_order_id.clone());
+                    let confirmed_zero_fill = matches!(filled, Some(q) if q.is_zero());
+                    if confirmed_zero_fill {
+                        // Confirmed unfilled cancel/reject/expire: safe to release both cash and
+                        // loss reserves completely.
+                        self.open_reserves.remove(&rkey);
+                    } else if let Some(res) = self.open_reserves.get_mut(&rkey) {
+                        // Filled (or fill unknown): keep buying-power reserve until a fresher
+                        // BalanceAttested reflects the fill debit, and NEVER erase worst_loss
+                        // from the cumulative `--word` budget.
+                        if res.terminal_filled_cut.is_none() {
+                            res.terminal_filled_cut = Some(cut);
+                        }
+                    }
                 }
             }
             Event::SourceServed { source, digest } => {
@@ -572,19 +1085,32 @@ impl View {
                     source: source.clone(),
                     digest: digest.clone(),
                 };
-                self.served.insert(
-                    key,
-                    Served::Known {
-                        version: next_ver,
-                        record: rec_mag,
-                    },
-                );
+                match self.served.get(&key) {
+                    Some(Served::Known { version, .. }) if version.digest != *digest => {
+                        self.served.insert(key, Served::Disputed);
+                    }
+                    Some(Served::Disputed) => {}
+                    Some(Served::Known { .. }) | Some(Served::Owed) | None => {
+                        self.served.insert(
+                            key,
+                            Served::Known {
+                                version: next_ver,
+                                record: rec_mag,
+                            },
+                        );
+                    }
+                }
             }
             Event::Maintenance { origin, active } => {
+                self.maintenance_active.insert(origin.clone(), *active);
                 if *active {
                     let epoch = self.origin_epoch.entry(origin.clone()).or_insert(0);
-                    *epoch = epoch.checked_add(1).expect("epoch overflow");
-                    self.books.retain(|_, b| &b.origin != origin);
+                    if let Some(next) = epoch.checked_add(1) {
+                        *epoch = next;
+                    }
+                    self.socket_books.retain(|(o, _, _), _| o != origin);
+                    self.full_books.retain(|(o, _), _| o != origin);
+                    self.top_quotes.retain(|(o, _), _| o != origin);
                 }
             }
             Event::WordStated {
@@ -592,11 +1118,15 @@ impl View {
                 bound_loss,
                 acting,
             } => {
-                self.word = Some(WordState {
-                    bound_asset: bound_asset.clone(),
-                    bound_loss: bound_loss.clone(),
-                    acting: acting.clone(),
-                });
+                // Immutable once stated for the run; must authorize a positive cap and at least
+                // one acting origin.
+                if self.word.is_none() && bound_loss.is_positive() && !acting.is_empty() {
+                    self.word = Some(WordState {
+                        bound_asset: bound_asset.clone(),
+                        bound_loss: bound_loss.clone(),
+                        acting: acting.clone(),
+                    });
+                }
             }
             Event::OrderSubmitted {
                 client_order_id,
@@ -606,33 +1136,65 @@ impl View {
                 worst_debit,
                 worst_loss,
             } => {
-                self.open_reserves.insert(
-                    client_order_id.clone(),
-                    Reserve {
-                        client_order_id: client_order_id.clone(),
-                        origin: origin.clone(),
-                        account: account.clone(),
-                        asset: asset.clone(),
-                        worst_debit: worst_debit.clone(),
-                        worst_loss: worst_loss.clone(),
-                    },
-                );
+                if client_order_id.is_empty()
+                    || worst_debit.is_negative()
+                    || worst_loss.is_negative()
+                {
+                    return;
+                }
+                let rkey = (origin.clone(), account.clone(), client_order_id.clone());
+                if !self.open_reserves.contains_key(&rkey)
+                    && !self.committed_filled_loss.contains_key(&rkey)
+                {
+                    self.open_reserves.insert(
+                        rkey,
+                        Reserve {
+                            client_order_id: client_order_id.clone(),
+                            origin: origin.clone(),
+                            account: account.clone(),
+                            asset: asset.clone(),
+                            worst_debit: worst_debit.clone(),
+                            worst_loss: worst_loss.clone(),
+                            terminal_filled_cut: None,
+                        },
+                    );
+                }
             }
             Event::OrderDispatched {
                 client_order_id,
-                sent,
-            } => {
-                if !*sent {
-                    self.open_reserves.remove(client_order_id);
+                origin,
+                account,
+                outcome,
+            } => match outcome {
+                DispatchOutcome::PreSendRefused | DispatchOutcome::VenueRejected => {
+                    let rkey = (origin.clone(), account.clone(), client_order_id.clone());
+                    self.open_reserves.remove(&rkey);
                 }
-            }
+                DispatchOutcome::Accepted | DispatchOutcome::WireUncertain => {
+                    // Preserve reserve until venue confirms order terminal & zero-filled or
+                    // balance reflects the fill debit.
+                }
+            },
             Event::ForecastIssued {
                 cut: issued_cut,
+                model_training_cut,
                 listing,
                 probabilities,
             } => {
+                let key = scoped_key(listing.id());
+                // Strictly prospective and leak-free: reject if determination already exists,
+                // if `model_training_cut > issued_cut` (future-trained weights), if `issued_cut >
+                // cut`, or if distribution is invalid.
+                if self.payout_fixes.contains_key(&key)
+                    || *model_training_cut > *issued_cut
+                    || *issued_cut > cut
+                    || !valid_probabilities(probabilities)
+                {
+                    return;
+                }
                 self.forecasts.push(ForecastRecord {
                     cut: *issued_cut,
+                    model_training_cut: *model_training_cut,
                     listing: listing.clone(),
                     probabilities: probabilities.clone(),
                     stamp,
@@ -641,40 +1203,65 @@ impl View {
         }
     }
 
+    /// Resolve a listing by FIFO BFS over stated parent agreements (`ParamValue::Agreement`),
+    /// preserving stated precedence (listing -> direct parents -> grandparents), accumulating
+    /// parent provenance records, and tracking `Wanted::Terms` and `Wanted::SourceVersion`.
     fn resolved_listing(&self, raw: &Listing) -> Listing {
         let mut out = raw.clone();
         let mut owed = Vec::new();
-        let mut queue: Vec<Agreement> = Vec::new();
+        let mut queue: VecDeque<Agreement> = VecDeque::new();
         for p in &raw.params {
             if let ParamValue::Agreement { agreement } = &p.value {
-                queue.push(agreement.clone());
+                queue.push_back(agreement.clone());
             }
         }
         let mut visited: Vec<Key> = vec![scoped_key(raw.agreement.id())];
-        while let Some(parent) = queue.pop() {
+        while let Some(parent) = queue.pop_front() {
             let pk = scoped_key(parent.id());
             if visited.iter().any(|k| k == &pk) {
                 continue;
             }
             visited.push(pk.clone());
-            match self.agreements.get(&pk) {
-                Some(parent_params) => {
-                    for p in parent_params {
-                        if let ParamValue::Agreement { agreement } = &p.value {
-                            queue.push(agreement.clone());
-                        }
-                        if !out.params.iter().any(|old| old.quantity == p.quantity) {
-                            out.params.push(p.clone());
-                        }
+            if let Some(entry) = self.agreements.get(&pk) {
+                for r in &entry.records {
+                    push_unique_record(&mut out.records, r.clone());
+                }
+                for p in &entry.params {
+                    if let ParamValue::Agreement { agreement } = &p.value {
+                        queue.push_back(agreement.clone());
+                    }
+                    if !out.params.iter().any(|old| old.quantity == p.quantity) {
+                        out.params.push(p.clone());
                     }
                 }
-                None => {
-                    if !owed.contains(&Wanted::Terms) {
-                        owed.push(Wanted::Terms);
+            } else if let Some(parent_listing) = self.listings.get(&pk) {
+                for r in &parent_listing.records {
+                    push_unique_record(&mut out.records, r.clone());
+                }
+                for p in &parent_listing.params {
+                    if let ParamValue::Agreement { agreement } = &p.value {
+                        queue.push_back(agreement.clone());
                     }
+                    if !out.params.iter().any(|old| old.quantity == p.quantity) {
+                        out.params.push(p.clone());
+                    }
+                }
+            } else if !owed.contains(&Wanted::Terms) {
+                owed.push(Wanted::Terms);
+            }
+        }
+
+        // Check whether any referenced external source document (ParamValue::Source) is unserved.
+        for p in &out.params {
+            if let ParamValue::Source { source } = &p.value {
+                if matches!(self.served(source), Served::Owed)
+                    && !owed.contains(&Wanted::SourceVersion)
+                {
+                    owed.push(Wanted::SourceVersion);
                 }
             }
         }
+
         out.owed = owed;
         out
     }
@@ -692,12 +1279,22 @@ impl View {
             .map(|l| self.resolved_listing(l))
     }
 
-    pub fn books(&self) -> &BTreeMap<Key, Book> {
-        &self.books
+    pub fn books(&self) -> &BTreeMap<BookKey, Book> {
+        &self.full_books
     }
 
-    pub fn book(&self, agreement: &Agreement) -> Option<&Book> {
-        self.books.get(&scoped_key(agreement.id()))
+    pub fn top_quotes(&self) -> &BTreeMap<BookKey, TopQuote> {
+        &self.top_quotes
+    }
+
+    pub fn book(&self, origin: &str, agreement: &Agreement) -> Option<&Book> {
+        self.full_books
+            .get(&(origin.to_owned(), scoped_key(agreement.id())))
+    }
+
+    pub fn top_quote(&self, origin: &str, agreement: &Agreement) -> Option<&TopQuote> {
+        self.top_quotes
+            .get(&(origin.to_owned(), scoped_key(agreement.id())))
     }
 
     pub fn payout_fix(&self, agreement: &Agreement) -> Option<&PayoutFix> {
@@ -708,7 +1305,7 @@ impl View {
         &self.payout_fixes
     }
 
-    pub fn reports(&self) -> &BTreeMap<(Key, Key), ReportState> {
+    pub fn reports(&self) -> &BTreeMap<ReportKey, ReportState> {
         &self.reports
     }
 
@@ -716,7 +1313,7 @@ impl View {
         let qk = scoped_key(quantity.id());
         self.reports
             .iter()
-            .filter(|((_, rk), _)| *rk == qk)
+            .filter(|((_, rk, _), _)| *rk == qk)
             .map(|(_, state)| state)
             .collect()
     }
@@ -739,6 +1336,19 @@ impl View {
 
     pub fn word(&self) -> Option<&WordState> {
         self.word.as_ref()
+    }
+
+    pub fn has_client_order_id(&self, origin: &str, account: &str, client_order_id: &str) -> bool {
+        let rkey = (
+            origin.to_owned(),
+            account.to_owned(),
+            client_order_id.to_owned(),
+        );
+        self.open_reserves.contains_key(&rkey) || self.committed_filled_loss.contains_key(&rkey)
+    }
+
+    pub fn open_reserves(&self) -> &BTreeMap<ReserveKey, Reserve> {
+        &self.open_reserves
     }
 
     pub fn forecasts(&self) -> &[ForecastRecord] {
@@ -783,14 +1393,32 @@ impl View {
     }
 
     /// Exact operator `--word` worst-case loss room check across all acting origins.
-    pub fn check_loss_room(&self, origin: &str, candidate_worst_loss: &Q) -> Option<LossRoom> {
+    /// Enforces `asset == word.bound_asset` and sums both open-order reserves and filled
+    /// cumulative worst-case losses.
+    pub fn check_loss_room(
+        &self,
+        origin: &str,
+        asset: &Asset,
+        candidate_worst_loss: &Q,
+    ) -> Option<LossRoom> {
         let word = self.word.as_ref()?;
         if !word.acting.iter().any(|o| o == origin) {
             return None;
         }
+        let bound_key = scoped_key(word.bound_asset.id());
+        if scoped_key(asset.id()) != bound_key {
+            return None;
+        }
         let mut committed = Q::zero();
         for reserve in self.open_reserves.values() {
-            committed = committed.add(&reserve.worst_loss);
+            if scoped_key(reserve.asset.id()) == bound_key {
+                committed = committed.add(&reserve.worst_loss);
+            }
+        }
+        for (res_asset, loss) in self.committed_filled_loss.values() {
+            if scoped_key(res_asset.id()) == bound_key {
+                committed = committed.add(loss);
+            }
         }
         Some(check_loss_room(
             &word.bound_loss,
@@ -798,11 +1426,11 @@ impl View {
             candidate_worst_loss,
         ))
     }
+
     fn epoch_of(&self, origin: &str) -> u64 {
-        if let Some(&epoch) = self.origin_epoch.get(origin) {
-            epoch
-        } else {
-            0
+        match self.origin_epoch.get(origin) {
+            Some(&e) => e,
+            None => 0,
         }
     }
 }
@@ -811,114 +1439,589 @@ impl View {
 mod tests {
     use super::*;
     use exact::name::Scoped;
-    use exact::num::{PosMag, Sign};
+    use exact::num::{PosMag, PosQ, Sign};
+    use exact::schema::Digest;
+    use exact::unit::{Denominator, Dimension};
 
-    fn q(num: u64, den: u64) -> Q {
-        Q::from_u64_ratio(Sign::Pos, num, PosMag::from_u64(den).expect("nonzero"))
+    fn stamp(ns: u64) -> Stamp {
+        Stamp {
+            wall_ns: ns,
+            monotonic_ns: ns,
+        }
+    }
+
+    fn usd() -> Asset {
+        Asset::of(Scoped::of(b"asset", b"USD"))
+    }
+
+    fn btc() -> Asset {
+        Asset::of(Scoped::of(b"asset", b"BTC"))
+    }
+
+    fn mkt(code: &str) -> Agreement {
+        Agreement::of(Scoped::of(b"kalshi market", code.as_bytes()))
+    }
+
+    fn ratio(n: u64, d: u64) -> Q {
+        Q::from_u64_ratio(Sign::Pos, n, PosMag::from_u64(d).expect("nonzero"))
+    }
+
+    fn usd_unit() -> UnitSpec {
+        UnitSpec::of(
+            Dimension::Asset { asset: usd() },
+            Denominator::One,
+            PosQ::one(),
+        )
     }
 
     #[test]
-    fn view_reconciles_cash_books_maintenance_and_word_bounds() {
+    fn windowed_reconciliation_refuses_unestablished_opening() {
         let mut view = View::new();
-        let usd = Asset::of(Scoped::of(b"asset", b"USD"));
-        let listing = Agreement::of(Scoped::of(b"kalshi", b"KXTEST-1"));
-        let stamp = Stamp {
-            wall_ns: 1_000,
-            monotonic_ns: 100,
-        };
-
         view.apply(
             0,
-            stamp,
+            stamp(1),
             &Event::BalanceAttested {
                 origin: "kalshi".to_owned(),
-                account: "acct".to_owned(),
-                asset: usd.clone(),
-                balance: q(226911, 10_000),
-                available: q(226911, 10_000),
-                hold: Q::zero(),
+                account: "a".to_owned(),
+                asset: usd(),
+                total_cash: Some(Q::from_u64(20)),
+                available: Some(Q::from_u64(20)),
+                hold: Some(Q::zero()),
+                net_liquidation: None,
             },
         );
-        view.set_opening_balance("kalshi", "acct", usd.clone(), q(10031, 100));
         view.apply(
             1,
-            stamp,
+            stamp(2),
             &Event::CashPosting {
                 origin: "kalshi".to_owned(),
-                account: "acct".to_owned(),
-                asset: usd.clone(),
+                account: "a".to_owned(),
+                asset: usd(),
                 posting_id: "p1".to_owned(),
-                amount: q(776189, 10_000).neg(),
-                kind: "net".to_owned(),
+                amount: Q::from_u64(5).neg(),
+                kind: "fill".to_owned(),
                 effective_at: None,
             },
         );
-        let ledger = view.account("kalshi", "acct", &usd).expect("ledger");
-        assert!(matches!(
-            ledger.reconcile(),
-            Some(CashCheck::Reconciled { postings: 1, .. })
-        ));
+        let ledger = view.account("kalshi", "a", &usd()).expect("ledger");
+        assert!(matches!(ledger.reconcile(), CashCheck::Unestablished { .. }));
 
-        // Book snapshot + delta + maintenance invalidation
+        let req = vec![
+            "rest/fills".to_owned(),
+            "rest/settlements".to_owned(),
+            "rest/deposits".to_owned(),
+        ];
+        // Completing only ONE of three required balance-affecting streams MUST stay Unestablished!
         view.apply(
             2,
-            stamp,
-            &Event::BookSnapshot {
+            stamp(3),
+            &Event::HistoryWindow {
                 origin: "kalshi".to_owned(),
-                listing: listing.clone(),
+                account: "a".to_owned(),
+                asset: usd(),
+                stream: "rest/fills".to_owned(),
+                required_streams: req.clone(),
+                window: ReconciliationWindow::FromWitnessedOpening {
+                    opening: Q::from_u64(25),
+                    effective_from: None,
+                },
+            },
+        );
+        assert!(matches!(
+            view.account("kalshi", "a", &usd()).expect("ledger").reconcile(),
+            CashCheck::Unestablished { .. }
+        ));
+        for stream in ["rest/settlements", "rest/deposits"] {
+            view.apply(
+                3,
+                stamp(4),
+                &Event::HistoryWindow {
+                    origin: "kalshi".to_owned(),
+                    account: "a".to_owned(),
+                    asset: usd(),
+                    stream: stream.to_owned(),
+                    required_streams: req.clone(),
+                    window: ReconciliationWindow::FromWitnessedOpening {
+                        opening: Q::from_u64(25),
+                        effective_from: None,
+                    },
+                },
+            );
+        }
+        let ledger = view.account("kalshi", "a", &usd()).expect("ledger");
+        assert!(
+            ledger.reconcile()
+                == CashCheck::Reconciled {
+                    balance: Q::from_u64(20),
+                    postings: 1,
+                }
+        );
+    }
+
+    #[test]
+    fn full_books_and_top_quotes_are_orthogonal_and_atomic_batches_work() {
+        let mut view = View::new();
+        let m = mkt("BTC-USD");
+        // Full L2 snapshot on stream 1, seq 10
+        view.apply(
+            0,
+            stamp(1),
+            &Event::BookSnapshot {
+                origin: "coinbase".to_owned(),
+                stream_id: 1,
+                listing: m.clone(),
                 extent: BookExtent::Full,
+                bids: vec![
+                    BookLevel {
+                        price: Q::from_u64(99),
+                        qty: Q::from_u64(5),
+                    },
+                    BookLevel {
+                        price: Q::from_u64(100),
+                        qty: Q::from_u64(2),
+                    },
+                ],
+                asks: vec![BookLevel {
+                    price: Q::from_u64(101),
+                    qty: Q::from_u64(3),
+                }],
+                sequence: Some(10),
+            },
+        );
+        // Best bid sorted first (100 > 99)
+        let b = view.book("coinbase", &m).expect("full book");
+        assert!(b.bids[0].price == Q::from_u64(100));
+
+        // Top-of-book ticker does NOT wipe full L2 book
+        view.apply(
+            1,
+            stamp(2),
+            &Event::BookSnapshot {
+                origin: "coinbase".to_owned(),
+                stream_id: 2,
+                listing: m.clone(),
+                extent: BookExtent::Top,
                 bids: vec![BookLevel {
-                    price: q(45, 100),
-                    qty: Q::from_u64(10),
+                    price: Q::from_u64(100),
+                    qty: Q::one(),
                 }],
                 asks: vec![],
-                sequence: Some(5),
+                sequence: Some(11),
             },
         );
+        assert_eq!(view.book("coinbase", &m).expect("full intact").bids.len(), 2);
+        assert_eq!(view.top_quote("coinbase", &m).expect("top").bids.len(), 1);
+
+        // Multi-update Coinbase SetLevel batch sharing seq 12: deletes 100 (qty=0), sets 98=4
+        view.apply(
+            2,
+            stamp(3),
+            &Event::BookUpdates {
+                origin: "coinbase".to_owned(),
+                stream_id: 1,
+                listing: m.clone(),
+                updates: vec![
+                    LevelUpdate {
+                        side: Side::Buy,
+                        price: Q::from_u64(100),
+                        qty: Q::zero(),
+                        op: LevelOp::SetLevel,
+                    },
+                    LevelUpdate {
+                        side: Side::Buy,
+                        price: Q::from_u64(98),
+                        qty: Q::from_u64(4),
+                        op: LevelOp::SetLevel,
+                    },
+                ],
+                sequence: Some(12),
+            },
+        );
+        let b = view.book("coinbase", &m).expect("updated");
+        assert_eq!(b.bids.len(), 2);
+        assert!(b.bids[0].price == Q::from_u64(99));
+        assert!(b.bids[1].price == Q::from_u64(98));
+
+        // Underflow on AddDelta invalidates stream 1's book and coherently fails over to stream 2
+        // if another valid socket holds a coherent snapshot, or clears full_books if none remain.
         view.apply(
             3,
-            stamp,
-            &Event::BookDelta {
-                origin: "kalshi".to_owned(),
-                listing: listing.clone(),
-                side: Side::Buy,
-                price: q(45, 100),
-                delta_qty: Q::from_u64(4),
-                sequence: Some(6),
+            stamp(4),
+            &Event::BookSnapshot {
+                origin: "coinbase".to_owned(),
+                stream_id: 2,
+                listing: m.clone(),
+                extent: BookExtent::Full,
+                bids: vec![BookLevel {
+                    price: Q::from_u64(97),
+                    qty: Q::from_u64(6),
+                }],
+                asks: vec![],
+                sequence: Some(1),
             },
         );
-        assert!(view.book(&listing).expect("book").bids[0].qty == Q::from_u64(14));
+        // Delta on stream 1 MUST NOT touch stream 2's book!
         view.apply(
             4,
-            stamp,
+            stamp(5),
+            &Event::BookUpdates {
+                origin: "coinbase".to_owned(),
+                stream_id: 1,
+                listing: m.clone(),
+                updates: vec![LevelUpdate {
+                    side: Side::Buy,
+                    price: Q::from_u64(99),
+                    qty: Q::from_u64(10).neg(),
+                    op: LevelOp::AddDelta,
+                }],
+                sequence: Some(13),
+            },
+        );
+        // Stream 2's coherent book remains published and untouched by stream 1's underflow
+        let b2 = view.book("coinbase", &m).expect("stream 2 book survives");
+        assert_eq!(b2.stream_id, 2);
+        assert!(b2.bids[0].price == Q::from_u64(97));
+        // Now invalidate stream 2 too -> full book cleared
+        view.apply(
+            5,
+            stamp(6),
+            &Event::BookUpdates {
+                origin: "coinbase".to_owned(),
+                stream_id: 2,
+                listing: m.clone(),
+                updates: vec![LevelUpdate {
+                    side: Side::Buy,
+                    price: Q::from_u64(97),
+                    qty: Q::from_u64(10).neg(),
+                    op: LevelOp::AddDelta,
+                }],
+                sequence: Some(2),
+            },
+        );
+        assert!(view.book("coinbase", &m).is_none());
+    }
+
+    #[test]
+    fn maintenance_blocks_books_while_active_and_resumes_when_cleared() {
+        let mut view = View::new();
+        let m = mkt("KX");
+        view.apply(
+            0,
+            stamp(1),
             &Event::Maintenance {
                 origin: "kalshi".to_owned(),
                 active: true,
             },
         );
-        assert!(view.book(&listing).is_none());
-
-        // Word loss room & funding admission
         view.apply(
-            5,
-            stamp,
+            1,
+            stamp(2),
+            &Event::BookSnapshot {
+                origin: "kalshi".to_owned(),
+                stream_id: 1,
+                listing: m.clone(),
+                extent: BookExtent::Full,
+                bids: vec![BookLevel {
+                    price: ratio(50, 100),
+                    qty: Q::one(),
+                }],
+                asks: vec![],
+                sequence: Some(1),
+            },
+        );
+        assert!(view.book("kalshi", &m).is_none());
+        view.apply(
+            2,
+            stamp(3),
+            &Event::Maintenance {
+                origin: "kalshi".to_owned(),
+                active: false,
+            },
+        );
+        view.apply(
+            3,
+            stamp(4),
+            &Event::BookSnapshot {
+                origin: "kalshi".to_owned(),
+                stream_id: 1,
+                listing: m.clone(),
+                extent: BookExtent::Full,
+                bids: vec![BookLevel {
+                    price: ratio(50, 100),
+                    qty: Q::one(),
+                }],
+                asks: vec![],
+                sequence: Some(2),
+            },
+        );
+        assert!(view.book("kalshi", &m).is_some());
+    }
+
+    #[test]
+    fn word_is_immutable_and_reserves_survive_wire_uncertainty_and_terminal_fills() {
+        let mut view = View::new();
+        view.apply(
+            0,
+            stamp(1),
             &Event::WordStated {
-                bound_asset: usd.clone(),
+                bound_asset: usd(),
                 bound_loss: Q::from_u64(50),
                 acting: vec!["kalshi".to_owned()],
             },
         );
-        assert!(matches!(
-            view.check_funded("kalshi", "acct", &usd, &Q::from_u64(10)),
-            Funded::Admits { .. }
-        ));
-        assert!(matches!(
-            view.check_loss_room("kalshi", &Q::from_u64(50)),
-            Some(LossRoom::Within { .. })
-        ));
-        assert!(matches!(
-            view.check_loss_room("kalshi", &Q::from_u64(51)),
-            Some(LossRoom::Exceeded { .. })
-        ));
+        // Attempted mid-run escalation is ignored
+        view.apply(
+            1,
+            stamp(2),
+            &Event::WordStated {
+                bound_asset: usd(),
+                bound_loss: Q::from_u64(500),
+                acting: vec!["kalshi".to_owned()],
+            },
+        );
+        assert!(view.word().expect("word").bound_loss == Q::from_u64(50));
+        // Wrong asset rejected
+        assert!(view.check_loss_room("kalshi", &btc(), &Q::one()).is_none());
+
+        view.apply(
+            2,
+            stamp(3),
+            &Event::BalanceAttested {
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                total_cash: Some(Q::from_u64(60)),
+                available: Some(Q::from_u64(60)),
+                hold: Some(Q::zero()),
+                net_liquidation: None,
+            },
+        );
+        view.apply(
+            3,
+            stamp(4),
+            &Event::OrderSubmitted {
+                client_order_id: "c1".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                worst_debit: Q::from_u64(40),
+                worst_loss: Q::from_u64(40),
+            },
+        );
+        // WireUncertain does NOT release reserve
+        view.apply(
+            4,
+            stamp(5),
+            &Event::OrderDispatched {
+                client_order_id: "c1".to_owned(),
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                outcome: DispatchOutcome::WireUncertain,
+            },
+        );
+        assert!(
+            view.check_funded("kalshi", "a", &usd(), &Q::from_u64(25))
+                == Funded::Short { by: Q::from_u64(5) }
+        );
+        // Terminal filled order preserves BOTH buying-power reserve (until fresh balance) AND
+        // cumulative `--word` loss budget forever!
+        view.apply(
+            5,
+            stamp(6),
+            &Event::OrderState {
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                listing: mkt("KX"),
+                order_id: "o1".to_owned(),
+                client_order_id: "c1".to_owned(),
+                side: Side::Buy,
+                limit: ratio(50, 100),
+                qty: Q::from_u64(80),
+                filled: Some(Q::from_u64(80)),
+                terminal: true,
+                status: "executed".to_owned(),
+            },
+        );
+        // Still cannot double-spend before fresh balance
+        assert!(
+            view.check_funded("kalshi", "a", &usd(), &Q::from_u64(25))
+                == Funded::Short { by: Q::from_u64(5) }
+        );
+        // Fresh balance releases buying-power reserve, but `--word` loss stays committed (40 of 50)
+        view.apply(
+            6,
+            stamp(7),
+            &Event::BalanceAttested {
+                origin: "kalshi".to_owned(),
+                account: "a".to_owned(),
+                asset: usd(),
+                total_cash: Some(Q::from_u64(20)),
+                available: Some(Q::from_u64(20)),
+                hold: Some(Q::zero()),
+                net_liquidation: None,
+            },
+        );
+        assert!(
+            view.check_funded("kalshi", "a", &usd(), &Q::from_u64(20))
+                == Funded::Admits { left: Q::zero() }
+        );
+        assert!(
+            view.check_loss_room("kalshi", &usd(), &Q::from_u64(11))
+                == Some(LossRoom::Exceeded { over: Q::one() })
+        );
+    }
+
+    #[test]
+    fn fifo_parent_precedence_disputed_source_and_monotone_determinations() {
+        let mut view = View::new();
+        let series = Agreement::of(Scoped::of(b"kalshi series", b"KXCPI"));
+        let event = Agreement::of(Scoped::of(b"kalshi event", b"KXCPI-DEC"));
+        let m = mkt("KXCPI-DEC-T30");
+        let pdf = Source::of(Scoped::of(b"url", b"https://kalshi.com/cpi.pdf"));
+        let q_rule = Quantity::of(Scoped::of(b"term", b"rule"));
+        let q_pdf = Quantity::of(Scoped::of(b"quantity", b"contract_terms_url"));
+
+        view.apply(
+            0,
+            stamp(1),
+            &Event::AgreementTerms {
+                agreement: series.clone(),
+                params: vec![
+                    Param {
+                        quantity: q_rule.clone(),
+                        value: ParamValue::Flag { value: false },
+                    },
+                    Param {
+                        quantity: q_pdf.clone(),
+                        value: ParamValue::Source {
+                            source: pdf.clone(),
+                        },
+                    },
+                ],
+            },
+        );
+        view.apply(
+            1,
+            stamp(2),
+            &Event::AgreementTerms {
+                agreement: event.clone(),
+                params: vec![
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"series")),
+                        value: ParamValue::Agreement {
+                            agreement: series,
+                        },
+                    },
+                    // Direct parent overrides grandparent `q_rule`
+                    Param {
+                        quantity: q_rule.clone(),
+                        value: ParamValue::Flag { value: true },
+                    },
+                ],
+            },
+        );
+        view.apply(
+            2,
+            stamp(3),
+            &Event::ListingDeclared {
+                listing: m.clone(),
+                constituting_source: Source::of(Scoped::of(b"kalshi source", b"rb")),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"event")),
+                    value: ParamValue::Agreement { agreement: event },
+                }],
+                legs: vec![],
+            },
+        );
+        let resolved = view.listing(&m).expect("listing");
+        // Direct parent won over grandparent
+        let rule_param = resolved
+            .params
+            .iter()
+            .find(|p| p.quantity == q_rule)
+            .expect("rule");
+        assert!(rule_param.value == ParamValue::Flag { value: true });
+        // Unserved PDF surfaced in owed
+        assert!(resolved.owed.contains(&Wanted::SourceVersion));
+        assert!(!resolved.owed.contains(&Wanted::Terms));
+        assert_eq!(resolved.records.len(), 3);
+
+        // Conflicting SourceServed transitions to Disputed
+        let d1 = Digest::from_bytes(&[1u8; 32]).expect("d1");
+        let d2 = Digest::from_bytes(&[2u8; 32]).expect("d2");
+        view.apply(
+            3,
+            stamp(4),
+            &Event::SourceServed {
+                source: pdf.clone(),
+                digest: d1,
+            },
+        );
+        assert!(matches!(view.served(&pdf), Served::Known { .. }));
+        view.apply(
+            4,
+            stamp(5),
+            &Event::SourceServed {
+                source: pdf.clone(),
+                digest: d2,
+            },
+        );
+        assert!(view.served(&pdf) == Served::Disputed);
+
+        // Determination finality & preliminary non-overwrite + forecast causality
+        view.apply(
+            5,
+            stamp(6),
+            &Event::Determination {
+                listing: m.clone(),
+                value: Q::one(),
+                unit: usd_unit(),
+                basis: None,
+                label: "yes".to_owned(),
+                preliminary: true,
+            },
+        );
+        view.apply(6, stamp(7), &Event::SettlementFinalized { listing: m.clone() });
+        assert!(!view.payout_fix(&m).expect("fix").preliminary);
+        // Late preliminary cannot overwrite final
+        view.apply(
+            7,
+            stamp(8),
+            &Event::Determination {
+                listing: m.clone(),
+                value: Q::zero(),
+                unit: usd_unit(),
+                basis: None,
+                label: "no".to_owned(),
+                preliminary: true,
+            },
+        );
+        assert!(view.payout_fix(&m).expect("fix").value == Q::one());
+        // Future-trained forecast (model_training_cut > issued_cut) rejected even before settlement
+        let m2 = mkt("KXCPI-DEC-T35");
+        view.apply(
+            8,
+            stamp(9),
+            &Event::ForecastIssued {
+                cut: 8,
+                model_training_cut: 9,
+                listing: m2.clone(),
+                probabilities: vec![Q::one()],
+            },
+        );
+        assert!(view.forecasts().is_empty());
+        // Post-settlement forecast rejected
+        view.apply(
+            9,
+            stamp(10),
+            &Event::ForecastIssued {
+                cut: 9,
+                model_training_cut: 4,
+                listing: m,
+                probabilities: vec![Q::one()],
+            },
+        );
+        assert!(view.forecasts().is_empty());
     }
 }

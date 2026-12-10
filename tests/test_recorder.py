@@ -139,7 +139,7 @@ def test_old_run_stays_until_a_gated_replacement_has_taken_a_cut(tmp_path, monke
     assert ("next_flags" in written) is not promoted
 
 
-def test_ready_requires_live_capture_and_decoded_events(tmp_path, monkeypatch):
+def test_ready_requires_live_capture_zero_decode_errors_and_decoded_events(tmp_path, monkeypatch):
     recorder = load_recorder()
     run = object.__new__(recorder.Run)
     run.root = tmp_path
@@ -150,7 +150,18 @@ def test_ready_requires_live_capture_and_decoded_events(tmp_path, monkeypatch):
     monkeypatch.setattr(
         recorder.subprocess,
         "run",
-        lambda *_a, **_k: SimpleNamespace(returncode=0, stdout="records=2 events=0\n"),
+        lambda *_a, **_k: SimpleNamespace(returncode=0, stdout="records=2 events=0 decode_errors=0\n"),
+    )
+    assert run.ready_cut() is None
+
+    # Candidate with decode_errors > 0 MUST NOT promote!
+    monkeypatch.setattr(
+        recorder.subprocess,
+        "run",
+        lambda *_a, **_k: SimpleNamespace(
+            returncode=0,
+            stdout="records=12 events=8 stepped=8 decode_errors=2 listings=1 books=1 accounts=1 subjects=3\n",
+        ),
     )
     assert run.ready_cut() is None
 
@@ -166,6 +177,26 @@ def test_ready_requires_live_capture_and_decoded_events(tmp_path, monkeypatch):
 
     run.capture = SimpleNamespace(poll=lambda: 1)
     assert run.ready_cut() is None
+
+
+def test_recorder_strictly_refuses_word_flag_in_any_form(tmp_path):
+    recorder = load_recorder()
+    assert recorder.contains_word_flag(["--word", "/tmp/w.json"])
+    assert recorder.contains_word_flag(["--word=/tmp/w.json"])
+    assert not recorder.contains_word_flag(["--retain-segments", "32"])
+    with pytest.raises(ValueError, match="information requests only"):
+        recorder.Run(
+            {
+                "root": str(tmp_path),
+                "tapes": str(tmp_path),
+                "revision": "a" * 40,
+                "flags": ["--word=/tmp/w.json"],
+                "env_file": ".env",
+                "capture": "capture",
+            },
+            11,
+            candidate=False,
+        )
 
 
 @pytest.mark.parametrize("different", [None, "lean-toolchain", "lake-manifest.json"])

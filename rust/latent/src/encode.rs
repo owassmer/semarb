@@ -2,40 +2,45 @@
 //!
 //! Every `view::Event` variant has its own `Kind` (zero wildcards). Numbers enter from exact
 //! rationals, unit-valued numbers normalize by unit scale (`UnitSpec::quantity`), instants enter
-//! as both interval ends relative to the record stamp, sets (bids, asks, params, legs) enter as
-//! unordered exact-summed members, and names enter strictly by structural identity relations
-//! (never by raw bytes).
+//! with an explicit presence flag alongside both interval ends relative to `now` (never colliding
+//! missing time with a `0.0` relative offset), sets (bids, asks, params, legs) enter as unordered
+//! exact-summed members, and names enter strictly by structural identity relations (never raw
+//! bytes).
 
 use exact::instant::UtcInstant;
 use exact::name::{Agreement, Quantity};
 use exact::num::{Int, Mag, Sign, Q};
 use exact::schema::{BookExtent, BookLevel, FixBasis, Leg, Param, ParamValue, Side};
 use exact::unit::{Denominator, Dimension, UnitSpec};
-use view::{Event, Stamp};
+use view::{DispatchOutcome, Event, LevelOp, LevelUpdate, ReconciliationWindow, Stamp};
 
-use crate::number::{count_of, integer, offset, positive, rational, NUMBER};
+use crate::number::{count_of, integer, offset, positive, rational, since, NUMBER};
 use crate::subject::Subject;
 
-/// Number of distinct encoded record kinds (17 `view::Event` variants + `Owed`).
-pub(crate) const KINDS: usize = 18;
+/// Number of distinct encoded record kinds (19 `view::Event` variants + `Owed`).
+pub(crate) const KINDS: usize = 20;
 /// Width of each record feature row.
 pub(crate) const WIDTH: usize = 64;
 /// Number of exact-sum set channels (`Bids`, `Asks`, `Params`, `Legs`).
 pub(crate) const SETS: usize = 4;
-/// Width of each set member row.
-pub(crate) const MEMBER: usize = 20;
+/// Width of each set member row:
+/// `term`: 9 kind indicators + 3 scalar + 1 has_instant_offset + 6 instant + 1 flag + 1 extra = 21.
+/// `level_update`: 3 price + 3 qty + 2 op indicators = 8 (<= 21).
+pub(crate) const MEMBER: usize = 21;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     ListingDeclared,
     AgreementTerms,
     BookSnapshot,
-    BookDelta,
+    BookUpdates,
     TradePrint,
     Determination,
+    SettlementFinalized,
     Report,
     BalanceAttested,
     CashPosting,
+    HistoryWindow,
     Fill,
     OrderState,
     SourceServed,
@@ -53,21 +58,23 @@ impl Kind {
             Kind::ListingDeclared => 0,
             Kind::AgreementTerms => 1,
             Kind::BookSnapshot => 2,
-            Kind::BookDelta => 3,
+            Kind::BookUpdates => 3,
             Kind::TradePrint => 4,
             Kind::Determination => 5,
-            Kind::Report => 6,
-            Kind::BalanceAttested => 7,
-            Kind::CashPosting => 8,
-            Kind::Fill => 9,
-            Kind::OrderState => 10,
-            Kind::SourceServed => 11,
-            Kind::Maintenance => 12,
-            Kind::WordStated => 13,
-            Kind::OrderSubmitted => 14,
-            Kind::OrderDispatched => 15,
-            Kind::ForecastIssued => 16,
-            Kind::Owed => 17,
+            Kind::SettlementFinalized => 6,
+            Kind::Report => 7,
+            Kind::BalanceAttested => 8,
+            Kind::CashPosting => 9,
+            Kind::HistoryWindow => 10,
+            Kind::Fill => 11,
+            Kind::OrderState => 12,
+            Kind::SourceServed => 13,
+            Kind::Maintenance => 14,
+            Kind::WordStated => 15,
+            Kind::OrderSubmitted => 16,
+            Kind::OrderDispatched => 17,
+            Kind::ForecastIssued => 18,
+            Kind::Owed => 19,
         }
     }
 }
@@ -142,22 +149,38 @@ fn dimension_bits(d: &Dimension) -> [f32; 5] {
     }
 }
 
-fn instant_ends(instant: &UtcInstant, origin_wall: Option<&Mag>) -> [f32; 2 * NUMBER] {
+/// Encode an instant's `[start, end]` interval strictly relative to `origin_wall`.
+/// Returns `(false, [0.0; 6])` when `origin_wall` is absent so missing time NEVER leaks raw Unix
+/// epoch nanoseconds into relative-offset slots and NEVER collides with a true `0.0` offset
+/// `(true, [0.0; 6])`.
+fn instant_ends(instant: &UtcInstant, origin_wall: Option<&Mag>) -> (bool, [f32; 2 * NUMBER]) {
+    let Some(wall) = origin_wall else {
+        return (false, [0.0; 2 * NUMBER]);
+    };
     let start = instant.ticks_ns();
     let end = start.plus(instant.precision().step_ns().as_mag());
-    let (s, e) = match origin_wall {
-        Some(wall) => (offset(start, wall), offset(&end, wall)),
-        None => (start.clone(), end),
-    };
+    let s = offset(start, wall);
+    let e = offset(&end, wall);
     let a = integer(&s);
     let b = integer(&e);
-    [a[0], a[1], a[2], b[0], b[1], b[2]]
+    (true, [a[0], a[1], a[2], b[0], b[1], b[2]])
 }
 
 fn level_row(lvl: &BookLevel) -> Vec<f32> {
     let mut v = Vec::with_capacity(2 * NUMBER);
     v.extend_from_slice(&rational(&lvl.price));
     v.extend_from_slice(&rational(&lvl.qty));
+    v
+}
+
+fn level_update_row(upd: &LevelUpdate) -> Vec<f32> {
+    let mut v = Vec::with_capacity(2 * NUMBER + 2);
+    v.extend_from_slice(&rational(&upd.price));
+    v.extend_from_slice(&rational(&upd.qty));
+    match upd.op {
+        LevelOp::AddDelta => v.extend_from_slice(&[1.0, 0.0]),
+        LevelOp::SetLevel => v.extend_from_slice(&[0.0, 1.0]),
+    }
     v
 }
 
@@ -191,15 +214,15 @@ fn param_is_subject_quantity(subject: &Subject, quantity: &Quantity) -> bool {
     }
 }
 
-/// Encode one [`Param`] into a fixed-width `MEMBER` vector (used both by event encoding and by
-/// `read.rs` when fusing listing terms at query time).
+/// Encode one [`Param`] into a fixed-width `MEMBER` vector using an exact `Option<&Mag>` wall
+/// reference (zero `Mag::Wide` truncation, explicit `has_instant_offset` presence bit).
 pub(crate) fn term(
     p: &Param,
     subject: &Subject,
-    now: Option<Stamp>,
+    now_wall: Option<&Mag>,
 ) -> Result<[f32; MEMBER], EncodingOverflow> {
-    let wall = now.map(|s| Mag::from_u64(s.wall_ns));
     let mut scalar = [0.0f32; NUMBER];
+    let mut has_inst = 0.0f32;
     let mut inst = [0.0f32; 2 * NUMBER];
     let mut flag = 0.0f32;
     let mut extra = 0.0f32;
@@ -209,7 +232,9 @@ pub(crate) fn term(
             0
         }
         ParamValue::Instant { value } => {
-            inst = instant_ends(value, wall.as_ref());
+            let (present, ends) = instant_ends(value, now_wall);
+            has_inst = if present { 1.0 } else { 0.0 };
+            inst = ends;
             1
         }
         ParamValue::Asset { .. } => 2,
@@ -244,12 +269,13 @@ pub(crate) fn term(
         }
     };
     let mut out = [0.0f32; MEMBER];
-    // 9 kind indicators + 3 scalar + 6 instant + 1 flag + 1 extra = 20 == MEMBER.
+    // 9 kind indicators + 3 scalar + 1 has_inst + 6 instant + 1 flag + 1 extra = 21 == MEMBER.
     out[kind_idx] = 1.0;
     out[9..12].copy_from_slice(&scalar);
-    out[12..18].copy_from_slice(&inst);
-    out[18] = flag;
-    out[19] = extra;
+    out[12] = has_inst;
+    out[13..19].copy_from_slice(&inst);
+    out[19] = flag;
+    out[20] = extra;
     Ok(out)
 }
 
@@ -313,6 +339,19 @@ impl Builder {
         self.extend(&rational(value));
     }
 
+    fn opt_q(&mut self, value: Option<&Q>) {
+        match value {
+            Some(v) => {
+                self.flag(true);
+                self.q(v);
+            }
+            None => {
+                self.flag(false);
+                self.zeros(NUMBER);
+            }
+        }
+    }
+
     fn unit(&mut self, u: &UnitSpec) {
         self.extend(&dimension_bits(u.numerator()));
         match u.denominator() {
@@ -335,8 +374,9 @@ impl Builder {
     fn opt_instant(&mut self, instant: Option<&UtcInstant>, wall: &Mag) {
         match instant {
             Some(ts) => {
-                self.flag(true);
-                self.extend(&instant_ends(ts, Some(wall)));
+                let (present, ends) = instant_ends(ts, Some(wall));
+                self.flag(present);
+                self.extend(&ends);
             }
             None => {
                 self.flag(false);
@@ -382,7 +422,7 @@ pub(crate) fn event(
             b.push(count_of(params.len()));
             b.push(count_of(legs.len()));
             for p in params {
-                let row = term(p, subject, Some(stamp))?;
+                let row = term(p, subject, Some(&wall))?;
                 b.member(Set::Params, &row);
             }
             for leg in legs {
@@ -394,7 +434,7 @@ pub(crate) fn event(
             let mut b = Builder::new(Kind::AgreementTerms, subject, since_ns);
             b.push(count_of(params.len()));
             for p in params {
-                let row = term(p, subject, Some(stamp))?;
+                let row = term(p, subject, Some(&wall))?;
                 b.member(Set::Params, &row);
             }
             b.finish()
@@ -428,18 +468,19 @@ pub(crate) fn event(
             }
             b.finish()
         }
-        Event::BookDelta {
-            side,
-            price,
-            delta_qty,
-            sequence,
-            ..
+        Event::BookUpdates {
+            updates, sequence, ..
         } => {
-            let mut b = Builder::new(Kind::BookDelta, subject, since_ns);
-            b.extend(&side_bits(*side));
-            b.q(price);
-            b.q(delta_qty);
+            let mut b = Builder::new(Kind::BookUpdates, subject, since_ns);
+            b.push(count_of(updates.len()));
             b.flag(sequence.is_some());
+            for upd in updates {
+                let set = match upd.side {
+                    Side::Buy => Set::Bids,
+                    Side::Sell => Set::Asks,
+                };
+                b.member(set, &level_update_row(upd));
+            }
             b.finish()
         }
         Event::TradePrint {
@@ -473,6 +514,10 @@ pub(crate) fn event(
             b.flag(*preliminary);
             b.finish()
         }
+        Event::SettlementFinalized { .. } => {
+            let b = Builder::new(Kind::SettlementFinalized, subject, since_ns);
+            b.finish()
+        }
         Event::Report {
             value,
             unit,
@@ -485,15 +530,17 @@ pub(crate) fn event(
             b.finish()
         }
         Event::BalanceAttested {
-            balance,
+            total_cash,
             available,
             hold,
+            net_liquidation,
             ..
         } => {
             let mut b = Builder::new(Kind::BalanceAttested, subject, since_ns);
-            b.q(balance);
-            b.q(available);
-            b.q(hold);
+            b.opt_q(total_cash.as_ref());
+            b.opt_q(available.as_ref());
+            b.opt_q(hold.as_ref());
+            b.opt_q(net_liquidation.as_ref());
             b.finish()
         }
         Event::CashPosting {
@@ -504,6 +551,35 @@ pub(crate) fn event(
             let mut b = Builder::new(Kind::CashPosting, subject, since_ns);
             b.q(amount);
             b.opt_instant(effective_at.as_ref(), &wall);
+            b.finish()
+        }
+        Event::HistoryWindow {
+            required_streams,
+            window,
+            ..
+        } => {
+            let mut b = Builder::new(Kind::HistoryWindow, subject, since_ns);
+            b.push(count_of(required_streams.len()));
+            match window {
+                ReconciliationWindow::Unestablished => {
+                    b.extend(&[1.0, 0.0, 0.0]);
+                    b.opt_q(None);
+                    b.opt_instant(None, &wall);
+                }
+                ReconciliationWindow::CompleteFromGenesis => {
+                    b.extend(&[0.0, 1.0, 0.0]);
+                    b.opt_q(Some(&Q::zero()));
+                    b.opt_instant(None, &wall);
+                }
+                ReconciliationWindow::FromWitnessedOpening {
+                    opening,
+                    effective_from,
+                } => {
+                    b.extend(&[0.0, 0.0, 1.0]);
+                    b.opt_q(Some(opening));
+                    b.opt_instant(effective_from.as_ref(), &wall);
+                }
+            }
             b.finish()
         }
         Event::Fill {
@@ -532,7 +608,7 @@ pub(crate) fn event(
             b.extend(&side_bits(*side));
             b.q(limit);
             b.q(qty);
-            b.q(filled);
+            b.opt_q(filled.as_ref());
             b.flag(*terminal);
             b.finish()
         }
@@ -563,15 +639,32 @@ pub(crate) fn event(
             b.q(worst_loss);
             b.finish()
         }
-        Event::OrderDispatched { sent, .. } => {
+        Event::OrderDispatched { outcome, .. } => {
             let mut b = Builder::new(Kind::OrderDispatched, subject, since_ns);
-            b.flag(*sent);
+            match outcome {
+                DispatchOutcome::PreSendRefused => b.extend(&[1.0, 0.0, 0.0, 0.0]),
+                DispatchOutcome::Accepted => b.extend(&[0.0, 1.0, 0.0, 0.0]),
+                DispatchOutcome::VenueRejected => b.extend(&[0.0, 0.0, 1.0, 0.0]),
+                DispatchOutcome::WireUncertain => b.extend(&[0.0, 0.0, 0.0, 1.0]),
+            }
             b.finish()
         }
-        Event::ForecastIssued { probabilities, .. } => {
+        Event::ForecastIssued {
+            cut,
+            model_training_cut,
+            probabilities,
+            ..
+        } => {
+            if probabilities.len() > 9 {
+                return Err(EncodingOverflow {
+                    kind: Kind::ForecastIssued,
+                });
+            }
             let mut b = Builder::new(Kind::ForecastIssued, subject, since_ns);
+            let lag = since(&Mag::from_u64(*cut), &Mag::from_u64(*model_training_cut));
+            b.extend(&integer(&lag));
             b.push(count_of(probabilities.len()));
-            for p in probabilities.iter().take(9) {
+            for p in probabilities {
                 b.q(p);
             }
             b.finish()

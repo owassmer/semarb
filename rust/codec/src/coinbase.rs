@@ -2,15 +2,17 @@
 //!
 //! Exact tie-out realized from `rows/evidence/fixtures/coinbase/account/usd_order_settlement.json`:
 //! - USD v2 account transactions (`status == "completed"`) post `amount.amount`.
-//! - Advanced Trade `fills` with `size_in_quote == true` post `-commission` once per fill (`keeperQuoteFeeOnce`).
-//! - `accounts` attest `available_balance + hold` across all currencies.
-//! - `products` declare all spot and CFTC-regulated `CDE` futures/perps listings.
+//! - Advanced Trade `fills` with `size_in_quote == true` post `-commission` once per fill in the
+//!   product's quote asset (`keeperQuoteFeeOnce`) and convert quote `size` to base `size / price`.
+//! - `accounts` attest `total_cash = available + hold`, `available`, and `hold` across all assets.
+//! - `ws/advanced` `l2_data` emits atomic `Event::BookUpdates` batches with `LevelOp::SetLevel`
+//!   (`0` removes level); `ticker` updates orthogonal `BookExtent::Top` quotes without touching L2.
 
 use exact::name::{Agreement, Quantity, Scoped, Source};
-use exact::num::Q;
+use exact::num::{Sign, Q};
 use exact::schema::{BookExtent, BookLevel, Param, ParamValue, Side};
 use serde_json::Value;
-use view::Event;
+use view::{Event, LevelOp, LevelUpdate};
 
 use crate::num::{asset, parse_q_value, parse_rfc3339, usd_asset};
 use crate::DecodeError;
@@ -25,7 +27,30 @@ fn source() -> Source {
     Source::of(Scoped::of(b"coinbase source", b"coinbase_advanced_api"))
 }
 
-pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>, DecodeError> {
+fn quote_currency_of(channel: &str, product_id: &str) -> Result<String, DecodeError> {
+    let (_, quote) = product_id.rsplit_once('-').ok_or_else(|| {
+        DecodeError::new(
+            ORIGIN,
+            channel,
+            format!("product_id {product_id:?} lacks quote currency suffix"),
+        )
+    })?;
+    if quote.is_empty() {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            format!("empty quote currency in {product_id:?}"),
+        ));
+    }
+    Ok(quote.to_owned())
+}
+
+pub fn decode(
+    channel: &str,
+    account: &str,
+    stream_id: u64,
+    payload: &[u8],
+) -> Result<Vec<Event>, DecodeError> {
     let val: Value = serde_json::from_slice(payload)
         .map_err(|err| DecodeError::new(ORIGIN, channel, format!("json: {err}")))?;
     match channel {
@@ -33,8 +58,8 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
         "rest/products" | "rest/product" => decode_products(channel, &val),
         "rest/fills" => decode_fills(channel, account, &val),
         "rest/transactions" => decode_transactions(channel, account, &val),
-        "rest/fcm_balance" | "rest/balance_summary" | "rest/error" => Ok(Vec::new()),
-        "ws/market" | "ws/advanced" => decode_ws_market(channel, &val),
+        "rest/fcm_balance" | "rest/balance_summary" => decode_fcm_balance(channel, account, &val),
+        "ws/market" | "ws/advanced" => decode_ws_market(channel, stream_id, &val),
         other => Err(DecodeError::new(
             ORIGIN,
             other,
@@ -49,33 +74,86 @@ fn decode_accounts(channel: &str, account: &str, val: &Value) -> Result<Vec<Even
     };
     let mut events = Vec::new();
     for acc in accounts {
-        let Some(cur) = acc.get("currency").and_then(Value::as_str) else {
-            continue;
-        };
-        let avail = match acc.get("available_balance").and_then(|v| v.get("value")) {
-            Some(v) => parse_q_value(ORIGIN, channel, "available_balance.value", v)?,
-            None => continue,
-        };
+        let cur = acc
+            .get("currency")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "account missing currency"))?;
+        let avail = parse_q_value(
+            ORIGIN,
+            channel,
+            "available_balance.value",
+            acc.get("available_balance")
+                .and_then(|v| v.get("value"))
+                .ok_or_else(|| {
+                    DecodeError::new(ORIGIN, channel, "account missing available_balance.value")
+                })?,
+        )?;
         let hold = match acc.get("hold").and_then(|v| v.get("value")) {
-            Some(v) => parse_q_value(ORIGIN, channel, "hold.value", v)?,
-            None => Q::zero(),
+            Some(v) if !v.is_null() => Some(parse_q_value(ORIGIN, channel, "hold.value", v)?),
+            _ => None,
         };
+        let total_cash = hold.as_ref().map(|h| avail.add(h));
         events.push(Event::BalanceAttested {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
             asset: asset(cur),
-            balance: avail.add(&hold),
-            available: avail,
+            total_cash,
+            available: Some(avail),
             hold,
+            net_liquidation: None,
         });
     }
     Ok(events)
 }
 
-fn push_product(events: &mut Vec<Event>, p: &Value) {
-    let Some(pid) = p.get("product_id").and_then(Value::as_str) else {
-        return;
+fn decode_fcm_balance(
+    channel: &str,
+    account: &str,
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
+    let Some(summary) = val.get("balance_summary") else {
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "missing balance_summary key",
+        ));
     };
+    if summary.is_null() {
+        return Ok(Vec::new());
+    }
+    let total_cash = match summary
+        .get("total_usd_balance")
+        .and_then(|v| v.get("value"))
+    {
+        Some(v) if !v.is_null() => Some(parse_q_value(ORIGIN, channel, "total_usd_balance", v)?),
+        _ => None,
+    };
+    let available = match summary
+        .get("futures_buying_power")
+        .and_then(|v| v.get("value"))
+    {
+        Some(v) if !v.is_null() => Some(parse_q_value(ORIGIN, channel, "futures_buying_power", v)?),
+        _ => None,
+    };
+    if total_cash.is_none() && available.is_none() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![Event::BalanceAttested {
+        origin: ORIGIN.to_owned(),
+        account: format!("{account}:fcm"),
+        asset: usd_asset(),
+        total_cash,
+        available,
+        hold: None,
+        net_liquidation: None,
+    }])
+}
+
+fn push_product(channel: &str, events: &mut Vec<Event>, p: &Value) -> Result<(), DecodeError> {
+    let pid = p
+        .get("product_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "product missing product_id"))?;
     let mut params = Vec::new();
     if let Some(ptype) = p.get("product_type").and_then(Value::as_str) {
         params.push(Param {
@@ -88,7 +166,9 @@ fn push_product(events: &mut Vec<Event>, p: &Value) {
     if let Some(quote) = p.get("quote_currency_id").and_then(Value::as_str) {
         params.push(Param {
             quantity: Quantity::of(Scoped::of(b"quantity", b"quote_currency")),
-            value: ParamValue::Asset { asset: asset(quote) },
+            value: ParamValue::Asset {
+                asset: asset(quote),
+            },
         });
     }
     events.push(Event::ListingDeclared {
@@ -97,18 +177,23 @@ fn push_product(events: &mut Vec<Event>, p: &Value) {
         params,
         legs: Vec::new(),
     });
+    Ok(())
 }
 
 fn decode_products(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
     let mut events = Vec::new();
     if let Some(arr) = val.get("products").and_then(Value::as_array) {
         for p in arr {
-            push_product(&mut events, p);
+            push_product(channel, &mut events, p)?;
         }
     } else if val.get("product_id").is_some() {
-        push_product(&mut events, val);
+        push_product(channel, &mut events, val)?;
     } else {
-        return Err(DecodeError::new(ORIGIN, channel, "missing products/product_id"));
+        return Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            "missing products/product_id",
+        ));
     }
     Ok(events)
 }
@@ -132,6 +217,8 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             .get("product_id")
             .and_then(Value::as_str)
             .ok_or_else(|| DecodeError::new(ORIGIN, channel, "fill missing product_id"))?;
+        let quote_code = quote_currency_of(channel, product_id)?;
+        let quote_asset = asset(&quote_code);
         let side = match f.get("side").and_then(Value::as_str) {
             Some("BUY") => Side::Buy,
             Some("SELL") => Side::Sell,
@@ -150,27 +237,59 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
             f.get("price")
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "fill missing price"))?,
         )?;
-        let qty = parse_q_value(
+        let raw_size = parse_q_value(
             ORIGIN,
             channel,
             "size",
             f.get("size")
                 .ok_or_else(|| DecodeError::new(ORIGIN, channel, "fill missing size"))?,
         )?;
+        let size_in_quote = f
+            .get("size_in_quote")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "fill missing size_in_quote"))?;
+        let base_qty = if size_in_quote {
+            match &price {
+                Q::Of {
+                    sign: Sign::Pos,
+                    size: px_pos,
+                } => raw_size.over(Sign::Pos, px_pos),
+                Q::Zero
+                | Q::Of {
+                    sign: Sign::Neg, ..
+                } => {
+                    return Err(DecodeError::new(
+                        ORIGIN,
+                        channel,
+                        "size_in_quote fill requires positive price",
+                    ))
+                }
+            }
+        } else {
+            raw_size
+        };
         let fee = match f.get("commission") {
-            Some(v) => parse_q_value(ORIGIN, channel, "commission", v)?,
-            None => Q::zero(),
+            Some(v) if !v.is_null() => parse_q_value(ORIGIN, channel, "commission", v)?,
+            _ => {
+                return Err(DecodeError::new(
+                    ORIGIN,
+                    channel,
+                    "fill missing commission",
+                ))
+            }
         };
         let effective_at = f
             .get("trade_time")
             .and_then(Value::as_str)
             .and_then(|t| parse_rfc3339("coinbase", t));
 
-        if !fee.is_zero() {
+        // `keeperQuoteFeeOnce`: Coinbase v2 transactions omit quote-sized fill commissions, so
+        // post `-commission` strictly when `size_in_quote == true` in the product's quote asset.
+        if size_in_quote && !fee.is_zero() {
             events.push(Event::CashPosting {
                 origin: ORIGIN.to_owned(),
                 account: account.to_owned(),
-                asset: usd_asset(),
+                asset: quote_asset.clone(),
                 posting_id: format!("cb_fee:{trade_id}"),
                 amount: fee.neg(),
                 kind: "commission".to_owned(),
@@ -180,19 +299,24 @@ fn decode_fills(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>,
         events.push(Event::Fill {
             origin: ORIGIN.to_owned(),
             account: account.to_owned(),
+            asset: quote_asset,
             listing: listing(product_id),
             order_id: order_id.to_owned(),
             trade_id: trade_id.to_owned(),
             side,
             price,
-            qty,
+            qty: base_qty,
             fee,
         });
     }
     Ok(events)
 }
 
-fn decode_transactions(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+fn decode_transactions(
+    channel: &str,
+    account: &str,
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
     let Some(data) = val.get("data").and_then(Value::as_array) else {
         return Err(DecodeError::new(ORIGIN, channel, "missing data array"));
     };
@@ -241,131 +365,210 @@ fn decode_transactions(channel: &str, account: &str, val: &Value) -> Result<Vec<
     Ok(events)
 }
 
-fn decode_ws_market(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+fn decode_ws_market(
+    channel: &str,
+    stream_id: u64,
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
+    let ws_channel = val
+        .get("channel")
+        .and_then(Value::as_str)
+        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "WS message missing channel"))?;
+    let seq = val.get("sequence_num").and_then(Value::as_u64);
     let mut events = Vec::new();
-    let Some(ev_list) = val.get("events").and_then(Value::as_array) else {
-        return Ok(events);
-    };
-    for ev in ev_list {
-        if let Some(updates) = ev.get("updates").and_then(Value::as_array) {
-            if let Some(pid) = ev.get("product_id").and_then(Value::as_str) {
-                let seq = val.get("sequence_num").and_then(Value::as_u64);
-                let ev_type = ev.get("type").and_then(Value::as_str);
-                if ev_type == Some("snapshot") {
-                    let mut bids = Vec::new();
-                    let mut asks = Vec::new();
-                    for u in updates {
-                        let Some(side_s) = u.get("side").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let (Some(pv), Some(qv)) = (u.get("price_level"), u.get("new_quantity"))
-                        else {
-                            continue;
-                        };
-                        if let (Ok(price), Ok(qty)) = (
-                            parse_q_value(ORIGIN, channel, "price_level", pv),
-                            parse_q_value(ORIGIN, channel, "new_quantity", qv),
-                        ) {
-                            if side_s == "bid" {
-                                bids.push(BookLevel { price, qty });
-                            } else if side_s == "offer" {
-                                asks.push(BookLevel { price, qty });
+    match ws_channel {
+        "subscriptions" | "heartbeats" => Ok(events),
+        "l2_data" => {
+            let ev_list = val
+                .get("events")
+                .and_then(Value::as_array)
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "l2_data missing events"))?;
+            for ev in ev_list {
+                let pid = ev
+                    .get("product_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "l2_data event missing product_id")
+                    })?;
+                let updates = ev
+                    .get("updates")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        DecodeError::new(ORIGIN, channel, "l2_data event missing updates")
+                    })?;
+                let ev_type = ev
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| DecodeError::new(ORIGIN, channel, "l2_data event missing type"))?;
+                match ev_type {
+                    "snapshot" => {
+                        let mut bids = Vec::new();
+                        let mut asks = Vec::new();
+                        for u in updates {
+                            let side_s = u
+                                .get("side")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    DecodeError::new(ORIGIN, channel, "l2_data update missing side")
+                                })?;
+                            let price = parse_q_value(
+                                ORIGIN,
+                                channel,
+                                "price_level",
+                                u.get("price_level").ok_or_else(|| {
+                                    DecodeError::new(ORIGIN, channel, "missing price_level")
+                                })?,
+                            )?;
+                            let qty = parse_q_value(
+                                ORIGIN,
+                                channel,
+                                "new_quantity",
+                                u.get("new_quantity").ok_or_else(|| {
+                                    DecodeError::new(ORIGIN, channel, "missing new_quantity")
+                                })?,
+                            )?;
+                            match side_s {
+                                "bid" => bids.push(BookLevel { price, qty }),
+                                "offer" => asks.push(BookLevel { price, qty }),
+                                other => {
+                                    return Err(DecodeError::new(
+                                        ORIGIN,
+                                        channel,
+                                        format!("unexpected Coinbase l2 side {other:?}"),
+                                    ))
+                                }
                             }
                         }
+                        events.push(Event::BookSnapshot {
+                            origin: ORIGIN.to_owned(),
+                            stream_id,
+                            listing: listing(pid),
+                            extent: BookExtent::Full,
+                            bids,
+                            asks,
+                            sequence: seq,
+                        });
                     }
-                    events.push(Event::BookSnapshot {
-                        origin: ORIGIN.to_owned(),
-                        listing: listing(pid),
-                        extent: BookExtent::Full,
-                        bids,
-                        asks,
-                        sequence: seq,
-                    });
-                } else {
-                    for u in updates {
-                        let Some(side_s) = u.get("side").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let (Some(pv), Some(qv)) = (u.get("price_level"), u.get("new_quantity"))
-                        else {
-                            continue;
-                        };
-                        if let (Ok(price), Ok(qty)) = (
-                            parse_q_value(ORIGIN, channel, "price_level", pv),
-                            parse_q_value(ORIGIN, channel, "new_quantity", qv),
-                        ) {
-                            let side = if side_s == "bid" {
-                                Side::Buy
-                            } else if side_s == "offer" {
-                                Side::Sell
-                            } else {
-                                continue;
+                    "update" => {
+                        let mut batch = Vec::with_capacity(updates.len());
+                        for u in updates {
+                            let side_s = u
+                                .get("side")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    DecodeError::new(ORIGIN, channel, "l2_data update missing side")
+                                })?;
+                            let price = parse_q_value(
+                                ORIGIN,
+                                channel,
+                                "price_level",
+                                u.get("price_level").ok_or_else(|| {
+                                    DecodeError::new(ORIGIN, channel, "missing price_level")
+                                })?,
+                            )?;
+                            let qty = parse_q_value(
+                                ORIGIN,
+                                channel,
+                                "new_quantity",
+                                u.get("new_quantity").ok_or_else(|| {
+                                    DecodeError::new(ORIGIN, channel, "missing new_quantity")
+                                })?,
+                            )?;
+                            let side = match side_s {
+                                "bid" => Side::Buy,
+                                "offer" => Side::Sell,
+                                other => {
+                                    return Err(DecodeError::new(
+                                        ORIGIN,
+                                        channel,
+                                        format!("unexpected Coinbase l2 side {other:?}"),
+                                    ))
+                                }
                             };
-                            events.push(Event::BookDelta {
-                                origin: ORIGIN.to_owned(),
-                                listing: listing(pid),
+                            batch.push(LevelUpdate {
                                 side,
                                 price,
-                                delta_qty: qty,
+                                qty,
+                                op: LevelOp::SetLevel,
+                            });
+                        }
+                        if !batch.is_empty() {
+                            events.push(Event::BookUpdates {
+                                origin: ORIGIN.to_owned(),
+                                stream_id,
+                                listing: listing(pid),
+                                updates: batch,
                                 sequence: seq,
                             });
                         }
                     }
-                }
-            }
-        }
-        if let Some(tickers) = ev.get("tickers").and_then(Value::as_array) {
-            for t in tickers {
-                let Some(pid) = t.get("product_id").and_then(Value::as_str) else {
-                    continue;
-                };
-                let mut bids = Vec::new();
-                let mut asks = Vec::new();
-                if let Some(bp) = t.get("best_bid") {
-                    if let Ok(px) = parse_q_value(ORIGIN, channel, "best_bid", bp) {
-                        let qty = match t.get("best_bid_quantity") {
-                            Some(q) => parse_q_value(ORIGIN, channel, "best_bid_quantity", q)
-                                .unwrap_or_one(),
-                            None => Q::one(),
-                        };
-                        bids.push(BookLevel { price: px, qty });
+                    other => {
+                        return Err(DecodeError::new(
+                            ORIGIN,
+                            channel,
+                            format!("unhandled Coinbase l2_data event type {other:?}"),
+                        ))
                     }
                 }
-                if let Some(ap) = t.get("best_ask") {
-                    if let Ok(px) = parse_q_value(ORIGIN, channel, "best_ask", ap) {
-                        let qty = match t.get("best_ask_quantity") {
-                            Some(q) => parse_q_value(ORIGIN, channel, "best_ask_quantity", q)
-                                .unwrap_or_one(),
-                            None => Q::one(),
-                        };
-                        asks.push(BookLevel { price: px, qty });
+            }
+            Ok(events)
+        }
+        "ticker" => {
+            let ev_list = val
+                .get("events")
+                .and_then(Value::as_array)
+                .ok_or_else(|| DecodeError::new(ORIGIN, channel, "ticker missing events"))?;
+            for ev in ev_list {
+                let tickers = ev
+                    .get("tickers")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| DecodeError::new(ORIGIN, channel, "ticker missing tickers"))?;
+                for t in tickers {
+                    let pid = t
+                        .get("product_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DecodeError::new(ORIGIN, channel, "ticker missing product_id")
+                        })?;
+                    let mut bids = Vec::new();
+                    let mut asks = Vec::new();
+                    if let (Some(bp), Some(bq)) = (t.get("best_bid"), t.get("best_bid_quantity")) {
+                        if !bp.is_null() && !bq.is_null() {
+                            let price = parse_q_value(ORIGIN, channel, "best_bid", bp)?;
+                            let qty = parse_q_value(ORIGIN, channel, "best_bid_quantity", bq)?;
+                            if qty.is_positive() {
+                                bids.push(BookLevel { price, qty });
+                            }
+                        }
+                    }
+                    if let (Some(ap), Some(aq)) = (t.get("best_ask"), t.get("best_ask_quantity")) {
+                        if !ap.is_null() && !aq.is_null() {
+                            let price = parse_q_value(ORIGIN, channel, "best_ask", ap)?;
+                            let qty = parse_q_value(ORIGIN, channel, "best_ask_quantity", aq)?;
+                            if qty.is_positive() {
+                                asks.push(BookLevel { price, qty });
+                            }
+                        }
+                    }
+                    if !bids.is_empty() || !asks.is_empty() {
+                        events.push(Event::BookSnapshot {
+                            origin: ORIGIN.to_owned(),
+                            stream_id,
+                            listing: listing(pid),
+                            extent: BookExtent::Top,
+                            bids,
+                            asks,
+                            sequence: seq,
+                        });
                     }
                 }
-                if !bids.is_empty() || !asks.is_empty() {
-                    events.push(Event::BookSnapshot {
-                        origin: ORIGIN.to_owned(),
-                        listing: listing(pid),
-                        extent: BookExtent::Top,
-                        bids,
-                        asks,
-                        sequence: val.get("sequence_num").and_then(Value::as_u64),
-                    });
-                }
             }
+            Ok(events)
         }
-    }
-    Ok(events)
-}
-
-trait ResOne {
-    fn unwrap_or_one(self) -> Q;
-}
-
-impl<E> ResOne for Result<Q, E> {
-    fn unwrap_or_one(self) -> Q {
-        match self {
-            Ok(v) => v,
-            Err(_) => Q::one(),
-        }
+        other => Err(DecodeError::new(
+            ORIGIN,
+            channel,
+            format!("unhandled Coinbase WS channel {other:?}"),
+        )),
     }
 }

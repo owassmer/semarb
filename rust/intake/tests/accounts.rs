@@ -1,19 +1,27 @@
-//! Real retained exchange account tie-outs across all four connected venues:
-//! - Polymarket US: 71-page activity traversal -> $155.4499 (2,676 postings, 1,258 fills, $0.000000 residual)
-//! - Kalshi: $100.31 opening + 595 dated postings -> $22.6911 ($0.000000 residual) + canceled order 01a23d7e cumulative check
-//! - Coinbase: 21 completed USD transactions + 2 fill commissions -> $0.16029 ($0.000000 residual)
-//! - IBKR: live TWS v228 protobuf window frames decoded cleanly
+//! Real retained exchange account tie-outs across all four connected venues, run end-to-end
+//! through `TapeWriter -> TapeReader -> Fold::take -> View`:
+//! - Polymarket US: 71-page cursor-to-EOF activity traversal -> $155.4499 (2,676 postings, 1,258
+//!   fills, $0.000000 residual)
+//! - Kalshi: witnessed $100.31 opening + 595 dated postings -> $22.6911 ($0.000000 residual) +
+//!   canceled order `01a23d7e` cumulative check (`10.37` across `2` fills)
+//! - Coinbase: complete 3-page USD transactions + 2 quote-sized fill commissions -> $0.16029
+//!   ($0.000000 residual)
+//! - IBKR: TWS v228 protobuf window frames attest orthogonal `TotalCashValue`, `AvailableFunds`,
+//!   and `NetLiquidation` (`$59.00` each) and report `CashCheck::Unestablished` (zero fabricated
+//!   opening balance)
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use codec::FRAME_KIND_HISTORY_COMPLETE;
 use exact::cumulative::Cumulative;
 use exact::fees::CashCheck;
-use exact::num::{Int, Mag, PosMag, Sign, Q};
+use exact::num::{Mag, PosMag, Sign, Q};
 use intake::Fold;
 use serde_json::Value;
-use tape::record::{Direction, Record};
+use tape::record::{Direction, DispatchStatus, Record, Seq};
 use tape::store::{TapeConfig, TapeReader, TapeWriter};
+use view::{Event, ReconciliationWindow};
 
 fn evidence() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/evidence")
@@ -60,25 +68,27 @@ fn format_q(val: &Q) -> String {
     }
 }
 
-fn describe_check(check: Option<CashCheck>) -> String {
+fn describe_check(check: &CashCheck) -> String {
     match check {
-        None => "None (no attested balance)".to_owned(),
-        Some(CashCheck::Reconciled { balance, postings }) => {
+        CashCheck::Unestablished { postings, .. } => {
+            format!("Unestablished(postings={postings})")
+        }
+        CashCheck::Reconciled { balance, postings } => {
             format!(
                 "Reconciled(balance={}, postings={postings})",
-                format_q(&balance)
+                format_q(balance)
             )
         }
-        Some(CashCheck::Residual {
+        CashCheck::Residual {
             computed,
             attested,
             residual,
             postings,
-        }) => format!(
+        } => format!(
             "Residual(computed={}, attested={}, residual={}, postings={postings})",
-            format_q(&computed),
-            format_q(&attested),
-            format_q(&residual)
+            format_q(computed),
+            format_q(attested),
+            format_q(residual)
         ),
     }
 }
@@ -92,13 +102,23 @@ fn scratch(label: &str) -> PathBuf {
 }
 
 #[test]
-fn pmus_71_page_capture_reconciles_to_zero_residual() {
+fn pmus_71_page_capture_reconciles_end_to_end_to_zero_residual() {
     let dir = scratch("pmus");
     let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
     let cap = evidence().join("captures/20261205T073848Z");
     let manifest: Value =
-        serde_json::from_slice(&fs::read(cap.join("manifest.json")).expect("manifest")).expect("json");
-    for entry in manifest["entries"].as_array().expect("entries") {
+        serde_json::from_slice(&fs::read(cap.join("manifest.json")).expect("manifest"))
+            .expect("json");
+    let entries = manifest["entries"].as_array().expect("entries");
+    let last_activity_idx = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e["path"].as_str() == Some("/v1/portfolio/activities"))
+        .map(|(i, _)| i)
+        .next_back()
+        .expect("at least one activity page");
+
+    for (idx, entry) in entries.iter().enumerate() {
         let path = entry["path"].as_str().expect("path");
         let channel = match path {
             "/v1/account/balances" => "rest/balances",
@@ -106,6 +126,11 @@ fn pmus_71_page_capture_reconciles_to_zero_residual() {
             _ => continue,
         };
         let payload = fs::read(cap.join(entry["file"].as_str().expect("file"))).expect("read");
+        let kind = if idx == last_activity_idx {
+            FRAME_KIND_HISTORY_COMPLETE
+        } else {
+            0
+        };
         writer
             .append(Record::Frame {
                 stream_id: 1,
@@ -113,7 +138,7 @@ fn pmus_71_page_capture_reconciles_to_zero_residual() {
                 channel: channel.to_owned(),
                 account: "pmus-retail".to_owned(),
                 direction: Direction::In,
-                kind: 200,
+                kind,
                 payload,
             })
             .expect("append");
@@ -134,34 +159,26 @@ fn pmus_71_page_capture_reconciles_to_zero_residual() {
         .account("polymarket-us", "pmus-retail", &usd)
         .expect("pmus ledger");
     assert_eq!(ledger.fills.len(), 1_258);
+    assert!(ledger.conflicts.is_empty());
     match ledger.reconcile() {
-        Some(CashCheck::Reconciled { balance, postings }) => {
+        CashCheck::Reconciled { balance, postings } => {
             assert_eq!(postings, 2_676);
             assert!(balance == q(1_554_499, 10_000), "expected $155.4499");
         }
-        other @ (None | Some(CashCheck::Residual { .. })) => {
-            panic!("PMUS did not reconcile cleanly: {}", describe_check(other))
+        other @ (CashCheck::Unestablished { .. } | CashCheck::Residual { .. }) => {
+            panic!("PMUS did not reconcile cleanly: {}", describe_check(&other))
         }
     }
 }
 
 #[test]
-fn kalshi_capture_reconciles_to_zero_residual_and_verifies_canceled_order() {
+fn kalshi_capture_reconciles_end_to_end_with_witnessed_opening_and_canceled_order() {
+    let dir = scratch("kalshi");
+    let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
     let cap_0700 = evidence().join("captures/20261205T0700Z");
     let cap_0738 = evidence().join("captures/20261205T073848Z");
-    let cutoff = Int::of(Sign::Pos, Mag::from_u64(1_796_291_786_000_000_000));
 
-    let mut fold = Fold::new();
-    let usd = codec::num::usd_asset();
-    fold.view_mut()
-        .set_opening_balance("kalshi", "kalshi-member", usd.clone(), q(10_031, 100));
-
-    let stamp = view::Stamp {
-        wall_ns: 1,
-        monotonic_ns: 1,
-    };
-    let mut seq = 0u64;
-    for (dir, files) in [
+    for (base, files) in [
         (
             &cap_0738,
             vec![
@@ -183,39 +200,102 @@ fn kalshi_capture_reconciles_to_zero_residual_and_verifies_canceled_order() {
         ),
     ] {
         for (rel, channel) in files {
-            let payload = fs::read(dir.join(rel)).expect("read");
-            let events = codec::decode_frame("kalshi", channel, "kalshi-member", &payload)
-                .expect("decode kalshi");
-            for ev in events {
-                // Filter postings strictly after the 2026-12-03 09:56:26Z opening balance snapshot.
-                let include = if let view::Event::CashPosting {
-                    effective_at: Some(ts),
-                    ..
-                } = &ev
-                {
-                    ts.ticks_ns().compare(&cutoff) == exact::num::Cmp::Greater
-                } else {
-                    true
-                };
-                if include {
-                    fold.view_mut().apply(seq, stamp, &ev);
-                    seq += 1;
-                }
-            }
+            let payload = fs::read(base.join(rel)).expect("read");
+            writer
+                .append(Record::Frame {
+                    stream_id: 1,
+                    origin: "kalshi".to_owned(),
+                    channel: channel.to_owned(),
+                    account: "kalshi-member".to_owned(),
+                    direction: Direction::In,
+                    kind: 0,
+                    payload,
+                })
+                .expect("append");
         }
+    }
+    writer.close("done").expect("close");
+
+    let mut reader = TapeReader::open(&dir).expect("reader");
+    let mut fold = Fold::new();
+    while let Some(env) = reader.read_next().expect("read") {
+        let out = fold.take(&env);
+        assert!(out.decode_error.is_none(), "error: {:?}", out.decode_error);
+    }
+    let _ = fs::remove_dir_all(&dir);
+
+    let usd = codec::num::usd_asset();
+    // Before witnessed opening is supplied, reconciliation MUST report Unestablished (never 0).
+    let ledger_before = fold
+        .view()
+        .account("kalshi", "kalshi-member", &usd)
+        .expect("kalshi ledger");
+    assert!(matches!(
+        ledger_before.reconcile(),
+        CashCheck::Unestablished { .. }
+    ));
+
+    // Apply witnessed opening ($100.31 at 2026-12-03T09:56:26Z) across all three balance-affecting
+    // Kalshi streams (fills, settlements, deposits); completing only fills must stay Unestablished!
+    let cutoff = codec::num::parse_rfc3339("kalshi", "2026-12-03T09:56:26Z").expect("cutoff");
+    let required = vec![
+        "rest/fills".to_owned(),
+        "rest/settlements".to_owned(),
+        "rest/deposits".to_owned(),
+    ];
+    let window = ReconciliationWindow::FromWitnessedOpening {
+        opening: q(10_031, 100),
+        effective_from: Some(cutoff),
+    };
+    let cut = fold.view().cut_u64();
+    let stamp = fold.view().last_stamp().expect("stamp");
+    fold.view_mut().apply(
+        cut,
+        stamp,
+        &Event::HistoryWindow {
+            origin: "kalshi".to_owned(),
+            account: "kalshi-member".to_owned(),
+            asset: usd.clone(),
+            stream: "rest/fills".to_owned(),
+            required_streams: required.clone(),
+            window: window.clone(),
+        },
+    );
+    assert!(matches!(
+        fold.view()
+            .account("kalshi", "kalshi-member", &usd)
+            .expect("kalshi ledger")
+            .reconcile(),
+        CashCheck::Unestablished { .. }
+    ));
+    for stream in ["rest/settlements", "rest/deposits"] {
+        let c = fold.view().cut_u64();
+        fold.view_mut().apply(
+            c,
+            stamp,
+            &Event::HistoryWindow {
+                origin: "kalshi".to_owned(),
+                account: "kalshi-member".to_owned(),
+                asset: usd.clone(),
+                stream: stream.to_owned(),
+                required_streams: required.clone(),
+                window: window.clone(),
+            },
+        );
     }
 
     let ledger = fold
         .view()
         .account("kalshi", "kalshi-member", &usd)
         .expect("kalshi ledger");
+    assert!(ledger.conflicts.is_empty());
     match ledger.reconcile() {
-        Some(CashCheck::Reconciled { balance, postings }) => {
+        CashCheck::Reconciled { balance, postings } => {
             assert_eq!(postings, 595);
             assert!(balance == q(226_911, 10_000), "expected $22.6911");
         }
-        other @ (None | Some(CashCheck::Residual { .. })) => {
-            panic!("Kalshi did not reconcile cleanly: {}", describe_check(other))
+        other @ (CashCheck::Unestablished { .. } | CashCheck::Residual { .. }) => {
+            panic!("Kalshi did not reconcile cleanly: {}", describe_check(&other))
         }
     }
     assert!(
@@ -228,78 +308,223 @@ fn kalshi_capture_reconciles_to_zero_residual_and_verifies_canceled_order() {
 }
 
 #[test]
-fn coinbase_usd_account_reconciles_to_exact_zero_residual() {
+fn coinbase_usd_account_reconciles_end_to_end_to_zero_residual() {
+    let dir = scratch("coinbase");
+    let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
     let raw: Value = serde_json::from_slice(
         &fs::read(evidence().join("fixtures/coinbase/account/usd_order_settlement.json"))
             .expect("coinbase fixture"),
     )
     .expect("json");
-    let mut fold = Fold::new();
-    let stamp = view::Stamp {
-        wall_ns: 1,
-        monotonic_ns: 1,
-    };
-    let mut seq = 0u64;
-    for ex in raw["exchanges"].as_array().expect("exchanges") {
+    let exchanges = raw["exchanges"].as_array().expect("exchanges");
+    fn is_coinbase_v2_tx_target(target: &str) -> bool {
+        let mut segs = target.split('/');
+        matches!(
+            (segs.next(), segs.next(), segs.next()),
+            (Some(""), Some("v2"), Some("accounts"))
+        )
+    }
+
+    let last_tx_idx = exchanges
+        .iter()
+        .enumerate()
+        .filter(|(_, ex)| ex["target"].as_str().is_some_and(is_coinbase_v2_tx_target))
+        .map(|(i, _)| i)
+        .next_back()
+        .expect("at least one tx page");
+    let last_fill_idx = exchanges
+        .iter()
+        .enumerate()
+        .filter(|(_, ex)| {
+            ex["target"].as_str() == Some("/api/v3/brokerage/orders/historical/fills")
+        })
+        .map(|(i, _)| i)
+        .next_back()
+        .expect("at least one fills page");
+
+    for (idx, ex) in exchanges.iter().enumerate() {
         let target = ex["target"].as_str().expect("target");
         let channel = match target {
             "/api/v3/brokerage/accounts" => "rest/accounts",
             "/api/v3/brokerage/orders/historical/fills" => "rest/fills",
             "/api/v3/brokerage/market/products/USDT-USD" => "rest/product",
-            "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions?limit=10"
-            | "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions?limit=10&starting_after=00000000-0000-0000-0000-000000000012"
-            | "/v2/accounts/00000000-0000-0000-0000-000000000001/transactions?limit=10&starting_after=00000000-0000-0000-0000-00000000001c" => {
-                "rest/transactions"
-            }
+            t if is_coinbase_v2_tx_target(t) => "rest/transactions",
             _ => continue,
         };
         let body = serde_json::to_vec(&ex["body"]).expect("serialize");
-        let events =
-            codec::decode_frame("coinbase", channel, "cb-retail", &body).expect("decode coinbase");
-        for ev in events {
-            fold.view_mut().apply(seq, stamp, &ev);
-            seq += 1;
-        }
+        let kind = if idx == last_tx_idx || idx == last_fill_idx {
+            FRAME_KIND_HISTORY_COMPLETE
+        } else {
+            0
+        };
+        writer
+            .append(Record::Frame {
+                stream_id: 1,
+                origin: "coinbase".to_owned(),
+                channel: channel.to_owned(),
+                account: "cb-retail".to_owned(),
+                direction: Direction::In,
+                kind,
+                payload: body,
+            })
+            .expect("append");
     }
+    writer.close("done").expect("close");
+
+    let mut reader = TapeReader::open(&dir).expect("reader");
+    let mut fold = Fold::new();
+    while let Some(env) = reader.read_next().expect("read") {
+        let out = fold.take(&env);
+        assert!(out.decode_error.is_none(), "error: {:?}", out.decode_error);
+    }
+    let _ = fs::remove_dir_all(&dir);
+
     let usd = codec::num::usd_asset();
     let ledger = fold
         .view()
         .account("coinbase", "cb-retail", &usd)
         .expect("coinbase ledger");
+    assert!(ledger.conflicts.is_empty());
     match ledger.reconcile() {
-        Some(CashCheck::Reconciled { balance, postings }) => {
+        CashCheck::Reconciled { balance, postings } => {
             assert_eq!(postings, 23); // 21 USD txns + 2 quote-size fill commissions
             assert!(balance == q(16_029, 100_000), "expected $0.16029 exact");
         }
-        other @ (None | Some(CashCheck::Residual { .. })) => {
-            panic!(
-                "Coinbase did not reconcile cleanly: {}",
-                describe_check(other)
-            )
-        }
+        other @ (CashCheck::Unestablished { .. } | CashCheck::Residual { .. }) => panic!(
+            "Coinbase did not reconcile cleanly: {}",
+            describe_check(&other)
+        ),
     }
 }
 
 #[test]
-fn ibkr_tws_v228_fixture_decodes_cleanly() {
+fn ibkr_tws_v228_fixture_attests_orthogonal_balances_end_to_end() {
+    let dir = scratch("ibkr");
+    let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
     let raw: Value = serde_json::from_slice(
         &fs::read(evidence().join("fixtures/ibkr/account/tws_v228_history_window.json"))
             .expect("ibkr fixture"),
     )
     .expect("json");
-    let mut decoded_frames = 0usize;
+    let mut frame_count = 0usize;
     for f in raw["frames"].as_array().expect("frames") {
         if f["kind"].as_str() != Some("received") {
             continue;
         }
-        let hex = f["hex"].as_str().expect("hex");
-        let bytes = decode_hex(hex);
-        let events = codec::decode_frame("ibkr", "tws/v228", "U00000000", &bytes)
-            .expect("decode IBKR TWS v228 frame");
-        let _ = events;
-        decoded_frames += 1;
+        let bytes = decode_hex(f["hex"].as_str().expect("hex"));
+        writer
+            .append(Record::Frame {
+                stream_id: 1,
+                origin: "ibkr".to_owned(),
+                channel: "tws/v228".to_owned(),
+                account: "U00000000".to_owned(),
+                direction: Direction::In,
+                kind: 0,
+                payload: bytes,
+            })
+            .expect("append");
+        frame_count += 1;
     }
-    assert!(decoded_frames > 0);
+    writer.close("done").expect("close");
+    assert!(frame_count >= 10);
+
+    let mut reader = TapeReader::open(&dir).expect("reader");
+    let mut fold = Fold::new();
+    while let Some(env) = reader.read_next().expect("read") {
+        let out = fold.take(&env);
+        assert!(out.decode_error.is_none(), "error: {:?}", out.decode_error);
+    }
+    let _ = fs::remove_dir_all(&dir);
+
+    let usd = codec::num::usd_asset();
+    let ledger = fold
+        .view()
+        .account("ibkr", "U00000000", &usd)
+        .expect("ibkr ledger");
+    assert!(ledger.attested_total_cash == Some(Q::from_u64(59)));
+    assert!(ledger.attested_available == Some(Q::from_u64(59)));
+    assert!(ledger.attested_net_liquidation == Some(Q::from_u64(59)));
+    // Without a cash-flow window, IBKR MUST report Unestablished (zero fabricated -$59 residual).
+    assert!(matches!(
+        ledger.reconcile(),
+        CashCheck::Unestablished { postings: 0, .. }
+    ));
+}
+
+#[test]
+fn typed_order_intent_and_forecast_roundtrip_preserve_reserves_across_replay() {
+    let dir = scratch("custody");
+    let writer = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("open");
+    writer
+        .append_durable(Record::Word {
+            said: "go".to_owned(),
+            at: "2026-12-09T00:00:00Z".to_owned(),
+            given_in: "test".to_owned(),
+            bound_asset: "USD".to_owned(),
+            bound_loss: "50".to_owned(),
+            acting: vec!["kalshi".to_owned()],
+        })
+        .expect("word");
+    writer
+        .append_durable(Record::OrderIntent {
+            client_order_id: "ord-1".to_owned(),
+            origin: "kalshi".to_owned(),
+            account: "acct".to_owned(),
+            asset: "USD".to_owned(),
+            worst_debit: "30".to_owned(),
+            worst_loss: "30".to_owned(),
+            deadline_monotonic_ns: 999,
+            payload: b"{}".to_vec(),
+        })
+        .expect("intent");
+    writer
+        .append_durable(Record::OrderOutcome {
+            client_order_id: "ord-1".to_owned(),
+            origin: "kalshi".to_owned(),
+            account: "acct".to_owned(),
+            status: DispatchStatus::WireUncertain,
+            detail: "timeout".to_owned(),
+        })
+        .expect("outcome");
+    writer
+        .append_durable(Record::Forecast {
+            cut: Seq(3),
+            model_training_cut: Seq(2),
+            listing_registry: "kalshi market".to_owned(),
+            listing_code: "MKT".to_owned(),
+            probabilities: vec!["0.25".to_owned(), "0.75".to_owned()],
+            weights_sha256: [3u8; 32],
+        })
+        .expect("forecast");
+    // Future-trained forecast (model_training_cut=9 > cut=4) must be ignored by View::apply.
+    writer
+        .append_durable(Record::Forecast {
+            cut: Seq(4),
+            model_training_cut: Seq(9),
+            listing_registry: "kalshi market".to_owned(),
+            listing_code: "MKT".to_owned(),
+            probabilities: vec!["0.90".to_owned(), "0.10".to_owned()],
+            weights_sha256: [4u8; 32],
+        })
+        .expect("leaked forecast");
+    writer.close("done").expect("close");
+
+    let mut reader = TapeReader::open(&dir).expect("reader");
+    let mut fold = Fold::new();
+    while let Some(env) = reader.read_next().expect("read") {
+        let out = fold.take(&env);
+        assert!(out.decode_error.is_none(), "error: {:?}", out.decode_error);
+    }
+    let _ = fs::remove_dir_all(&dir);
+
+    let usd = codec::num::usd_asset();
+    // Exact 30 USD reserve survived replay + WireUncertain -> only 20 USD remaining on $50 word!
+    assert!(
+        fold.view().check_loss_room("kalshi", &usd, &Q::from_u64(21))
+            == Some(exact::funding::LossRoom::Exceeded { over: Q::one() })
+    );
+    assert_eq!(fold.view().forecasts().len(), 1);
+    assert_eq!(fold.view().forecasts()[0].probabilities.len(), 2);
 }
 
 fn decode_hex(hex: &str) -> Vec<u8> {

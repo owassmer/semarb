@@ -1,5 +1,5 @@
 //! Exact decimal and UTC timestamp parsing into `exact::num::Q` and `exact::instant::UtcInstant`.
-//! Zero floating-point conversions and zero silent defaults.
+//! Zero floating-point conversions (`serde_json/arbitrary_precision`) and zero silent defaults.
 
 use exact::decimal::{read as read_decimal, Exponents};
 use exact::instant::{civil, Date, Offset, Precision, Time, TimeOfDay, UtcInstant};
@@ -30,7 +30,8 @@ pub fn parse_q_str(origin: &str, channel: &str, field: &str, text: &str) -> Resu
     })
 }
 
-/// Parse a JSON string or JSON number value into exact `Q` without touching `f64`.
+/// Parse a JSON string or JSON number value into exact `Q` without ever touching `f64`.
+/// Requires `serde_json` `arbitrary_precision`, so `n.as_str()` preserves the exact wire text.
 pub fn parse_q_value(
     origin: &str,
     channel: &str,
@@ -39,7 +40,7 @@ pub fn parse_q_value(
 ) -> Result<Q, DecodeError> {
     match val {
         Value::String(s) => parse_q_str(origin, channel, field, s),
-        Value::Number(n) => parse_q_str(origin, channel, field, &n.to_string()),
+        Value::Number(n) => parse_q_str(origin, channel, field, n.as_str()),
         other @ (Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_)) => {
             Err(DecodeError::new(
                 origin,
@@ -104,6 +105,39 @@ pub fn unix_secs_instant(clock_name: &str, secs: i64) -> UtcInstant {
     )
 }
 
+/// Convert Unix milliseconds into `UtcInstant`.
+pub fn unix_millis_instant(clock_name: &str, millis: i64) -> UtcInstant {
+    let sign = if millis < 0 { Sign::Neg } else { Sign::Pos };
+    let ns = u128::from(millis.unsigned_abs()) * 1_000_000u128;
+    let mag = Mag::from_u128(ns);
+    UtcInstant::on(
+        Clock::of(Scoped::of(b"clock", clock_name.as_bytes())),
+        Int::of(sign, mag),
+        Precision::of(PosMag::from_u64(1_000_000).expect("1e6 != 0")),
+    )
+}
+
+/// Convert Unix microseconds into `UtcInstant`.
+pub fn unix_micros_instant(clock_name: &str, micros: i64) -> UtcInstant {
+    let sign = if micros < 0 { Sign::Neg } else { Sign::Pos };
+    let ns = u128::from(micros.unsigned_abs()) * 1_000u128;
+    let mag = Mag::from_u128(ns);
+    UtcInstant::on(
+        Clock::of(Scoped::of(b"clock", clock_name.as_bytes())),
+        Int::of(sign, mag),
+        Precision::of(PosMag::from_u64(1_000).expect("1e3 != 0")),
+    )
+}
+
+/// Convert Unix nanoseconds into `UtcInstant`.
+pub fn unix_nanos_instant(clock_name: &str, nanos: u128) -> UtcInstant {
+    UtcInstant::on(
+        Clock::of(Scoped::of(b"clock", clock_name.as_bytes())),
+        Int::of(Sign::Pos, Mag::from_u128(nanos)),
+        Precision::of(PosMag::one()),
+    )
+}
+
 /// Parse an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`) into `UtcInstant`.
 pub fn parse_rfc3339(clock_name: &str, text: &str) -> Option<UtcInstant> {
     let bytes = text.as_bytes();
@@ -148,6 +182,9 @@ pub fn parse_rfc3339(clock_name: &str, text: &str) -> Option<UtcInstant> {
         Some(&sign_b @ (b'+' | b'-')) if pos + 6 == bytes.len() && bytes[pos + 3] == b':' => {
             let off_h = parse_u64_slice(&bytes[pos + 1..pos + 3])?;
             let off_m = parse_u64_slice(&bytes[pos + 4..pos + 6])?;
+            if off_h > 23 || off_m > 59 {
+                return None;
+            }
             if sign_b == b'+' {
                 Offset::Ahead {
                     hours: Mag::from_u64(off_h),
@@ -198,4 +235,19 @@ fn parse_u64_slice(bytes: &[u8]) -> Option<u64> {
         val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
     }
     Some(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Proves `serde_json/arbitrary_precision` preserves 20+ decimal digits beyond IEEE-754 `f64`.
+    #[test]
+    fn json_number_parses_without_f64_rounding() {
+        let v: Value =
+            serde_json::from_str(r#"{"x": 0.123456789012345678901}"#).expect("parse json");
+        let got = parse_q_value("test", "test", "x", &v["x"]).expect("exact q");
+        let expected = parse_q_str("test", "test", "x", "0.123456789012345678901").expect("str");
+        assert!(got == expected);
+    }
 }

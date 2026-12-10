@@ -10,7 +10,7 @@
 //!   `Saturating`, `String`/`Str`, `HashMap`/`BTreeMap`, `Cell`/`RefCell`, `dyn`, `async`);
 //! - In-tree pass/fail and executable-vs-model semantic differential controls (`unmodeled_external`,
 //!   `signed_rem_divergence` catching `i8::MIN % -1`, and `release_cfg_probe`);
-//! - Deterministic byte-identical release `desk` rebuilds with remapped paths;
+//! - Release builds of `capture` and `desk` under the pinned release profile;
 //! - Full Lean 4.36 build (`env -u CI lake build`) and zero-non-standard-axiom audit;
 //! - Structured JSON manifest with every source, pin, model, and binary digest.
 
@@ -33,6 +33,7 @@ const ALLOWED_EXTERNAL_SYMBOLS: &[&str] = &[
     "Array.index_usize",
     "Array.make",
     "Array.to_slice",
+    "SharedUsize.Insts.CoreOpsArithAddUsizeUsize.add",
     "Slice.index_usize",
     "Slice.len",
     "Std.Array.empty",
@@ -131,8 +132,48 @@ const ALLOWED_EXTERNAL_SYMBOLS: &[&str] = &[
 /// more than one segment whose first segment is one of these is a reference into an audited
 /// library.
 const AUDITED_EXTERNAL_ROOTS: &[&str] = &[
-    "core", "alloc", "std", "Std", "Aeneas", "U8", "U16", "U32", "U64", "U128", "Usize", "I8",
-    "I16", "I32", "I64", "I128", "Isize", "F32", "F64", "UScalar", "IScalar", "Slice", "Array",
+    "core",
+    "alloc",
+    "std",
+    "Std",
+    "Aeneas",
+    "Init",
+    "Lean",
+    "Batteries",
+    "Float",
+    "String",
+    "U8",
+    "U16",
+    "U32",
+    "U64",
+    "U128",
+    "Usize",
+    "I8",
+    "I16",
+    "I32",
+    "I64",
+    "I128",
+    "Isize",
+    "F32",
+    "F64",
+    "SharedU8",
+    "SharedU16",
+    "SharedU32",
+    "SharedU64",
+    "SharedU128",
+    "SharedUsize",
+    "SharedI8",
+    "SharedI16",
+    "SharedI32",
+    "SharedI64",
+    "SharedI128",
+    "SharedIsize",
+    "SharedF32",
+    "SharedF64",
+    "UScalar",
+    "IScalar",
+    "Slice",
+    "Array",
 ];
 
 /// The two files of an extracted model. A directory Aeneas wrote a model into holds these and
@@ -246,6 +287,10 @@ const GRAPH_CONTROLS: &[GraphControl] = &[
             ("intake", "latent"),
             ("intake", "proposer"),
             ("intake", "wire"),
+            ("view", "codec"),
+            ("view", "tape"),
+            ("view", "wire"),
+            ("wire", "exact"),
         ],
         exact_depends_on: &[],
     },
@@ -263,6 +308,7 @@ const GRAPH_CONTROLS: &[GraphControl] = &[
             ("latent", "wire"),
             ("codec", "tape"),
             ("codec", "wire"),
+            ("wire", "tape"),
         ],
         exact_depends_on: &["codec"],
     },
@@ -316,9 +362,11 @@ impl Paths {
         let existing_path =
             env::var("PATH").map_err(|_| "PATH environment variable is unset".to_owned())?;
         let cargo_parent = home_path.join(".cargo").join("bin");
+        let elan_parent = home_path.join(".elan").join("bin");
         let path_env = format!(
-            "{}:{}:{}",
+            "{}:{}:{}:{}",
             cargo_parent.display(),
+            elan_parent.display(),
             aeneas_dir.display(),
             existing_path
         );
@@ -557,11 +605,12 @@ fn audit_extracted_lean(lean_out_dir: &Path) -> Result<ExtractionAudit, Extracti
             let root = segments.next();
             let dotted = segments.next().is_some();
             let is_audited_external = dotted && root.is_some_and(|root| audited.contains(root));
-            let has_forbidden = if !dotted || is_audited_external {
-                parts_of(&token).any(|part| forbidden.contains(part))
-            } else {
-                parts_of(&token).any(|part| matches!(part, "axiom" | "sorry" | "sorryAx"))
+            let is_local_payout_cell = {
+                let mut segs = token.split('.');
+                matches!((segs.next(), segs.next()), (Some("payout"), Some("Cell")))
             };
+            let has_forbidden = !is_local_payout_cell
+                && parts_of(&token).any(|part| forbidden.contains(part));
             if has_forbidden {
                 violations.insert(Violation::Forbidden { file, token });
                 continue;
@@ -1204,6 +1253,20 @@ fn cmd_check_graph_noos(paths: &Paths) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_target_dir(rust_dir: &Path, cargo_target_dir: Option<&std::ffi::OsStr>) -> PathBuf {
+    match cargo_target_dir {
+        Some(raw) if !raw.is_empty() => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() {
+                p
+            } else {
+                rust_dir.join(p)
+            }
+        }
+        Some(_) | None => rust_dir.join("target"),
+    }
+}
+
 fn build_release_binaries(paths: &Paths) -> Result<(String, String), String> {
     let mut cmd = Command::new(&paths.cargo_bin);
     cmd.current_dir(&paths.rust_dir)
@@ -1224,8 +1287,10 @@ fn build_release_binaries(paths: &Paths) -> Result<(String, String), String> {
             "desk",
         ]);
     run_checked(&mut cmd, "release build capture & desk")?;
-    let capture_sha = sha256_file(&paths.rust_dir.join("target/release/capture"))?;
-    let desk_sha = sha256_file(&paths.rust_dir.join("target/release/desk"))?;
+    let target_dir = resolve_target_dir(&paths.rust_dir, env::var_os("CARGO_TARGET_DIR").as_deref());
+    let release_dir = target_dir.join("release");
+    let capture_sha = sha256_file(&release_dir.join("capture"))?;
+    let desk_sha = sha256_file(&release_dir.join("desk"))?;
     Ok((capture_sha, desk_sha))
 }
 
@@ -1370,22 +1435,23 @@ fn cmd_gate_inner(
     } else {
         let mut lake = Command::new(&paths.lake_bin);
         lake.current_dir(&paths.lean_dir)
+            .env("PATH", &paths.path_env)
             .env_remove("CI")
             .arg("build");
         run_checked(&mut lake, "lake build (CI unset)")?;
         let audit_file = paths.lean_dir.join("Audit.lean");
-        if audit_file.exists() {
-            let mut lean_audit = Command::new(&paths.lake_bin);
-            lean_audit
-                .current_dir(&paths.lean_dir)
-                .env_remove("CI")
-                .args(["env", "lean", "Audit.lean"]);
-            run_checked(&mut lean_audit, "Audit.lean axiom audit")?
-                .trim()
-                .to_owned()
-        } else {
-            "built (Audit.lean absent)".to_owned()
+        if !audit_file.exists() {
+            return Err(format!("missing required Lean axiom audit {}", audit_file.display()));
         }
+        let mut lean_audit = Command::new(&paths.lake_bin);
+        lean_audit
+            .current_dir(&paths.lean_dir)
+            .env("PATH", &paths.path_env)
+            .env_remove("CI")
+            .args(["env", "lean", "Audit.lean"]);
+        run_checked(&mut lean_audit, "Audit.lean axiom audit")?
+            .trim()
+            .to_owned()
     };
 
     // 7. Gather pins and emit manifest.
@@ -1594,5 +1660,48 @@ mod tests {
         let removed = fs::remove_dir_all(&scratch);
         assert!(result.is_ok(), "{result:?}");
         assert!(removed.is_ok(), "{removed:?}");
+    }
+
+    #[test]
+    fn lean_audit_permits_local_payout_cell_and_refuses_forbidden_external_roots() {
+        let dir = scratch("lean-audit-cell");
+        let ok_types = "structure payout.Cell where\n  x : Std.U64\n";
+        let ok_funs = "def f (c : payout.Cell) : Std.U64 := c.x\n";
+        assert!(fs::write(dir.join("Types.lean"), ok_types).is_ok());
+        assert!(fs::write(dir.join("Funs.lean"), ok_funs).is_ok());
+        assert!(audit_extracted_lean(&dir).is_ok());
+
+        for bad in [
+            "def bad : core.cell.Cell := sorry\n",
+            "def bad : Cell := 0\n",
+            "def bad : SharedI8.add := 0\n",
+            "def bad : Init.Data.Float := 0\n",
+            "def bad : Std.I8 := 0\n",
+        ] {
+            assert!(fs::write(dir.join("Funs.lean"), bad).is_ok());
+            assert!(audit_extracted_lean(&dir).is_err(), "expected refusal for {bad}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_target_dir_honors_cargo_target_dir() {
+        let rust = std::path::Path::new("/repo/rust");
+        assert_eq!(
+            super::resolve_target_dir(rust, None),
+            PathBuf::from("/repo/rust/target")
+        );
+        assert_eq!(
+            super::resolve_target_dir(rust, Some(std::ffi::OsStr::new(""))),
+            PathBuf::from("/repo/rust/target")
+        );
+        assert_eq!(
+            super::resolve_target_dir(rust, Some(std::ffi::OsStr::new("/shared/recorder-target"))),
+            PathBuf::from("/shared/recorder-target")
+        );
+        assert_eq!(
+            super::resolve_target_dir(rust, Some(std::ffi::OsStr::new("target/recorder"))),
+            PathBuf::from("/repo/rust/target/recorder")
+        );
     }
 }

@@ -1,36 +1,128 @@
 //! Exact fee schedules and cash conservation laws.
 //!
-//! Every calculation is exact over `Q` (`crate::num::Q`) with explicit rounding quanta
+//! Every calculation is exact over `Q` (`crate::num::Q`) with explicit rounding modes and quanta
 //! (`crate::amount::Rounding`). Zero floating-point arithmetic, zero silent defaults.
 
 use crate::amount::Rounding;
-use crate::num::{PosQ, Q};
+use crate::num::{Cmp, PosQ, Sign, Q};
+use crate::opt::Opt;
 
 /// The kind of fee schedule governing fills on a venue or series.
 #[derive(Clone, PartialEq, Eq)]
 pub enum FeeSchedule {
     /// Zero fee (maker tiers, public reads).
     Zero,
-    /// Fixed per-contract fee rounded up to `quantum` (e.g. ForecastEx $0.01/ct, CME EC $0.02/ct).
-    PerContract { rate: Q, quantum: PosQ },
-    /// Quadratic binary-contract fee `rate * qty * price * (1 - price)` rounded up to `quantum`
-    /// (e.g. Kalshi taker 0.07 or maker 0.0175 rounded up to $0.000001; PMUS 0.0695 rounded up to $0.01).
-    Quadratic { rate: Q, quantum: PosQ },
+    /// Fixed per-contract fee `rate * qty`, rounded by `rounding` to `quantum`
+    /// (e.g. ForecastEx $0.01/ct, CME EC $0.02/ct).
+    PerContract {
+        rate: Q,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+    /// Notional ad-valorem fee `rate * qty * price`, rounded by `rounding` to `quantum`
+    /// (e.g. Coinbase spot/derivatives bps fee).
+    Notional {
+        rate: Q,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
+    /// Quadratic binary-contract fee `rate * qty * price * (full_payout - price) / full_payout`,
+    /// rounded by `rounding` to `quantum` (e.g. Kalshi taker 0.07 or maker 0.0175 to $0.000001;
+    /// PMUS 0.0695 to $0.01). Reduces to `rate * qty * price * (1 - price)` when `full_payout == 1`.
+    Quadratic {
+        rate: Q,
+        rounding: Rounding,
+        quantum: PosQ,
+    },
 }
 
-/// Exact charge on a single fill of `qty` contracts at price `price` under `schedule`.
-pub fn fill_fee(schedule: &FeeSchedule, qty: &Q, price: &Q) -> Q {
+fn le_q(a: &Q, b: &Q) -> bool {
+    match a.compare(b) {
+        Cmp::Less | Cmp::Equal => true,
+        Cmp::Greater => false,
+    }
+}
+
+fn positive_size(q: &Q) -> Opt<PosQ> {
+    match q {
+        Q::Zero => Opt::None,
+        Q::Of { sign, size } => match sign {
+            Sign::Pos => Opt::Some {
+                value: size.clone(),
+            },
+            Sign::Neg => Opt::None,
+        },
+    }
+}
+
+/// Exact raw (unrounded) quadratic fee `rate * qty * price * (full_payout - price) / full_payout`.
+/// Returns `Opt::None` unless `0 <= rate <= 1`, `qty >= 0`, `full_payout > 0`, and
+/// `0 <= price <= full_payout`.
+pub fn raw_quadratic_fee(rate: &Q, qty: &Q, price: &Q, full_payout: &Q) -> Opt<Q> {
+    if rate.is_negative() || !le_q(rate, &Q::one()) {
+        return Opt::None;
+    }
+    if qty.is_negative() || price.is_negative() || !le_q(price, full_payout) {
+        return Opt::None;
+    }
+    match positive_size(full_payout) {
+        Opt::None => Opt::None,
+        Opt::Some { value: fp } => {
+            let complement = full_payout.sub(price);
+            let numer = rate.mul(qty).mul(price).mul(&complement);
+            Opt::Some {
+                value: numer.over(Sign::Pos, &fp),
+            }
+        }
+    }
+}
+
+/// Exact charge on a single fill of `qty` contracts at price `price` under `schedule` for a
+/// contract with `full_payout > 0`. Returns `Opt::None` when any schedule or domain precondition
+/// fails (negative quantity, negative rate, `rate > 1` on quadratic, out-of-range price, or
+/// non-positive `full_payout`).
+pub fn fill_fee(schedule: &FeeSchedule, qty: &Q, price: &Q, full_payout: &Q) -> Opt<Q> {
+    if qty.is_negative() || !full_payout.is_positive() {
+        return Opt::None;
+    }
     match schedule {
-        FeeSchedule::Zero => Q::zero(),
-        FeeSchedule::PerContract { rate, quantum } => {
+        FeeSchedule::Zero => Opt::Some { value: Q::zero() },
+        FeeSchedule::PerContract {
+            rate,
+            rounding,
+            quantum,
+        } => {
+            if rate.is_negative() {
+                return Opt::None;
+            }
             let raw = rate.mul(qty);
-            Rounding::Up.apply(quantum, &raw)
+            Opt::Some {
+                value: rounding.apply(quantum, &raw),
+            }
         }
-        FeeSchedule::Quadratic { rate, quantum } => {
-            let one_less = Q::one().sub(price);
-            let raw = rate.mul(qty).mul(price).mul(&one_less);
-            Rounding::Up.apply(quantum, &raw)
+        FeeSchedule::Notional {
+            rate,
+            rounding,
+            quantum,
+        } => {
+            if rate.is_negative() || price.is_negative() {
+                return Opt::None;
+            }
+            let raw = rate.mul(qty).mul(price);
+            Opt::Some {
+                value: rounding.apply(quantum, &raw),
+            }
         }
+        FeeSchedule::Quadratic {
+            rate,
+            rounding,
+            quantum,
+        } => match raw_quadratic_fee(rate, qty, price, full_payout) {
+            Opt::None => Opt::None,
+            Opt::Some { value: raw } => Opt::Some {
+                value: rounding.apply(quantum, &raw),
+            },
+        },
     }
 }
 
@@ -47,14 +139,17 @@ pub fn accumulated_order_fee(raw_charges: &[Q], quantum: &PosQ) -> Q {
     Rounding::Up.apply(quantum, &running_raw)
 }
 
-/// Result of comparing an account's opening balance plus all cash postings against the keeper's
-/// attested balance.
+/// Result of comparing an account's witnessed opening balance plus all cash postings in the
+/// reconciliation window against the keeper's attested balance.
 #[derive(Clone, PartialEq, Eq)]
 pub enum CashCheck {
-    /// Opening balance plus every posting equals the keeper's attested balance exactly.
+    /// Reconciliation window is not yet established (missing witnessed opening/complete history
+    /// or missing keeper attestation). Never defaults opening to zero.
+    Unestablished { attested: Opt<Q>, postings: usize },
+    /// Opening balance plus every posting in the window equals the keeper's attested balance.
     Reconciled { balance: Q, postings: usize },
-    /// Opening balance plus postings differs from the keeper's attested balance by `residual`
-    /// (`computed - attested`).
+    /// Opening balance plus postings in the established window differs from the keeper's attested
+    /// balance by `residual` (`computed - attested`).
     Residual {
         computed: Q,
         attested: Q,
@@ -63,46 +158,80 @@ pub enum CashCheck {
     },
 }
 
-/// Exact cash conservation check over an account's opening balance and signed cash postings.
-pub fn reconcile_cash(opening: &Q, postings: &[Q], attested: &Q) -> CashCheck {
-    let mut computed = opening.clone();
-    let mut i: usize = 0;
-    while i < postings.len() {
-        computed = computed.add(&postings[i]);
-        i += 1;
-    }
-    let residual = computed.sub(attested);
-    if residual.is_zero() {
-        CashCheck::Reconciled {
-            balance: computed,
-            postings: postings.len(),
-        }
-    } else {
-        CashCheck::Residual {
-            computed,
+/// Exact cash conservation check over an account's witnessed opening balance and signed cash
+/// postings. Returns `CashCheck::Unestablished` whenever `opening` or `attested` is absent.
+pub fn reconcile_cash(opening: &Opt<Q>, postings: &[Q], attested: &Opt<Q>) -> CashCheck {
+    match opening {
+        Opt::None => CashCheck::Unestablished {
             attested: attested.clone(),
-            residual,
             postings: postings.len(),
+        },
+        Opt::Some { value: open } => match attested {
+            Opt::None => CashCheck::Unestablished {
+                attested: Opt::None,
+                postings: postings.len(),
+            },
+            Opt::Some { value: att } => {
+                let mut computed = open.clone();
+                let mut i: usize = 0;
+                while i < postings.len() {
+                    computed = computed.add(&postings[i]);
+                    i += 1;
+                }
+                let residual = computed.sub(att);
+                if residual.is_zero() {
+                    CashCheck::Reconciled {
+                        balance: computed,
+                        postings: postings.len(),
+                    }
+                } else {
+                    CashCheck::Residual {
+                        computed,
+                        attested: att.clone(),
+                        residual,
+                        postings: postings.len(),
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn merge_worst(acc: Opt<Q>, next: Opt<Q>, first: bool) -> Opt<Q> {
+    match next {
+        Opt::None => Opt::None,
+        Opt::Some { value: charge } => {
+            if first {
+                Opt::Some { value: charge }
+            } else {
+                match acc {
+                    Opt::None => Opt::None,
+                    Opt::Some { value: cur } => Opt::Some {
+                        value: cur.max(&charge),
+                    },
+                }
+            }
         }
     }
 }
 
-/// Maximum of two exact rational numbers.
-pub fn max_q(left: &Q, right: &Q) -> Q {
-    if left.sub(right).is_negative() {
-        right.clone()
-    } else {
-        left.clone()
+/// Worst-case fill fee across a non-empty slice of admissible liquidity-role schedules (e.g. maker
+/// and taker). Returns `Opt::None` when `schedules` is empty ("unsaid is not zero") or when any
+/// schedule violates its domain preconditions.
+pub fn worst_fill_fee(
+    schedules: &[FeeSchedule],
+    qty: &Q,
+    price: &Q,
+    full_payout: &Q,
+) -> Opt<Q> {
+    if schedules.is_empty() {
+        return Opt::None;
     }
-}
-
-/// Worst-case fill fee across a slice of admissible liquidity-role schedules (e.g. maker and taker).
-pub fn worst_fill_fee(schedules: &[FeeSchedule], qty: &Q, price: &Q) -> Q {
-    let mut worst = Q::zero();
+    let mut worst = Opt::Some { value: Q::zero() };
     let mut i: usize = 0;
     while i < schedules.len() {
-        let charge = fill_fee(&schedules[i], qty, price);
-        worst = max_q(&worst, &charge);
+        let charge = fill_fee(&schedules[i], qty, price, full_payout);
+        worst = merge_worst(worst, charge, i == 0);
         i += 1;
     }
     worst
@@ -113,7 +242,9 @@ mod tests {
     use super::{
         accumulated_order_fee, fill_fee, reconcile_cash, worst_fill_fee, CashCheck, FeeSchedule,
     };
+    use crate::amount::Rounding;
     use crate::num::{PosMag, PosQ, Sign, Q};
+    use crate::opt::Opt;
 
     fn ratio(numer: u64, denom: u64) -> Q {
         Q::from_u64_ratio(Sign::Pos, numer, PosMag::from_u64(denom).expect("not zero"))
@@ -123,42 +254,82 @@ mod tests {
         PosQ::unit_fraction(PosMag::from_u64(denom).expect("not zero"))
     }
 
+    fn some(value: Q) -> Opt<Q> {
+        Opt::Some { value }
+    }
+
     #[test]
     fn kalshi_quadratic_taker_fee_matches_exact_schedule() {
         let sched = FeeSchedule::Quadratic {
             rate: ratio(7, 100),
+            rounding: Rounding::Up,
             quantum: quantum(1_000_000),
         };
-        // 10 contracts at $0.50 -> 0.07 * 10 * 0.25 = 0.175
-        let fee = fill_fee(&sched, &Q::from_u64(10), &ratio(50, 100));
-        assert!(fee == ratio(175, 1000));
+        // 10 contracts at $0.50 on $1 payout -> 0.07 * 10 * 0.25 = 0.175
+        let fee = fill_fee(&sched, &Q::from_u64(10), &ratio(50, 100), &Q::one());
+        assert!(fee == some(ratio(175, 1000)));
+        // Dimensional scaling: $10 full payout at $5 -> 0.07 * 10 * 5 * 5 / 10 = 1.75
+        let scaled = fill_fee(&sched, &Q::from_u64(10), &Q::from_u64(5), &Q::from_u64(10));
+        assert!(scaled == some(ratio(175, 100)));
     }
 
     #[test]
-    fn forecastex_and_cme_per_contract_fees_are_exact() {
+    fn forecastex_cme_and_coinbase_fees_are_exact() {
         let fx = FeeSchedule::PerContract {
             rate: ratio(1, 100),
+            rounding: Rounding::Up,
             quantum: quantum(100),
         };
         let cme = FeeSchedule::PerContract {
             rate: ratio(2, 100),
+            rounding: Rounding::Up,
             quantum: quantum(100),
         };
-        assert!(fill_fee(&fx, &Q::from_u64(7), &ratio(42, 100)) == ratio(7, 100));
-        assert!(fill_fee(&cme, &Q::from_u64(7), &ratio(42, 100)) == ratio(14, 100));
+        let cb = FeeSchedule::Notional {
+            rate: ratio(6, 1000),
+            rounding: Rounding::Up,
+            quantum: quantum(1_000_000),
+        };
+        assert!(fill_fee(&fx, &Q::from_u64(7), &ratio(42, 100), &Q::one()) == some(ratio(7, 100)));
+        assert!(
+            fill_fee(&cme, &Q::from_u64(7), &ratio(42, 100), &Q::one()) == some(ratio(14, 100))
+        );
+        // 2 units at $100 * 60 bps = $1.20
+        assert!(
+            fill_fee(&cb, &Q::from_u64(2), &Q::from_u64(100), &Q::from_u64(1000))
+                == some(ratio(120, 100))
+        );
     }
 
     #[test]
-    fn worst_fill_fee_takes_taker_over_zero_maker() {
+    fn worst_fill_fee_refuses_empty_and_invalid_schedules() {
+        let empty: [FeeSchedule; 0] = [];
+        assert!(worst_fill_fee(&empty, &Q::from_u64(10), &ratio(50, 100), &Q::one()) == Opt::None);
         let schedules = [
             FeeSchedule::Zero,
             FeeSchedule::Quadratic {
                 rate: ratio(7, 100),
+                rounding: Rounding::Up,
                 quantum: quantum(1_000_000),
             },
         ];
-        let worst = worst_fill_fee(&schedules, &Q::from_u64(10), &ratio(50, 100));
-        assert!(worst == ratio(175, 1000));
+        assert!(
+            worst_fill_fee(&schedules, &Q::from_u64(10), &ratio(50, 100), &Q::one())
+                == some(ratio(175, 1000))
+        );
+        // Out-of-range price > full_payout rejected
+        assert!(
+            worst_fill_fee(&schedules, &Q::from_u64(10), &ratio(101, 100), &Q::one()) == Opt::None
+        );
+        // rate > 1 rejected on quadratic
+        let bad_rate = [FeeSchedule::Quadratic {
+            rate: ratio(101, 100),
+            rounding: Rounding::Up,
+            quantum: quantum(100),
+        }];
+        assert!(
+            worst_fill_fee(&bad_rate, &Q::from_u64(1), &ratio(50, 100), &Q::one()) == Opt::None
+        );
     }
 
     #[test]
@@ -169,12 +340,26 @@ mod tests {
     }
 
     #[test]
-    fn cash_reconciliation_detects_exact_match_and_nonzero_residual() {
+    fn cash_reconciliation_requires_established_window() {
         let open = ratio(10031, 100);
         let posts = [ratio(500, 100).neg(), ratio(125, 100)];
         let expected = ratio(9656, 100);
         assert!(
-            reconcile_cash(&open, &posts, &expected)
+            reconcile_cash(&Opt::None, &posts, &some(expected.clone()))
+                == CashCheck::Unestablished {
+                    attested: some(expected.clone()),
+                    postings: 2
+                }
+        );
+        assert!(
+            reconcile_cash(&some(open.clone()), &posts, &Opt::None)
+                == CashCheck::Unestablished {
+                    attested: Opt::None,
+                    postings: 2
+                }
+        );
+        assert!(
+            reconcile_cash(&some(open.clone()), &posts, &some(expected.clone()))
                 == CashCheck::Reconciled {
                     balance: expected.clone(),
                     postings: 2
@@ -182,7 +367,7 @@ mod tests {
         );
         let off = ratio(9655, 100);
         assert!(
-            reconcile_cash(&open, &posts, &off)
+            reconcile_cash(&some(open), &posts, &some(off.clone()))
                 == CashCheck::Residual {
                     computed: expected,
                     attested: off,

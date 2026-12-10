@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 exact = { path = "../exact" }
-serde_json = "1"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 view = { path = "../view" }
 
 [lints]

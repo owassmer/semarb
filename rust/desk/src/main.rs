@@ -18,7 +18,7 @@ use std::time::Duration;
 use desk::Desk;
 use exact::fees::CashCheck;
 use exact::num::{Mag, PosMag, Sign, Q};
-use latent::Latent;
+use exact::opt::Opt;
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
 
@@ -61,29 +61,35 @@ fn format_q(val: &Q) -> String {
     }
 }
 
+fn format_opt_q(val: Option<&Q>) -> String {
+    match val {
+        Some(q) => format_q(q),
+        None => "none".to_owned(),
+    }
+}
+
 fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     let cmd = args.next().ok_or_else(|| USAGE.to_owned())?;
     let tape_arg = args.next().ok_or_else(|| USAGE.to_owned())?;
     let tape_dir = Path::new(&tape_arg);
 
-    let mut desk =
-        Desk::open(tape_dir, Latent::new(1)).map_err(|err| format!("open desk: {err}"))?;
+    let mut desk = Desk::open_view_only(tape_dir).map_err(|err| format!("open desk: {err}"))?;
 
     match cmd.as_str() {
         "count" => {
             desk.catch_up().map_err(|err| err.to_string())?;
             let c = desk.counts();
             println!(
-                "records={} events={} stepped={} decode_errors={} listings={} books={} accounts={} subjects={}",
+                "records={} events={} stepped={} decode_errors={} listings={} books={} top_quotes={} accounts={}",
                 c.records,
                 c.events,
                 c.stepped,
                 c.decode_errors,
                 desk.view().listings().len(),
                 desk.view().books().len(),
-                desk.view().accounts().len(),
-                desk.state().len()
+                desk.view().top_quotes().len(),
+                desk.view().accounts().len()
             );
             for (origin, count) in &c.by_origin {
                 println!("  origin={origin} frames={count}");
@@ -97,15 +103,30 @@ fn run() -> Result<(), String> {
         }
         "books" => {
             desk.catch_up().map_err(|err| err.to_string())?;
-            println!("books={}", desk.view().books().len());
+            println!(
+                "full_books={} top_quotes={}",
+                desk.view().books().len(),
+                desk.view().top_quotes().len()
+            );
             for book in desk.view().books().values().take(50) {
                 let code = String::from_utf8_lossy(book.listing.id().code());
+                let best_bid = match book.bids.first() {
+                    Some(b) => format!("{}@{}", format_q(&b.qty), format_q(&b.price)),
+                    None => "none".to_owned(),
+                };
+                let best_ask = match book.asks.first() {
+                    Some(a) => format!("{}@{}", format_q(&a.qty), format_q(&a.price)),
+                    None => "none".to_owned(),
+                };
                 println!(
-                    "  {} {} bids={} asks={} seq={:?}",
+                    "  {} {} stream={} bids={}({}) asks={}({}) seq={:?}",
                     book.origin,
                     code,
+                    book.stream_id,
                     book.bids.len(),
+                    best_bid,
                     book.asks.len(),
+                    best_ask,
                     book.last_sequence
                 );
             }
@@ -115,16 +136,25 @@ fn run() -> Result<(), String> {
             for ledger in desk.view().accounts().values() {
                 let asset = String::from_utf8_lossy(ledger.asset.id().code());
                 let status = match ledger.reconcile() {
-                    None => "no_attested_balance".to_owned(),
-                    Some(CashCheck::Reconciled { balance, postings }) => {
-                        format!("RECONCILED balance={} postings={postings}", format_q(&balance))
+                    CashCheck::Unestablished { attested, postings } => {
+                        let att = match attested {
+                            Opt::Some { value } => format_q(&value),
+                            Opt::None => "none".to_owned(),
+                        };
+                        format!("UNESTABLISHED attested={att} postings={postings}")
                     }
-                    Some(CashCheck::Residual {
+                    CashCheck::Reconciled { balance, postings } => {
+                        format!(
+                            "RECONCILED balance={} postings={postings}",
+                            format_q(&balance)
+                        )
+                    }
+                    CashCheck::Residual {
                         computed,
                         attested,
                         residual,
                         postings,
-                    }) => format!(
+                    } => format!(
                         "RESIDUAL computed={} attested={} residual={} postings={postings}",
                         format_q(&computed),
                         format_q(&attested),
@@ -132,12 +162,19 @@ fn run() -> Result<(), String> {
                     ),
                 };
                 println!(
-                    "origin={} account={} asset={} fills={} orders={} {status}",
+                    "origin={} account={} asset={} total_cash={} available={} hold={} net_liq={} streams={}/{} fills={} orders={} conflicts={} {status}",
                     ledger.origin,
                     ledger.account,
                     asset,
+                    format_opt_q(ledger.attested_total_cash.as_ref()),
+                    format_opt_q(ledger.attested_available.as_ref()),
+                    format_opt_q(ledger.attested_hold.as_ref()),
+                    format_opt_q(ledger.attested_net_liquidation.as_ref()),
+                    ledger.completed_streams.len(),
+                    ledger.required_streams.len(),
                     ledger.fills.len(),
-                    ledger.orders.len()
+                    ledger.orders.len(),
+                    ledger.conflicts.len()
                 );
             }
         }
@@ -152,23 +189,26 @@ fn run() -> Result<(), String> {
                 compiled.supplied_documents.len()
             );
         }
-        "follow" => {
-            loop {
-                let n = desk.catch_up().map_err(|err| err.to_string())?;
-                if n > 0 {
-                    let c = desk.counts();
-                    println!(
-                        "records={} events={} listings={} books={} subjects={}",
-                        c.records,
-                        c.events,
-                        desk.view().listings().len(),
-                        desk.view().books().len(),
-                        desk.state().len()
-                    );
-                }
-                thread::sleep(Duration::from_millis(250));
+        "follow" => loop {
+            let n = desk.catch_up().map_err(|err| err.to_string())?;
+            if n > 0 {
+                let c = desk.counts();
+                println!(
+                    "records={} events={} decode_errors={} listings={} books={} top_quotes={}",
+                    c.records,
+                    c.events,
+                    c.decode_errors,
+                    desk.view().listings().len(),
+                    desk.view().books().len(),
+                    desk.view().top_quotes().len()
+                );
             }
-        }
+            if let Some(reason) = desk.stopped_reason() {
+                println!("stopped reason={reason}");
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        },
         other => return Err(format!("unknown command {other:?}; {USAGE}")),
     }
     Ok(())

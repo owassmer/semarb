@@ -2,7 +2,7 @@
 //!
 //! Every domain event moves only the subject(s) it concerns (`move_changes_exactly_own_part`):
 //! - Listings and parent agreements (`Subject::Agreement`)
-//! - Venue custody accounts (`Subject::Account`)
+//! - Venue custody accounts keyed orthogonally by `(origin, account, asset)` (`Subject::Account`)
 //! - Governing text sources (`Subject::Source`)
 //! - External reported quantities (`Subject::Reported`)
 //! - The desk itself (`Subject::Desk`), plus any account & listing named by a desk order act.
@@ -10,7 +10,7 @@
 //! Storage keys carry canonical length-prefixed bytes for `BTreeMap` indexing alone; no value the
 //! model computes depends on key order or name bytes.
 
-use exact::name::{Agreement, Party, Quantity, Scoped, Source};
+use exact::name::{Agreement, Asset, Party, Quantity, Scoped, Source};
 use view::Event;
 
 pub(crate) fn quantity_key(quantity: &Quantity) -> Vec<u8> {
@@ -23,9 +23,16 @@ pub(crate) fn quantity_key(quantity: &Quantity) -> Vec<u8> {
 #[derive(Clone, PartialEq, Eq)]
 pub enum Subject {
     Agreement(Agreement),
-    Account { origin: String, account: String },
+    Account {
+        origin: String,
+        account: String,
+        asset: Asset,
+    },
     Source(Source),
-    Reported { party: Party, quantity: Quantity },
+    Reported {
+        party: Party,
+        quantity: Quantity,
+    },
     Desk,
 }
 
@@ -35,9 +42,12 @@ impl Subject {
         match event {
             Event::ListingDeclared { listing, .. }
             | Event::BookSnapshot { listing, .. }
-            | Event::BookDelta { listing, .. }
+            | Event::BookUpdates { listing, .. }
             | Event::TradePrint { listing, .. }
-            | Event::Determination { listing, .. } => vec![Subject::Agreement(listing.clone())],
+            | Event::Determination { listing, .. }
+            | Event::SettlementFinalized { listing } => {
+                vec![Subject::Agreement(listing.clone())]
+            }
             Event::AgreementTerms { agreement, .. } => vec![Subject::Agreement(agreement.clone())],
             Event::Report {
                 party, quantity, ..
@@ -46,29 +56,45 @@ impl Subject {
                 quantity: quantity.clone(),
             }],
             Event::BalanceAttested {
-                origin, account, ..
+                origin,
+                account,
+                asset,
+                ..
             }
             | Event::CashPosting {
-                origin, account, ..
+                origin,
+                account,
+                asset,
+                ..
+            }
+            | Event::HistoryWindow {
+                origin,
+                account,
+                asset,
+                ..
             } => vec![Subject::Account {
                 origin: origin.clone(),
                 account: account.clone(),
+                asset: asset.clone(),
             }],
             Event::Fill {
                 origin,
                 account,
+                asset,
                 listing,
                 ..
             }
             | Event::OrderState {
                 origin,
                 account,
+                asset,
                 listing,
                 ..
             } => vec![
                 Subject::Account {
                     origin: origin.clone(),
                     account: account.clone(),
+                    asset: asset.clone(),
                 },
                 Subject::Agreement(listing.clone()),
             ],
@@ -77,12 +103,16 @@ impl Subject {
                 vec![Subject::Desk]
             }
             Event::OrderSubmitted {
-                origin, account, ..
+                origin,
+                account,
+                asset,
+                ..
             } => vec![
                 Subject::Desk,
                 Subject::Account {
                     origin: origin.clone(),
                     account: account.clone(),
+                    asset: asset.clone(),
                 },
             ],
             Event::ForecastIssued { listing, .. } => {
@@ -99,10 +129,15 @@ impl Subject {
                 out.push(0);
                 put_scoped(&mut out, agreement.id());
             }
-            Subject::Account { origin, account } => {
+            Subject::Account {
+                origin,
+                account,
+                asset,
+            } => {
                 out.push(1);
                 put_bytes(&mut out, origin.as_bytes());
                 put_bytes(&mut out, account.as_bytes());
+                put_scoped(&mut out, asset.id());
             }
             Subject::Source(source) => {
                 out.push(2);
@@ -122,7 +157,11 @@ impl Subject {
         let of = |s: &Scoped| s.registry().len() + s.code().len();
         match self {
             Subject::Agreement(agreement) => of(agreement.id()),
-            Subject::Account { origin, account } => origin.len() + account.len(),
+            Subject::Account {
+                origin,
+                account,
+                asset,
+            } => origin.len() + account.len() + of(asset.id()),
             Subject::Source(source) => of(source.id()),
             Subject::Reported { party, quantity } => of(party.id()) + of(quantity.id()),
             Subject::Desk => 0,
