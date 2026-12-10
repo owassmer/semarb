@@ -31,6 +31,7 @@ use exact::num::{Cmp, Int, Mag, PosMag, PosQ, Sign, Q};
 use exact::opt::Opt;
 use exact::payout::Paid;
 use exact::schema::{ParamValue, Side};
+use intake::order_wire::{encode_order_submission, OutboundOrderIntent, TimeInForce};
 use latent::{Latent, LatentState, Paid as LatentPaid, Payout};
 use proposer::qmath::{reject_reason_name, witness_kind_name, witness_loc_string};
 use proposer::{
@@ -43,7 +44,6 @@ use proposer::{
 };
 use reading::corpus::Corpus;
 use reading::rules::Compiled;
-use serde_json::{json, Value};
 use view::{scoped_key, Book, Listing, ResolvedVenueTerms, View};
 
 fn q_ratio(numer: u64, denom: u64) -> Q {
@@ -286,18 +286,20 @@ fn convert_book(book: &Book, terms: &VenueTerms) -> Option<InstrumentBook> {
     }
 
     let mut bids = Vec::with_capacity(book.bids.len());
-    for lvl in &book.bids {
-        if !lvl.qty.is_positive() {
-            continue;
+    if terms.admits_sell {
+        for lvl in &book.bids {
+            if !lvl.qty.is_positive() {
+                continue;
+            }
+            if terms.is_binary && (lvl.price.is_negative() || gt_q(&lvl.price, &terms.full_payout)) {
+                return None;
+            }
+            let fee = level_economic_fee_per_ct(terms, &lvl.price)?;
+            let Ok(bl) = BookLevel::new(lvl.price.clone(), lvl.qty.clone(), fee) else {
+                return None;
+            };
+            bids.push(bl);
         }
-        if terms.is_binary && (lvl.price.is_negative() || gt_q(&lvl.price, &terms.full_payout)) {
-            return None;
-        }
-        let fee = level_economic_fee_per_ct(terms, &lvl.price)?;
-        let Ok(bl) = BookLevel::new(lvl.price.clone(), lvl.qty.clone(), fee) else {
-            return None;
-        };
-        bids.push(bl);
     }
 
     if (asks.is_empty() && bids.is_empty()) || terms.flat_ticket_fee.is_negative() {
@@ -1542,9 +1544,12 @@ pub fn decide_view(
 }
 
 /// Convert a certified, funded `ScopeDecision` into canonical `capture::orders` JSON submission
-/// payloads ordered by `fragility_order` (zero wildcards, exact rounded-UP decimal debits/losses).
+/// payloads ordered by `fragility_order`, delegating venue wire syntax strictly to
+/// [`intake::order_wire::encode_order_submission`] (zero hardcoded venue endpoints or decimals).
 pub fn build_order_submissions(
     decision: &ScopeDecision,
+    view: &View,
+    at: &UtcInstant,
     deadline_monotonic_ns: u64,
     id_prefix: &str,
 ) -> Result<Vec<Vec<u8>>, String> {
@@ -1562,92 +1567,21 @@ pub fn build_order_submissions(
         let leg = legs
             .get(leg_idx)
             .ok_or_else(|| format!("fragility_order index {leg_idx} out of bounds"))?;
-        let cid = format!("{id_prefix}-{seq_idx}");
-        let worst_debit_dec = format_q_decimal_ceil(&leg.worst_debit, 4)?;
-        let worst_loss_dec = format_q_decimal_ceil(&leg.worst_loss, 4)?;
-        let qty_dec = format_q_decimal_ceil(&leg.qty, 2)?;
-        let limit_dec = format_q_decimal_ceil(&leg.limit_price, 4)?;
-
-        let (method, target, body): (&str, &str, Value) = match leg.origin.as_str() {
-            "kalshi" => {
-                let side_str = match leg.side {
-                    Side::Buy => "bid",
-                    Side::Sell => "ask",
-                };
-                (
-                    "POST",
-                    "/trade-api/v2/portfolio/events/orders",
-                    json!({
-                        "ticker": leg.listing_code,
-                        "client_order_id": cid,
-                        "side": side_str,
-                        "count": qty_dec,
-                        "price": limit_dec,
-                        "time_in_force": "immediate_or_cancel",
-                        "self_trade_prevention_type": "taker_at_cross",
-                    }),
-                )
-            }
-            "polymarket-us" => {
-                let intent = match leg.side {
-                    Side::Buy => "ORDER_INTENT_BUY_LONG",
-                    Side::Sell => "ORDER_INTENT_SELL_LONG",
-                };
-                (
-                    "POST",
-                    "/v1/orders",
-                    json!({
-                        "marketSlug": leg.listing_code,
-                        "clientOrderId": cid,
-                        "intent": intent,
-                        "type": "ORDER_TYPE_LIMIT",
-                        "quantity": qty_dec,
-                        "price": { "value": limit_dec, "currency": "USD" },
-                        "tif": "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
-                    }),
-                )
-            }
-            "coinbase" => {
-                let side_str = match leg.side {
-                    Side::Buy => "BUY",
-                    Side::Sell => "SELL",
-                };
-                (
-                    "POST",
-                    "/api/v3/brokerage/orders",
-                    json!({
-                        "client_order_id": cid,
-                        "product_id": leg.listing_code,
-                        "side": side_str,
-                        "order_configuration": {
-                            "limit_limit_ioc": {
-                                "base_size": qty_dec,
-                                "limit_price": limit_dec,
-                            }
-                        }
-                    }),
-                )
-            }
-            other => {
-                return Err(format!(
-                    "order submission endpoint not configured for origin {other:?}"
-                ));
-            }
+        let intent = OutboundOrderIntent {
+            origin: leg.origin.clone(),
+            account: leg.account.clone(),
+            client_order_id: format!("{id_prefix}-{seq_idx}"),
+            listing_code: leg.listing_code.clone(),
+            side: leg.side,
+            qty: leg.qty.clone(),
+            limit_price: leg.limit_price.clone(),
+            worst_debit: leg.worst_debit.clone(),
+            worst_loss: leg.worst_loss.clone(),
+            time_in_force: TimeInForce::ImmediateOrCancel,
+            post_only: false,
+            deadline_monotonic_ns,
         };
-
-        let envelope = json!({
-            "client_order_id": cid,
-            "origin": leg.origin,
-            "method": method,
-            "target": target,
-            "asset": "USD",
-            "worst_debit": worst_debit_dec,
-            "worst_loss": worst_loss_dec,
-            "deadline_monotonic_ns": deadline_monotonic_ns,
-            "body": body,
-        });
-        let raw = serde_json::to_vec(&envelope).map_err(|err| format!("json encode: {err}"))?;
-        payloads.push(raw);
+        payloads.push(encode_order_submission(view, &intent, at)?);
     }
     Ok(payloads)
 }

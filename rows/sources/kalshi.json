@@ -182,7 +182,8 @@
         "is_binary": true,
         "full_payout": null,
         "contract_size": null,
-        "short_unbounded": false
+        "short_unbounded": false,
+        "admits_sell": true
       }
     },
     {
@@ -205,6 +206,10 @@
       },
       "rule": {
         "kind": "order_endpoints",
+        "transport": "http1_tls",
+        "default_host": "external-api.kalshi.com",
+        "ack_channel": "rest/order",
+        "idempotency_body_keys": ["client_order_id"],
         "endpoints": [
           {
             "method": "POST",

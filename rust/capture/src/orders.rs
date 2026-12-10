@@ -17,11 +17,13 @@
 //!    `DispatchStatus::{PreSendRefused, Accepted, VenueRejected, WireUncertain}` and explicit
 //!    socket acknowledgement.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use codec::ibkr::{place_order_from_wire_json, Request as TwsRequest, TwsMessage};
 use codec::order_wire::{decode_order_wire, OrderQtyWire};
 use exact::certificate::Verdict;
 use exact::decimal::{read as read_decimal, Exponents};
@@ -39,14 +41,15 @@ use tape::clock;
 use tape::record::{Direction, DispatchStatus, Record};
 use tape::store::{TapeReader, TapeWriter};
 use tape::submission::{PendingSubmission, Submissions};
-use view::terms::utc_from_wall_ns;
-use view::{EndpointDecision, View};
+use view::terms::{endpoint_rule_matches, utc_from_wall_ns};
+use view::{EndpointDecision, OrderEndpointConfig, OrderTransport, View};
 use wire::credentials::Credentials;
 use wire::http1::HttpConnection;
 use wire::sign::Header;
 use wire::tls::{ShutdownHandle, TrustStore};
+use wire::tws::TwsConnection;
 
-use crate::StopSignal;
+use crate::{StopSignal, TwsConfig};
 
 /// Parsed operator authorization word (`--word PATH`).
 #[derive(Clone)]
@@ -178,6 +181,9 @@ pub fn recompute_wire_order_bounds_at(
     };
     let wire = decode_order_wire(origin, raw_body, v)?;
     let terms = v.resolve_venue_terms(origin, account, &wire.listing_code, None, &wire.tags, at)?;
+    if !terms.admits_sell && matches!(wire.side, Side::Sell) {
+        return Err("sell_prohibited_by_contract_terms");
+    }
 
     match wire.qty {
         OrderQtyWire::QuoteBuy { quote_size } => {
@@ -267,15 +273,161 @@ fn catch_up_tape(reader: &mut TapeReader, fold: &mut Fold) -> Result<(), String>
     }
 }
 
+/// Persistent length-prefixed TCP protobuf session for `OrderTransport::TwsProto` origins.
+struct TwsOrderSession {
+    conn: TwsConnection,
+    _guard: crate::HandleGuard,
+    account: String,
+    next_order_id: i32,
+}
+
+impl TwsOrderSession {
+    fn connect(
+        addr: &str,
+        tws_cfg: Option<&TwsConfig>,
+        writer: &TapeWriter,
+        origin: &str,
+        ack_channel: &str,
+        stop: &StopSignal,
+    ) -> Result<Self, String> {
+        let versions = match tws_cfg {
+            Some(c) => c.versions.as_str(),
+            None => "v228..228 +PACEAPI",
+        };
+        let minimum = match tws_cfg {
+            Some(c) => c.minimum,
+            None => 228,
+        };
+        // Offset order-boundary client ID from read-only feed worker `client_id` so both can
+        // share one `CaptureConfig` without colliding on IBKR Error 326!
+        let client_id = match tws_cfg {
+            Some(c) => match c.client_id.checked_add(1_000) {
+                Some(id) => id,
+                None => c.client_id,
+            },
+            None => 1_042,
+        };
+        let mut guard_slot = None;
+        let mut conn = TwsConnection::connect_interruptible(
+            addr,
+            versions,
+            minimum,
+            client_id,
+            Duration::from_secs(5),
+            Some(Duration::from_millis(250)),
+            stop.flag(),
+            |sock| {
+                guard_slot = Some(stop.register(ShutdownHandle::of(sock)?));
+                Ok(())
+            },
+        )
+        .map_err(|err| format!("tws_connect_failed: {err}"))?;
+        let guard = guard_slot.ok_or_else(|| "tws_shutdown_guard_missing".to_owned())?;
+
+        let mut account = String::new();
+        let mut next_order_id: Option<i32> = None;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(4) && !stop.is_stopped() {
+            match conn.read_frame(stop.flag()) {
+                Ok(raw) => {
+                    if let Ok(msg) = codec::ibkr::decode_v228(&raw) {
+                        if let TwsMessage::ManagedAccounts { accounts } = &msg {
+                            if let Some(a) = accounts.first() {
+                                account = a.clone();
+                            }
+                        } else if let TwsMessage::NextValidId { order_id } = &msg {
+                            next_order_id = Some(*order_id);
+                        } else if let TwsMessage::ErrorMessage {
+                            error_code,
+                            error_msg,
+                            ..
+                        } = &msg
+                        {
+                            if *error_code == Some(326) {
+                                return Err("tws_client_id_in_use".to_owned());
+                            }
+                            eprintln!(
+                                "capture: tws startup msg code={error_code:?} msg={error_msg:?}"
+                            );
+                        }
+                    }
+                    let _ = writer.append(Record::Frame {
+                        stream_id: 0,
+                        origin: origin.to_owned(),
+                        channel: ack_channel.to_owned(),
+                        account: account.clone(),
+                        direction: Direction::In,
+                        kind: 0,
+                        payload: raw,
+                    });
+                    if !account.is_empty() && next_order_id.is_some() {
+                        break;
+                    }
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        || err.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(format!("tws_startup_read_failed: {err}")),
+            }
+        }
+        if account.is_empty() {
+            return Err("tws_missing_managed_accounts".to_owned());
+        }
+        let next_id = next_order_id.ok_or_else(|| "tws_missing_next_valid_id".to_owned())?;
+        Ok(Self {
+            conn,
+            _guard: guard,
+            account,
+            next_order_id: next_id,
+        })
+    }
+
+    fn alloc_order_id(&mut self) -> i32 {
+        let id = self.next_order_id;
+        self.next_order_id = self.next_order_id.checked_add(1).expect("tws order_id overflow");
+        id
+    }
+}
+
+/// Extract an `{id}` path parameter from `target` using the venue's active [`OrderEndpointConfig`].
+fn extract_endpoint_id_param<'a>(
+    cfg: &OrderEndpointConfig,
+    method: &str,
+    target: &'a str,
+) -> Option<&'a str> {
+    let path_only = match target.split_once('?') {
+        Some((p, _)) => p,
+        None => target,
+    };
+    for rule in &cfg.endpoints {
+        if rule.method == method && endpoint_rule_matches(rule, target) {
+            for (ts, asg) in rule.path.split('/').zip(path_only.split('/')) {
+                if ts.as_bytes().first() == Some(&b'{')
+                    && ts.as_bytes().last() == Some(&b'}')
+                    && ts.len() >= 3
+                    && !asg.is_empty()
+                {
+                    return Some(asg);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Serve order submissions on a mode-0600 Unix socket, folding the authoritative tape directly
-/// (replay on startup + catch-up before every decision) and recording every refusal or dispatch
-/// outcome durably onto the tape.
+/// (replay on startup + catch-up before every decision) and dispatching over each venue's
+/// declarative [`OrderTransport`] (`http1_tls` or `tws_proto`) with zero venue-name branching.
 pub fn serve_order_boundary(
     submissions: Submissions,
     writer: Arc<TapeWriter>,
     creds: Arc<Credentials>,
     trust: Arc<TrustStore>,
-    kalshi_rest_host: String,
+    host_overrides: BTreeMap<String, String>,
+    tws_cfg: Option<TwsConfig>,
     stop: StopSignal,
 ) {
     let mut reader = match TapeReader::open(&writer.dir()) {
@@ -298,6 +450,8 @@ pub fn serve_order_boundary(
         return;
     }
 
+    let mut tws_sessions: BTreeMap<String, TwsOrderSession> = BTreeMap::new();
+
     while !stop.is_stopped() {
         match submissions.try_accept() {
             Ok(Some(pending)) => {
@@ -314,7 +468,9 @@ pub fn serve_order_boundary(
                     &writer,
                     &creds,
                     &trust,
-                    &kalshi_rest_host,
+                    &host_overrides,
+                    tws_cfg.as_ref(),
+                    &mut tws_sessions,
                     &stop,
                 );
             }
@@ -377,7 +533,9 @@ fn handle_order(
     writer: &TapeWriter,
     creds: &Credentials,
     trust: &TrustStore,
-    kalshi_rest_host: &str,
+    host_overrides: &BTreeMap<String, String>,
+    tws_cfg: Option<&TwsConfig>,
+    tws_sessions: &mut BTreeMap<String, TwsOrderSession>,
     stop: &StopSignal,
 ) {
     let Ok(req) = serde_json::from_slice::<Value>(&pending.payload) else {
@@ -404,7 +562,77 @@ fn handle_order(
         );
         return;
     };
-    let account = creds.account_id(origin);
+    let now_utc = utc_from_wall_ns(clock::now().wall_ns);
+    let ep_cfg_opt = fold.view().order_endpoint_config(origin, &now_utc).cloned();
+
+    // Resolve target host strictly from runtime `--host` override -> venue's declared `default_host`
+    // (or validated `req["host"]` only when `default_host` is empty).
+    let resolved_host: String = match host_overrides.get(origin) {
+        Some(h) if !h.is_empty() => h.clone(),
+        _ => match ep_cfg_opt.as_ref().map(|c| c.default_host.as_str()) {
+            Some(h) if !h.is_empty() => h.to_owned(),
+            _ => match req.get("host").and_then(Value::as_str) {
+                Some(h)
+                    if !h.is_empty()
+                        && !h
+                            .bytes()
+                            .any(|b| matches!(b, b'/' | b'\\' | b' ' | b'\r' | b'\n' | b'?')) =>
+                {
+                    h.to_owned()
+                }
+                _ => String::new(),
+            },
+        },
+    };
+
+    // Resolve account ID strictly from local state FIRST (never dialing a socket before local
+    // allowlist, `admits_sell`, funding, and `--word` checks pass!):
+    // - `Http1Tls`: from `Credentials`
+    // - `TwsProto`: from existing `TwsOrderSession` -> `req["body"]["account"]` -> existing `View` account.
+    let account_owned: String = match ep_cfg_opt.as_ref().map(|c| c.transport) {
+        Some(OrderTransport::TwsProto) => {
+            if let Some(sess) = tws_sessions.get(&resolved_host) {
+                if let Some(body_acct) = req
+                    .get("body")
+                    .and_then(|b| b.get("account"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if body_acct != sess.account {
+                        refuse_pre_send(
+                            pending,
+                            writer,
+                            stop,
+                            client_order_id,
+                            origin,
+                            &sess.account,
+                            "account_mismatch",
+                        );
+                        return;
+                    }
+                }
+                sess.account.clone()
+            } else if let Some(body_acct) = req
+                .get("body")
+                .and_then(|b| b.get("account"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                body_acct.to_owned()
+            } else {
+                let mut found = String::new();
+                for (o, a, _) in fold.view().accounts().keys() {
+                    if o == origin && !a.is_empty() {
+                        found = a.clone();
+                        break;
+                    }
+                }
+                found
+            }
+        }
+        Some(OrderTransport::Http1Tls) | None => creds.account_id(origin).to_owned(),
+    };
+    let account = account_owned.as_str();
     let Some(method) = req["method"].as_str() else {
         refuse_pre_send(
             pending,
@@ -429,7 +657,6 @@ fn handle_order(
         );
         return;
     };
-    let now_utc = utc_from_wall_ns(clock::now().wall_ns);
     let ep_decision = fold
         .view()
         .check_order_endpoint(origin, method, target, &now_utc);
@@ -445,6 +672,18 @@ fn handle_order(
         );
         return;
     }
+    let Some(ep_cfg) = ep_cfg_opt else {
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "missing_venue_terms",
+        );
+        return;
+    };
     let Some(debit_str) = req["worst_debit"].as_str() else {
         refuse_pre_send(
             pending,
@@ -494,10 +733,10 @@ fn handle_order(
         return;
     };
 
-    // Verify body client_order_id / clientOrderId matches outer idempotency key when present.
+    // Verify declared body idempotency key(s) match outer `client_order_id` when present.
     if let Some(body) = req.get("body").and_then(Value::as_object) {
-        for key in ["client_order_id", "clientOrderId"] {
-            if let Some(body_cid) = body.get(key).and_then(Value::as_str) {
+        for key in &ep_cfg.idempotency_body_keys {
+            if let Some(body_cid) = body.get(key.as_str()).and_then(Value::as_str) {
                 if body_cid != client_order_id {
                     refuse_pre_send(
                         pending,
@@ -689,23 +928,17 @@ fn handle_order(
                 }
             },
         };
-        let cancel_target = req.get("cancel_client_order_id").and_then(Value::as_str).or_else(
-            || {
-                if method == "DELETE" {
-                    let path_only = match target.split_once('?') {
-                        Some((p, _)) => p,
-                        None => target,
-                    };
-                    path_only.rsplit('/').next().filter(|s| !s.is_empty())
-                } else {
-                    req.get("body")
-                        .and_then(|b| b.get("order_ids"))
-                        .and_then(Value::as_array)
-                        .and_then(|a| a.first())
-                        .and_then(Value::as_str)
-                }
-            },
-        );
+        let cancel_target = req
+            .get("cancel_client_order_id")
+            .and_then(Value::as_str)
+            .or_else(|| extract_endpoint_id_param(&ep_cfg, method, target))
+            .or_else(|| {
+                req.get("body")
+                    .and_then(|b| b.get("order_ids"))
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+            });
         let derived_post_enc = cancel_target.and_then(|ct| {
             fold.view()
                 .derived_post_cancel_encumbrance(origin, account, &asset, ct)
@@ -839,7 +1072,19 @@ fn handle_order(
         }
     }
 
-    let Some(signer) = creds.get(origin) else {
+    if resolved_host.is_empty() {
+        refuse_pre_send(
+            pending,
+            writer,
+            stop,
+            client_order_id,
+            origin,
+            account,
+            "missing_order_host",
+        );
+        return;
+    }
+    if matches!(ep_cfg.transport, OrderTransport::Http1Tls) && creds.get(origin).is_none() {
         refuse_pre_send(
             pending,
             writer,
@@ -850,21 +1095,79 @@ fn handle_order(
             "no_credentials_for_origin",
         );
         return;
-    };
-    let host = match origin {
-        "kalshi" => kalshi_rest_host,
-        "polymarket-us" => "api.polymarket.us",
-        "coinbase" => "api.coinbase.com",
-        _ => match req.get("host").and_then(Value::as_str) {
-            Some(h)
-                if !h.is_empty()
-                    && !h
-                        .bytes()
-                        .any(|b| matches!(b, b'/' | b'\\' | b' ' | b'\r' | b'\n' | b'?')) =>
-            {
-                h
+    }
+
+    // For `TwsProto`, lazily connect the persistent TWS session ONLY after all local custody
+    // gates have passed, and verify the live broker `ManagedAccounts` matches `account` pre-WAL!
+    if matches!(ep_cfg.transport, OrderTransport::TwsProto) {
+        let mut ack_ch = "tws";
+        if let Some(ch) = ep_cfg.ack_channel.as_deref() {
+            ack_ch = ch;
+        }
+        if !tws_sessions.contains_key(&resolved_host) {
+            match TwsOrderSession::connect(
+                &resolved_host,
+                tws_cfg,
+                writer,
+                origin,
+                ack_ch,
+                stop,
+            ) {
+                Ok(sess) => {
+                    let _ = catch_up_tape(reader, fold);
+                    tws_sessions.insert(resolved_host.clone(), sess);
+                }
+                Err(err) => {
+                    refuse_pre_send(
+                        pending,
+                        writer,
+                        stop,
+                        client_order_id,
+                        origin,
+                        account,
+                        &err,
+                    );
+                    return;
+                }
             }
-            _ => {
+        }
+        let live_acct = &tws_sessions
+            .get(&resolved_host)
+            .expect("connected")
+            .account;
+        if !account.is_empty() && live_acct != account {
+            refuse_pre_send(
+                pending,
+                writer,
+                stop,
+                client_order_id,
+                origin,
+                live_acct,
+                "account_mismatch",
+            );
+            return;
+        }
+    }
+
+    // For `TwsProto` cancels, pre-resolve the numeric TWS `order_id` BEFORE WAL write so invalid
+    // cancel IDs fail cleanly as `PreSendRefused` without writing an intent!
+    let resolved_tws_cancel_id: Option<i32> =
+        if matches!(ep_cfg.transport, OrderTransport::TwsProto) && is_cancel {
+            let raw_id = req
+                .get("cancel_client_order_id")
+                .and_then(Value::as_str)
+                .or_else(|| extract_endpoint_id_param(&ep_cfg, method, target));
+            let mut parsed: Option<i32> = None;
+            if let Some(tok) = raw_id {
+                if let Ok(n) = tok.parse::<i32>() {
+                    parsed = Some(n);
+                } else if let Some(eid) = fold.view().exchange_order_id_for(origin, account, tok) {
+                    if let Ok(n) = eid.parse::<i32>() {
+                        parsed = Some(n);
+                    }
+                }
+            }
+            let Some(oid) = parsed else {
                 refuse_pre_send(
                     pending,
                     writer,
@@ -872,16 +1175,14 @@ fn handle_order(
                     client_order_id,
                     origin,
                     account,
-                    "missing_order_host",
+                    "invalid_tws_cancel_order_id",
                 );
                 return;
-            }
-        },
-    };
-    let body_bytes = match req.get("body") {
-        Some(b) if !b.is_null() => b.to_string().into_bytes(),
-        _ => Vec::new(),
-    };
+            };
+            Some(oid)
+        } else {
+            None
+        };
 
     // 1. Write-ahead F_FULLFSYNC durable typed intent BEFORE touching the wire!
     let intent_meta = json!({
@@ -915,7 +1216,7 @@ fn handle_order(
         return;
     }
 
-    // 2. Check deadline BEFORE connect/signing.
+    // 2. Check deadline BEFORE connect/signing/encoding.
     let Some(connect_rem) = deadline_instant.checked_duration_since(Instant::now()) else {
         refuse_pre_send(
             pending,
@@ -941,140 +1242,381 @@ fn handle_order(
         return;
     }
 
-    let (connect_host, connect_port) = split_host_port(host, 443);
-    let Ok(mut headers) = signer.sign_request(method, connect_host, target) else {
-        refuse_pre_send(
-            pending,
-            writer,
-            stop,
-            client_order_id,
-            origin,
-            account,
-            "signing_failed",
-        );
-        return;
-    };
-    headers.push(Header::plain("Content-Type", "application/json"));
+    // 3. Dispatch strictly by the venue's declared `OrderTransport` (zero venue-name switches!).
+    let (status, accepted, detail, ack_frames): (
+        DispatchStatus,
+        bool,
+        String,
+        Vec<(u16, Vec<u8>)>,
+    ) = match ep_cfg.transport {
+        OrderTransport::Http1Tls => {
+            let signer = creds.get(origin).expect("verified pre-WAL");
+            let body_bytes = match req.get("body") {
+                Some(b) if !b.is_null() => b.to_string().into_bytes(),
+                _ => Vec::new(),
+            };
+            let (connect_host, connect_port) = split_host_port(&resolved_host, 443);
+            let Ok(mut headers) = signer.sign_request(method, connect_host, target) else {
+                refuse_pre_send(
+                    pending,
+                    writer,
+                    stop,
+                    client_order_id,
+                    origin,
+                    account,
+                    "signing_failed",
+                );
+                return;
+            };
+            headers.push(Header::plain("Content-Type", "application/json"));
 
-    // 3. Connect interruptibly (registering ShutdownHandle before TLS handshake) and re-check the
-    //    exact monotonic deadline IMMEDIATELY before writing the first byte to the socket.
-    let mut handle_guard = None;
-    let conn_res = HttpConnection::connect_interruptible(
-        connect_host,
-        connect_port,
-        trust,
-        connect_rem.min(Duration::from_secs(5)),
-        Some(Duration::from_secs(10)),
-        stop.flag(),
-        |sock| {
-            handle_guard = Some(stop.register(ShutdownHandle::of(sock)?));
-            Ok(())
-        },
-    );
-
-    let mut conn = match conn_res {
-        Ok(c) => c,
-        Err(err) => {
-            refuse_pre_send(
-                pending,
-                writer,
-                stop,
-                client_order_id,
-                origin,
-                account,
-                &format!("connect_failed: {err}"),
+            let mut handle_guard = None;
+            let conn_res = HttpConnection::connect_interruptible(
+                connect_host,
+                connect_port,
+                trust,
+                connect_rem.min(Duration::from_secs(5)),
+                Some(Duration::from_secs(10)),
+                stop.flag(),
+                |sock| {
+                    handle_guard = Some(stop.register(ShutdownHandle::of(sock)?));
+                    Ok(())
+                },
             );
-            return;
+            let mut conn = match conn_res {
+                Ok(c) => c,
+                Err(err) => {
+                    refuse_pre_send(
+                        pending,
+                        writer,
+                        stop,
+                        client_order_id,
+                        origin,
+                        account,
+                        &format!("connect_failed: {err}"),
+                    );
+                    return;
+                }
+            };
+            let body_opt = if body_bytes.is_empty() {
+                None
+            } else {
+                Some(body_bytes.as_slice())
+            };
+            let (written_to_wire, resp_res) = conn.request_tracked_with_deadline(
+                method,
+                target,
+                &headers,
+                body_opt,
+                stop.flag(),
+                Some(deadline_instant),
+            );
+            drop(handle_guard);
+
+            match (written_to_wire, resp_res) {
+                (false, Err(err)) => (
+                    DispatchStatus::PreSendRefused,
+                    false,
+                    format!("pre_send_refused: {err}"),
+                    Vec::new(),
+                ),
+                (true, Err(err)) => (
+                    DispatchStatus::WireUncertain,
+                    true,
+                    format!("wire_uncertain: {err}"),
+                    Vec::new(),
+                ),
+                (_, Ok(resp)) => match resp.status {
+                    200..=299 => {
+                        let frames = if !resp.body.is_empty() && ep_cfg.ack_channel.is_some() {
+                            vec![(resp.status, resp.body)]
+                        } else {
+                            Vec::new()
+                        };
+                        (
+                            DispatchStatus::Accepted,
+                            true,
+                            format!("http {}", resp.status),
+                            frames,
+                        )
+                    }
+                    // HTTP 409 Conflict can indicate a duplicate accepted order: treat
+                    // conservatively as WireUncertain so active reserves are NEVER released!
+                    408 | 409 | 429 | 500..=599 => (
+                        DispatchStatus::WireUncertain,
+                        true,
+                        format!("http {} (uncertain)", resp.status),
+                        Vec::new(),
+                    ),
+                    400..=499 => {
+                        let err_code = match serde_json::from_slice::<Value>(&resp.body) {
+                            Ok(v) => v
+                                .get("error")
+                                .and_then(|e| e.get("code"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            Err(_) => None,
+                        };
+                        let msg = match err_code {
+                            Some(code) if !code.is_empty() => {
+                                format!("http {} rejected ({code})", resp.status)
+                            }
+                            _ => format!("http {} rejected", resp.status),
+                        };
+                        (DispatchStatus::VenueRejected, false, msg, Vec::new())
+                    }
+                    other => (
+                        DispatchStatus::WireUncertain,
+                        true,
+                        format!("http {other} unexpected"),
+                        Vec::new(),
+                    ),
+                },
+            }
+        }
+        OrderTransport::TwsProto => {
+            let Some(sess) = tws_sessions.get_mut(&resolved_host) else {
+                refuse_pre_send(
+                    pending,
+                    writer,
+                    stop,
+                    client_order_id,
+                    origin,
+                    account,
+                    "tws_session_missing",
+                );
+                return;
+            };
+            let (tws_order_id, wire_res) = if is_cancel {
+                let oid = resolved_tws_cancel_id.expect("pre-resolved pre-WAL");
+                (oid, TwsRequest::CancelOrder { order_id: oid }.to_v228_payload())
+            } else {
+                let Some(raw_body) = req.get("body") else {
+                    refuse_pre_send(
+                        pending,
+                        writer,
+                        stop,
+                        client_order_id,
+                        origin,
+                        account,
+                        "missing_order_body",
+                    );
+                    return;
+                };
+                let oid = sess.alloc_order_id();
+                match place_order_from_wire_json(oid, account, client_order_id, raw_body) {
+                    Ok(tws_req) => (oid, tws_req.to_v228_payload()),
+                    Err(reason) => {
+                        refuse_pre_send(
+                            pending,
+                            writer,
+                            stop,
+                            client_order_id,
+                            origin,
+                            account,
+                            reason,
+                        );
+                        return;
+                    }
+                }
+            };
+            let wire_payload = match wire_res {
+                Ok(b) => b,
+                Err(err) => {
+                    refuse_pre_send(
+                        pending,
+                        writer,
+                        stop,
+                        client_order_id,
+                        origin,
+                        account,
+                        &format!("tws_encode_failed: {err}"),
+                    );
+                    return;
+                }
+            };
+            // Re-check monotonic deadline IMMEDIATELY before writing the first byte to the socket.
+            if Instant::now() >= deadline_instant {
+                refuse_pre_send(
+                    pending,
+                    writer,
+                    stop,
+                    client_order_id,
+                    origin,
+                    account,
+                    "deadline_expired_before_write",
+                );
+                return;
+            }
+            if let Err(err) = sess.conn.send_frame(&wire_payload) {
+                tws_sessions.remove(&resolved_host);
+                (
+                    DispatchStatus::WireUncertain,
+                    true,
+                    format!("wire_uncertain: tws_send: {err}"),
+                    Vec::new(),
+                )
+            } else {
+                let mut frames: Vec<(u16, Vec<u8>)> = Vec::new();
+                let mut outcome: Option<(DispatchStatus, bool, String)> = None;
+                let wait_until = deadline_instant.min(Instant::now() + Duration::from_secs(5));
+                while Instant::now() < wait_until && !stop.is_stopped() {
+                    match sess.conn.read_frame(stop.flag()) {
+                        Ok(raw) => {
+                            let decoded = codec::ibkr::decode_v228(&raw);
+                            frames.push((0, raw));
+                            if let Ok(msg) = decoded {
+                                match msg {
+                                    TwsMessage::OpenOrder(oo)
+                                        if !is_cancel
+                                            && oo.order_id == Some(tws_order_id)
+                                            && !oo.order.what_if =>
+                                    {
+                                        outcome = Some((
+                                            DispatchStatus::Accepted,
+                                            true,
+                                            format!("tws accepted order_id={tws_order_id}"),
+                                        ));
+                                        break;
+                                    }
+                                    TwsMessage::OrderStatus {
+                                        order_id: Some(id),
+                                        status: Some(st),
+                                        ..
+                                    } if id == tws_order_id => {
+                                        if is_cancel
+                                            && matches!(
+                                                st.as_str(),
+                                                "Cancelled" | "ApiCancelled" | "Inactive"
+                                            )
+                                        {
+                                            outcome = Some((
+                                                DispatchStatus::Accepted,
+                                                true,
+                                                format!("tws canceled order_id={tws_order_id}"),
+                                            ));
+                                            break;
+                                        }
+                                        if !is_cancel
+                                            && matches!(
+                                                st.as_str(),
+                                                "PreSubmitted" | "Submitted" | "Filled"
+                                            )
+                                        {
+                                            outcome = Some((
+                                                DispatchStatus::Accepted,
+                                                true,
+                                                format!("tws {st} order_id={tws_order_id}"),
+                                            ));
+                                        }
+                                    }
+                                    TwsMessage::ErrorMessage {
+                                        id: Some(id),
+                                        error_code: Some(code),
+                                        error_msg,
+                                        ..
+                                    } if id == tws_order_id => {
+                                        let mut emsg = String::new();
+                                        if let Some(m) = error_msg {
+                                            emsg = m;
+                                        }
+                                        if is_cancel && code == 202 {
+                                            outcome = Some((
+                                                DispatchStatus::Accepted,
+                                                true,
+                                                format!("tws 202 canceled order_id={tws_order_id}"),
+                                            ));
+                                        } else if !(2100..=2199).contains(&code) && code != 399 {
+                                            outcome = Some((
+                                                DispatchStatus::VenueRejected,
+                                                false,
+                                                format!("tws {code} rejected ({emsg})"),
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                    TwsMessage::ManagedAccounts { .. }
+                                    | TwsMessage::NextValidId { .. }
+                                    | TwsMessage::ErrorMessage { .. }
+                                    | TwsMessage::TickPrice { .. }
+                                    | TwsMessage::TickSize { .. }
+                                    | TwsMessage::TickString { .. }
+                                    | TwsMessage::TickGeneric { .. }
+                                    | TwsMessage::TickSnapshotEnd { .. }
+                                    | TwsMessage::MarketDataType { .. }
+                                    | TwsMessage::MarketDepth { .. }
+                                    | TwsMessage::OrderStatus { .. }
+                                    | TwsMessage::OpenOrder(_)
+                                    | TwsMessage::AccountValue { .. }
+                                    | TwsMessage::PortfolioValue { .. }
+                                    | TwsMessage::AccountUpdateTime { .. }
+                                    | TwsMessage::AccountDataEnd { .. }
+                                    | TwsMessage::ContractData { .. }
+                                    | TwsMessage::ContractDataEnd { .. }
+                                    | TwsMessage::ExecutionDetails(_)
+                                    | TwsMessage::ExecutionDetailsEnd { .. }
+                                    | TwsMessage::CommissionReport { .. }
+                                    | TwsMessage::Position { .. }
+                                    | TwsMessage::PositionEnd
+                                    | TwsMessage::OpenOrdersEnd
+                                    | TwsMessage::CompletedOrdersEnd
+                                    | TwsMessage::AccountSummary { .. }
+                                    | TwsMessage::AccountSummaryEnd { .. }
+                                    | TwsMessage::SecDefOptParameter { .. }
+                                    | TwsMessage::SecDefOptParameterEnd { .. }
+                                    | TwsMessage::CurrentTime { .. }
+                                    | TwsMessage::CurrentTimeInMillis { .. }
+                                    | TwsMessage::ConfigResponse { .. }
+                                    | TwsMessage::OtherDocumented { .. } => {}
+                                }
+                            }
+                        }
+                        Err(err)
+                            if err.kind() == std::io::ErrorKind::WouldBlock
+                                || err.kind() == std::io::ErrorKind::TimedOut =>
+                        {
+                            if outcome.is_some() {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(err) => {
+                            tws_sessions.remove(&resolved_host);
+                            outcome = Some((
+                                DispatchStatus::WireUncertain,
+                                true,
+                                format!("wire_uncertain: tws_read: {err}"),
+                            ));
+                            break;
+                        }
+                    }
+                }
+                match outcome {
+                    Some((st, acc, det)) => (st, acc, det, frames),
+                    None => (
+                        DispatchStatus::WireUncertain,
+                        true,
+                        "wire_uncertain: tws_ack_timeout".to_owned(),
+                        frames,
+                    ),
+                }
+            }
         }
     };
 
-    let body_opt = if body_bytes.is_empty() {
-        None
-    } else {
-        Some(body_bytes.as_slice())
-    };
-    let (written_to_wire, resp_res) = conn.request_tracked_with_deadline(
-        method,
-        target,
-        &headers,
-        body_opt,
-        stop.flag(),
-        Some(deadline_instant),
-    );
-    drop(handle_guard);
-
-    let (status, accepted, detail, ack_frame) = match (written_to_wire, resp_res) {
-        (false, Err(err)) => (
-            DispatchStatus::PreSendRefused,
-            false,
-            format!("pre_send_refused: {err}"),
-            None,
-        ),
-        (true, Err(err)) => (
-            DispatchStatus::WireUncertain,
-            true,
-            format!("wire_uncertain: {err}"),
-            None,
-        ),
-        (_, Ok(resp)) => match resp.status {
-            200..=299 => {
-                let frame = if !resp.body.is_empty() && origin == "kalshi" {
-                    Some((resp.status, resp.body))
-                } else {
-                    None
-                };
-                (
-                    DispatchStatus::Accepted,
-                    true,
-                    format!("http {}", resp.status),
-                    frame,
-                )
-            }
-            // HTTP 409 Conflict can indicate a duplicate accepted order: treat conservatively as
-            // WireUncertain so active reserves are NEVER released prematurely!
-            408 | 409 | 429 | 500..=599 => (
-                DispatchStatus::WireUncertain,
-                true,
-                format!("http {} (uncertain)", resp.status),
-                None,
-            ),
-            400..=499 => {
-                let err_code = match serde_json::from_slice::<Value>(&resp.body) {
-                    Ok(v) => v
-                        .get("error")
-                        .and_then(|e| e.get("code"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    Err(_) => None,
-                };
-                let msg = match err_code {
-                    Some(code) if !code.is_empty() => {
-                        format!("http {} rejected ({code})", resp.status)
-                    }
-                    _ => format!("http {} rejected", resp.status),
-                };
-                (DispatchStatus::VenueRejected, false, msg, None)
-            }
-            other => (
-                DispatchStatus::WireUncertain,
-                true,
-                format!("http {other} unexpected"),
-                None,
-            ),
-        },
-    };
-
     record_outcome(writer, stop, client_order_id, origin, account, status, &detail);
-    if let Some((http_status, ack_body)) = ack_frame {
-        let _ = writer.append(Record::Frame {
-            stream_id: 0,
-            origin: origin.to_owned(),
-            channel: "rest/order".to_owned(),
-            account: account.to_owned(),
-            direction: Direction::In,
-            kind: http_status,
-            payload: ack_body,
-        });
+    if let Some(ack_ch) = ep_cfg.ack_channel.as_deref() {
+        for (frame_kind, ack_body) in ack_frames {
+            let _ = writer.append(Record::Frame {
+                stream_id: 0,
+                origin: origin.to_owned(),
+                channel: ack_ch.to_owned(),
+                account: account.to_owned(),
+                direction: Direction::In,
+                kind: frame_kind,
+                payload: ack_body,
+            });
+        }
     }
     let _ = catch_up_tape(reader, fold);
     let _ = pending.reply(accepted, &detail);

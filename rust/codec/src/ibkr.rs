@@ -274,6 +274,7 @@ pub enum Request {
         limit_price_decimal: Option<String>,
         tif: String,
         account: Option<String>,
+        order_ref: Option<String>,
         what_if: bool,
     },
     CancelOrder {
@@ -867,6 +868,7 @@ impl Request {
                 limit_price_decimal,
                 tif,
                 account,
+                order_ref,
                 what_if,
             } => {
                 validate_contract_target(contract)?;
@@ -890,6 +892,11 @@ impl Request {
                 if let Some(ref acct) = account {
                     if !acct.is_empty() {
                         pb_put_str(&mut ord, 12, acct);
+                    }
+                }
+                if let Some(ref oref) = order_ref {
+                    if !oref.is_empty() {
+                        pb_put_str(&mut ord, 28, oref);
                     }
                 }
                 if *what_if {
@@ -1087,6 +1094,7 @@ pub fn decode_sent_v228(payload: &[u8]) -> Result<Request, DecodeError> {
                 limit_price_decimal: order.limit_price,
                 tif,
                 account: order.account,
+                order_ref: order.order_ref,
                 what_if: order.what_if,
             })
         }
@@ -1105,6 +1113,127 @@ pub fn decode_sent_v228(payload: &[u8]) -> Result<Request, DecodeError> {
             format!("unhandled sent TWS canonical msg_id {other}"),
         )),
     }
+}
+
+/// Build a native `v228` TWS [`Request::PlaceOrder`] directly from a validated custodian order
+/// JSON body (`contract`, `action`, `order_type`, `total_quantity`, `limit_price`, `tif`,
+/// optional `what_if`), binding `order_ref = client_order_id` on `Order.proto` field 28.
+pub fn place_order_from_wire_json(
+    order_id: i32,
+    account: &str,
+    client_order_id: &str,
+    body: &serde_json::Value,
+) -> Result<Request, &'static str> {
+    let obj = body.as_object().ok_or("missing_order_body")?;
+    let cobj = obj
+        .get("contract")
+        .and_then(serde_json::Value::as_object)
+        .ok_or("missing_order_contract")?;
+    let mut con_id: Option<i32> = None;
+    if let Some(v) = cobj.get("con_id").and_then(serde_json::Value::as_i64) {
+        if let Ok(id32) = i32::try_from(v) {
+            con_id = Some(id32);
+        }
+    }
+    let exchange = cobj
+        .get("exchange")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let currency = cobj
+        .get("currency")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    // When `con_id` is supplied, address the contract minimally by `con_id + exchange + currency`
+    // (avoiding IBKR Error 10372 on timestamped `lastTradeDateOrContractMonth` strings).
+    let contract = if con_id.is_some() {
+        ContractSpec {
+            con_id,
+            exchange,
+            currency,
+            ..ContractSpec::default()
+        }
+    } else {
+        ContractSpec {
+            con_id: None,
+            symbol: cobj
+                .get("symbol")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            sec_type: cobj
+                .get("sec_type")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            local_symbol: cobj
+                .get("local_symbol")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            exchange,
+            currency,
+            ..ContractSpec::default()
+        }
+    };
+    let action = match obj.get("action").and_then(serde_json::Value::as_str) {
+        Some("BUY") => OrderAction::Buy,
+        Some("SELL") => OrderAction::Sell,
+        _ => return Err("invalid_order_body_side"),
+    };
+    let order_type = obj
+        .get("order_type")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("invalid_order_body_config")?
+        .to_owned();
+    let total_quantity_decimal = match obj.get("total_quantity") {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => return Err("invalid_order_body_qty"),
+    };
+    let limit_price_decimal = match obj.get("limit_price") {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        None | Some(serde_json::Value::Null) => None,
+        _ => return Err("invalid_order_body_price"),
+    };
+    let tif = obj
+        .get("tif")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("invalid_order_time_in_force")?
+        .to_owned();
+    let what_if = matches!(obj.get("what_if"), Some(serde_json::Value::Bool(true)));
+    let acct = if !account.is_empty() {
+        Some(account.to_owned())
+    } else {
+        obj.get("account")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let oref = if !client_order_id.is_empty() {
+        Some(client_order_id.to_owned())
+    } else {
+        obj.get("order_ref")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    Ok(Request::PlaceOrder {
+        order_id,
+        contract,
+        action,
+        order_type,
+        total_quantity_decimal,
+        limit_price_decimal,
+        tif,
+        account: acct,
+        order_ref: oref,
+        what_if,
+    })
 }
 
 /// Encode a TWS v228 `ReqAccountSummary` (msg_id = 62 + 200 = 262) protobuf frame requesting
@@ -2153,6 +2282,16 @@ fn contract_to_listing_event(
         return Ok(None);
     };
     let mut params = Vec::new();
+    if let Some(cid) = contract.con_id {
+        if let Ok(u) = u64::try_from(cid) {
+            params.push(Param {
+                quantity: term_quantity("con_id"),
+                value: ParamValue::Scalar {
+                    value: Q::from_u64(u),
+                },
+            });
+        }
+    }
     if let Some(ref exch) = contract.exchange {
         if !exch.is_empty() {
             params.push(param_sym("exchange", exch));
@@ -2410,6 +2549,11 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 Some(c) if !c.is_empty() => asset(c),
                 _ => usd_asset(),
             };
+            let initial_filled = if matches!(status.as_str(), "PreSubmitted" | "Submitted") {
+                Some(Q::zero())
+            } else {
+                None
+            };
             evs.push(Event::OrderState {
                 origin: ORIGIN.to_owned(),
                 account: acct,
@@ -2420,7 +2564,7 @@ pub fn decode(channel: &str, account: &str, payload: &[u8]) -> Result<Vec<Event>
                 side,
                 limit,
                 qty,
-                filled: None,
+                filled: initial_filled,
                 terminal,
                 status,
             });
@@ -3044,6 +3188,7 @@ mod tests {
             limit_price_decimal: Some("0.5".to_owned()),
             tif: "DAY".to_owned(),
             account: Some("DUR416015".to_owned()),
+            order_ref: Some("sa-ibkr-18".to_owned()),
             what_if: false,
         };
         assert_eq!(place.operation_kind(), OperationKind::CreateOrder);

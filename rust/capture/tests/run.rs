@@ -5,6 +5,7 @@
 //!    allowlist + funding + loss-room + non-positive + duplicate-id refusals, and tape replay of
 //!    prior reserves across restart.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -114,6 +115,7 @@ fn word_combined_with_retain_segments_is_strictly_refused() {
         credentials: Arc::new(Credentials::new()),
         kalshi_rest_host: "external-api.kalshi.com".to_owned(),
         kalshi_ws_hosts: Vec::new(),
+        host_overrides: BTreeMap::new(),
         tws: None,
         stop_file: None,
         disk_floor_bytes: 1_024,
@@ -210,6 +212,7 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
         credentials: Arc::new(Credentials::new()),
         kalshi_rest_host: "external-api.kalshi.com".to_owned(),
         kalshi_ws_hosts: Vec::new(),
+        host_overrides: BTreeMap::new(),
         tws: None,
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,
@@ -636,6 +639,7 @@ fn loopback_order_boundary_fault_injection_drill() {
         credentials: Arc::clone(&creds),
         kalshi_rest_host: format!("localhost:{port}"),
         kalshi_ws_hosts: Vec::new(),
+        host_overrides: BTreeMap::new(),
         tws: None,
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,
@@ -927,6 +931,7 @@ fn loopback_order_boundary_fault_injection_drill() {
         credentials: creds,
         kalshi_rest_host: format!("localhost:{port}"),
         kalshi_ws_hosts: Vec::new(),
+        host_overrides: BTreeMap::new(),
         tws: None,
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,

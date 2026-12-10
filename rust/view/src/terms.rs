@@ -128,23 +128,45 @@ pub struct RebateSpec {
     pub timing: RebateTiming,
 }
 
-/// Declarative contract-class mechanics (binary vs. linear, settlement scale, short liability).
+/// Declarative contract-class mechanics (binary vs. linear, settlement scale, short liability,
+/// and direct-sell admissibility).
 #[derive(Clone, PartialEq, Eq)]
 pub struct ContractSpecRule {
     pub is_binary: bool,
     pub full_payout: Option<Q>,
     pub contract_size: Option<Q>,
     pub short_unbounded: bool,
+    pub admits_sell: bool,
 }
 
-/// One allowlisted venue order endpoint template (e.g. `POST /v1/orders`,
-/// `DELETE /trade-api/v2/portfolio/events/orders/{id}` with optional allowlisted query keys).
+/// Wire transport protocol used to dispatch orders on an origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderTransport {
+    /// Signed HTTP/1.1 over TLS (REST venues).
+    Http1Tls,
+    /// Persistent length-prefixed TCP protobuf session (IBKR TWS API v228).
+    TwsProto,
+}
+
+/// One allowlisted venue order endpoint or protocol operation template (e.g. `POST /v1/orders`,
+/// `DELETE /trade-api/v2/portfolio/events/orders/{id}`, or `TWS PlaceOrder` / `CancelOrder/{id}`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderEndpointRule {
     pub method: String,
     pub path: String,
     pub is_cancel: bool,
     pub allowed_query_keys: Vec<String>,
+}
+
+/// Declarative per-venue order transport, host, ack-recording channel, idempotency body keys, and
+/// allowlisted submit/cancel endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderEndpointConfig {
+    pub transport: OrderTransport,
+    pub default_host: String,
+    pub ack_channel: Option<String>,
+    pub idempotency_body_keys: Vec<String>,
+    pub endpoints: Vec<OrderEndpointRule>,
 }
 
 /// Orthogonal MECE rule carried by one [`VenueTermRecord`].
@@ -157,7 +179,7 @@ pub enum VenueTermRule {
     LeastFill { quantum: PosQ },
     PriceTick { quantum: PosQ },
     ContractSpec(ContractSpecRule),
-    OrderEndpoints(Vec<OrderEndpointRule>),
+    OrderEndpoints(OrderEndpointConfig),
 }
 
 /// One source-attributed, effective-dated venue term record folded into [`crate::View`].
@@ -189,6 +211,7 @@ pub struct ResolvedVenueTerms {
     pub origin: String,
     pub is_binary: bool,
     pub short_unbounded: bool,
+    pub admits_sell: bool,
     pub full_payout: Q,
     pub contract_size: Q,
     pub least_fill: PosQ,
@@ -300,7 +323,7 @@ fn valid_id_segment(seg: &str) -> bool {
 }
 
 fn target_has_forbidden_money_movement_segment(target: &str) -> bool {
-    if target.as_bytes().first() != Some(&b'/')
+    if target.is_empty()
         || target
             .bytes()
             .any(|b| matches!(b, b'\r' | b'\n' | b'?' | b'#' | b' ' | b'\t'))

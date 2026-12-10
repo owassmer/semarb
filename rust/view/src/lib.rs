@@ -17,7 +17,7 @@ pub use state::{
     TopQuote, View, Wanted, WordState,
 };
 pub use terms::{
-    ContractSpecRule, EndpointDecision, FeeFormulaSpec, OrderEndpointRule, OrderFeeFoldSpec,
-    RateSource, RebateSpec, RebateTiming, ResolvedVenueTerms, TermCitation, TermCondition,
-    TermRole, TermScope, VenueTermRecord, VenueTermRule,
+    ContractSpecRule, EndpointDecision, FeeFormulaSpec, OrderEndpointConfig, OrderEndpointRule,
+    OrderFeeFoldSpec, OrderTransport, RateSource, RebateSpec, RebateTiming, ResolvedVenueTerms,
+    TermCitation, TermCondition, TermRole, TermScope, VenueTermRecord, VenueTermRule,
 };

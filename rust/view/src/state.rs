@@ -25,8 +25,8 @@ use crate::event::{
 use crate::terms::{
     build_term_context, endpoint_rule_matches, instantiate_fee_schedule, is_term_active_at,
     scope_specificity, utc_from_wall_ns, ContractSpecRule, EndpointDecision, FeeFormulaSpec,
-    OrderFeeFoldSpec, RateSource, RebateSpec, ResolvedVenueTerms, TermRole, VenueTermRecord,
-    VenueTermRule,
+    OrderEndpointConfig, OrderFeeFoldSpec, RateSource, RebateSpec, ResolvedVenueTerms, TermRole,
+    VenueTermRecord, VenueTermRule,
 };
 
 /// Canonical `BTreeMap` key for any `exact::name::Scoped` identifier `(registry, code)`.
@@ -1831,6 +1831,35 @@ impl View {
         None
     }
 
+    /// Return the active [`OrderEndpointConfig`] (transport, default host, ack channel,
+    /// idempotency body keys, and allowlisted submit/cancel endpoints) for `origin` at `at`.
+    pub fn order_endpoint_config(
+        &self,
+        origin: &str,
+        at: &UtcInstant,
+    ) -> Option<&OrderEndpointConfig> {
+        for ((term_origin, _), rec) in &self.venue_terms {
+            if term_origin != origin || !is_term_active_at(rec, at) {
+                continue;
+            }
+            if let VenueTermRule::OrderEndpoints(cfg) = &rec.rule {
+                return Some(cfg);
+            }
+        }
+        None
+    }
+
+    /// Return the primary allowlisted order submission `(method, path)` for `origin` at `at`.
+    pub fn primary_submit_endpoint(&self, origin: &str, at: &UtcInstant) -> Option<(&str, &str)> {
+        let cfg = self.order_endpoint_config(origin, at)?;
+        for rule in &cfg.endpoints {
+            if !rule.is_cancel {
+                return Some((rule.method.as_str(), rule.path.as_str()));
+            }
+        }
+        None
+    }
+
     /// Check whether `(method, target)` is allowlisted as a submit or cancel endpoint under
     /// `origin`'s active `OrderEndpoints` terms at `at`.
     pub fn check_order_endpoint(
@@ -1844,8 +1873,8 @@ impl View {
             if term_origin != origin || !is_term_active_at(rec, at) {
                 continue;
             }
-            if let VenueTermRule::OrderEndpoints(rules) = &rec.rule {
-                for rule in rules {
+            if let VenueTermRule::OrderEndpoints(cfg) = &rec.rule {
+                for rule in &cfg.endpoints {
                     if rule.method == method && endpoint_rule_matches(rule, target) {
                         return if rule.is_cancel {
                             EndpointDecision::AllowedCancel
@@ -2283,6 +2312,7 @@ impl View {
             origin: origin.to_owned(),
             is_binary: c_spec.is_binary,
             short_unbounded: c_spec.short_unbounded,
+            admits_sell: c_spec.admits_sell,
             full_payout,
             contract_size,
             least_fill,

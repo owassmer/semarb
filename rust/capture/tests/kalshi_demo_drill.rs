@@ -1101,6 +1101,7 @@ fn live_kalshi_demo_order_drill() {
         credentials: Arc::clone(&creds),
         kalshi_rest_host: host.to_owned(),
         kalshi_ws_hosts: Vec::new(),
+        host_overrides: BTreeMap::new(),
         tws: None,
         stop_file: Some(stop_file.clone()),
         disk_floor_bytes: 1_024,

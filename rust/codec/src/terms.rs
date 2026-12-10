@@ -13,9 +13,9 @@ use exact::num::{PosQ, Sign, Q};
 use exact::schema::Digest;
 use serde_json::Value;
 use view::{
-    ContractSpecRule, Event, FeeFormulaSpec, OrderEndpointRule, OrderFeeFoldSpec, RateSource,
-    RebateSpec, RebateTiming, TermCitation, TermCondition, TermRole, TermScope, VenueTermRecord,
-    VenueTermRule,
+    ContractSpecRule, Event, FeeFormulaSpec, OrderEndpointConfig, OrderEndpointRule,
+    OrderFeeFoldSpec, OrderTransport, RateSource, RebateSpec, RebateTiming, TermCitation,
+    TermCondition, TermRole, TermScope, VenueTermRecord, VenueTermRule,
 };
 
 use crate::num::{parse_q_value, parse_rfc3339};
@@ -490,14 +490,69 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                         "contract_spec missing short_unbounded",
                     )
                 })?;
+            let admits_sell = obj
+                .get("admits_sell")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "contract_spec missing admits_sell")
+                })?;
             Ok(VenueTermRule::ContractSpec(ContractSpecRule {
                 is_binary,
                 full_payout,
                 contract_size,
                 short_unbounded,
+                admits_sell,
             }))
         }
         "order_endpoints" => {
+            let transport_str = obj
+                .get("transport")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "order_endpoints missing transport")
+                })?;
+            let transport = match transport_str {
+                "http1_tls" => OrderTransport::Http1Tls,
+                "tws_proto" => OrderTransport::TwsProto,
+                other => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        format!("unsupported order transport {other:?}"),
+                    ))
+                }
+            };
+            let default_host = obj
+                .get("default_host")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    DecodeError::new(origin, "venue/terms", "order_endpoints missing default_host")
+                })?
+                .to_owned();
+            let ack_channel = match obj.get("ack_channel") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                Some(_) => {
+                    return Err(DecodeError::new(
+                        origin,
+                        "venue/terms",
+                        "order_endpoints ack_channel must be non-empty string or null",
+                    ))
+                }
+            };
+            let mut idempotency_body_keys = Vec::new();
+            if let Some(k_arr) = obj.get("idempotency_body_keys").and_then(Value::as_array) {
+                for kv in k_arr {
+                    let s = kv.as_str().ok_or_else(|| {
+                        DecodeError::new(
+                            origin,
+                            "venue/terms",
+                            "idempotency_body_keys entries must be strings",
+                        )
+                    })?;
+                    idempotency_body_keys.push(s.to_owned());
+                }
+            }
             let arr = obj
                 .get("endpoints")
                 .and_then(Value::as_array)
@@ -540,7 +595,13 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                     allowed_query_keys,
                 });
             }
-            Ok(VenueTermRule::OrderEndpoints(out))
+            Ok(VenueTermRule::OrderEndpoints(OrderEndpointConfig {
+                transport,
+                default_host,
+                ack_channel,
+                idempotency_body_keys,
+                endpoints: out,
+            }))
         }
         other => Err(DecodeError::new(
             origin,

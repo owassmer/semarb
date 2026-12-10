@@ -1,15 +1,331 @@
-//! Outbound wire order-body grammar decoders.
+//! Outbound wire order-body grammar encoders and decoders (bijection boundary).
 //!
-//! Strictly separates venue wire syntax (how a venue spells ticker, side, quantity, and price on
-//! the wire) from economic/fee/contract terms (which live exclusively as declarative data in
-//! [`view::View`]). Adding a new venue (e.g. IBKR) adds its wire grammar here and its terms in
-//! `rows/sources/<venue>.json` without touching the order gate, scanner, or exact kernel.
+//! Strictly separates venue wire syntax (how a venue spells ticker, side, quantity, price, and
+//! order envelope on the wire) from economic/fee/contract terms (which live exclusively as
+//! declarative data in [`view::View`]). Both [`encode_order_submission`] and [`decode_order_wire`]
+//! live here so neither `desk::decide` nor `capture::orders` carries closed venue syntax tables.
 
+use exact::amount::Rounding;
 use exact::decimal::{read as read_decimal, Exponents};
-use exact::num::Q;
-use exact::schema::Side;
-use serde_json::Value;
+use exact::instant::UtcInstant;
+use exact::num::{Int, Mag, Part, PosMag, PosQ, Sign, Q};
+use exact::schema::{ParamValue, Side};
+use serde_json::{json, Value};
 use view::View;
+
+/// Order time-in-force policy for venue-agnostic outbound order intents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeInForce {
+    ImmediateOrCancel,
+    GoodTillCanceled,
+    Day,
+}
+
+/// Venue-agnostic outbound order intent produced by the decision engine and encoded into a
+/// custodian submission JSON envelope strictly via [`encode_order_submission`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct OutboundOrderIntent {
+    pub origin: String,
+    pub account: String,
+    pub client_order_id: String,
+    pub listing_code: String,
+    pub side: Side,
+    pub qty: Q,
+    pub limit_price: Q,
+    pub worst_debit: Q,
+    pub worst_loss: Q,
+    pub time_in_force: TimeInForce,
+    pub post_only: bool,
+    pub deadline_monotonic_ns: u64,
+}
+
+fn format_mag_ascii(m: &Mag) -> String {
+    if m.is_zero() {
+        return "0".to_owned();
+    }
+    let ten = PosMag::from_u64(10).expect("10 != 0");
+    let mut digits = Vec::new();
+    let mut cur = m.clone();
+    while !cur.is_zero() {
+        let dr = cur.div_rem(&ten);
+        let d = match dr.rem {
+            Mag::Small { value } => u8::try_from(value).expect("digit < 10"),
+            Mag::Wide { .. } => unreachable!("mod 10 fits u64"),
+        };
+        digits.push(b'0' + d);
+        cur = dr.quot;
+    }
+    digits.reverse();
+    String::from_utf8(digits).expect("ascii digits")
+}
+
+/// Format a non-negative exact rational `q` rounded UP (`Rounding::Up`) to `decimals` fixed
+/// decimal places using pure integer arithmetic (zero floats).
+pub fn format_q_decimal_ceil(q: &Q, decimals: u32) -> Result<String, String> {
+    if q.is_negative() {
+        return Err("format_q_decimal_ceil requires non-negative Q".to_owned());
+    }
+    let mut scale_u64 = 1u64;
+    for _ in 0..decimals {
+        scale_u64 = scale_u64
+            .checked_mul(10)
+            .ok_or_else(|| "decimal scale overflow".to_owned())?;
+    }
+    let scale_pos = PosMag::from_u64(scale_u64).expect("power of ten != 0");
+    let quantum = PosQ::unit_fraction(scale_pos.clone());
+    let aligned = Rounding::Up.apply(&quantum, q);
+    let scaled_q = aligned.mul(&Q::from_u64(scale_u64));
+    let whole_mag = match scaled_q.floored().floor {
+        Int::Zero => Mag::zero(),
+        Int::Of { sign: Sign::Pos, mag } => mag.into_mag(),
+        Int::Of { sign: Sign::Neg, .. } => {
+            return Err("unexpected negative scaled value".to_owned());
+        }
+    };
+    if decimals == 0 {
+        return Ok(format_mag_ascii(&whole_mag));
+    }
+    let dr = whole_mag.div_rem(&scale_pos);
+    let int_part = format_mag_ascii(&dr.quot);
+    let frac_raw = format_mag_ascii(&dr.rem);
+    let pad = usize::try_from(decimals).expect("decimals fits usize");
+    let frac_part = if frac_raw.len() < pad {
+        let mut s = String::new();
+        for _ in 0..(pad - frac_raw.len()) {
+            s.push('0');
+        }
+        s.push_str(&frac_raw);
+        s
+    } else {
+        frac_raw
+    };
+    Ok(format!("{int_part}.{frac_part}"))
+}
+
+/// Derive the minimum decimal scale `0..=8` needed to express `step` exactly (e.g. `1 -> 0`,
+/// `0.01 -> 2`, `0.001 -> 3`, `0.0001 -> 4`, `1e-8 -> 8`).
+pub fn decimal_places_for_step(step: &PosQ) -> u32 {
+    let mut scale_u64 = 1u64;
+    for decimals in 0u32..=8 {
+        let prod = step.to_q().mul(&Q::from_u64(scale_u64));
+        if matches!(prod.floored().part, Part::Whole) {
+            return decimals;
+        }
+        scale_u64 *= 10;
+    }
+    8
+}
+
+/// Encode a venue-agnostic [`OutboundOrderIntent`] into a canonical custodian submission JSON
+/// payload, resolving the venue's allowlisted submit `(method, target)`, quote asset, exact
+/// quantity/price/balance decimal scales, and contract metadata directly from [`View`].
+pub fn encode_order_submission(
+    view: &View,
+    intent: &OutboundOrderIntent,
+    at: &UtcInstant,
+) -> Result<Vec<u8>, String> {
+    let (method, target) = view
+        .primary_submit_endpoint(&intent.origin, at)
+        .ok_or_else(|| format!("no active submit endpoint declared for origin {:?}", intent.origin))?;
+    let tags = [("order_entry".to_owned(), "api".to_owned())];
+    let terms = view
+        .resolve_venue_terms(
+            &intent.origin,
+            &intent.account,
+            &intent.listing_code,
+            None,
+            &tags,
+            at,
+        )
+        .map_err(|err| format!("resolve terms for {:?}: {err}", intent.origin))?;
+    if !terms.admits_sell && matches!(intent.side, Side::Sell) {
+        return Err("sell_prohibited_by_contract_terms".to_owned());
+    }
+
+    let listing = view.resolved_listing_by_code(&intent.origin, &intent.listing_code);
+    let asset_code: String = match listing.as_ref().and_then(|l| {
+        l.params.iter().find_map(|p| {
+            if p.quantity.id().code() == b"quote_currency" {
+                if let ParamValue::Asset { asset } = &p.value {
+                    return Some(String::from_utf8_lossy(asset.id().code()).into_owned());
+                }
+            }
+            None
+        })
+    }) {
+        Some(a) => a,
+        None => "USD".to_owned(),
+    };
+
+    let bal_dp = decimal_places_for_step(&terms.balance_grid).max(2);
+    let qty_dp = decimal_places_for_step(&terms.least_fill);
+    let px_dp = decimal_places_for_step(&terms.price_tick);
+    let worst_debit_dec = format_q_decimal_ceil(&intent.worst_debit, bal_dp)?;
+    let worst_loss_dec = format_q_decimal_ceil(&intent.worst_loss, bal_dp)?;
+
+    let body: Value = match intent.origin.as_str() {
+        "kalshi" => {
+            // Kalshi V2 `FixedPointCount` uses 2dp (`"1.00"`) and `FixedPointDollars` uses 4dp.
+            let qty_dec = format_q_decimal_ceil(&intent.qty, qty_dp.max(2))?;
+            let limit_dec = format_q_decimal_ceil(&intent.limit_price, px_dp.max(4))?;
+            let side_str = match intent.side {
+                Side::Buy => "bid",
+                Side::Sell => "ask",
+            };
+            let tif_str = match intent.time_in_force {
+                TimeInForce::ImmediateOrCancel => "immediate_or_cancel",
+                TimeInForce::GoodTillCanceled | TimeInForce::Day => "good_till_canceled",
+            };
+            let mut obj = json!({
+                "ticker": intent.listing_code,
+                "client_order_id": intent.client_order_id,
+                "side": side_str,
+                "count": qty_dec,
+                "price": limit_dec,
+                "time_in_force": tif_str,
+                "self_trade_prevention_type": "taker_at_cross",
+            });
+            if intent.post_only {
+                obj["post_only"] = json!(true);
+            }
+            obj
+        }
+        "polymarket-us" => {
+            let qty_dec = format_q_decimal_ceil(&intent.qty, qty_dp.max(2))?;
+            let limit_dec = format_q_decimal_ceil(&intent.limit_price, px_dp.max(2))?;
+            let intent_str = match intent.side {
+                Side::Buy => "ORDER_INTENT_BUY_LONG",
+                Side::Sell => "ORDER_INTENT_SELL_LONG",
+            };
+            let tif_str = match intent.time_in_force {
+                TimeInForce::ImmediateOrCancel => "TIME_IN_FORCE_IMMEDIATE_OR_CANCEL",
+                TimeInForce::GoodTillCanceled | TimeInForce::Day => "TIME_IN_FORCE_GOOD_TILL_CANCEL",
+            };
+            json!({
+                "marketSlug": intent.listing_code,
+                "clientOrderId": intent.client_order_id,
+                "intent": intent_str,
+                "type": "ORDER_TYPE_LIMIT",
+                "quantity": qty_dec,
+                "price": { "value": limit_dec, "currency": asset_code },
+                "tif": tif_str,
+            })
+        }
+        "coinbase" => {
+            let qty_dec = format_q_decimal_ceil(&intent.qty, qty_dp)?;
+            let limit_dec = format_q_decimal_ceil(&intent.limit_price, px_dp)?;
+            let side_str = match intent.side {
+                Side::Buy => "BUY",
+                Side::Sell => "SELL",
+            };
+            let order_cfg = match intent.time_in_force {
+                TimeInForce::ImmediateOrCancel => json!({
+                    "sor_limit_ioc": {
+                        "base_size": qty_dec,
+                        "limit_price": limit_dec,
+                    }
+                }),
+                TimeInForce::GoodTillCanceled | TimeInForce::Day => json!({
+                    "limit_limit_gtc": {
+                        "base_size": qty_dec,
+                        "limit_price": limit_dec,
+                        "post_only": intent.post_only,
+                    }
+                }),
+            };
+            json!({
+                "client_order_id": intent.client_order_id,
+                "product_id": intent.listing_code,
+                "side": side_str,
+                "order_configuration": order_cfg,
+            })
+        }
+        "ibkr" => {
+            let qty_dec = format_q_decimal_ceil(&intent.qty, qty_dp)?;
+            let limit_dec = format_q_decimal_ceil(&intent.limit_price, px_dp)?;
+            let action_str = match intent.side {
+                Side::Buy => "BUY",
+                Side::Sell => "SELL",
+            };
+            let tif_str = match intent.time_in_force {
+                TimeInForce::ImmediateOrCancel => "IOC",
+                TimeInForce::GoodTillCanceled => "GTC",
+                TimeInForce::Day => "DAY",
+            };
+            let mut con_id: Option<i64> = None;
+            if let Some(q) = view.listing_param_scalar(&intent.origin, &intent.listing_code, b"con_id") {
+                if let Int::Of { sign: Sign::Pos, mag } = q.floored().floor {
+                    if let Mag::Small { value } = mag.into_mag() {
+                        if let Ok(v) = i64::try_from(value) {
+                            con_id = Some(v);
+                        }
+                    }
+                }
+            }
+            let exchange = listing.as_ref().and_then(|l| {
+                l.params.iter().find_map(|p| {
+                    if p.quantity.id().code() == b"exchange" {
+                        if let ParamValue::Quantity { quantity } = &p.value {
+                            return Some(String::from_utf8_lossy(quantity.id().code()).into_owned());
+                        }
+                    }
+                    None
+                })
+            });
+            let sec_type = listing.as_ref().and_then(|l| {
+                l.params.iter().find_map(|p| {
+                    if p.quantity.id().code() == b"sec_type" {
+                        if let ParamValue::Quantity { quantity } = &p.value {
+                            return Some(String::from_utf8_lossy(quantity.id().code()).into_owned());
+                        }
+                    }
+                    None
+                })
+            });
+            let mut contract = json!({
+                "local_symbol": intent.listing_code,
+                "currency": asset_code,
+            });
+            if let Some(cid) = con_id {
+                contract["con_id"] = json!(cid);
+            }
+            if let Some(exch) = exchange {
+                contract["exchange"] = json!(exch);
+            }
+            if let Some(st) = sec_type {
+                contract["sec_type"] = json!(st);
+            }
+            json!({
+                "contract": contract,
+                "action": action_str,
+                "order_type": "LMT",
+                "total_quantity": qty_dec,
+                "limit_price": limit_dec,
+                "tif": tif_str,
+                "account": intent.account,
+                "order_ref": intent.client_order_id,
+            })
+        }
+        other => {
+            return Err(format!(
+                "wire order encoder not declared for origin {other:?}"
+            ));
+        }
+    };
+
+    let envelope = json!({
+        "client_order_id": intent.client_order_id,
+        "origin": intent.origin,
+        "method": method,
+        "target": target,
+        "asset": asset_code,
+        "worst_debit": worst_debit_dec,
+        "worst_loss": worst_loss_dec,
+        "deadline_monotonic_ns": intent.deadline_monotonic_ns,
+        "body": body,
+    });
+    serde_json::to_vec(&envelope).map_err(|err| format!("json encode: {err}"))
+}
 
 /// Quantity and price specification decoded from an outbound wire order body.
 #[derive(Clone, PartialEq, Eq)]
@@ -301,5 +617,237 @@ pub fn decode_order_wire(
             })
         }
         _ => Err("unsupported_order_origin"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact::name::{Agreement, Quantity, Scoped, Source};
+    use exact::schema::Param;
+    use std::path::Path;
+    use view::{Event, Stamp};
+
+    fn parse_q(s: &str) -> Q {
+        read_decimal(s.as_bytes(), Exponents::None).expect("valid Q")
+    }
+
+    #[test]
+    fn encode_order_submission_roundtrips_through_decode_order_wire_across_all_4_venues() {
+        let mut view = View::new();
+        let sources_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources");
+        let zero = Stamp {
+            wall_ns: 0,
+            monotonic_ns: 0,
+        };
+        for ev in crate::terms::load_venue_terms_dir(&sources_dir).expect("load 4 venues") {
+            view.apply(0, zero, &ev);
+        }
+
+        // Declare one listing per venue (kalshi, polymarket-us, coinbase, ibkr).
+        let setup = [
+            // Kalshi
+            Event::AgreementTerms {
+                agreement: Agreement::of(Scoped::of(b"kalshi series", b"KXRT")),
+                params: vec![
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"fee_type")),
+                        value: ParamValue::Quantity {
+                            quantity: Quantity::of(Scoped::of(b"fee_type", b"quadratic")),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"fee_multiplier")),
+                        value: ParamValue::Scalar { value: Q::one() },
+                    },
+                ],
+            },
+            Event::AgreementTerms {
+                agreement: Agreement::of(Scoped::of(b"kalshi event", b"KXRT-EV")),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"series")),
+                    value: ParamValue::Agreement {
+                        agreement: Agreement::of(Scoped::of(b"kalshi series", b"KXRT")),
+                    },
+                }],
+            },
+            Event::ListingDeclared {
+                listing: Agreement::of(Scoped::of(b"kalshi", b"KXRT-1")),
+                constituting_source: Source::of(Scoped::of(b"kalshi", b"test")),
+                params: vec![
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"event")),
+                        value: ParamValue::Agreement {
+                            agreement: Agreement::of(Scoped::of(b"kalshi event", b"KXRT-EV")),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"price_tick")),
+                        value: ParamValue::Scalar {
+                            value: parse_q("0.01"),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"full_payout")),
+                        value: ParamValue::Scalar { value: Q::one() },
+                    },
+                ],
+                legs: Vec::new(),
+            },
+            // PMUS
+            Event::ListingDeclared {
+                listing: Agreement::of(Scoped::of(b"polymarket-us", b"pm-rt-1")),
+                constituting_source: Source::of(Scoped::of(b"polymarket-us", b"test")),
+                params: vec![
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"product_kind")),
+                        value: ParamValue::Quantity {
+                            quantity: Quantity::of(Scoped::of(b"product_kind", b"straight")),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"price_tick")),
+                        value: ParamValue::Scalar {
+                            value: parse_q("0.01"),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"least_fill")),
+                        value: ParamValue::Scalar {
+                            value: parse_q("0.01"),
+                        },
+                    },
+                ],
+                legs: Vec::new(),
+            },
+            // Coinbase
+            Event::AgreementTerms {
+                agreement: Agreement::of(Scoped::of(b"coinbase account", b"cb-acct")),
+                params: vec![Param {
+                    quantity: Quantity::of(Scoped::of(b"term", b"taker_fee_rate")),
+                    value: ParamValue::Scalar {
+                        value: parse_q("0.009"),
+                    },
+                }],
+            },
+            Event::ListingDeclared {
+                listing: Agreement::of(Scoped::of(b"coinbase product", b"BTC-USD")),
+                constituting_source: Source::of(Scoped::of(b"coinbase", b"test")),
+                params: vec![
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"product_type")),
+                        value: ParamValue::Quantity {
+                            quantity: Quantity::of(Scoped::of(b"product_type", b"SPOT")),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"price_tick")),
+                        value: ParamValue::Scalar {
+                            value: parse_q("0.01"),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"least_fill")),
+                        value: ParamValue::Scalar {
+                            value: parse_q("0.0001"),
+                        },
+                    },
+                ],
+                legs: Vec::new(),
+            },
+            // IBKR FORECASTX
+            Event::ListingDeclared {
+                listing: Agreement::of(Scoped::of(b"ibkr", b"CFBTC_12102616_46000_YES")),
+                constituting_source: Source::of(Scoped::of(b"ibkr", b"tws")),
+                params: vec![
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"con_id")),
+                        value: ParamValue::Scalar {
+                            value: Q::from_u64(953_724_979),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"exchange")),
+                        value: ParamValue::Quantity {
+                            quantity: Quantity::of(Scoped::of(b"exchange", b"FORECASTX")),
+                        },
+                    },
+                    Param {
+                        quantity: Quantity::of(Scoped::of(b"term", b"sec_type")),
+                        value: ParamValue::Quantity {
+                            quantity: Quantity::of(Scoped::of(b"sec_type", b"OPT")),
+                        },
+                    },
+                ],
+                legs: Vec::new(),
+            },
+        ];
+        for (idx, ev) in setup.iter().enumerate() {
+            let cut = u64::try_from(idx + 1).expect("u64");
+            view.apply(
+                cut,
+                Stamp {
+                    wall_ns: 1_796_880_000_000_000_000 + cut * 1_000_000,
+                    monotonic_ns: cut * 1_000_000,
+                },
+                ev,
+            );
+        }
+        let at = crate::num::parse_rfc3339("test", "2026-12-10T07:00:00Z").expect("utc");
+
+        let cases = [
+            ("kalshi", "k-acct", "KXRT-1", Side::Sell, "2.00", "0.45", "1.15", "POST", "/trade-api/v2/portfolio/events/orders"),
+            ("polymarket-us", "p-acct", "pm-rt-1", Side::Buy, "5.00", "0.40", "2.10", "POST", "/v1/orders"),
+            ("coinbase", "cb-acct", "BTC-USD", Side::Buy, "0.0100", "1000.00", "10.09", "POST", "/api/v3/brokerage/orders"),
+            ("ibkr", "DUR426496", "CFBTC_12102616_46000_YES", Side::Buy, "1", "0.01", "0.02", "TWS", "PlaceOrder"),
+        ];
+        for (origin, acct, code, side, qty_s, px_s, debit_s, exp_m, exp_t) in cases {
+            let intent = OutboundOrderIntent {
+                origin: origin.to_owned(),
+                account: acct.to_owned(),
+                client_order_id: format!("rt-{origin}"),
+                listing_code: code.to_owned(),
+                side,
+                qty: parse_q(qty_s),
+                limit_price: parse_q(px_s),
+                worst_debit: parse_q(debit_s),
+                worst_loss: parse_q(debit_s),
+                time_in_force: TimeInForce::Day,
+                post_only: false,
+                deadline_monotonic_ns: 9_999_999,
+            };
+            let raw = encode_order_submission(&view, &intent, &at).expect("encode");
+            let env: Value = serde_json::from_slice(&raw).expect("json");
+            assert_eq!(env["method"], exp_m);
+            assert_eq!(env["target"], exp_t);
+            let decoded = decode_order_wire(origin, &env["body"], &view).expect("decode roundtrip");
+            assert_eq!(decoded.listing_code, code);
+            assert!(decoded.side == side, "{origin} side round-trip mismatch");
+            let OrderQtyWire::ContractsAtLimit { qty, limit_price, .. } = decoded.qty else {
+                panic!("expected ContractsAtLimit");
+            };
+            assert!(qty == intent.qty, "{origin} qty round-trip mismatch");
+            assert!(limit_price == intent.limit_price, "{origin} price round-trip mismatch");
+        }
+
+        // Direct SELL on FORECASTX MUST be refused cleanly by encoder (`admits_sell = false`)!
+        let bad_sell = OutboundOrderIntent {
+            origin: "ibkr".to_owned(),
+            account: "DUR426496".to_owned(),
+            client_order_id: "rt-ibkr-sell".to_owned(),
+            listing_code: "CFBTC_12102616_46000_YES".to_owned(),
+            side: Side::Sell,
+            qty: Q::one(),
+            limit_price: parse_q("0.50"),
+            worst_debit: parse_q("0.51"),
+            worst_loss: parse_q("0.51"),
+            time_in_force: TimeInForce::Day,
+            post_only: false,
+            deadline_monotonic_ns: 9_999_999,
+        };
+        assert_eq!(
+            encode_order_submission(&view, &bad_sell, &at),
+            Err("sell_prohibited_by_contract_terms".to_owned())
+        );
     }
 }

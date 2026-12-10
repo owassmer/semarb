@@ -177,7 +177,8 @@
         "is_binary": true,
         "full_payout": "1",
         "contract_size": null,
-        "short_unbounded": false
+        "short_unbounded": false,
+        "admits_sell": true
       }
     },
     {
@@ -207,6 +208,10 @@
       },
       "rule": {
         "kind": "order_endpoints",
+        "transport": "http1_tls",
+        "default_host": "api.polymarket.us",
+        "ack_channel": null,
+        "idempotency_body_keys": ["clientOrderId", "client_order_id"],
         "endpoints": [
           { "method": "POST", "path": "/v1/orders", "is_cancel": false },
           { "method": "POST", "path": "/v2/orders", "is_cancel": false },

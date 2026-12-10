@@ -5,5 +5,6 @@
 
 pub mod fold;
 
+pub use codec::order_wire;
 pub use codec::terms;
 pub use fold::{ChannelStats, Count, Fold, FoldOutcome};

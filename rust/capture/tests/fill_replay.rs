@@ -1211,8 +1211,8 @@ fn replay_ibkr_with_terms(ibkr_terms_bytes: &[u8]) -> VenueReport {
         Some(&view),
         "ibkr",
         acct,
-        "POST",
-        "/tws/orders",
+        "TWS",
+        "PlaceOrder",
         Some(&wire_body),
         &at,
     ) {
@@ -1301,6 +1301,25 @@ fn replay_ibkr_with_terms(ibkr_terms_bytes: &[u8]) -> VenueReport {
             "ibkr {listing_code}: gate_bound={} != venue_whatif_cash_out={}",
             fmt_q(&bound_debit),
             fmt_q(&venue_cash_out)
+        ));
+    }
+    // Verify ForecastEx buy-only rule (`admits_sell = false`): direct SELL MUST be refused!
+    let mut sell_body = wire_body;
+    sell_body["action"] = json!("SELL");
+    if !matches!(
+        recompute_wire_order_bounds_at(
+            Some(&view),
+            "ibkr",
+            acct,
+            "TWS",
+            "PlaceOrder",
+            Some(&sell_body),
+            &at,
+        ),
+        Err("sell_prohibited_by_contract_terms")
+    ) {
+        rep.gate_errors.push(format!(
+            "ibkr {listing_code}: direct SELL on FORECASTX was not refused by admits_sell=false"
         ));
     }
     rep

@@ -1170,7 +1170,7 @@ fn eval_ibkr(
     let mut ep_mm = 0usize;
 
     if !matches!(
-        view.check_order_endpoint("ibkr", "POST", "/tws/orders", &fix.captured_at),
+        view.check_order_endpoint("ibkr", "TWS", "PlaceOrder", &fix.captured_at),
         EndpointDecision::AllowedSubmit
     ) {
         ep_mm += 1;
@@ -1319,8 +1319,20 @@ fn eval_ibkr(
             .expect("evaluate cross-venue IBKR vs Kalshi semantic scope");
             let status_s = match &dec.status {
                 ScopeStatus::CertifiedSurplus { floor, legs, .. } => {
-                    // Explicitly record whether `build_order_submissions` is still venue-shaped on IBKR!
-                    let submit_err = build_order_submissions(&dec, 1_000_000, "ibkr-test").is_err();
+                    // Verify `build_order_submissions` now succeeds cleanly for BOTH IBKR and Kalshi
+                    // via `codec::order_wire::encode_order_submission` (zero venue names in `decide.rs`)!
+                    let ibkr_sub_ok = match build_order_submissions(&dec, view, scan_at, 1_000_000, "ibkr-test") {
+                        Ok(subs) => subs.iter().any(|raw| {
+                            matches!(
+                                serde_json::from_slice::<Value>(raw),
+                                Ok(v) if v["origin"] == "ibkr"
+                                    && v["method"] == "TWS"
+                                    && v["target"] == "PlaceOrder"
+                                    && v["body"]["order_ref"].is_string()
+                            )
+                        }),
+                        Err(_) => false,
+                    };
                     let leg0_qty = match legs.first() {
                         Some(l) => fmt_q(&l.qty),
                         None => String::new(),
@@ -1330,7 +1342,7 @@ fn eval_ibkr(
                         None => String::new(),
                     };
                     format!(
-                        "floor={} qty={leg0_qty} leg0_debit={leg0_debit} submit_venue_shaped={submit_err}",
+                        "floor={} qty={leg0_qty} leg0_debit={leg0_debit} ibkr_sub_ok={ibkr_sub_ok}",
                         fmt_q(floor)
                     )
                 }
@@ -1348,14 +1360,15 @@ fn eval_ibkr(
                 None => "none".to_owned(),
             };
             let ep_ok = matches!(
-                view.check_order_endpoint("ibkr", "POST", "/tws/orders", scan_at),
+                view.check_order_endpoint("ibkr", "TWS", "PlaceOrder", scan_at),
                 EndpointDecision::AllowedSubmit
             );
             format!(
-                "{status_s} taker@0.50={taker_ct} maker@0.50={maker_ct} tick={} grid={} is_bin={} ep_ok={ep_ok}",
+                "{status_s} taker@0.50={taker_ct} maker@0.50={maker_ct} tick={} grid={} is_bin={} admits_sell={} ep_ok={ep_ok}",
                 fmt_q(&t.price_tick.to_q()),
                 fmt_q(&t.balance_grid.to_q()),
                 t.is_binary,
+                t.admits_sell,
             )
         }
         Err(err) => format!("UNPRICED({err})"),
@@ -1724,10 +1737,17 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         record_row("ibkr", "ibkr.forecastex_contract_spec", "full_payout 1 -> 2", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), true, true);
     }
     {
+        // Mutating `admits_sell: false -> true` flips ForecastEx bid book usability in `convert_book`!
+        let m = mutate_term(&ibkr_raw, "ibkr.forecastex_contract_spec", |t| {
+            t["rule"]["admits_sell"] = json!(true);
+        });
+        record_row("ibkr", "ibkr.forecastex_contract_spec", "admits_sell false -> true", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), false, true);
+    }
+    {
         let m = mutate_term(&ibkr_raw, "ibkr.order_endpoints", |t| {
             t["rule"]["endpoints"] = json!([]);
         });
-        record_row("ibkr", "ibkr.order_endpoints", "remove /tws/orders", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), true, true);
+        record_row("ibkr", "ibkr.order_endpoints", "remove TWS PlaceOrder", &ibkr_base, &eval_ibkr(&ibkr_fix, &m, &kalshi_raw, &today, Q::from_u64(500), "0.50"), &eval_ibkr(&ibkr_fix, &ibkr_raw, &kalshi_raw, &today, Q::from_u64(500), "0.50"), true, true);
     }
 
     // Mechanical completeness guard: EVERY term in rows/sources/{polymarket-us,kalshi,coinbase,ibkr}.json MUST be tested!

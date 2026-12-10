@@ -220,6 +220,7 @@ fn live_ibkr_paper_readonly_and_whatif_verification() {
             limit_price_decimal: Some("0.50".to_owned()),
             tif: "DAY".to_owned(),
             account: Some(acct.clone()),
+            order_ref: None,
             what_if: true,
         };
         tws.send_frame(&whatif_req.to_v228_payload().expect("encode whatIf"))
@@ -290,8 +291,8 @@ fn live_ibkr_paper_readonly_and_whatif_verification() {
                                 Some(fold.view()),
                                 "ibkr",
                                 &acct,
-                                "POST",
-                                "/tws/orders",
+                                "TWS",
+                                "PlaceOrder",
                                 Some(&wire_body),
                                 &now_utc,
                             )
@@ -360,4 +361,362 @@ fn live_ibkr_paper_readonly_and_whatif_verification() {
     } else {
         println!("IBKR PAPER: no active CFBTC FORECASTX contracts returned right now");
     }
+}
+
+/// Full end-to-end live IBKR Paper order create + cancel drill through OUR OWN transport-agnostic
+/// Rust custodian (`capture::run` + `Submitter` + `codec::order_wire::encode_order_submission` +
+/// `OrderTransport::TwsProto` + `F_FULLFSYNC` WAL + `intake::Fold` + `View` + `exact::funding`).
+///
+/// Strictly paper-only (`127.0.0.1:4002`, enforces `account.starts_with('D')`, `$1.00` `--word`
+/// cap, resting BUY 1 @ $0.01 immediately canceled, leaving 0 open orders).
+#[test]
+#[ignore]
+fn live_ibkr_paper_custodian_order_drill() {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::thread;
+
+    use capture::{run, CaptureConfig, StopSignal, TwsConfig};
+    use codec::order_wire::{encode_order_submission, OutboundOrderIntent, TimeInForce};
+    use exact::schema::Side;
+    use tape::store::{TapeConfig, TapeReader, TapeWriter};
+    use tape::submission::{Submitter, SOCKET_NAME};
+    use wire::credentials::Credentials;
+    use wire::tls::TrustStore;
+
+    let stop = AtomicBool::new(false);
+    let mut seed_tws = TwsConnection::connect(
+        "127.0.0.1:4002",
+        "v228..228 +PACEAPI",
+        228,
+        43,
+        Duration::from_secs(5),
+        Some(Duration::from_millis(400)),
+    )
+    .expect("connect IBKR Paper Gateway :4002 for seed");
+
+    let mut paper_account = String::new();
+    let mut seed_frames: Vec<Vec<u8>> = Vec::new();
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(4) {
+        match seed_tws.read_frame(&stop) {
+            Ok(raw) => {
+                if let Ok(TwsMessage::ManagedAccounts { accounts }) = codec::ibkr::decode_v228(&raw) {
+                    if let Some(a) = accounts.first() {
+                        paper_account = a.clone();
+                    }
+                }
+                seed_frames.push(raw);
+                if !paper_account.is_empty() {
+                    break;
+                }
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(err) => panic!("seed startup: {err}"),
+        }
+    }
+    assert!(
+        paper_account.as_bytes().first() == Some(&b'D'),
+        "SAFETY REFUSAL: expected IBKR paper account starting with 'D', got {paper_account:?}"
+    );
+
+    seed_tws
+        .send_frame(&codec::ibkr::encode_req_account_summary(9101))
+        .expect("req account summary");
+    seed_tws
+        .send_frame(
+            &Request::ReqContractData {
+                req_id: 9102,
+                contract: ContractSpec {
+                    symbol: Some("CFBTC".to_owned()),
+                    sec_type: Some("OPT".to_owned()),
+                    last_trade_date_or_contract_month: Some("20261210".to_owned()),
+                    right: Some("C".to_owned()),
+                    exchange: Some("FORECASTX".to_owned()),
+                    currency: Some("USD".to_owned()),
+                    ..ContractSpec::default()
+                },
+            }
+            .to_v228_payload()
+            .expect("req contract data"),
+        )
+        .expect("send req contract data");
+
+    let mut summary_done = false;
+    let mut contracts_done = false;
+    let mut picked: Option<ContractSpec> = None;
+    let t1 = Instant::now();
+    while t1.elapsed() < Duration::from_secs(6) && !(summary_done && contracts_done) {
+        match seed_tws.read_frame(&stop) {
+            Ok(raw) => {
+                if let Ok(msg) = codec::ibkr::decode_v228(&raw) {
+                    if let TwsMessage::AccountSummaryEnd { req_id: 9101 } = msg {
+                        summary_done = true;
+                    } else if let TwsMessage::ContractDataEnd { req_id: 9102 } = msg {
+                        contracts_done = true;
+                    } else if let TwsMessage::ContractData {
+                        req_id: 9102,
+                        contract,
+                        ..
+                    } = msg
+                    {
+                        if picked.is_none()
+                            && contract.exchange.as_deref() == Some("FORECASTX")
+                            && contract.con_id.is_some()
+                            && contract.local_symbol.is_some()
+                        {
+                            picked = Some(contract);
+                        }
+                    }
+                }
+                seed_frames.push(raw);
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(err) => panic!("seed query: {err}"),
+        }
+    }
+    let _ = seed_tws.send_frame(&codec::ibkr::encode_cancel_account_summary(9101));
+    drop(seed_tws);
+
+    let contract = picked.expect("must find active 20261210 FORECASTX CFBTC contract on Paper");
+    let listing_code = contract.listing_code().expect("listing_code");
+    let run_id = clock::now().wall_ns;
+    let dir = PathBuf::from("/tmp").join(format!("sa-ibkr-paper-drill-{run_id}"));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let stop_file = dir.join("stop");
+    let word_file = dir.join("word.json");
+    fs::write(
+        &word_file,
+        serde_json::to_vec(&json!({
+            "said": "Authorized IBKR Paper TWS V228 custodian order drill ($1.00 cap)",
+            "at": "2026-12-10T07:45:00Z",
+            "given_in": "ibkr_paper_custodian_order_drill",
+            "bound": { "asset": { "registry": "asset", "code": "USD" }, "loss": "1.00" },
+            "acting": ["ibkr"]
+        }))
+        .expect("word json"),
+    )
+    .expect("write word");
+
+    {
+        let w = TapeWriter::open(&dir, TapeConfig::unbounded()).expect("seed tape");
+        for raw in seed_frames {
+            w.append(Record::Frame {
+                stream_id: 1,
+                origin: "ibkr".to_owned(),
+                channel: "ibkr/tws-api".to_owned(),
+                account: paper_account.clone(),
+                direction: Direction::In,
+                kind: 0,
+                payload: raw,
+            })
+            .expect("seed append");
+        }
+        w.close("paper_seed").expect("seed close");
+    }
+
+    let fold_tape_fresh = |tape_dir: &Path| -> (intake::Fold, usize) {
+        let mut f = intake::Fold::new();
+        f.load_venue_terms_dir(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rows/sources"),
+        )
+        .expect("load venue terms");
+        let mut r = TapeReader::open(tape_dir).expect("open reader");
+        let mut errs = 0usize;
+        while let Some(env) = r.read_next().expect("read") {
+            let out = f.take(&env);
+            if let Some(e) = out.decode_error {
+                eprintln!("DECODE ERROR seq={}: {e}", env.seq.0);
+                errs += 1;
+            }
+        }
+        (f, errs)
+    };
+
+    let (pre_fold, pre_errs) = fold_tape_fresh(&dir);
+    assert_eq!(pre_errs, 0);
+
+    // Boot OUR OWN custodian `capture::run` targeting IBKR Paper `127.0.0.1:4002`!
+    let mut host_overrides = BTreeMap::new();
+    host_overrides.insert("ibkr".to_owned(), "127.0.0.1:4002".to_owned());
+    let cfg = CaptureConfig {
+        directory: dir.clone(),
+        public_origins: Vec::new(),
+        credentials: Arc::new(Credentials::new()),
+        kalshi_rest_host: String::new(),
+        kalshi_ws_hosts: Vec::new(),
+        host_overrides,
+        tws: Some(TwsConfig {
+            addr: "127.0.0.1:4002".to_owned(),
+            versions: "v228..228 +PACEAPI".to_owned(),
+            minimum: 228,
+            client_id: 44,
+        }),
+        stop_file: Some(stop_file.clone()),
+        disk_floor_bytes: 1_024,
+        retain_closed_segments: None,
+        word_path: Some(word_file),
+        trust: Arc::new(TrustStore::webpki_mozilla()),
+        enable_feeds: false,
+    };
+    let runner = thread::spawn(move || run(cfg, StopSignal::new()));
+    let sock = dir.join(SOCKET_NAME);
+    for _ in 0..80 {
+        if sock.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "custodian socket did not bind");
+
+    let submitter = Submitter::new(&dir);
+    let deadline = || clock::now().monotonic_ns + 15_000_000_000u64;
+
+    // 1. Pre-send safety control #1: direct SELL on buy-only FORECASTX refused locally (`admits_sell=false`)!
+    let sell_err = submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": format!("sa-ibkr-sell-{run_id}"),
+                "origin": "ibkr",
+                "asset": "USD",
+                "method": "TWS",
+                "target": "PlaceOrder",
+                "worst_debit": "0.51",
+                "worst_loss": "0.51",
+                "deadline_monotonic_ns": deadline(),
+                "body": {
+                    "contract": {
+                        "con_id": contract.con_id,
+                        "exchange": "FORECASTX",
+                        "currency": "USD",
+                        "local_symbol": listing_code,
+                    },
+                    "action": "SELL",
+                    "order_type": "LMT",
+                    "total_quantity": "1",
+                    "limit_price": "0.50",
+                    "tif": "DAY",
+                    "account": paper_account,
+                    "order_ref": format!("sa-ibkr-sell-{run_id}")
+                }
+            }))
+            .expect("json"),
+        )
+        .expect_err("direct SELL on FORECASTX must be refused locally");
+    assert_eq!(
+        sell_err.to_string(),
+        "submission refused: sell_prohibited_by_contract_terms"
+    );
+    println!("IBKR CONTROL 1 (FORECASTX SELL): {sell_err}");
+
+    // 2. Pre-send safety control #2: non-allowlisted target refused locally!
+    let wd_err = submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": format!("sa-ibkr-wd-{run_id}"),
+                "origin": "ibkr",
+                "asset": "USD",
+                "method": "TWS",
+                "target": "withdraw",
+                "worst_debit": "1.00",
+                "worst_loss": "1.00",
+                "deadline_monotonic_ns": deadline()
+            }))
+            .expect("json"),
+        )
+        .expect_err("withdraw target must be refused locally");
+    assert_eq!(
+        wd_err.to_string(),
+        "submission refused: endpoint_not_allowlisted"
+    );
+    println!("IBKR CONTROL 2 (non-allowlisted target): {wd_err}");
+
+    // 3. LIVE IBKR PAPER ORDER #1: Build submission via `codec::order_wire::encode_order_submission`,
+    //    submit resting BUY 1 @ $0.01 through our transport-agnostic custodian, verify OpenOrder
+    //    recorded onto tape (`open_reserves == 1`), then cancel via `TWS CancelOrder/{id}` and
+    //    verify zero-fill reserve release (`open_reserves == 0`)!
+    let cid_buy = format!("sa-ibkr-buy-{run_id}");
+    let now_utc = utc_from_wall_ns(clock::now().wall_ns);
+    let buy_payload = encode_order_submission(
+        pre_fold.view(),
+        &OutboundOrderIntent {
+            origin: "ibkr".to_owned(),
+            account: paper_account.clone(),
+            client_order_id: cid_buy.clone(),
+            listing_code: listing_code.clone(),
+            side: Side::Buy,
+            qty: parse_q("1"),
+            limit_price: parse_q("0.01"),
+            worst_debit: parse_q("0.02"),
+            worst_loss: parse_q("0.02"),
+            time_in_force: TimeInForce::Day,
+            post_only: false,
+            deadline_monotonic_ns: deadline(),
+        },
+        &now_utc,
+    )
+    .expect("encode IBKR submission via codec::order_wire");
+
+    let buy_ack = submitter
+        .send(&buy_payload)
+        .expect("LIVE IBKR Paper resting BUY 1 @ $0.01 MUST be accepted by custodian!");
+    println!("IBKR PAPER LIVE ORDER 1 ACCEPTED: listing={listing_code} reply={buy_ack}");
+
+    let (after_buy_fold, errs1) = fold_tape_fresh(&dir);
+    assert_eq!(errs1, 0, "zero decode errors after live IBKR Paper order ack");
+    let tws_oid = after_buy_fold
+        .view()
+        .exchange_order_id_for("ibkr", &paper_account, &cid_buy)
+        .expect("View must bind TWS order_id <-> client_order_id from OpenOrder orderRef!");
+    assert_eq!(after_buy_fold.view().open_reserves().len(), 1);
+    println!("IBKR PAPER VIEW BOUND: client_order_id={cid_buy} <-> tws_order_id={tws_oid} open_reserves=1");
+
+    // Cancel through our own custodian (`TWS CancelOrder/{tws_oid}`)!
+    let cancel_target = format!("CancelOrder/{tws_oid}");
+    let cancel_ack = submitter
+        .send(
+            &serde_json::to_vec(&json!({
+                "client_order_id": format!("sa-ibkr-cxl-{run_id}"),
+                "origin": "ibkr",
+                "asset": "USD",
+                "method": "TWS",
+                "target": cancel_target,
+                "worst_debit": "0.00",
+                "worst_loss": "0.00",
+                "deadline_monotonic_ns": deadline()
+            }))
+            .expect("json"),
+        )
+        .expect("LIVE IBKR Paper cancel MUST succeed through custodian!");
+    println!("IBKR PAPER LIVE ORDER 1 CANCELED: tws_order_id={tws_oid} reply={cancel_ack}");
+
+    fs::write(&stop_file, b"stop").expect("write stop");
+    let exit_reason = runner.join().expect("join custodian").expect("clean exit");
+    assert_eq!(exit_reason, "stop_file");
+
+    let (after_cxl_fold, errs2) = fold_tape_fresh(&dir);
+    assert_eq!(errs2, 0, "zero decode errors on complete IBKR Paper drill tape");
+    assert_eq!(
+        after_cxl_fold.view().open_reserves().len(),
+        0,
+        "confirmed zero-fill IBKR Paper cancel must release open reserve cleanly"
+    );
+    println!(
+        "IBKR PAPER CUSTODIAN DRILL COMPLETE: account={paper_account} listing={listing_code} order_id={tws_oid} open_reserves=0 tape_decode_errors=0"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -207,6 +207,7 @@ pub struct CaptureConfig {
     pub credentials: Arc<Credentials>,
     pub kalshi_rest_host: String,
     pub kalshi_ws_hosts: Vec<String>,
+    pub host_overrides: BTreeMap<String, String>,
     pub tws: Option<TwsConfig>,
     pub stop_file: Option<PathBuf>,
     pub disk_floor_bytes: u64,
@@ -317,11 +318,28 @@ pub fn run(config: CaptureConfig, stop: StopSignal) -> Result<String, String> {
         let c = Arc::clone(&config.credentials);
         let t = Arc::clone(&config.trust);
         let s = stop.clone();
-        let rest_host = config.kalshi_rest_host.clone();
+        let mut host_overrides = config.host_overrides.clone();
+        if !config.kalshi_rest_host.is_empty() && !host_overrides.contains_key("kalshi") {
+            host_overrides.insert("kalshi".to_owned(), config.kalshi_rest_host.clone());
+        }
+        if let Some(ref tws) = config.tws {
+            host_overrides
+                .entry("ibkr".to_owned())
+                .or_insert_with(|| tws.addr.clone());
+        }
+        let tws_cfg = config.tws.clone();
         match thread::Builder::new()
             .name("order-boundary".to_owned())
             .spawn(move || {
-                orders::serve_order_boundary(submissions, w, c, t, rest_host, s);
+                orders::serve_order_boundary(
+                    submissions,
+                    w,
+                    c,
+                    t,
+                    host_overrides,
+                    tws_cfg,
+                    s,
+                );
             }) {
             Ok(h) => handles.push(h),
             Err(err) => {

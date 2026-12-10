@@ -266,8 +266,9 @@ fn mutually_exclusive_event_certifies_short_surplus_and_kills_non_exhaustive_buy
     assert!(matches!(buy_dec.status, ScopeStatus::ProvablyDead { .. }));
 
     // Build canonical capture::orders JSON submissions and check fields.
-    let payloads =
-        build_order_submissions(sell_dec, 9_999_999_999, "sub-test").expect("submissions");
+    let eval_at = view.current_utc().expect("view current_utc");
+    let payloads = build_order_submissions(sell_dec, &view, &eval_at, 9_999_999_999, "sub-test")
+        .expect("submissions");
     assert_eq!(payloads.len(), 3);
     for (idx, raw) in payloads.iter().enumerate() {
         let v: serde_json::Value = serde_json::from_slice(raw).expect("valid json");

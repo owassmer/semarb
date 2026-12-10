@@ -7,6 +7,7 @@
 //!         [--stop-file PATH] [--floor BYTES] [--retain-segments N] [--word PATH]
 //! ```
 
+use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -31,6 +32,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
     let mut credentials = Credentials::new();
     let mut kalshi_rest_host = "external-api.kalshi.com".to_owned();
     let mut kalshi_ws_hosts = Vec::new();
+    let mut host_overrides: BTreeMap<String, String> = BTreeMap::new();
     let mut ibkr_addr: Option<String> = None;
     let mut tws_params: Option<(String, u32, u32)> = None;
     let mut stop_file = None;
@@ -63,14 +65,13 @@ fn parse_args() -> Result<CaptureConfig, String> {
                 let Some((origin, host)) = val.split_once('=') else {
                     return Err(format!("--host {val} is not ORIGIN=HOST"));
                 };
-                match origin {
-                    "kalshi" => kalshi_rest_host = host.to_owned(),
-                    other => {
-                        return Err(format!(
-                            "unrecognized --host origin {other:?} (supported: \"kalshi\")"
-                        ))
-                    }
+                if origin.is_empty() || host.is_empty() {
+                    return Err(format!("--host {val} requires non-empty ORIGIN and HOST"));
                 }
+                if origin == "kalshi" {
+                    kalshi_rest_host = host.to_owned();
+                }
+                host_overrides.insert(origin.to_owned(), host.to_owned());
             }
             "--server" => {
                 let Some((channel, host)) = val.rsplit_once('=') else {
@@ -141,6 +142,7 @@ fn parse_args() -> Result<CaptureConfig, String> {
         credentials: Arc::new(credentials),
         kalshi_rest_host,
         kalshi_ws_hosts,
+        host_overrides,
         tws,
         stop_file,
         disk_floor_bytes,
