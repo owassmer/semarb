@@ -5123,6 +5123,7 @@ dependencies = [
 name = "proposer"
 version = "0.0.0"
 dependencies = [
+ "evidence",
  "exact",
 ]
 

@@ -9,3 +9,6 @@ workspace = true
 
 [dependencies]
 exact = { path = "../exact" }
+
+[dev-dependencies]
+evidence = { path = "../evidence" }
