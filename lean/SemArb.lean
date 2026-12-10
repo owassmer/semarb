@@ -1,5 +1,7 @@
 import SemArb.World.Selection
 import SemArb.World.Amount
+import SemArb.World.FeeAccumulator
+import SemArb.World.BinaryFeeBounds
 import SemArb.World.Schema
 import SemArb.World.History
 import SemArb.World.Evidence
