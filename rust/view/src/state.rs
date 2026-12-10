@@ -23,7 +23,7 @@ use crate::event::{
     scoped_key, DispatchOutcome, Event, LevelOp, LevelUpdate, ReconciliationWindow, Stamp,
 };
 use crate::terms::{
-    build_term_context, endpoint_path_matches, instantiate_fee_schedule, is_term_active_at,
+    build_term_context, endpoint_rule_matches, instantiate_fee_schedule, is_term_active_at,
     scope_specificity, utc_from_wall_ns, ContractSpecRule, EndpointDecision, FeeFormulaSpec,
     OrderFeeFoldSpec, RateSource, RebateSpec, ResolvedVenueTerms, TermRole, VenueTermRecord,
     VenueTermRule,
@@ -1142,53 +1142,117 @@ impl View {
                 let ledger = self.accounts.entry(key).or_insert_with(|| {
                     AccountLedger::new(origin.clone(), account.clone(), asset.clone())
                 });
+                let resolved_cid = if !client_order_id.is_empty() {
+                    client_order_id.clone()
+                } else {
+                    match self
+                        .order_id_to_client
+                        .get(&(origin.clone(), account.clone(), order_id.clone()))
+                    {
+                        Some(cid) => cid.clone(),
+                        None => String::new(),
+                    }
+                };
                 // Monotonic progression: never regress a terminal order back to non-terminal or
-                // reduce cumulative filled quantity on stale polls.
-                let accept_state = match ledger.orders.get(order_id) {
-                    Some(prev) => {
-                        if prev.terminal && !*terminal {
-                            false
-                        } else {
-                            match (&prev.filled, filled) {
-                                (Some(pf), Some(nf)) => {
-                                    !matches!(nf.compare(pf), Cmp::Less)
-                                }
-                                (Some(_), None) => false,
-                                (None, _) => true,
+                // reduce cumulative filled quantity on stale polls. When a V2 cancel ack omits
+                // `filled` (carrying `qty = reduced_by`), infer confirmed zero-fill ONLY if prior
+                // order state recorded `filled == Some(0)` and `prev.qty == reduced_by`.
+                let (accept_state, effective_filled, effective_listing, effective_side, effective_limit, effective_qty) =
+                    match ledger.orders.get(order_id) {
+                        Some(prev) => {
+                            let is_v2_cancel_ack =
+                                *terminal && status == "canceled" && filled.is_none();
+                            if prev.terminal && !*terminal {
+                                (
+                                    false,
+                                    filled.clone(),
+                                    listing.clone(),
+                                    *side,
+                                    limit.clone(),
+                                    qty.clone(),
+                                )
+                            } else if is_v2_cancel_ack {
+                                let inferred_filled = match &prev.filled {
+                                    Some(pf) if pf.is_zero() && &prev.qty == qty => {
+                                        Some(Q::zero())
+                                    }
+                                    Some(pf) => Some(pf.clone()),
+                                    None => None,
+                                };
+                                (
+                                    true,
+                                    inferred_filled,
+                                    prev.listing.clone(),
+                                    prev.side,
+                                    prev.limit.clone(),
+                                    prev.qty.clone(),
+                                )
+                            } else {
+                                let ok = match (&prev.filled, filled) {
+                                    (Some(pf), Some(nf)) => {
+                                        !matches!(nf.compare(pf), Cmp::Less)
+                                    }
+                                    (Some(_), None) => false,
+                                    (None, _) => true,
+                                };
+                                let eff_listing = if listing.id().code().is_empty() {
+                                    prev.listing.clone()
+                                } else {
+                                    listing.clone()
+                                };
+                                let eff_limit = if limit.is_zero() && !prev.limit.is_zero() {
+                                    prev.limit.clone()
+                                } else {
+                                    limit.clone()
+                                };
+                                (
+                                    ok,
+                                    filled.clone(),
+                                    eff_listing,
+                                    *side,
+                                    eff_limit,
+                                    qty.clone(),
+                                )
                             }
                         }
-                    }
-                    None => true,
-                };
+                        None => (
+                            true,
+                            filled.clone(),
+                            listing.clone(),
+                            *side,
+                            limit.clone(),
+                            qty.clone(),
+                        ),
+                    };
                 if accept_state {
                     ledger.orders.insert(
                         order_id.clone(),
                         OrderRecord {
                             order_id: order_id.clone(),
-                            client_order_id: client_order_id.clone(),
-                            listing: listing.clone(),
-                            side: *side,
-                            limit: limit.clone(),
-                            qty: qty.clone(),
-                            filled: filled.clone(),
+                            client_order_id: resolved_cid.clone(),
+                            listing: effective_listing,
+                            side: effective_side,
+                            limit: effective_limit,
+                            qty: effective_qty,
+                            filled: effective_filled.clone(),
                             terminal: *terminal,
                             status: status.clone(),
                             cut,
                         },
                     );
-                    if !client_order_id.is_empty() {
+                    if !resolved_cid.is_empty() {
                         self.order_id_to_client.insert(
                             (origin.clone(), account.clone(), order_id.clone()),
-                            client_order_id.clone(),
+                            resolved_cid.clone(),
                         );
                     }
-                    if *terminal && !client_order_id.is_empty() {
-                        let rkey = (origin.clone(), account.clone(), client_order_id.clone());
+                    if *terminal && !resolved_cid.is_empty() {
+                        let rkey = (origin.clone(), account.clone(), resolved_cid);
                         let has_exchange_fill = ledger.fills.values().any(|f| {
                             f.order_id == *order_id && f.qty.is_positive()
                         });
                         let confirmed_zero_fill =
-                            !has_exchange_fill && matches!(filled, Some(q) if q.is_zero());
+                            !has_exchange_fill && matches!(effective_filled, Some(q) if q.is_zero());
                         if confirmed_zero_fill {
                             // Move to `released_zero_fill_reserves` sentinel instead of discarding
                             // permanently: frees buying-power reserve now, while guaranteeing any
@@ -1298,6 +1362,7 @@ impl View {
                 let rkey = (origin.clone(), account.clone(), client_order_id.clone());
                 if !self.open_reserves.contains_key(&rkey)
                     && !self.committed_filled_loss.contains_key(&rkey)
+                    && !self.released_zero_fill_reserves.contains_key(&rkey)
                 {
                     self.open_reserves.insert(
                         rkey,
@@ -1348,7 +1413,21 @@ impl View {
                             self.open_reserves.remove(&rkey);
                         }
                     }
-                    DispatchOutcome::Accepted | DispatchOutcome::WireUncertain => {
+                    DispatchOutcome::Accepted => {
+                        let zero_reserve = matches!(
+                            self.open_reserves.get(&rkey),
+                            Some(res) if res.worst_debit.is_zero() && res.worst_loss.is_zero()
+                        );
+                        if zero_reserve {
+                            if let Some(res) = self.open_reserves.remove(&rkey) {
+                                self.released_zero_fill_reserves
+                                    .insert(rkey, (res.asset, res.worst_loss));
+                            }
+                        } else if let Some(res) = self.open_reserves.get_mut(&rkey) {
+                            res.dispatch_status = Some(*outcome);
+                        }
+                    }
+                    DispatchOutcome::WireUncertain => {
                         if let Some(res) = self.open_reserves.get_mut(&rkey) {
                             res.dispatch_status = Some(*outcome);
                         }
@@ -1518,13 +1597,62 @@ impl View {
         self.word.as_ref()
     }
 
+    /// Verify shard-level funding when both the listing declares `exchange_index` and the venue's
+    /// balance breakdown has attested per-shard balances (`"<origin> shard"`, `"{account}:{idx}"`).
+    /// Returns `true` when the shard has sufficient balance or when the venue is not sharded.
+    pub fn check_shard_funded(
+        &self,
+        origin: &str,
+        account: &str,
+        listing_code: &str,
+        needed: &Q,
+    ) -> bool {
+        let Some(ex_q) = self.listing_param_scalar(origin, listing_code, b"exchange_index") else {
+            return true;
+        };
+        let idx_str = match ex_q.floored().floor {
+            Int::Zero => "0".to_owned(),
+            Int::Of {
+                sign: Sign::Pos,
+                mag,
+            } => match mag.into_mag() {
+                Mag::Small { value } => value.to_string(),
+                Mag::Wide { .. } => return true,
+            },
+            Int::Of { sign: Sign::Neg, .. } => return true,
+        };
+        let shard_reg = format!("{origin} shard");
+        let shard_code = format!("{account}:{idx_str}");
+        match self.agreement_param_scalar(&shard_reg, &shard_code, b"shard_balance") {
+            Some(bal) => !matches!(bal.compare(needed), Cmp::Less),
+            None => true,
+        }
+    }
+
+    /// Look up the exchange-assigned `order_id` bound to `(origin, account, client_order_id)`.
+    pub fn exchange_order_id_for(
+        &self,
+        origin: &str,
+        account: &str,
+        client_order_id: &str,
+    ) -> Option<String> {
+        for ((o, a, oid), cid) in &self.order_id_to_client {
+            if o == origin && a == account && cid == client_order_id {
+                return Some(oid.clone());
+            }
+        }
+        None
+    }
+
     pub fn has_client_order_id(&self, origin: &str, account: &str, client_order_id: &str) -> bool {
         let rkey = (
             origin.to_owned(),
             account.to_owned(),
             client_order_id.to_owned(),
         );
-        self.open_reserves.contains_key(&rkey) || self.committed_filled_loss.contains_key(&rkey)
+        self.open_reserves.contains_key(&rkey)
+            || self.committed_filled_loss.contains_key(&rkey)
+            || self.released_zero_fill_reserves.contains_key(&rkey)
     }
 
     pub fn open_reserves(&self) -> &BTreeMap<ReserveKey, Reserve> {
@@ -1718,7 +1846,7 @@ impl View {
             }
             if let VenueTermRule::OrderEndpoints(rules) = &rec.rule {
                 for rule in rules {
-                    if rule.method == method && endpoint_path_matches(&rule.path, target) {
+                    if rule.method == method && endpoint_rule_matches(rule, target) {
                         return if rule.is_cancel {
                             EndpointDecision::AllowedCancel
                         } else {

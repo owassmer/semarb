@@ -241,17 +241,18 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
                 "origin": "kalshi",
                 "asset": "USD",
                 "method": "POST",
-                "target": "/trade-api/v2/portfolio/orders",
+                "target": "/trade-api/v2/portfolio/events/orders",
                 "worst_debit": "6.00",
                 "worst_loss": "6.00",
                 "deadline_monotonic_ns": now_mono + 60_000_000_000u64,
                 "body": {
                     "client_order_id": "ord-1",
                     "ticker": "KXTEST",
-                    "action": "buy",
-                    "side": "yes",
-                    "count_fp": "10.00",
-                    "yes_price_dollars": "0.5000"
+                    "side": "bid",
+                    "count": "10.00",
+                    "price": "0.5000",
+                    "time_in_force": "good_till_canceled",
+                    "self_trade_prevention_type": "taker_at_cross"
                 }
             }))
             .expect("json"),
@@ -289,17 +290,18 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
                 "origin": "kalshi",
                 "asset": "USD",
                 "method": "POST",
-                "target": "/trade-api/v2/portfolio/orders",
+                "target": "/trade-api/v2/portfolio/events/orders",
                 "worst_debit": "1.00",
                 "worst_loss": "1.00",
                 "deadline_monotonic_ns": now_mono + 60_000_000_000u64,
                 "body": {
                     "client_order_id": "prior-ord",
                     "ticker": "KXTEST",
-                    "action": "buy",
-                    "side": "yes",
-                    "count_fp": "1.00",
-                    "yes_price_dollars": "0.5000"
+                    "side": "bid",
+                    "count": "1.00",
+                    "price": "0.5000",
+                    "time_in_force": "good_till_canceled",
+                    "self_trade_prevention_type": "taker_at_cross"
                 }
             }))
             .expect("json"),
@@ -319,17 +321,18 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
                 "origin": "kalshi",
                 "asset": "USD",
                 "method": "POST",
-                "target": "/trade-api/v2/portfolio/orders",
+                "target": "/trade-api/v2/portfolio/events/orders",
                 "worst_debit": "6.00",
                 "worst_loss": "6.00",
                 "deadline_monotonic_ns": now_mono + 60_000_000_000u64,
                 "body": {
                     "client_order_id": "ord-after-dup",
                     "ticker": "KXTEST",
-                    "action": "buy",
-                    "side": "yes",
-                    "count_fp": "10.00",
-                    "yes_price_dollars": "0.5000"
+                    "side": "bid",
+                    "count": "10.00",
+                    "price": "0.5000",
+                    "time_in_force": "good_till_canceled",
+                    "self_trade_prevention_type": "taker_at_cross"
                 }
             }))
             .expect("json"),
@@ -349,17 +352,18 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
                 "origin": "kalshi",
                 "asset": "USD",
                 "method": "POST",
-                "target": "/trade-api/v2/portfolio/orders",
+                "target": "/trade-api/v2/portfolio/events/orders",
                 "worst_debit": "1.00",
                 "worst_loss": "1.00",
                 "deadline_monotonic_ns": now_mono + 60_000_000_000u64,
                 "body": {
                     "client_order_id": "ord-tamper",
                     "ticker": "KXTEST",
-                    "action": "buy",
-                    "side": "yes",
-                    "count_fp": "10.00",
-                    "yes_price_dollars": "0.5000"
+                    "side": "bid",
+                    "count": "10.00",
+                    "price": "0.5000",
+                    "time_in_force": "good_till_canceled",
+                    "self_trade_prevention_type": "taker_at_cross"
                 }
             }))
             .expect("json"),
@@ -378,7 +382,7 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
                 "origin": "kalshi",
                 "asset": "USD",
                 "method": "POST",
-                "target": "/trade-api/v2/portfolio/orders",
+                "target": "/trade-api/v2/portfolio/events/orders",
                 "worst_debit": "-1.00",
                 "worst_loss": "1.00",
                 "deadline_monotonic_ns": now_mono + 60_000_000_000u64
@@ -399,17 +403,18 @@ fn custodian_replays_prior_reserves_enforces_allowlist_and_closes_cleanly() {
                 "origin": "kalshi",
                 "asset": "USD",
                 "method": "POST",
-                "target": "/trade-api/v2/portfolio/orders",
+                "target": "/trade-api/v2/portfolio/events/orders",
                 "worst_debit": "5.00",
                 "worst_loss": "5.00",
                 "deadline_monotonic_ns": now_mono + 60_000_000_000u64,
                 "body": {
                     "client_order_id": "ord-2",
                     "ticker": "KXTEST",
-                    "action": "buy",
-                    "side": "yes",
-                    "count_fp": "8.00",
-                    "yes_price_dollars": "0.5000"
+                    "side": "bid",
+                    "count": "8.00",
+                    "price": "0.5000",
+                    "time_in_force": "good_till_canceled",
+                    "self_trade_prevention_type": "taker_at_cross"
                 }
             }))
             .expect("json"),
@@ -587,7 +592,7 @@ fn loopback_order_boundary_fault_injection_drill() {
             req_counter.fetch_add(1, Ordering::SeqCst);
             match conn_idx {
                 0 => {
-                    let body = br#"{"order":{"order_id":"ex-1","client_order_id":"ord-accept","ticker":"KXDRILL","action":"buy","side":"yes","yes_price_dollars":"0.5000","initial_count_fp":"10.00","fill_count_fp":"5.00","status":"canceled"}}"#;
+                    let body = br#"{"order_id":"ex-1","client_order_id":"ord-accept","fill_count":"5.00","remaining_count":"5.00","ts_ms":1796885233179}"#;
                     let resp = format!(
                         "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -611,7 +616,7 @@ fn loopback_order_boundary_fault_injection_drill() {
                     drop(tls);
                 }
                 4 => {
-                    let body = br#"{"order":{"order_id":"ex-1","status":"canceled"}}"#;
+                    let body = br#"{"order_id":"ex-1","reduced_by":"5.00","ts_ms":1796885253069}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -662,17 +667,18 @@ fn loopback_order_boundary_fault_injection_drill() {
                 "origin": "kalshi",
                 "asset": "USD",
                 "method": "POST",
-                "target": "/trade-api/v2/portfolio/orders",
+                "target": "/trade-api/v2/portfolio/events/orders",
                 "worst_debit": "8.00",
                 "worst_loss": "8.00",
                 "deadline_monotonic_ns": now() + 5_000_000_000u64,
                 "body": {
                     "client_order_id": "ord-accept",
                     "ticker": "KXDRILL",
-                    "action": "buy",
-                    "side": "yes",
-                    "count_fp": "10.00",
-                    "yes_price_dollars": "0.5000"
+                    "side": "bid",
+                    "count": "10.00",
+                    "price": "0.5000",
+                    "time_in_force": "good_till_canceled",
+                    "self_trade_prevention_type": "taker_at_cross"
                 }
             }))
             .expect("json"),
@@ -688,17 +694,18 @@ fn loopback_order_boundary_fault_injection_drill() {
                 "origin": "kalshi",
                 "asset": "USD",
                 "method": "POST",
-                "target": "/trade-api/v2/portfolio/orders",
+                "target": "/trade-api/v2/portfolio/events/orders",
                 "worst_debit": "9.00",
                 "worst_loss": "9.00",
                 "deadline_monotonic_ns": now() + 5_000_000_000u64,
                 "body": {
                     "client_order_id": "ord-reject",
                     "ticker": "KXDRILL",
-                    "action": "buy",
-                    "side": "yes",
-                    "count_fp": "10.00",
-                    "yes_price_dollars": "0.5000"
+                    "side": "bid",
+                    "count": "10.00",
+                    "price": "0.5000",
+                    "time_in_force": "good_till_canceled",
+                    "self_trade_prevention_type": "taker_at_cross"
                 }
             }))
             .expect("json"),
@@ -715,17 +722,18 @@ fn loopback_order_boundary_fault_injection_drill() {
                 "origin": "kalshi",
                 "asset": "USD",
                 "method": "POST",
-                "target": "/trade-api/v2/portfolio/orders",
+                "target": "/trade-api/v2/portfolio/events/orders",
                 "worst_debit": "11.00",
                 "worst_loss": "11.00",
                 "deadline_monotonic_ns": now() + 100_000_000u64,
                 "body": {
                     "client_order_id": "ord-expire",
                     "ticker": "KXDRILL",
-                    "action": "buy",
-                    "side": "yes",
-                    "count_fp": "10.00",
-                    "yes_price_dollars": "0.5000"
+                    "side": "bid",
+                    "count": "10.00",
+                    "price": "0.5000",
+                    "time_in_force": "good_till_canceled",
+                    "self_trade_prevention_type": "taker_at_cross"
                 }
             }))
             .expect("json"),
@@ -754,17 +762,18 @@ fn loopback_order_boundary_fault_injection_drill() {
                 "origin": "kalshi",
                 "asset": "USD",
                 "method": "POST",
-                "target": "/trade-api/v2/portfolio/orders",
+                "target": "/trade-api/v2/portfolio/events/orders",
                 "worst_debit": "10.00",
                 "worst_loss": "10.00",
                 "deadline_monotonic_ns": now() + 5_000_000_000u64,
                 "body": {
                     "client_order_id": "ord-drop",
                     "ticker": "KXDRILL",
-                    "action": "buy",
-                    "side": "yes",
-                    "count_fp": "10.00",
-                    "yes_price_dollars": "0.5000"
+                    "side": "bid",
+                    "count": "10.00",
+                    "price": "0.5000",
+                    "time_in_force": "good_till_canceled",
+                    "self_trade_prevention_type": "taker_at_cross"
                 }
             }))
             .expect("json"),
@@ -786,7 +795,7 @@ fn loopback_order_boundary_fault_injection_drill() {
                 "origin": "kalshi",
                 "asset": "USD",
                 "method": "DELETE",
-                "target": "/trade-api/v2/portfolio/orders/no-such-order",
+                "target": "/trade-api/v2/portfolio/events/orders/no-such-order?market_ticker=KXDRILL",
                 "worst_debit": "0.00",
                 "worst_loss": "0.00",
                 "deadline_monotonic_ns": now() + 5_000_000_000u64
@@ -805,7 +814,7 @@ fn loopback_order_boundary_fault_injection_drill() {
                 "origin": "kalshi",
                 "asset": "USD",
                 "method": "DELETE",
-                "target": "/trade-api/v2/portfolio/orders/no-such-order",
+                "target": "/trade-api/v2/portfolio/events/orders/no-such-order?market_ticker=KXDRILL",
                 "post_cancel_encumbrance": "0.00",
                 "worst_debit": "0.00",
                 "worst_loss": "0.00",
@@ -825,7 +834,7 @@ fn loopback_order_boundary_fault_injection_drill() {
                 "origin": "kalshi",
                 "asset": "USD",
                 "method": "DELETE",
-                "target": "/trade-api/v2/portfolio/orders/ex-1",
+                "target": "/trade-api/v2/portfolio/events/orders/ex-1?market_ticker=KXDRILL",
                 "post_cancel_encumbrance": "60.00",
                 "worst_debit": "0.00",
                 "worst_loss": "0.00",
@@ -848,7 +857,7 @@ fn loopback_order_boundary_fault_injection_drill() {
                 "origin": "kalshi",
                 "asset": "USD",
                 "method": "DELETE",
-                "target": "/trade-api/v2/portfolio/orders/ex-1",
+                "target": "/trade-api/v2/portfolio/events/orders/ex-1?market_ticker=KXDRILL",
                 "worst_debit": "0.00",
                 "worst_loss": "0.00",
                 "deadline_monotonic_ns": now() + 5_000_000_000u64
@@ -940,17 +949,18 @@ fn loopback_order_boundary_fault_injection_drill() {
                 "origin": "kalshi",
                 "asset": "USD",
                 "method": "POST",
-                "target": "/trade-api/v2/portfolio/orders",
+                "target": "/trade-api/v2/portfolio/events/orders",
                 "worst_debit": "3.00",
                 "worst_loss": "3.00",
                 "deadline_monotonic_ns": now() + 5_000_000_000u64,
                 "body": {
                     "client_order_id": "ord-after-restart",
                     "ticker": "KXDRILL",
-                    "action": "buy",
-                    "side": "yes",
-                    "count_fp": "4.00",
-                    "yes_price_dollars": "0.5000"
+                    "side": "bid",
+                    "count": "4.00",
+                    "price": "0.5000",
+                    "time_in_force": "good_till_canceled",
+                    "self_trade_prevention_type": "taker_at_cross"
                 }
             }))
             .expect("json"),
@@ -1173,7 +1183,8 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
         Err("market_order_unbounded")
     ));
 
-    // 2. Kalshi holes closed: market order, conflicting `count` vs `count_fp`, and View-derived `$10`!
+    // 2. Kalshi V2 enforcement: legacy v1 `/portfolio/orders` refused pre-send, missing V2 fields
+    //    rejected, and View-derived `$10` binary ask reserves >= `$6`!
     assert!(matches!(
         recompute_wire_order_bounds_with_view(
             Some(&view),
@@ -1185,12 +1196,11 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
                 "ticker": "KXTEN",
                 "action": "buy",
                 "side": "yes",
-                "type": "market",
-                "count": 5,
-                "yes_price_dollars": "0.50"
+                "count_fp": "5.00",
+                "yes_price_dollars": "0.5000"
             })),
         ),
-        Err("market_order_unbounded")
+        Err("endpoint_not_allowlisted")
     ));
     assert!(matches!(
         recompute_wire_order_bounds_with_view(
@@ -1198,30 +1208,31 @@ fn c1_wire_order_bounds_real_pmus_buy_short_coinbase_kalshi_and_declarative_venu
             "kalshi",
             "k-acct",
             "POST",
-            "/trade-api/v2/portfolio/orders",
+            "/trade-api/v2/portfolio/events/orders",
             Some(&json!({
                 "ticker": "KXTEN",
-                "action": "buy",
                 "side": "yes",
-                "count": 5,
-                "count_fp": "10.00",
-                "yes_price_dollars": "0.50"
+                "count": "5.00",
+                "price": "0.5000",
+                "time_in_force": "good_till_canceled",
+                "self_trade_prevention_type": "taker_at_cross"
             })),
         ),
-        Err("conflicting_order_qty")
+        Err("invalid_order_body_side")
     ));
     let (ten_dollar_debit, _) = recompute_wire_order_bounds_with_view(
         Some(&view),
         "kalshi",
         "k-acct",
         "POST",
-        "/trade-api/v2/portfolio/orders",
+        "/trade-api/v2/portfolio/events/orders",
         Some(&json!({
             "ticker": "KXTEN",
-            "action": "sell",
-            "side": "yes",
-            "count": 1,
-            "yes_price_dollars": "4.00"
+            "side": "ask",
+            "count": "1.00",
+            "price": "4.0000",
+            "time_in_force": "good_till_canceled",
+            "self_trade_prevention_type": "taker_at_cross"
         })),
     )
     .expect("$10 Kalshi contract from View");

@@ -692,7 +692,11 @@ fn handle_order(
         let cancel_target = req.get("cancel_client_order_id").and_then(Value::as_str).or_else(
             || {
                 if method == "DELETE" {
-                    target.rsplit('/').next().filter(|s| !s.is_empty())
+                    let path_only = match target.split_once('?') {
+                        Some((p, _)) => p,
+                        None => target,
+                    };
+                    path_only.rsplit('/').next().filter(|s| !s.is_empty())
                 } else {
                     req.get("body")
                         .and_then(|b| b.get("order_ids"))
@@ -807,6 +811,30 @@ fn handle_order(
                     "balance_unproven",
                 );
                 return;
+            }
+        }
+    }
+
+    if let Some(raw_body) = req.get("body") {
+        if !is_cancel {
+            if let Ok(wire) = decode_order_wire(origin, raw_body, fold.view()) {
+                if !fold.view().check_shard_funded(
+                    origin,
+                    account,
+                    &wire.listing_code,
+                    &effective_debit,
+                ) {
+                    refuse_pre_send(
+                        pending,
+                        writer,
+                        stop,
+                        client_order_id,
+                        origin,
+                        account,
+                        "insufficient_shard_balance",
+                    );
+                    return;
+                }
             }
         }
     }
@@ -990,7 +1018,7 @@ fn handle_order(
         ),
         (_, Ok(resp)) => match resp.status {
             200..=299 => {
-                let frame = if !is_cancel && !resp.body.is_empty() && origin == "kalshi" {
+                let frame = if !resp.body.is_empty() && origin == "kalshi" {
                     Some((resp.status, resp.body))
                 } else {
                     None
@@ -1010,12 +1038,23 @@ fn handle_order(
                 format!("http {} (uncertain)", resp.status),
                 None,
             ),
-            400..=499 => (
-                DispatchStatus::VenueRejected,
-                false,
-                format!("http {} rejected", resp.status),
-                None,
-            ),
+            400..=499 => {
+                let err_code = match serde_json::from_slice::<Value>(&resp.body) {
+                    Ok(v) => v
+                        .get("error")
+                        .and_then(|e| e.get("code"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    Err(_) => None,
+                };
+                let msg = match err_code {
+                    Some(code) if !code.is_empty() => {
+                        format!("http {} rejected ({code})", resp.status)
+                    }
+                    _ => format!("http {} rejected", resp.status),
+                };
+                (DispatchStatus::VenueRejected, false, msg, None)
+            }
             other => (
                 DispatchStatus::WireUncertain,
                 true,

@@ -793,28 +793,31 @@ fn replay_kalshi_with_terms(kalshi_terms_json: &[u8]) -> VenueReport {
             rep.fills_covered += fs_list.len();
         }
         let ticker = o["ticker"].as_str().expect("ticker");
-        let ord_type = o["type"].as_str().expect("type");
         let action = o["action"].as_str().expect("action");
         let side = o["side"].as_str().expect("side");
         let init_qty = parse_q_val(&o["initial_count_fp"]);
         let yes_px = parse_q_val(&o["yes_price_dollars"]);
         let order_at = utc(o["created_time"].as_str().expect("order created_time"));
+        let v2_side = match (action, side) {
+            ("buy", "yes") | ("sell", "no") => "bid",
+            ("sell", "yes") | ("buy", "no") => "ask",
+            _ => panic!("unexpected Kalshi action={action} side={side}"),
+        };
 
         let wire_body = json!({
             "ticker": ticker,
-            "type": ord_type,
-            "action": action,
-            "side": side,
-            "count_fp": o["initial_count_fp"],
-            "yes_price_dollars": o["yes_price_dollars"],
-            "no_price_dollars": o["no_price_dollars"],
+            "side": v2_side,
+            "count": o["initial_count_fp"],
+            "price": o["yes_price_dollars"],
+            "time_in_force": "good_till_canceled",
+            "self_trade_prevention_type": "taker_at_cross",
         });
         let (bound_debit, _) = match recompute_wire_order_bounds_at(
             Some(&view),
             "kalshi",
             "kalshi-member",
             "POST",
-            "/trade-api/v2/portfolio/orders",
+            "/trade-api/v2/portfolio/events/orders",
             Some(&wire_body),
             &order_at,
         ) {
@@ -879,13 +882,12 @@ fn replay_kalshi_with_terms(kalshi_terms_json: &[u8]) -> VenueReport {
 
         let first = &fs_list[0].1;
         let ticker = first["ticker"].as_str().expect("ticker");
-        let action = first["action"].as_str().expect("action");
         let outcome = first["outcome_side"].as_str().expect("outcome_side");
         let order_at = utc(first["created_time"].as_str().expect("created_time"));
-        let order_side = match (action, outcome) {
-            ("sell", "no") => "yes",
-            ("sell", "yes") => "no",
-            _ => outcome,
+        let v2_side = match outcome {
+            "yes" => "bid",
+            "no" => "ask",
+            _ => panic!("unexpected Kalshi outcome_side={outcome}"),
         };
         let mut total_qty = Q::zero();
         let mut venue_cash_out = Q::zero();
@@ -903,19 +905,18 @@ fn replay_kalshi_with_terms(kalshi_terms_json: &[u8]) -> VenueReport {
         }
         let wire_body = json!({
             "ticker": ticker,
-            "type": "limit",
-            "action": action,
-            "side": order_side,
-            "count_fp": fmt_q(&total_qty),
-            "yes_price_dollars": first["yes_price_dollars"],
-            "no_price_dollars": first["no_price_dollars"],
+            "side": v2_side,
+            "count": fmt_q(&total_qty),
+            "price": first["yes_price_dollars"],
+            "time_in_force": "good_till_canceled",
+            "self_trade_prevention_type": "taker_at_cross",
         });
         match recompute_wire_order_bounds_at(
             Some(&view),
             "kalshi",
             "kalshi-member",
             "POST",
-            "/trade-api/v2/portfolio/orders",
+            "/trade-api/v2/portfolio/events/orders",
             Some(&wire_body),
             &order_at,
         ) {
@@ -1253,14 +1254,14 @@ fn real_recorded_fills_exact_fee_equality_and_live_gate_replay() {
             "kalshi",
             "kalshi-member",
             "POST",
-            "/trade-api/v2/portfolio/orders",
+            "/trade-api/v2/portfolio/events/orders",
             Some(&json!({
                 "ticker": "MISSING-TICKER-NOT-IN-VIEW",
-                "type": "limit",
-                "action": "buy",
-                "side": "yes",
-                "count_fp": "1.00",
-                "yes_price_dollars": "0.5000"
+                "side": "bid",
+                "count": "1.00",
+                "price": "0.5000",
+                "time_in_force": "good_till_canceled",
+                "self_trade_prevention_type": "taker_at_cross"
             })),
             &at_dec7,
         ),
@@ -1271,14 +1272,14 @@ fn real_recorded_fills_exact_fee_equality_and_live_gate_replay() {
         "kalshi",
         "kalshi-member",
         "POST",
-        "/trade-api/v2/portfolio/orders",
+        "/trade-api/v2/portfolio/events/orders",
         Some(&json!({
             "ticker": "KXBTC15M-26DEC071730-30",
-            "type": "limit",
-            "action": "buy",
-            "side": "yes",
-            "count_fp": "1.00",
-            "yes_price_dollars": "0.8300"
+            "side": "bid",
+            "count": "1.00",
+            "price": "0.8300",
+            "time_in_force": "good_till_canceled",
+            "self_trade_prevention_type": "taker_at_cross"
         })),
         &at_dec7,
     )
@@ -1308,7 +1309,7 @@ fn gate_endpoint_and_contract_term_mutations_break_and_recover() {
     assert_eq!(broken_pmus.gate_errors.len(), 650);
     assert_eq!(replay_pmus_with_terms(&pmus_raw).total_failures(), 0);
 
-    // 2. Mutate `kalshi.order_endpoints` (drop `/trade-api/v2/portfolio/orders`) -> breaks all 578 Kalshi gate checks, then restore.
+    // 2. Mutate `kalshi.order_endpoints` (drop `/trade-api/v2/portfolio/events/orders`) -> breaks all 578 Kalshi gate checks, then restore.
     let mut kalshi_doc: Value = serde_json::from_slice(&kalshi_raw).expect("json");
     for t in kalshi_doc["terms"].as_array_mut().expect("terms") {
         if t["id"] == "kalshi.order_endpoints" {

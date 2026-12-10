@@ -194,11 +194,11 @@
           "doc_key": "kalshi_openapi",
           "sha256": "c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3",
           "file": "sources/c0d6c41fdc7e2701ceb0580d9c72c909e6732a055ced4e0bc735c97cbf2998a3.yaml",
-          "from": "/portfolio/orders:",
-          "through": "/portfolio/orders/{order_id}:"
+          "from": "/portfolio/events/orders:",
+          "through": "/portfolio/events/orders/{order_id}:"
         }
       ],
-      "why": "Published Kalshi trade-api v2 order creation and cancellation endpoints.",
+      "why": "Published Kalshi V2 event-market order creation and cancellation endpoints (legacy /portfolio/orders write endpoints return 410 Gone deprecated_v1_order_endpoint; DELETE requires market_ticker query parameter for shard auto-routing).",
       "scope": {
         "role": null,
         "when": []
@@ -206,8 +206,18 @@
       "rule": {
         "kind": "order_endpoints",
         "endpoints": [
-          { "method": "POST", "path": "/trade-api/v2/portfolio/orders", "is_cancel": false },
-          { "method": "DELETE", "path": "/trade-api/v2/portfolio/orders/{id}", "is_cancel": true }
+          {
+            "method": "POST",
+            "path": "/trade-api/v2/portfolio/events/orders",
+            "is_cancel": false,
+            "allowed_query_keys": []
+          },
+          {
+            "method": "DELETE",
+            "path": "/trade-api/v2/portfolio/events/orders/{id}",
+            "is_cancel": true,
+            "allowed_query_keys": ["market_ticker", "exchange_index", "subaccount"]
+          }
         ]
       }
     }

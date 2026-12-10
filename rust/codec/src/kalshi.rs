@@ -56,11 +56,16 @@ pub fn decode(
         "rest/markets" | "rest/events" | "rest/event" => decode_markets_or_events(channel, &val),
         "rest/series" => decode_series(channel, &val),
         "ws/v2" => decode_ws(channel, stream_id, &val),
-        other => Err(DecodeError::new(
-            ORIGIN,
-            other,
-            format!("unsupported Kalshi channel {other:?}"),
-        )),
+        other => match other.split_once(':') {
+            Some(("rest/orderbook", ticker)) if !ticker.is_empty() => {
+                decode_rest_orderbook(other, stream_id, ticker, &val)
+            }
+            _ => Err(DecodeError::new(
+                ORIGIN,
+                other,
+                format!("unsupported Kalshi channel {other:?}"),
+            )),
+        },
     }
 }
 
@@ -72,7 +77,7 @@ fn decode_balance(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
     } else {
         return Err(DecodeError::new(ORIGIN, channel, "missing balance"));
     };
-    Ok(vec![Event::BalanceAttested {
+    let mut events = vec![Event::BalanceAttested {
         origin: ORIGIN.to_owned(),
         account: account.to_owned(),
         asset: usd_asset(),
@@ -80,7 +85,26 @@ fn decode_balance(channel: &str, account: &str, val: &Value) -> Result<Vec<Event
         available: Some(bal),
         hold: Some(Q::zero()),
         net_liquidation: None,
-    }])
+    }];
+    if let Some(breakdown) = val.get("balance_breakdown").and_then(Value::as_array) {
+        for entry in breakdown {
+            if let (Some(idx), Some(b_val)) = (
+                entry.get("exchange_index").and_then(Value::as_u64),
+                entry.get("balance").filter(|v| !v.is_null()),
+            ) {
+                let shard_bal = parse_q_value(ORIGIN, channel, "balance_breakdown.balance", b_val)?;
+                let code = format!("{account}:{idx}");
+                events.push(Event::AgreementTerms {
+                    agreement: Agreement::of(Scoped::of(b"kalshi shard", code.as_bytes())),
+                    params: vec![term_param(
+                        b"shard_balance",
+                        ParamValue::Scalar { value: shard_bal },
+                    )],
+                });
+            }
+        }
+    }
+    Ok(events)
 }
 
 fn decode_deposits(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
@@ -431,6 +455,98 @@ fn decode_settlements(channel: &str, account: &str, val: &Value) -> Result<Vec<E
 }
 
 fn decode_orders(channel: &str, account: &str, val: &Value) -> Result<Vec<Event>, DecodeError> {
+    // Live Kalshi V2 `CreateOrderV2Response`: `{order_id, client_order_id?, fill_count, remaining_count, average_fill_price?, ts_ms}`
+    if val.get("order_id").and_then(Value::as_str).is_some()
+        && val.get("fill_count").is_some()
+        && val.get("remaining_count").is_some()
+    {
+        let order_id = val
+            .get("order_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "v2 create ack missing order_id"))?;
+        let client_order_id = match val.get("client_order_id").and_then(Value::as_str) {
+            Some(s) => s.to_owned(),
+            None => String::new(),
+        };
+        let fill_count = parse_q_value(
+            ORIGIN,
+            channel,
+            "fill_count",
+            val.get("fill_count").expect("checked is_some"),
+        )?;
+        let remaining_count = parse_q_value(
+            ORIGIN,
+            channel,
+            "remaining_count",
+            val.get("remaining_count").expect("checked is_some"),
+        )?;
+        let limit = match val.get("average_fill_price").filter(|v| !v.is_null()) {
+            Some(v) => parse_q_value(ORIGIN, channel, "average_fill_price", v)?,
+            None => Q::zero(),
+        };
+        let qty = fill_count.add(&remaining_count);
+        let terminal = remaining_count.is_zero();
+        let status = if terminal {
+            if fill_count.is_positive() {
+                "executed".to_owned()
+            } else {
+                "canceled".to_owned()
+            }
+        } else {
+            "resting".to_owned()
+        };
+        let mut ticker = "";
+        if let Some(t) = val.get("ticker").and_then(Value::as_str) {
+            ticker = t;
+        }
+        return Ok(vec![Event::OrderState {
+            origin: ORIGIN.to_owned(),
+            account: account.to_owned(),
+            asset: usd_asset(),
+            listing: listing(ticker),
+            order_id: order_id.to_owned(),
+            client_order_id,
+            side: Side::Buy,
+            limit,
+            qty,
+            filled: Some(fill_count),
+            terminal,
+            status,
+        }]);
+    }
+
+    // Live Kalshi V2 `CancelOrderV2Response`: `{order_id, reduced_by, client_order_id?, ts_ms}`
+    if val.get("order_id").and_then(Value::as_str).is_some() && val.get("reduced_by").is_some() {
+        let order_id = val
+            .get("order_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DecodeError::new(ORIGIN, channel, "v2 cancel ack missing order_id"))?;
+        let client_order_id = match val.get("client_order_id").and_then(Value::as_str) {
+            Some(s) => s.to_owned(),
+            None => String::new(),
+        };
+        let reduced_by = parse_q_value(
+            ORIGIN,
+            channel,
+            "reduced_by",
+            val.get("reduced_by").expect("checked is_some"),
+        )?;
+        return Ok(vec![Event::OrderState {
+            origin: ORIGIN.to_owned(),
+            account: account.to_owned(),
+            asset: usd_asset(),
+            listing: listing(""),
+            order_id: order_id.to_owned(),
+            client_order_id,
+            side: Side::Buy,
+            limit: Q::zero(),
+            qty: reduced_by,
+            filled: None,
+            terminal: true,
+            status: "canceled".to_owned(),
+        }]);
+    }
+
     let mut list: Vec<&Value> = Vec::new();
     if let Some(arr) = val.get("orders").and_then(Value::as_array) {
         for item in arr {
@@ -590,6 +706,14 @@ fn push_market(
         params.push(term_param(
             b"mutually_exclusive",
             ParamValue::Flag { value: me },
+        ));
+    }
+    if let Some(ex_idx) = m.get("exchange_index").and_then(Value::as_u64) {
+        params.push(term_param(
+            b"exchange_index",
+            ParamValue::Scalar {
+                value: Q::from_u64(ex_idx),
+            },
         ));
     }
     if let Some(mt) = m.get("market_type").and_then(Value::as_str) {
@@ -849,6 +973,37 @@ fn decode_series(channel: &str, val: &Value) -> Result<Vec<Event>, DecodeError> 
             "missing series array or object",
         )),
     }
+}
+
+fn decode_rest_orderbook(
+    channel: &str,
+    stream_id: u64,
+    ticker: &str,
+    val: &Value,
+) -> Result<Vec<Event>, DecodeError> {
+    let ob = val
+        .get("orderbook_fp")
+        .or_else(|| val.get("orderbook"))
+        .ok_or_else(|| DecodeError::new(ORIGIN, channel, "missing orderbook_fp/orderbook"))?;
+    let bids = parse_kalshi_levels(
+        channel,
+        ob.get("yes_dollars").and_then(Value::as_array),
+        false,
+    )?;
+    let asks = parse_kalshi_levels(
+        channel,
+        ob.get("no_dollars").and_then(Value::as_array),
+        true,
+    )?;
+    Ok(vec![Event::BookSnapshot {
+        origin: ORIGIN.to_owned(),
+        stream_id,
+        listing: listing(ticker),
+        extent: BookExtent::Full,
+        bids,
+        asks,
+        sequence: None,
+    }])
 }
 
 fn parse_kalshi_levels(

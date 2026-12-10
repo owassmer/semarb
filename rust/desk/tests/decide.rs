@@ -274,8 +274,11 @@ fn mutually_exclusive_event_certifies_short_surplus_and_kills_non_exhaustive_buy
         assert_eq!(v["client_order_id"], format!("sub-test-{idx}"));
         assert_eq!(v["origin"], "kalshi");
         assert_eq!(v["method"], "POST");
-        assert_eq!(v["target"], "/trade-api/v2/portfolio/orders");
+        assert_eq!(v["target"], "/trade-api/v2/portfolio/events/orders");
         assert_eq!(v["body"]["client_order_id"], format!("sub-test-{idx}"));
+        assert_eq!(v["body"]["side"], "ask");
+        assert_eq!(v["body"]["time_in_force"], "immediate_or_cancel");
+        assert_eq!(v["body"]["self_trade_prevention_type"], "taker_at_cross");
     }
 }
 

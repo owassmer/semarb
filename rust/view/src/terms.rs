@@ -137,12 +137,14 @@ pub struct ContractSpecRule {
     pub short_unbounded: bool,
 }
 
-/// One allowlisted venue order endpoint template (e.g. `POST /v1/orders`, `DELETE /v1/orders/{id}`).
+/// One allowlisted venue order endpoint template (e.g. `POST /v1/orders`,
+/// `DELETE /trade-api/v2/portfolio/events/orders/{id}` with optional allowlisted query keys).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderEndpointRule {
     pub method: String,
     pub path: String,
     pub is_cancel: bool,
+    pub allowed_query_keys: Vec<String>,
 }
 
 /// Orthogonal MECE rule carried by one [`VenueTermRecord`].
@@ -332,6 +334,46 @@ fn target_has_forbidden_money_movement_segment(target: &str) -> bool {
         }
     }
     false
+}
+
+fn valid_query_value(val: &str) -> bool {
+    !val.is_empty()
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Exact segment-by-segment match of a wire `target` path (and optional allowlisted query string)
+/// against a declared [`OrderEndpointRule`]. Rejects any forbidden money-movement segment, path
+/// traversal, control char, or undeclared query parameter.
+pub fn endpoint_rule_matches(rule: &OrderEndpointRule, target: &str) -> bool {
+    if target
+        .bytes()
+        .any(|b| matches!(b, b'\r' | b'\n' | b'#' | b' ' | b'\t'))
+    {
+        return false;
+    }
+    let (path, query_opt) = match target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (target, None),
+    };
+    if !endpoint_path_matches(&rule.path, path) {
+        return false;
+    }
+    if let Some(qs) = query_opt {
+        if qs.is_empty() || rule.allowed_query_keys.is_empty() {
+            return false;
+        }
+        for pair in qs.split('&') {
+            let Some((k, v)) = pair.split_once('=') else {
+                return false;
+            };
+            if !rule.allowed_query_keys.iter().any(|ak| ak == k) || !valid_query_value(v) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Exact segment-by-segment match of a wire `target` path against a declared `path_template`

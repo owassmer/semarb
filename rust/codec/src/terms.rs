@@ -512,10 +512,24 @@ fn parse_rule(origin: &str, v: &Value) -> Result<VenueTermRule, DecodeError> {
                     .ok_or_else(|| {
                         DecodeError::new(origin, "venue/terms", "endpoint missing is_cancel")
                     })?;
+                let mut allowed_query_keys = Vec::new();
+                if let Some(q_arr) = ep.get("allowed_query_keys").and_then(Value::as_array) {
+                    for qk in q_arr {
+                        let s = qk.as_str().ok_or_else(|| {
+                            DecodeError::new(
+                                origin,
+                                "venue/terms",
+                                "endpoint allowed_query_keys entries must be strings",
+                            )
+                        })?;
+                        allowed_query_keys.push(s.to_owned());
+                    }
+                }
                 out.push(OrderEndpointRule {
                     method: method.to_owned(),
                     path: path.to_owned(),
                     is_cancel,
+                    allowed_query_keys,
                 });
             }
             Ok(VenueTermRule::OrderEndpoints(out))

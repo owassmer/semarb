@@ -1570,22 +1570,21 @@ pub fn build_order_submissions(
 
         let (method, target, body): (&str, &str, Value) = match leg.origin.as_str() {
             "kalshi" => {
-                let (action, side_str, price_field) = match leg.side {
-                    Side::Buy => ("buy", "yes", "yes_price_dollars"),
-                    Side::Sell => ("sell", "yes", "yes_price_dollars"),
+                let side_str = match leg.side {
+                    Side::Buy => "bid",
+                    Side::Sell => "ask",
                 };
                 (
                     "POST",
-                    "/trade-api/v2/portfolio/orders",
+                    "/trade-api/v2/portfolio/events/orders",
                     json!({
                         "ticker": leg.listing_code,
                         "client_order_id": cid,
-                        "action": action,
                         "side": side_str,
-                        "type": "limit",
-                        "count_fp": qty_dec,
-                        price_field: limit_dec,
+                        "count": qty_dec,
+                        "price": limit_dec,
                         "time_in_force": "immediate_or_cancel",
+                        "self_trade_prevention_type": "taker_at_cross",
                     }),
                 )
             }

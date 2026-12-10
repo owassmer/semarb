@@ -855,7 +855,7 @@ fn eval_kalshi(
             view.check_order_endpoint(
                 "kalshi",
                 "POST",
-                "/trade-api/v2/portfolio/orders",
+                "/trade-api/v2/portfolio/events/orders",
                 &ord.at
             ),
             EndpointDecision::AllowedSubmit
@@ -975,7 +975,7 @@ fn eval_kalshi(
                 None => "none".to_owned(),
             };
             let ep_ok = matches!(
-                view.check_order_endpoint("kalshi", "POST", "/trade-api/v2/portfolio/orders", scan_at),
+                view.check_order_endpoint("kalshi", "POST", "/trade-api/v2/portfolio/events/orders", scan_at),
                 EndpointDecision::AllowedSubmit
             );
             format!("{floor_str} taker@0.50={taker_ct} maker@0.50={maker_ct} slack={} is_bin={} ep_ok={ep_ok}", fmt_q(&t.flat_ticket_fee), t.is_binary)
@@ -1296,7 +1296,7 @@ fn all_venue_terms_verify_provenance_and_pass_term_by_term_mutation_sensitivity(
         let m = mutate_term(&kalshi_raw, "kalshi.order_endpoints", |t| {
             t["rule"]["endpoints"] = json!([]);
         });
-        record_row("kalshi", "kalshi.order_endpoints", "remove /trade-api/v2/portfolio/orders", &kalshi_base, &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)), true, true);
+        record_row("kalshi", "kalshi.order_endpoints", "remove /trade-api/v2/portfolio/events/orders", &kalshi_base, &eval_kalshi(&kalshi_fix, &m, &today, Q::from_u64(500)), &eval_kalshi(&kalshi_fix, &kalshi_raw, &today, Q::from_u64(500)), true, true);
     }
 
     // --- COINBASE (8 terms, 11 mutations) ---

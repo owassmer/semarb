@@ -6,7 +6,7 @@
 //! `rows/sources/<venue>.json` without touching the order gate, scanner, or exact kernel.
 
 use exact::decimal::{read as read_decimal, Exponents};
-use exact::num::{PosMag, Sign, Q};
+use exact::num::Q;
 use exact::schema::Side;
 use serde_json::Value;
 use view::View;
@@ -43,21 +43,13 @@ fn read_json_q(val: &Value) -> Option<Q> {
     }
 }
 
-fn q_ratio_pos(numer: u64, denom: u64) -> Q {
-    Q::from_u64_ratio(
-        Sign::Pos,
-        numer,
-        PosMag::from_u64(denom).expect("non-zero denominator"),
-    )
-}
-
 /// Decode an outbound wire order JSON body for `origin` into a venue-agnostic [`DecodedOrderWire`].
 /// Refuses market orders with unbounded cash exposure, conflicting quantity/price fields, and
 /// origins whose wire order format has not been declared.
 pub fn decode_order_wire(
     origin: &str,
     body: &Value,
-    view: &View,
+    _view: &View,
 ) -> Result<DecodedOrderWire, &'static str> {
     let Some(obj) = body.as_object() else {
         return Err("missing_order_body");
@@ -65,77 +57,42 @@ pub fn decode_order_wire(
     let api_tags = vec![("order_entry".to_owned(), "api".to_owned())];
     match origin {
         "kalshi" => {
-            if let Some(order_type) = obj.get("type").and_then(Value::as_str) {
-                if !order_type.eq_ignore_ascii_case("limit") {
-                    return Err("market_order_unbounded");
-                }
-            }
-            let action = obj
-                .get("action")
-                .and_then(Value::as_str)
-                .ok_or("invalid_order_body_action")?;
-            let side_str = obj
-                .get("side")
-                .and_then(Value::as_str)
-                .ok_or("invalid_order_body_side")?;
-            let exact_side = match action {
-                "buy" => Side::Buy,
-                "sell" => Side::Sell,
-                _ => return Err("invalid_order_body_action"),
-            };
-            let qty_fp = obj.get("count_fp").and_then(read_json_q);
-            let qty_int = obj.get("count").and_then(read_json_q);
-            let qty = match (qty_fp, qty_int) {
-                (Some(a), Some(b)) => {
-                    if a != b {
-                        return Err("conflicting_order_qty");
-                    }
-                    a
-                }
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => return Err("invalid_order_body_qty"),
-            };
-            if !qty.is_positive() {
-                return Err("invalid_order_body_qty");
-            }
+            // Live Kalshi V2 `CreateOrderV2Request` (`POST /trade-api/v2/portfolio/events/orders`):
+            // required: `ticker`, `side` (`"bid"` | `"ask"`), `count`, `price` (YES dollars),
+            // `time_in_force`, `self_trade_prevention_type`. Legacy v1 `/portfolio/orders` fields
+            // (`action`, `count_fp`, `yes_price_dollars`) are no longer accepted (410 Gone).
             let ticker = obj
                 .get("ticker")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .ok_or("missing_order_ticker")?;
-            let full_payout = view
-                .listing_full_payout(origin, ticker)
-                .ok_or("missing_listing_terms")?;
-            let yes_px = obj
-                .get("yes_price_dollars")
-                .and_then(read_json_q)
-                .or_else(|| {
-                    obj.get("yes_price")
-                        .and_then(Value::as_u64)
-                        .map(|c| q_ratio_pos(c, 100))
-                });
-            let no_px = obj
-                .get("no_price_dollars")
-                .and_then(read_json_q)
-                .or_else(|| {
-                    obj.get("no_price")
-                        .and_then(Value::as_u64)
-                        .map(|c| q_ratio_pos(c, 100))
-                });
-            if let (Some(y), Some(n)) = (&yes_px, &no_px) {
-                if y.add(n) != full_payout {
-                    return Err("conflicting_order_price");
-                }
-            }
-            let limit_price = match side_str {
-                "yes" => yes_px
-                    .or_else(|| no_px.map(|p| full_payout.sub(&p)))
-                    .ok_or("invalid_order_body_price")?,
-                "no" => no_px
-                    .or_else(|| yes_px.map(|p| full_payout.sub(&p)))
-                    .ok_or("invalid_order_body_price")?,
+            let exact_side = match obj.get("side").and_then(Value::as_str) {
+                Some("bid") => Side::Buy,
+                Some("ask") => Side::Sell,
                 _ => return Err("invalid_order_body_side"),
             };
+            let qty = obj
+                .get("count")
+                .and_then(read_json_q)
+                .ok_or("invalid_order_body_qty")?;
+            if !qty.is_positive() {
+                return Err("invalid_order_body_qty");
+            }
+            let limit_price = obj
+                .get("price")
+                .and_then(read_json_q)
+                .ok_or("invalid_order_body_price")?;
+            if !limit_price.is_positive() {
+                return Err("invalid_order_body_price");
+            }
+            match obj.get("time_in_force").and_then(Value::as_str) {
+                Some("good_till_canceled" | "immediate_or_cancel" | "fill_or_kill") => {}
+                _ => return Err("invalid_order_time_in_force"),
+            }
+            match obj.get("self_trade_prevention_type").and_then(Value::as_str) {
+                Some("taker_at_cross" | "maker") => {}
+                _ => return Err("invalid_order_stp"),
+            }
             Ok(DecodedOrderWire {
                 listing_code: ticker.to_owned(),
                 side: exact_side,
